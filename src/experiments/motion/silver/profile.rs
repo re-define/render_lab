@@ -1,5 +1,6 @@
 //! Named animation assets used when a player does not override its semantic rig or action timings.
 use super::*;
+use crate::animation::RigMap;
 use std::{collections::BTreeMap, sync::LazyLock};
 
 #[derive(Deserialize)]
@@ -15,97 +16,6 @@ pub(super) static DEFAULT: LazyLock<Profile> = LazyLock::new(|| {
     ))
     .expect("invalid bundled character profile")
 });
-
-/// Slots address the retargeted bank channels, not entity names or runtime draw slots.
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
-pub(super) struct RigMap {
-    pub pelvis: usize,
-    pub right_leg: [usize; 4],
-    pub left_leg: [usize; 4],
-    pub reach_arm: [usize; 3],
-    pub fingertip_name: String,
-    pub fingertip_offset: Vec3,
-    pub palm: PalmMarker,
-    /// Source parent -> destination parent, and destination joint -> source joint bind-space rotations.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub basis: Vec<ChannelBasis>,
-}
-
-#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub(super) struct PalmMarker {
-    pub offset: Vec3,
-    pub fingers: Vec3,
-    pub normal: Vec3,
-}
-impl PalmMarker {
-    pub fn frame(&self) -> Result<glam::Mat3> {
-        let fingers = self
-            .fingers
-            .try_normalize()
-            .context("invalid palm direction")?;
-        let tangent = fingers
-            .cross(self.normal)
-            .try_normalize()
-            .context("invalid palm contact normal")?;
-        ensure!(self.offset.is_finite(), "invalid palm offset");
-        Ok(glam::Mat3::from_cols(
-            tangent,
-            fingers,
-            tangent.cross(fingers),
-        ))
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub(super) struct ChannelBasis {
-    pub parent: Quat,
-    pub joint: Quat,
-}
-impl Default for ChannelBasis {
-    fn default() -> Self {
-        Self {
-            parent: Quat::IDENTITY,
-            joint: Quat::IDENTITY,
-        }
-    }
-}
-impl RigMap {
-    pub fn validate(&self, count: usize) -> Result<()> {
-        self.palm.frame()?;
-        let mut assigned = std::collections::BTreeSet::new();
-        let channels = std::iter::once(self.pelvis)
-            .chain(self.right_leg)
-            .chain(self.left_leg)
-            .chain(self.reach_arm);
-        ensure!(
-            channels
-                .into_iter()
-                .all(|slot| slot < count && assigned.insert(slot)),
-            "invalid or overlapping semantic channels"
-        );
-        ensure!(
-            self.fingertip_offset.is_finite()
-                && (self.basis.is_empty()
-                    || self.basis.len() == count
-                        && self
-                            .basis
-                            .iter()
-                            .all(|b| b.parent.is_normalized() && b.joint.is_normalized())),
-            "invalid skeleton bind-space correction"
-        );
-        Ok(())
-    }
-    pub fn rotation(&self, channel: usize, q: Quat) -> Quat {
-        self.basis
-            .get(channel)
-            .map_or(q, |b| (b.parent * q * b.joint).normalize())
-    }
-    pub fn hip_offset(&self, delta: Vec3) -> Vec3 {
-        self.basis
-            .get(self.pelvis)
-            .map_or(delta, |b| b.parent * delta)
-    }
-}
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

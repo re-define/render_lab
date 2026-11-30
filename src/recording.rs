@@ -256,14 +256,6 @@ impl LiveRecording {
         })
     }
 
-    /// Borrowed-frame compatibility for clients that retain readback pixels.
-    pub fn push(&mut self, frame: &Frame) -> Result<()> {
-        if frame.pixels.is_empty() {
-            return Ok(());
-        }
-        self.sample(frame.completed, frame.extent, || frame.pixels.clone())
-    }
-
     fn sample(
         &mut self,
         completed: Instant,

@@ -12,8 +12,10 @@
 #define SCENE_RAY_HARDWARE
 #ifdef PROXY_SHADOWS
 #define TLAS_OFFSET 48
+#define SURFACE_HITS_BINDING 11
 #else
-#define TLAS_OFFSET 64
+#define TLAS_OFFSET 72
+#define SURFACE_HITS_BINDING 16
 #endif
 #define CACHE_BINDING 8
 #define BATCH_BINDING 9
@@ -22,6 +24,7 @@
 #define CACHE_BINDING 10
 #define BATCH_BINDING 11
 #define PATH_BINDING 12
+#define SURFACE_HITS_BINDING 13
 #endif
 #define SCENE_RAY_CLOSEST
 #include "scene_ray_query.glsl"
@@ -34,12 +37,57 @@ layout(binding=3,std430) readonly buffer Clock { uvec4 frame; };
 layout(binding=CACHE_BINDING,std430) buffer World { Cell cells[]; };
 layout(binding=BATCH_BINDING,std430) buffer Batch { Samples batches[]; };
 layout(binding=PATH_BINDING,std430) writeonly buffer Paths { Path paths[]; };
+layout(binding=SURFACE_HITS_BINDING,std430) readonly buffer ScreenHits { uvec2 surfaceHits[]; };
 #ifndef GI_SHADOW
 layout(local_size_x=8) in;
 shared uint anchorPixel;
 #endif
 
 struct Interaction { vec3 point; vec3 normal; uint material; vec3 albedo; vec3 emission; bool leaf; float skyVisibility; };
+bool intersectScreen(vec3 o, vec3 d, out Interaction hit) {
+    float maxDist = reprojection.z;
+    if (maxDist <= 0.0) return false;
+    const int STEPS = 7;
+    for (int s = 1; s <= STEPS; s++) {
+        float frac = float(s) / float(STEPS);
+        float t = maxDist * (0.06 + 0.94 * frac * frac);
+        vec3 samplePos = o + d * t;
+        vec4 clip = viewProjection * vec4(samplePos, 1.0);
+        if (clip.w <= 1e-4) break;
+        vec3 ndc = clip.xyz / clip.w;
+        if (any(lessThan(ndc.xy, vec2(-1.0))) || any(greaterThanEqual(ndc.xy, vec2(1.0))) || ndc.z <= 0.0 || ndc.z >= 1.0) {
+            break;
+        }
+        uvec2 px = min(uvec2((ndc.xy * 0.5 + 0.5) * vec2(screenSize)), screenSize - 1u);
+        uint idx = indexAt(px);
+        Surface surf = surfaces[idx];
+        if (surf.id == 0u) continue;
+        float depthDiff = clip.w - surf.point.w;
+        float thickness = 0.035 + 0.16 * (t / maxDist);
+        if (depthDiff > 0.004 && depthDiff < thickness) {
+            vec3 hitPos = surf.point.xyz;
+            vec3 delta = hitPos - o;
+            float hitDist = length(delta);
+            if (hitDist < 0.012 || hitDist > maxDist * 1.15) continue;
+            if (dot(delta / hitDist, d) < 0.965) continue;
+            uvec2 meta = surfaceHits[idx];
+            if (meta.y == 0xffffffffu) continue;
+            vec3 n = surfaceNormal(surf);
+            HitMaterial m = hitMaterial(meta.y);
+            if (dot(n, d) > 0.0) {
+                if (m.tex.w == 0u) continue;
+                n = -n;
+            }
+            vec2 uv = unpackHalf2x16(meta.x);
+            HitResponse response = shadeGiHit(uv, m, -dot(n, d));
+            bool leaf = floatBitsToUint(m.diffuse.w) == 3u;
+            float sky = receiverSky(n, leaf, uv.x);
+            hit = Interaction(hitPos, n, meta.y, response.diffuse, response.emission, leaf, sky);
+            return true;
+        }
+    }
+    return false;
+}
 bool intersectWorld(vec3 o, vec3 d, out Interaction hit) {
     SceneRayHit h;
     if(!rayClosest(o,d,10000.,h)) return false;
@@ -54,6 +102,10 @@ bool intersectWorld(vec3 o, vec3 d, out Interaction hit) {
     float sky=receiverSky(n,leaf,h.uv.x);
     hit=Interaction(o+h.distance*d,n,h.material,response.diffuse,response.emission,leaf,sky);
     return true;
+}
+bool traceBounce(vec3 o, vec3 d, out Interaction hit) {
+    if (intersectScreen(o, d, hit)) return true;
+    return intersectWorld(o, d, hit);
 }
 // At secondary vertices use the same light table, incident-light target and reservoir
 // normalization as primary ReSTIR DI. Small authored light lists can be enumerated exactly.
@@ -144,7 +196,7 @@ void main() {
         vec3 tangent=normalize(cross(abs(normal.y)<0.98 ? vec3(0,1,0) : vec3(1,0,0),normal));
         vec3 d=r*(cos(angle)*tangent+sin(angle)*cross(normal,tangent))+sqrt(1.-r*r)*normal;
         Interaction h;
-        if(intersectWorld(a.point.xyz+normal*0.004,d,h)) {
+        if(traceBounce(a.point.xyz+normal*0.004,d,h)) {
             if(controls.w<2.5) p.address.x=findCell(h,frame.x);
             p.first=vec4(outgoingDirect(h,p.address.x,false,seed,p.firstLamp),1.);
             recordDirect(p.address.x,p.first.rgb,false,path);
@@ -154,7 +206,7 @@ void main() {
                 p.weight=vec4(h.albedo*2.,0);
                 vec3 next=cosineDirection(h.normal,seed);
                 Interaction h2;
-                if(intersectWorld(h.point+h.normal*0.004,next,h2)) {
+                if(traceBounce(h.point+h.normal*0.004,next,h2)) {
                     p.address.y=findCell(h2,frame.x);
                     p.second=vec4(outgoingDirect(h2,p.address.y,true,seed,p.secondLamp),1.);
                     recordDirect(p.address.y,p.second.rgb,true,path);

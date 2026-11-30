@@ -23,7 +23,7 @@ use std::{
     sync::Arc,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MeshId(pub Id);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -124,7 +124,6 @@ pub struct RenderInstance {
     pub palette: Option<Arc<[Mat4]>>,
     pub palette_root: Mat4,
     pub(crate) emitter: bool,
-    pub(crate) grid: bool,
     skinned: bool,
     /// Revision of the resolved world matrix as seen by this extractor.
     pub transform_version: u64,
@@ -133,6 +132,7 @@ pub struct RenderInstance {
 
 impl RenderInstance {
     fn from_entity(
+        entities: &Entities,
         entity: &Entity,
         transform: &transforms::Transform,
         incarnation: u64,
@@ -150,15 +150,12 @@ impl RenderInstance {
             outline: instance.outline,
             palette,
             palette_root,
-            emitter: entity
-                .components
-                .contains_key(experiments::lighting::EMITTER),
-            grid: entity.components.contains_key(experiments::lighting::GRID),
+            emitter: entities.has_component(transform.id, crate::scene::EMITTER),
             skinned: entity.skin_binding.is_some(),
             transform_version: transform.version,
         }
     }
-    pub(super) fn is_skinned(&self) -> bool {
+    pub fn is_skinned(&self) -> bool {
         self.skinned
     }
 
@@ -243,6 +240,9 @@ pub struct SceneExtractor {
     pose_budget: Option<pose_space::VisualBudget>,
     pub(crate) focused_actor: Option<Id>,
     pending_visual: bool,
+    substep_interpolation: bool,
+    last_interpolated: BTreeSet<Id>,
+    last_clock_alpha: BTreeMap<&'static str, f32>,
     previous: Option<Arc<RenderScene>>,
     cursor: Option<ChangeCursor>,
     dependencies: Dependencies,
@@ -261,6 +261,20 @@ impl SceneExtractor {
     pub fn with_pose_workers(mut self, pool: Arc<rayon::ThreadPool>) -> Self {
         self.pose_tasks = Some(pool);
         self
+    }
+
+    /// Enable or disable fractional fixed-substep TRS interpolation (`alpha = remainder / step`).
+    pub fn set_substep_interpolation(&mut self, enabled: bool) {
+        if self.substep_interpolation != enabled {
+            self.substep_interpolation = enabled;
+            self.last_interpolated.clear();
+            self.last_clock_alpha.clear();
+            self.cursor = None;
+        }
+    }
+
+    pub fn substep_interpolation(&self) -> bool {
+        self.substep_interpolation
     }
     pub fn snapshot(
         &mut self,
@@ -304,9 +318,16 @@ impl SceneExtractor {
         let mut dependencies = Dependencies::default();
         let mut stats = ExtractionStats {
             full_rebuild: true,
-            transforms_updated: self.transforms.update(world)?,
+            transforms_updated: self.transforms.update(world, self.substep_interpolation)?,
             ..Default::default()
         };
+        if self.substep_interpolation {
+            self.last_interpolated = world.substep_history.keys().copied().collect();
+            self.last_clock_alpha = world.clock_alpha.clone();
+        } else {
+            self.last_interpolated.clear();
+            self.last_clock_alpha.clear();
+        }
         let mut meshes = BTreeMap::new();
         let mut geometry_assets = BTreeMap::new();
         let mut render_materials = BTreeMap::new();
@@ -359,20 +380,10 @@ impl SceneExtractor {
             if let Some(texture) = &entity.texture {
                 textures.insert(id, texture.clone());
             }
-            for key in entity.components.keys() {
-                if let Some(spec) = self.registry.get(key.as_str())
-                    && spec.key == key
-                {
-                    dependencies
-                        .components
-                        .entry(spec.key)
-                        .or_insert_with(|| ComponentOwner::new(id));
-                }
-            }
             let Some(instance) = entity.instance.as_ref().filter(|_| {
-                !entity
-                    .components
-                    .contains_key(crate::experiments::composition::HIDDEN)
+                !world
+                    .entities
+                    .has_component(id, crate::experiments::composition::HIDDEN)
             }) else {
                 continue;
             };
@@ -436,6 +447,7 @@ impl SceneExtractor {
             transform.instance = Some(instances.len());
             world.validate_geometry_binding(entity, instance.geometry_assets)?;
             let next = RenderInstance::from_entity(
+                &world.entities,
                 entity,
                 transform,
                 world.entities.incarnation(id),
@@ -455,7 +467,6 @@ impl SceneExtractor {
                         && prior.transform_version == next.transform_version
                         && prior.outline == next.outline
                         && prior.emitter == next.emitter
-                        && prior.grid == next.grid
                         && prior.skinned == next.skinned
                         && prior.palette_root == next.palette_root
                         && same_arc(&prior.palette, &next.palette)
@@ -466,6 +477,15 @@ impl SceneExtractor {
             }));
         }
         self.palettes.retain(|id, _| skin_indices.contains_key(id));
+        for (&key, spec) in &self.registry {
+            if spec.key == key
+                && let Some(&id) = world.entities.component_owners(key).first()
+            {
+                dependencies
+                    .components
+                    .insert(spec.key, ComponentOwner::new(id));
+            }
+        }
         let mut components = ComponentOutputs::default();
         for (key, owner) in &mut dependencies.components {
             owner.refresh(self.registry[key], world, &self.transforms, &mut components)?;

@@ -9,10 +9,16 @@ layout(binding=4,std430) readonly buffer Geometry {vec4 positions[];};
 layout(binding=5,std430) buffer Pool {uint depths[];};
 float cross2(vec2 a,vec2 b){return a.x*b.y-a.y*b.x;}
 void rasterCaster(uvec2 job,uint index){
+#ifdef VSM_TRIANGLES
+    uint vertex=(8u*casters[index]+(gl_LocalInvocationIndex/8u))*3u;
+    vec3 a=positions[vertex].xyz;
+    vec3 b=positions[vertex+1u].xyz,c=positions[vertex+2u].xyz;
+#else
     uint vertex=6u*casters[index];
     uint tri=gl_LocalInvocationIndex/8u, edge=tri%4u+1u, next=edge%4u+1u;
     vec3 a=positions[vertex+(tri<4u?0u:5u)].xyz;
     vec3 b=positions[vertex+edge].xyz,c=positions[vertex+next].xyz;
+#endif
     uint n=light.limits.x,side=light.limits.y,l=job.x/(n*n);
     vec2 origin=vec2(light.levels[l].xy+ivec2(job.x%n,(job.x/n)%n));
     float width=pageWidth(l);

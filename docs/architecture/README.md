@@ -1,58 +1,31 @@
-# 引擎架构与一帧的数据流
+# 引擎运行时与渲染架构总览
 
-Render Lab 用一个可保存的 ECS 世界驱动多个渲染实验。主线程提交世界状态，渲染线程把快照编译成 GPU 计划，RHI 线程把计划提交到 Vulkan。动画、物理、构图和命令录制共用 Rayon 工作线程。工作线程的默认数量取可用逻辑处理器数并限制在 2–16 之间，`RENDER_LAB_WORKERS` 可以显式指定。一个 worker 可以先运行模拟任务，再录制另一个在途帧的命令。[主线程入口](../../src/engine.rs) · [后台流水线](../../src/engine/pipeline.rs)
+Render Lab 将一帧生命周期划分为 **ECS 世界模拟（主线程 + Rayon 工作池）→ 增量场景提取与 RDG 图编译（构建线程）→ Vulkan 1.4 RHI 录制与多队列提交（设备线程）** 三级异步流水线，通过有界槽位（[engine/pipeline.rs](../../src/engine/pipeline.rs)）解耦逻辑步长与显示器刷新率。
 
 ```mermaid
-flowchart TD
-    Input["GPUI 输入、CLI、存档"] --> Main["主线程 · ECS 与模拟时钟"]
-    Main -->|移动意图| Action["Move、动画、物理、接触 IK"]
-    Action -->|子步提交| Main
-    Main -->|命令试听或已施加冲量| Audio["二维音效 · 设备混音与播放"]
-    Main -->|准入成功| Extract["增量提取 · 共享场景快照"]
-    Extract --> Render["渲染线程 · 视图、历史、实验装配的 Technique"]
-    Render --> Light["可组合光照 · 表面、直接光、滤波、GI、IBL"]
-    Render --> Groom["GPU 变形 · 引导束与前后帧姿态"]
-    Groom --> RDG
-    Render --> RDG["按视图复用依赖顺序与屏障 · 当帧校验和裁剪"]
-    Light --> RDG
-    RDG --> RHI["RHI 线程 · 资源与帧槽、命令录制、提交"]
-    RHI --> GPU["Vulkan 物理队列"]
-    GPU -->|主视口| Window["交换链呈现 · GPUI HUD"]
-    GPU -->|显式读回| Export["截图、录像、诊断"]
-    RHI -->|已完成帧与时间戳| Reports["HUD、控制台、基准"]
+flowchart LR
+    A["主线程: Residency + Schedule 多频时钟"] -->|"Arc&lt;World&gt; 快照 + clock_alpha"| B["提取与编译线程: SceneExtractor + RDG Plan"]
+    B -->|"编译后 Plan + 瞬态别名表"| C["RHI 线程: Descriptor Heap + 多队列录制/提交"]
+    C -->|"时间线信号量 + PassReport"| A
 ```
 
-## 一次 tick 何时变成一帧
+## 单帧推进五阶段
 
-1. **推进世界。** 世界接收一次时间增量，调度器按各更新组到期的世界时刻交错执行。固定域在每个子步内执行有依赖的阶段，独立任务读同一份状态，按确定次序合并写入。角色运动与接触求解共享时钟，风和独立特效可以分频。模拟成功后 `tick_id` 递增。[世界与时钟](world-runtime.md) · [角色子步与数据交换](character-motion.md) · [调度器](../../src/engine/schedule.rs)
-2. **准入与提取。** 主线程先预留一个等待快照的位置。位置被占用，或有序读取者积压了完成结果时，本次结束于模拟，增加跳过渲染的计数。准入成功后，提取器根据变更记录更新实例、姿态、灯与共享资产，生成只读快照并分配 `snapshot_id`。角色根位姿与局部姿态分别发布，普通叶节点的增删可以更新已有布局。渲染线程取走快照即归还这个位置。[提取与资产](extraction.md) · [帧准入](../../src/engine.rs)
-3. **按视图构图。** 主视图和可选的第二相机共享这一次提取，分别推进时域序列、生成视图工作和编译 RDG。每个视图保留自己的调度模板。光照实验声明所需的表面、直接光、间接光或环境数据，装配时检查生产者和依赖。窗口输出导出交换链所需资源，录像另外声明像素读回。次视图有自己的相机、尺寸和 TAA 历史；同一个 `snapshot_id` 可以产生两次不同的 GPU 提交。[构图与输出](../../src/render/frame_graph.rs) · [双相机逐像素对照](../../tests/offscreen_views.rs)
-4. **提交与退役。** RHI 把 RDG 的逻辑队列映射到实际队列，使用帧槽管理暂存资源和录制上下文。窗口可以有两帧在途。离屏执行前先收回尚在途的窗口帧。提交成功后取得 `submission_id`，退役时生成耗时、内存与结果报告。正常窗口通过交换链直接显示，支持 MAILBOX 时优先选择它，其次为 FIFO。[Vulkan 后端](../../src/rhi/mod.rs) · [交换链](../../src/rhi/present.rs)
-5. **消费结果。** 主视图与次视图各有完成队列，交互界面取最新结果，基准可以要求有序读取。后端报错时推进时域历史代号，旧代号的计划会被跳过，后续视图从新的历史开始。停止引擎时先关闭快照入口，渲染线程退出后关闭计划入口，RHI 收回在途帧。[结果路由与线程退出](../../src/engine/pipeline.rs) · [性能口径](performance.md)
+1. **世界驻留与模拟步进**（[src/engine.rs](../../src/engine.rs)）：`Engine::advance_world` 先根据相机与受控实体推进区域驻留（`Residency`），按需更新共享 `SimLodConfig` 资源，再调用 `Schedule::tick` 按截止时间顺序交错执行所有到期的固定频率子步（60 Hz `movement` / `character` / `silver-motion`，120 Hz `hair`）与每帧系统（`wind` / `effects`），记录固定时钟上一子步局部 TRS 位姿与剩余相位 `clock_alpha`。
+2. **增量提取与子步插值**（[src/render/scene.rs](../../src/render/scene.rs)）：`SceneExtractor` 消费 `Entities` 变更日志，按 `TransformTRS::blend(prev, curr, alpha)` 插值高刷帧局部矩阵，在角色根空间增量更新蒙皮调色板（`PoseSpace`）并执行 `VisualBudget` 轮转节流，生成不可变 `Snapshot`。
+3. **材质与主技术建图**（[src/render.rs](../../src/render.rs)）：选定的渲染技术（前向混合、可见性缓冲 + `light_stack`、高斯或光线检视）向 `FrameGraph` 声明计算/图形/网格着色器/光追 Pass 及缓冲与图像读写访问。
+4. **RDG 验证、调度与内存别名规划**（[src/rdg.rs](../../src/rdg.rs)）：编译器基于纯 Rust SPIR-V 反射（`rdg/spirv.rs`）校验描述符绑定与 Push Constants，追踪缓冲字节区间与图像 `(mip, layer)` 二维子资源范围，计算存活周期并缓存拓扑计划（`Plan`）。
+5. **RHI 准备、异步计算分流与提交**（[src/rhi/mod.rs](../../src/rhi/mod.rs)）：在帧槽内复用容量兼容缓冲与 `ImageArena` 瞬态别名图像，按 `PassCostHistory` 实测 GPU 时间戳评估异步计算队列收益，插入精确屏障与时间线信号量后提交显示或离线回读。
 
-## 模块边界
+## 核心模块职责与入口
 
-| 模块 | 持有的数据和对外责任 |
-| --- | --- |
-| [scene](../../src/scene.rs) 与 [import](../../src/import.rs) | 世界持有稳定 ID、父子关系、局部矩阵、组件与共享资产。导入器将 glTF 转换成同一套实体引用；场景存档使用 JSON。 |
-| [movement](../../src/movement.rs) 与 [physics](../../src/physics.rs) | Move 接收目标或根运动提议，按实体策略确定最终位姿的写入者。物理维护质量、动量和支撑，角色实验将实际支撑反馈给动画。 |
-| [audio](audio.md) | 主线程管理共享 WAV 片段和播放 ID，按需打开输出设备。设备按采样时钟混音，场景替换时统一停止旧声音。 |
-| [experiments](../../src/experiments/assembly.rs) | 模块声明系统、根运动提供者、材质或主渲染技术。建场和读档走同一套装配规则。候选世界完成恢复、能力检查、时钟和实体绑定后才替换活动场景。 |
-| [render](../../src/render.rs) | 提取器发布与模拟解耦的数据。常规光栅使用可见性缓冲，材质选择着色程序。照明、光追、后处理由实验技术构图；专用光追实验可单独提供主技术。 |
-| [rdg](../../src/rdg.rs) | 接收 pass、资源、历史和外部效果声明，检查读写，裁剪对输出无贡献的工作，编译队列依赖和资源屏障。 |
-| [rhi](../../src/rhi/mod.rs) | 持有设备、内存、描述符、管线缓存和加速结构；记录与提交命令，管理可复用资源的生命周期。KHR 光追管线、内联查询与 NV 簇加速能力分别报告给前端。 |
-| [ui](../../src/ui.rs)、[console](../../src/console.rs) 与 [recording](../../src/recording.rs) | GPUI 负责输入、控制台、RDG 面板和覆盖在视口上方的 HUD。窗口与 CLI 共用命令；录像编码消费显式请求的读回帧。 |
+| 模块 | 核心职责与所有权边界 | 代码入口 |
+| --- | --- | --- |
+| 世界与组件池 | 稳定实体 ID、层级变换、`TypedPool` 稀疏集稠密列（CoW `Arc<T>`）、变更日志与 JSON 存档往返。 | [src/scene.rs](../../src/scene.rs) · [world-runtime.md](world-runtime.md) |
+| 调度器与时钟 | 多频固定时钟债务上限、组件/资源/变换冲突分批、并行暂存提交与失败原子回滚。 | [src/engine/schedule.rs](../../src/engine/schedule.rs) · [world-runtime.md](world-runtime.md) |
+| Mover、UAF 与物理 | 输入空间解析、根运动权限（`MotionPolicy`）、扫掠碰撞 BVH、弹簧/旋转台、RVO 人群与 UAF 姿态虚拟机。 | [src/movement.rs](../../src/movement.rs) · [src/animation.rs](../../src/animation.rs) · [src/physics.rs](../../src/physics.rs) · [character-motion.md](character-motion.md) |
+| 增量提取与蒙皮 | 变换脏传播、子步 TRS 插值、角色空间蒙皮调色板与 GPU 几何图集增量同步。 | [src/render/scene.rs](../../src/render/scene.rs) · [extraction.md](extraction.md) |
+| RDG 与 Vulkan RHI | 子资源依赖图、SPIR-V 反射、管线磁盘缓存、描述符堆、瞬态别名与多队列时间线同步。 | [src/rdg.rs](../../src/rdg.rs) · [src/rhi/mod.rs](../../src/rhi/mod.rs) · [render-graph.md](render-graph.md) |
+| 流式驻留与音频 | 区域可见/碰撞包异步装卸、GPU 虚拟页池淘汰调度与 CPAL/Rodio 多声部混音。 | [src/scene/regions.rs](../../src/scene/regions.rs) · [src/streaming.rs](../../src/streaming.rs) · [entity-resource-streaming.md](entity-resource-streaming.md) · [audio.md](audio.md) |
 
-## 实验怎样组合
-
-同一个世界可以包含普通网格、簇植被、流水和蒙皮角色。几何模块各自提交可见工作，材质定义像素的主着色方式和 GI 命中响应。ReSTIR、环境光等贡献通过注册表参与装配；相互冲突的主技术或提供者在准备阶段报错。运行 `confluence` 后可在控制台用 `feature water off`、`feature restir off` 等命令检查图层开关。独立主技术可以使用自己的构图路径，适合需要单独对照求交或解码算法的实验。[组合实验及切换](../../src/experiments/composition.rs) · [光照注册](../../src/experiments/light_stack.rs) · [实验目录](../experiment-catalog.md)
-
-新增实验时，先确定要保存的实体与资产、哪个模块写模拟状态、哪个视图消费结果，再登记预设与模块。涉及 GPU 的工作在 RDG 中声明输入、输出、队列和历史。使用同一份场景验证新建、存档恢复和运行时切换，测量时分别报告 CPU 模拟、提取、GPU 跨度和窗口完成间隔。[开发规范](../../CONTRIBUTING.md) · [动画与物理](../algorithms/animation-physics.md) · [渲染图与资源接口](render-graph.md)
-
-## 按模块继续阅读
-
-- [世界与模块时钟](world-runtime.md)说明场景装配、实体运动权和系统依赖；[角色子步协议](character-motion.md)定义 Move、动画与物理之间的写入边界。
-- [场景提取](extraction.md)说明资产与姿态怎样进入不可变快照；[渲染图与 RHI](render-graph.md)说明快照怎样变成资源、队列提交和最终画面。
-- [性能与复现](performance.md)区分各线程、GPU 时间跨度和窗口间隔，并给出森林和人群基准的采样条件。
-
-[运行时资源所有权](runtime-resources.md)说明现有 CPU 缓存、姿态和 GPU 临时缓冲的生命周期。[World 与虚拟资源流式加载](entity-resource-streaming.md)记录区域代理、页的发布与退役、虚拟纹理物理槽位，以及两种读盘后端的实测开销。
+合成场景 `confluence`（[src/experiments/composition.rs](../../src/experiments/composition.rs)）在同一世界中同时挂载森林、水体、卡通角色、IBL 与 ReSTIR 模块，支持通过控制台 `feature <模块> on|off` 热切换，验证参见 [tests/render_pipeline.rs](../../tests/render_pipeline.rs)。

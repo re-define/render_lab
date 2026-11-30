@@ -151,11 +151,4 @@ pub struct PassReport {
     pub parents: Vec<usize>,
     pub barriers: Vec<String>,
     pub ms: f64,
-    pub raster: Option<RasterCounts>,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct RasterCounts {
-    pub fragment_invocations: u64,
-    pub passed_samples: u64,
 }

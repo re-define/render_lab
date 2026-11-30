@@ -13,10 +13,7 @@ pub(in crate::experiments) const MODULE: SceneModule = SceneModule {
             return Ok(());
         }
         for &id in world.entities.component_owners(PLAYER) {
-            if !world.entities[&id]
-                .components
-                .contains_key(contact::SETTING)
-            {
+            if !world.entities.has_component(id, contact::SETTING) {
                 ensure!(
                     world.motion_policy(id, MotionPolicy::KINEMATIC)?.physics
                         != PhysicsParticipation::Simulated,
@@ -28,9 +25,24 @@ pub(in crate::experiments) const MODULE: SceneModule = SceneModule {
         install(world, &mut a.schedule)
     },
 };
-use super::*;
-use crate::movement::{MovementDriver, RootMotionRequest};
-use crate::scene::{MOTION_POLICY, Mobility, MotionPolicy, PhysicsParticipation};
+use crate::{
+    animation::{InertialState, RigMap},
+    engine::{
+        FixedDomain, SimulationData, SimulationSystem, SystemAccess, SystemContext, SystemOrder,
+        TransformBindings, TransformTargets,
+    },
+    movement::{
+        AnalogMove, FacingMode, InputSpace, MoveContext, MovementDriver, RootMotionRequest,
+    },
+    scene::*,
+};
+use anyhow::{Context, Result, ensure};
+use glam::{Mat4, Quat, Vec2, Vec3};
+use serde::{Deserialize, Serialize};
+use std::{sync::Arc, time::Duration};
+
+const HZ: f32 = 30.;
+const HORIZONS: [f32; 3] = [6. / HZ, 14. / HZ, 23. / HZ];
 mod bank;
 pub mod contact;
 mod playback;
@@ -44,27 +56,64 @@ mod search;
 mod trajectory_view;
 use crate::experiments::cartoon;
 pub(in crate::experiments) use trajectory_view::OVERLAY;
-pub(super) const MOVEMENT: MovementDriver = MovementDriver {
+
+pub const MOVEMENT: MovementDriver = MovementDriver {
     component: PLAYER,
-    camera_follows: |world, id| {
-        !world.entities[&id]
-            .components
-            .contains_key(contact::SETTING)
-    },
+    camera_follows: |world, id| !world.entities.has_component(id, contact::SETTING),
     active: |world, id| Ok(player(world, id)?.move_root),
-    apply: |world, id, intent| set_analog_goal(world, id, intent.side, intent.forward),
+    apply: apply_player_move,
 };
+
+#[derive(Clone, Copy)]
+pub(super) struct WorldDrive {
+    pub planar: Vec2,
+    pub cam_fwd: Option<Vec2>,
+    pub facing: FacingMode,
+}
+
+fn apply_player_move(
+    world: &mut World,
+    id: Id,
+    intent: AnalogMove,
+    context: MoveContext,
+) -> Result<()> {
+    if context.space == InputSpace::ParentLocal && context.facing == FacingMode::OrientToMovement {
+        return set_analog_goal(world, id, intent.side, intent.forward);
+    }
+    let (planar, cam_fwd) = context.space.resolve_in_parent(world, id, intent)?;
+    let mut p = player(world, id)?.into_owned();
+    p.world_drive = (planar.length_squared() > 1e-6).then_some(WorldDrive {
+        planar,
+        cam_fwd,
+        facing: context.facing,
+    });
+    p.move_root = true;
+    p.search_in = 0;
+    p.refresh_world_drive();
+    world.set_typed_component(id, PLAYER, p);
+    Ok(())
+}
+
 pub(crate) fn cosmetic_pose(w: &World, actor: Id) -> bool {
-    w.entities.get(&actor).is_some_and(|e| {
-        e.components.contains_key(PLAYER) && !e.components.contains_key(contact::SETTING)
-    }) && w
-        .motion_policy(actor, MotionPolicy::KINEMATIC)
-        .is_ok_and(|p| p.physics == PhysicsParticipation::Off)
+    w.entities.has_component(actor, PLAYER)
+        && !w.entities.has_component(actor, contact::SETTING)
+        && w.motion_policy(actor, MotionPolicy::KINEMATIC)
+            .is_ok_and(|p| p.physics == PhysicsParticipation::Off)
 }
 pub const PLAYER: &str = "lab.silver_wolf.motion";
-fn install(world: &World, schedule: &mut crate::engine::Schedule) -> Result<()> {
+
+/// Standalone motion-matched actors advance on the same 60 Hz deterministic fixed clock as `character_clock()`.
+pub fn motion_clock() -> FixedDomain {
+    FixedDomain {
+        name: "silver-motion",
+        step: Duration::from_secs_f64(1. / 60.),
+        max_steps: 8,
+    }
+}
+
+pub fn install(world: &World, schedule: &mut crate::engine::Schedule) -> Result<()> {
     let bank = SilverMatcher::shared()?;
-    schedule.add_frame_system("silver-motion", bank.clone())?;
+    schedule.add_fixed_system(motion_clock(), bank.clone())?;
     contact::register(world, schedule, bank)
 }
 
@@ -91,7 +140,7 @@ struct State {
     evaluated: usize,
     bones: Vec<Id>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    rig: Option<Arc<profile::RigMap>>,
+    rig: Option<Arc<RigMap>>,
     #[serde(default)]
     root_source: profile::RootSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -115,13 +164,66 @@ struct State {
     #[serde(default)]
     yaw_rate: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    transition: Option<locomotion::Transition>,
+    transition: Option<InertialState>,
     sample: usize,
     clip: String,
     cost: f32,
     fraction: f32,
+    #[serde(default)]
+    gait_phase: f32,
+    #[serde(skip)]
+    search_stride: u32,
+    #[serde(skip)]
+    world_drive: Option<WorldDrive>,
     search_in: u32,
     yaw: f32,
+}
+
+impl State {
+    pub(super) fn refresh_world_drive(&mut self) {
+        let Some(drive) = self.world_drive else {
+            return;
+        };
+        if !self.move_root || drive.planar.length_squared() <= 1e-6 {
+            self.speed = 0.;
+            self.side = 0.;
+            self.turn = 0.;
+            return;
+        }
+        let char_fwd = Vec2::new(self.yaw.sin(), self.yaw.cos());
+        let char_side = Vec2::new(char_fwd.y, -char_fwd.x);
+        let local_fwd = drive.planar.dot(char_fwd);
+        let local_side = drive.planar.dot(char_side);
+        match drive.facing {
+            FacingMode::OrientToMovement => {
+                let desired_yaw = drive.planar.x.atan2(drive.planar.y);
+                let diff = (desired_yaw - self.yaw)
+                    .sin()
+                    .atan2((desired_yaw - self.yaw).cos());
+                self.turn = (4.2 * diff).clamp(-3.8, 3.8);
+                let alignment = diff.cos().max(0.0);
+                self.speed = 1.35 * drive.planar.length() * alignment;
+                self.side = 0.6 * local_side * alignment;
+            }
+            FacingMode::Strafe => {
+                if let Some(fwd) = drive.cam_fwd {
+                    let target_yaw = fwd.x.atan2(fwd.y);
+                    let diff = (target_yaw - self.yaw)
+                        .sin()
+                        .atan2((target_yaw - self.yaw).cos());
+                    self.turn = (4.2 * diff).clamp(-3.8, 3.8);
+                } else {
+                    self.turn = 0.;
+                }
+                self.speed = if local_fwd >= 0. {
+                    1.35 * local_fwd
+                } else {
+                    0.9 * local_fwd
+                };
+                self.side = 1.2 * local_side;
+            }
+        }
+    }
 }
 fn actor(world: &World) -> Option<Id> {
     world.first_raw_component(PLAYER).map(|(id, _)| id)
@@ -243,6 +345,7 @@ pub fn set_goal(w: &mut World, speed: f32, turn: f32, side: f32) -> Result<()> {
     );
     let id = actor(w).context("no Silver Wolf motion player")?;
     let mut p = player(w, id)?.into_owned();
+    p.world_drive = None;
     p.speed = speed;
     p.turn = turn;
     p.side = side;
@@ -263,6 +366,7 @@ fn set_actor_goal(w: &mut World, id: Id, side: i8, forward: i8) -> Result<()> {
 }
 fn set_analog_goal(w: &mut World, id: Id, side: f32, forward: f32) -> Result<()> {
     let mut p = player(w, id)?.into_owned();
+    p.world_drive = None;
     if forward >= 0. {
         p.speed = 1.35 * forward;
         p.side = 1.2 * side * (1. - forward);

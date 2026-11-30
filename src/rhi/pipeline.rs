@@ -14,7 +14,8 @@ impl Drop for Pipeline {
     }
 }
 impl Pipeline {
-    pub fn new(g: &Arc<Gpu>, program: &Dispatch, stride: u32) -> Result<Self> {
+    pub fn new(g: &Arc<Gpu>, program: &Dispatch, stride: u32, ray_bytes: usize) -> Result<Self> {
+        crate::rdg::validate_dispatch(program, ray_bytes)?;
         unsafe {
             let d = &g.dev;
             let mapping = program
@@ -50,10 +51,6 @@ impl Pipeline {
                         (vk::ShaderStageFlags::FRAGMENT, f),
                     ]
                 }
-                Shader::Graphics(v, f) => vec![
-                    (vk::ShaderStageFlags::VERTEX, v),
-                    (vk::ShaderStageFlags::FRAGMENT, f),
-                ],
                 Shader::ClusterShadows(generation, miss, any) => vec![
                     (vk::ShaderStageFlags::RAYGEN_KHR, generation),
                     (vk::ShaderStageFlags::MISS_KHR, miss),
@@ -104,13 +101,13 @@ impl Pipeline {
                         .stage(stages[0])
                         .push_next(&mut flags)
                         .build();
-                    d.create_compute_pipelines(vk::PipelineCache::null(), &[info], None)?
-                        .0[0]
+                    let pipe = d
+                        .create_compute_pipelines(g.pipeline_cache.raw(), &[info], None)?
+                        .0[0];
+                    g.pipeline_cache.record_compilation();
+                    pipe
                 }
-                Shader::Graphics(..) | Shader::Mesh(..) => {
-                    let vertex = vk::PipelineVertexInputStateCreateInfo::default();
-                    let assembly = vk::PipelineInputAssemblyStateCreateInfo::builder()
-                        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+                Shader::Mesh(..) => {
                     let viewport = vk::PipelineViewportStateCreateInfo::builder()
                         .viewport_count(1)
                         .scissor_count(1);
@@ -122,7 +119,7 @@ impl Pipeline {
                     let depth = vk::PipelineDepthStencilStateCreateInfo::builder()
                         .depth_test_enable(true)
                         .depth_write_enable(true)
-                        .depth_compare_op(vk::CompareOp::LESS_OR_EQUAL);
+                        .depth_compare_op(vk::CompareOp::GREATER_OR_EQUAL);
                     let attachments = [vk::PipelineColorBlendAttachmentState::builder()
                         .color_write_mask(vk::ColorComponentFlags::all())
                         .build()];
@@ -136,8 +133,6 @@ impl Pipeline {
                         .depth_attachment_format(DEPTH);
                     let mut info = vk::GraphicsPipelineCreateInfo::builder()
                         .stages(&stages)
-                        .vertex_input_state(&vertex)
-                        .input_assembly_state(&assembly)
                         .viewport_state(&viewport)
                         .rasterization_state(&raster)
                         .multisample_state(&ms)
@@ -147,12 +142,13 @@ impl Pipeline {
                         .push_next(&mut flags)
                         .push_next(&mut rendering)
                         .build();
-                    if matches!(program.shader, Shader::Mesh(..)) {
-                        info.vertex_input_state = std::ptr::null();
-                        info.input_assembly_state = std::ptr::null();
-                    }
-                    d.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)?
-                        .0[0]
+                    info.vertex_input_state = std::ptr::null();
+                    info.input_assembly_state = std::ptr::null();
+                    let pipe = d
+                        .create_graphics_pipelines(g.pipeline_cache.raw(), &[info], None)?
+                        .0[0];
+                    g.pipeline_cache.record_compilation();
+                    pipe
                 }
                 Shader::RayTracing(..) | Shader::ClusterShadows(..) | Shader::ClusterRays(..) => {
                     ensure!(
@@ -194,13 +190,16 @@ impl Pipeline {
                     if program.shader.supports_clusters() {
                         info = info.push_next(&mut cluster);
                     }
-                    d.create_ray_tracing_pipelines_khr(
-                        vk::DeferredOperationKHR::null(),
-                        vk::PipelineCache::null(),
-                        &[info],
-                        None,
-                    )?
-                    .0[0]
+                    let pipe = d
+                        .create_ray_tracing_pipelines_khr(
+                            vk::DeferredOperationKHR::null(),
+                            g.pipeline_cache.raw(),
+                            &[info],
+                            None,
+                        )?
+                        .0[0];
+                    g.pipeline_cache.record_compilation();
+                    pipe
                 }
             };
             let mut result = Self(g.clone(), pipe, None);

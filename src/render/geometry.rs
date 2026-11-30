@@ -255,35 +255,6 @@ impl VisibilityRenderer {
 }
 
 impl SurfaceGeometry<'_> {
-    pub(crate) fn ray_stream(
-        &self,
-        g: &mut FrameGraph,
-        s: &Snapshot,
-        imports: &mut BTreeMap<MeshId, MeshInputs>,
-    ) -> Result<SurfaceBuffers> {
-        let inputs = *imports
-            .entry(self.mesh_id)
-            .or_insert_with(|| s.scene.mesh_cache.import(self.mesh_id, self.mesh, g));
-        let (vertices, model) = self.current(g, inputs)?;
-        let faces = if self.selected.is_some() {
-            let faces: Vec<_> = self
-                .selected()
-                .map(|f| {
-                    let [a, b, c] = self.indices(f);
-                    [a, b, c, 7u32]
-                })
-                .collect();
-            g.input("Selected ray faces", bytemuck::cast_slice(&faces).to_vec())
-        } else {
-            inputs.faces
-        };
-        Ok(SurfaceBuffers {
-            vertices,
-            faces,
-            count: self.count().try_into()?,
-            model,
-        })
-    }
     fn count(&self) -> usize {
         self.selected
             .as_ref()
@@ -303,8 +274,8 @@ impl SurfaceGeometry<'_> {
         self.mesh.indices[start..start + 3].try_into().unwrap()
     }
 
-    /// Cached rigid triangles for static software lighting and shadow casters.
-    /// The visibility renderer consumes the GPU streams from draw().
+    /// GPU vertex stream and model transform for ray-tracing BLAS builds and triangle shadow casters.
+    /// The visibility renderer consumes the meshlet streams from draw().
     fn current(&self, g: &mut FrameGraph, inputs: MeshInputs) -> Result<(Resource, Mat4)> {
         Ok(if let Some(palette) = self.palette {
             ensure!(

@@ -32,10 +32,10 @@ pub(super) const MODULE: SceneModule = SceneModule {
             );
             a.visibility.layers.scene.push((
                 super::composition::SceneStage::Reflections,
-                |g, s, view, products| {
+                Box::new(|g, s, view, products| {
                     river::reflections(g, s, view, &products.rivers);
                     Ok(())
-                },
+                }),
             ));
         }
         Ok(())

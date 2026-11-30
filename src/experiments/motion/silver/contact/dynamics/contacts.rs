@@ -1,33 +1,35 @@
 //! Support-face motion and continuous capsule sweeps against solid boxes.
 use super::*;
-use crate::physics::{BoxSurface, sweep_capsule};
+use crate::physics::{
+    BoxSurface, ColliderCandidate, CollisionWorld, depenetrate_capsule, sweep_capsule,
+};
 
 pub(super) fn support_faces(
-    candidates: &[collision::Candidate],
-    plate_id: Id,
-    plate: Option<SupportFace>,
-    spring_active: bool,
+    actor: Id,
+    candidates: &[ColliderCandidate],
+    springs: &SpringSet,
+    query: &CollisionWorld,
     previous_faces: &[(Id, PreviousFace)],
     dt: f32,
 ) -> Vec<SupportFace> {
     let mut floors = Vec::with_capacity(candidates.len());
     for candidate in candidates {
         let id = candidate.id;
-        let mut face = if id == plate_id {
-            let Some(face) = plate else { continue };
+        let spring_entry = springs.get(id);
+        let mut face = if let Some(sp) = spring_entry {
+            let Some(face) = query.spring_face_for(actor, id, sp.local, 0.65) else {
+                continue;
+            };
             face
         } else {
             candidate.face
         };
-        let prior = candidate
-            .prior_face
-            .map(|(at, q)| (at, Some(q)))
-            .or_else(|| {
-                previous_faces
-                    .iter()
-                    .find(|(k, _)| *k == id)
-                    .map(|(_, p)| p.pose())
-            });
+        let prior = candidate.prior_face.or_else(|| {
+            previous_faces
+                .iter()
+                .find(|(k, _)| *k == id)
+                .map(|(_, p)| p.pose())
+        });
         if let Some((center, rotation)) = prior {
             face.set_previous(center, rotation, dt);
         }
@@ -35,28 +37,42 @@ pub(super) fn support_faces(
             let velocity = previous.map_or(Vec3::ZERO, |old| (pivot - old) / dt);
             face.set_driven_rotation(rate, pivot, velocity);
         }
-        if spring_active
-            && id == plate_id
-            && let Some(plate) = plate
+        if let Some(sp) = spring_entry
+            && sp.active
         {
-            face.velocity.y = plate.velocity.y;
+            face.velocity.y = sp.spring.velocity;
         }
         floors.push(face);
     }
     floors
 }
 
-/// Clip the remaining translation at the first blocking face and continue along it.
+/// Recover initial overlaps and clip remaining translation at blocking faces.
 pub(super) fn collide_solids(
     body: &mut Body,
     start: Vec3,
-    boxes: &[collision::Candidate],
+    boxes: &[ColliderCandidate],
     dt: f32,
 ) -> Option<Vec3> {
     let mut at = start;
     let mut end = body.particle.position;
-    let mut elapsed = 0.;
     let mut blocking = None;
+
+    for b in boxes.iter().filter(|b| b.surface == BoxSurface::Solid) {
+        if let Some((n, depth)) = depenetrate_capsule(body.capsule, at, b.transform)
+            && (n.y < 0.65 || n.dot(b.face.normal) < 0.9999)
+        {
+            let delta = b.previous.map_or(Vec3::ZERO, |old| {
+                (b.transform.w_axis - old.w_axis).truncate()
+            });
+            at += n * depth;
+            end += n * depth;
+            body.particle.contact(n, delta / dt, 0., 0.);
+            blocking = Some(n);
+        }
+    }
+
+    let mut elapsed = 0.;
     for _ in 0..4 {
         let hit = boxes
             .iter()
@@ -67,7 +83,6 @@ pub(super) fn collide_solids(
                 });
                 let (t, n) =
                     sweep_capsule(body.capsule, at, end, b.transform, delta * (1. - elapsed))?;
-                // Walkable top faces are solved once by the platform/landing impulse below.
                 (n.y < 0.65 || n.dot(b.face.normal) < 0.9999).then_some((t, n, delta))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0));

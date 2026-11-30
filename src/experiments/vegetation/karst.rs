@@ -276,11 +276,6 @@ fn scanned_material(
     }))
 }
 
-pub fn limestone() -> Result<World> {
-    let mut world = World::default();
-    add_limestone(&mut world)?;
-    Ok(world)
-}
 pub(super) fn add_limestone(world: &mut World) -> Result<()> {
     let rocks = outcrops(&mut Random::new(0x40b3_8173));
     install_limestone(world, &rocks, Shading::Pbr)

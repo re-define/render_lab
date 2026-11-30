@@ -23,16 +23,6 @@ impl Terrain {
         }
     }
 
-    pub fn forest() -> Self {
-        Self {
-            low: Vec2::new(-535., -816.),
-            high: Vec2::new(535., 170.),
-            segments: [278, 256],
-            size: 1024,
-            river: false,
-        }
-    }
-
     pub fn river() -> Self {
         Self {
             low: Vec2::new(-292., river::START),

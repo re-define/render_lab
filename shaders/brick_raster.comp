@@ -86,8 +86,8 @@ void main() {
         }
         uint pixel=xy.x+view.screen.x*xy.y;
         uint64_t seen=atomicLoad(winners[pixel],gl_ScopeDevice,gl_StorageSemanticsNone,gl_SemanticsRelaxed);
-        uint closest=~uint(seen>>32u);
-        if(floatBitsToUint(bricks[b].nearest)>closest) {
+        uint closest=uint(seen>>32u);
+        if(floatBitsToUint(bricks[b].nearest)<closest) {
 #ifdef MEASURE
             rejected++;
 #endif
@@ -103,9 +103,9 @@ void main() {
 #ifdef MEASURE
         hits++;
 #endif
-        uint bits=floatBitsToUint(max(depth,0.));
-        if(bits>closest) continue;
-        uint64_t key=packUint2x32(uvec2(base+primitive,~bits));
+        uint bits=floatBitsToUint(clamp(depth,0.,1.));
+        if(bits<closest) continue;
+        uint64_t key=packUint2x32(uvec2(base+primitive,bits));
         if(key<=seen) continue;
         uint64_t old=atomicMax(winners[pixel],key);
 #ifdef MEASURE

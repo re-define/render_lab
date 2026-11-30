@@ -32,7 +32,7 @@ pub(super) struct Dynamics {
     remainder: f64,
     #[serde(default)]
     pub tick: u64,
-    #[serde(default, alias = "strands", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<Arc<Vec<Strand>>>,
     #[serde(default)]
     changes: Arc<Vec<Change>>,

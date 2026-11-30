@@ -68,6 +68,7 @@ impl SceneExtractor {
                 scene.stats.transforms_updated += 1;
                 e.instance.as_ref().map(|_| {
                     Arc::new(RenderInstance::from_entity(
+                        &world.entities,
                         e,
                         &self.transforms.rows[slot],
                         world.entities.incarnation(id),

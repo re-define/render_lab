@@ -9,6 +9,7 @@ pub(super) fn prepare(w: &mut World) -> Result<()> {
         .unwrap()
         .into_owned();
     // Keep one finite ground support, a real spring plank, and the rig's inert target.
+    let plate = c.plate.context("missing patrol spring plank")?;
     let shape = w.entities[&c.floor].instance.as_ref().unwrap().mesh;
     let lamp = w.entities[&c.target].instance.as_ref().unwrap().mesh;
     let remove: Vec<_> = w
@@ -16,7 +17,7 @@ pub(super) fn prepare(w: &mut World) -> Result<()> {
         .iter()
         .filter_map(|(&k, e)| {
             (k != c.floor
-                && k != c.plate
+                && k != plate
                 && k != c.target
                 && e.instance
                     .as_ref()
@@ -35,7 +36,7 @@ pub(super) fn prepare(w: &mut World) -> Result<()> {
         Vec3::new(0., -0.2, 0.),
     );
     w.entities.get_mut(&c.target).unwrap().instance = None;
-    let plank = w.entities.get_mut(&c.plate).unwrap();
+    let plank = w.entities.get_mut(&plate).unwrap();
     plank.name = "Trail footbridge".into();
     plank.local = Mat4::from_scale_rotation_translation(
         Vec3::new(2.5, 0.10, 1.65),
@@ -119,7 +120,10 @@ pub fn sample(w: &World) -> Result<Sample> {
                 .context("missing motion proposal")?;
             sample.paired += usize::from(proposal.step == solved.step);
             sample.grounded += usize::from(solved.support.is_some());
-            sample.on_plank += usize::from(solved.support == Some(c.plate));
+            sample.on_plank +=
+                usize::from(solved.support.is_some_and(|sup| {
+                    c.plate == Some(sup) || w.entities.has_component(sup, SPRING)
+                }));
             sample.max_root_error = sample.max_root_error.max(
                 w.entities[&id]
                     .local

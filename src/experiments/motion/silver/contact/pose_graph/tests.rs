@@ -1,8 +1,8 @@
 use super::*;
-use crate::animation::{Node, Operation};
+use crate::animation::{BaseTrait, Operation, StackedTrait};
 
 #[test]
-fn graph_links_validate_types_cycles_masks_and_state_ownership() -> Result<()> {
+fn graph_links_validate_types_masks_and_state_ownership() -> Result<()> {
     let bank = SilverMatcher::load()?;
     let compile = |g: &PoseGraph| g.compile(&bank.channels, &bank.clips);
     let mut graph = UPPER.clone();
@@ -16,7 +16,7 @@ fn graph_links_validate_types_cycles_masks_and_state_ownership() -> Result<()> {
         ]
     ));
     let mut timed = graph.clone();
-    if let Node::MaskedBlend { window, .. } = timed.nodes.get_mut("upper_body").unwrap() {
+    if let StackedTrait::MaskedOverlay { window, .. } = &mut timed.traits[0] {
         *window = Some([0.5, 1., 2., 2.5]);
     }
     let compiled = compile(&timed)?;
@@ -26,15 +26,15 @@ fn graph_links_validate_types_cycles_masks_and_state_ownership() -> Result<()> {
     for (t, expected) in [(0., 0.), (0.75, 0.5), (1.5, 1.), (2.25, 0.5), (2.5, 0.)] {
         assert_eq!(layer[0].envelope(t), expected);
     }
-    if let Node::MaskedBlend { window, .. } = timed.nodes.get_mut("upper_body").unwrap() {
+    if let StackedTrait::MaskedOverlay { window, .. } = &mut timed.traits[0] {
         *window = Some([1., 0., 2., 2.5]);
     }
     assert!(compile(&timed).is_err());
+
     let mut zero = graph.clone();
-    let Node::MaskedBlend { weight, .. } = zero.nodes.get_mut("upper_body").unwrap() else {
-        unreachable!()
-    };
-    *weight = 0.;
+    if let StackedTrait::MaskedOverlay { weight, .. } = &mut zero.traits[0] {
+        *weight = 0.;
+    }
     assert!(matches!(
         compile(&zero)?.operations(),
         [
@@ -43,34 +43,30 @@ fn graph_links_validate_types_cycles_masks_and_state_ownership() -> Result<()> {
             Operation::HandIk
         ]
     ));
-    for (at, node) in [
-        ("upper_clip", Node::Input),
-        (
-            "upper_clip",
-            Node::Clip {
-                clip: "unknown".into(),
-                speed: 1.,
-            },
-        ),
-        (
-            "limbs",
-            Node::PhysicalLimbs {
-                input: "feet".into(),
-            },
-        ),
-        (
-            "limbs",
-            Node::HandIk {
-                input: "upper_body".into(),
-            },
-        ),
-        ("extra", Node::Input),
+
+    // Unknown base clip, duplicate writer traits, and empty slot are rejected.
+    let mut bad_base = graph.clone();
+    bad_base.base = BaseTrait::ClipPlayer {
+        clip: "unknown".into(),
+        speed: 1.,
+        sync_group: None,
+    };
+    assert!(compile(&bad_base).is_err());
+
+    for dup in [
+        StackedTrait::PhysicalLimbs,
+        StackedTrait::FootPlacement,
+        StackedTrait::HandIk,
+        StackedTrait::InjectionSite {
+            slot: String::new(),
+        },
     ] {
         let mut wrong = graph.clone();
-        wrong.nodes.insert(at.into(), node);
-        assert!(compile(&wrong).is_err(), "{at}");
+        wrong.traits.push(dup);
+        assert!(compile(&wrong).is_err());
     }
-    let Node::MaskedBlend { mask, .. } = graph.nodes.get_mut("upper_body").unwrap() else {
+
+    let StackedTrait::MaskedOverlay { mask, .. } = &mut graph.traits[0] else {
         unreachable!()
     };
     mask.insert("nonexistent".into(), 1.);
@@ -196,7 +192,7 @@ fn one_asset_has_private_playback_and_invalid_load_is_atomic() -> Result<()> {
         &compiled.resolve(&w, a.graph, &bank)?,
         &compiled.resolve(&w, b.graph, &bank)?
     ));
-    std::fs::write(&custom, r#"{"output":"missing","nodes":{}}"#)?;
+    std::fs::write(&custom, r#"{"base":{"trait":"unknown"}}"#)?;
     let n = w.entities.len();
     assert!(
         command(
@@ -216,7 +212,7 @@ fn one_asset_has_private_playback_and_invalid_load_is_atomic() -> Result<()> {
 }
 
 #[test]
-fn changing_graph_links_in_place_changes_the_final_ik_pose() -> Result<()> {
+fn changing_trait_order_in_place_changes_the_final_ik_pose() -> Result<()> {
     let mut w = scene()?;
     let id = actor(&w).unwrap();
     let mut state = w
@@ -231,7 +227,7 @@ fn changing_graph_links_in_place_changes_the_final_ik_pose() -> Result<()> {
         .unwrap()
         .graph
         .unwrap();
-    let arm = Rig::bind(&w, id, &rig::children(&w))?;
+    let arm = rig::bind(&w, id, &children_map(&w.entities))?;
     let wrist = arm.ids[arm.arm[2]];
     let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
     let mut schedule = Schedule::default();
@@ -241,15 +237,13 @@ fn changing_graph_links_in_place_changes_the_final_ik_pose() -> Result<()> {
     let mut control = w.clone();
     let mut reference = Schedule::default();
     install(&control, &mut reference)?;
+
+    // Move `MaskedOverlay` after `HandIk` so the upper-body overlay overrides the rail brace IK!
     let mut changed = UPPER.clone();
-    if let Node::PhysicalLimbs { input } = changed.nodes.get_mut("limbs").unwrap() {
-        *input = "authored".into();
-    }
-    if let Node::MaskedBlend { input, .. } = changed.nodes.get_mut("upper_body").unwrap() {
-        *input = "hand".into();
-    }
-    changed.output = "upper_body".into();
+    let overlay = changed.traits.remove(0);
+    changed.traits.push(overlay);
     Arc::make_mut(&mut w).set_typed_component(asset, ASSET, changed);
+
     let mut diverged = false;
     for _ in 0..75 {
         schedule.tick(&mut w, 1. / 60., &pool)?;
@@ -261,7 +255,7 @@ fn changing_graph_links_in_place_changes_the_final_ik_pose() -> Result<()> {
     }
     assert!(
         diverged,
-        "editing the shared graph did not change the final wrist pose"
+        "editing the shared TraitStack did not change the final wrist pose"
     );
     Ok(())
 }

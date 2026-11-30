@@ -12,9 +12,4 @@ void main(){
     if(transition.x!=0xffff0000u && !coversLod(uvec2(gl_FragCoord.xy),transition))discard;
 #endif
     visibility=id;
-#ifdef COVERAGE_PROBE
-    // Diagnostic targets use LESS_OR_EQUAL and clear to one. Every surviving
-    // surface sample passes at zero, even if another primitive covered it.
-    gl_FragDepth=0.;
-#endif
 }

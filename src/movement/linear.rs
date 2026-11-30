@@ -1,4 +1,5 @@
 //! Translation in parent coordinates. Distance is measured in metres and time in seconds.
+mod collide;
 mod control;
 mod integrate;
 use crate::{
@@ -55,12 +56,12 @@ impl World {
 
     pub fn set_linear_body(&mut self, id: Id, body: LinearBody) -> Result<()> {
         body.validate()?;
-        let entity = self
-            .entities
-            .get(&id)
-            .context("missing linear body entity")?;
         ensure!(
-            self.root_provider(entity).is_none(),
+            self.entities.contains_key(&id),
+            "missing linear body entity"
+        );
+        ensure!(
+            self.root_provider(id).is_none(),
             "entity {id} already has a root motion provider"
         );
         self.set_typed_component(id, LINEAR_BODY, body);
@@ -73,8 +74,13 @@ impl World {
         providers: &'static [crate::scene::RootWriter],
     ) -> Result<()> {
         self.motion_writers = providers;
+        self.check_conflicting_root_writers()?;
         // Stored JSON is decoded once before the policy and body validation passes.
         self.hydrate_components::<MotionPolicy>(MOTION_POLICY)?;
+        self.hydrate_components::<crate::physics::BoxCollider>(crate::physics::COLLIDER)?;
+        self.hydrate_components::<crate::physics::Capsule>(crate::physics::CAPSULE)?;
+        self.hydrate_components::<crate::physics::Spring>(crate::physics::SPRING)?;
+        self.hydrate_components::<f32>(crate::physics::TURNTABLE)?;
         self.hydrate_components::<LinearBody>(LINEAR_BODY)?;
         self.hydrate_components::<AngularBody>(ANGULAR_BODY)?;
         self.hydrate_components::<LinearControl>(CONTROL)?;
@@ -84,12 +90,11 @@ impl World {
         Ok(())
     }
 
-    /// Return ordinary simulated roots which still need their implicit linear body.
-    pub(crate) fn validate_motion_components(&self) -> Result<Vec<Id>> {
+    fn check_conflicting_root_writers(&self) -> Result<()> {
         let mut claimed = std::collections::BTreeMap::new();
         for writer in self.motion_writers {
             for &id in self.entities.component_owners(writer.component) {
-                if writer.active(&self.entities[&id])
+                if writer.active(&self.entities, id)
                     && let Some(other) = claimed.insert(id, writer.component)
                 {
                     anyhow::bail!(
@@ -99,12 +104,18 @@ impl World {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Return ordinary simulated roots which still need their implicit linear body.
+    pub(crate) fn validate_motion_components(&self) -> Result<Vec<Id>> {
+        self.check_conflicting_root_writers()?;
         for &id in self.entities.component_owners(LINEAR_BODY) {
             self.linear_body(id)?
                 .context("missing linear body")?
                 .validate()?;
             ensure!(
-                self.root_provider(&self.entities[&id]).is_none(),
+                self.root_provider(id).is_none(),
                 "entity {id} has conflicting root motion providers"
             );
         }
@@ -114,13 +125,12 @@ impl World {
             if policy.physics != PhysicsParticipation::Simulated {
                 continue;
             }
-            let entity = &self.entities[&id];
-            match self.root_provider(entity) {
+            match self.root_provider(id) {
                 Some(provider) => ensure!(
                     provider.physics == PhysicsParticipation::Simulated,
                     "entity {id} needs a physics solver for simulated root motion"
                 ),
-                None if !entity.components.contains_key(LINEAR_BODY) => ordinary.push(id),
+                None if !self.entities.has_component(id, LINEAR_BODY) => ordinary.push(id),
                 None => {}
             }
         }
@@ -129,7 +139,10 @@ impl World {
                 .typed_component::<LinearControl>(id, CONTROL)?
                 .context("missing linear control")?;
             ensure!(
-                control.speed.is_finite() && control.speed > 0.,
+                control.speed.is_finite()
+                    && control.speed > 0.
+                    && control.max_acceleration.is_finite()
+                    && control.max_acceleration > 0.,
                 "invalid linear control speed on {id}"
             );
             ensure!(

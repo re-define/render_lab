@@ -7,9 +7,8 @@ pub(super) fn solve(
     s: &Stage,
     cx: &SystemContext<'_>,
     dt: f32,
-    plate: Option<SupportFace>,
-    spring_active: bool,
-    query: &collision::Query,
+    springs: &SpringSet,
+    query: &CollisionWorld,
 ) -> Result<Solved> {
     let c = cx
         .component::<Contact>(s.actor, SETTING)?
@@ -35,8 +34,7 @@ pub(super) fn solve(
     }
     let request = motion.root;
     let policy = cx.motion_policy(s.actor, MotionPolicy::DYNAMIC)?;
-    let mut plate_velocity_delta = 0.;
-    let mut plate_height_delta = 0.;
+    let mut spring_impulse: Option<(Id, f32, f32)> = None;
     let start = before_root.w_axis.truncate();
     let target = request.target_local().w_axis.truncate();
     let predicted =
@@ -67,14 +65,7 @@ pub(super) fn solve(
     } else {
         &[]
     };
-    let mut floors = support_faces(
-        &candidates,
-        s.binding.plate,
-        plate,
-        spring_active,
-        saved_faces,
-        dt,
-    );
+    let mut floors = support_faces(s.actor, &candidates, springs, query, saved_faces, dt);
     if body.support.is_some_and(|id| {
         !candidates
             .iter()
@@ -95,6 +86,7 @@ pub(super) fn solve(
         body.previous_faces
             .extend(floors.iter().map(|f| (f.id, PreviousFace::of(*f))));
         return Ok(Solved {
+            actor: s.actor,
             step: motion.step,
             blocking_normal: None,
             before: before_root,
@@ -102,17 +94,15 @@ pub(super) fn solve(
             policy,
             body,
             contact: None,
-            plate_velocity_delta,
-            plate_height_delta,
+            spring_impulse,
             faces: floors,
         });
     }
     let previous_support = body.support;
-    let mut base = body
-        .support
-        .and_then(|id| floors.iter().find(|f| f.id == id))
-        .map_or(Vec3::ZERO, |f| f.velocity_at(body.particle.position));
-    if spring_active && body.support == Some(s.binding.plate) {
+    let active_spring_support = previous_support.filter(|&id| springs.is_active(id));
+    let support_face = previous_support.and_then(|id| floors.iter().find(|f| f.id == id).copied());
+    let mut base = support_face.map_or(Vec3::ZERO, |f| f.velocity_at(body.particle.position));
+    if active_spring_support.is_some() {
         base.y = 0.;
     }
     if body.support.is_some() {
@@ -136,8 +126,8 @@ pub(super) fn solve(
         let dv = play.unwrap().forward() * speed
             - (body.particle.velocity() - base) * Vec3::new(1., 0., 1.);
         let impulse = dv * mass + Vec3::Y * (body.jump_impulse * scale);
-        if spring_active && body.support == Some(s.binding.plate) {
-            plate_velocity_delta -= impulse.y / PLATE_MASS;
+        if let Some(plate_id) = active_spring_support {
+            spring_impulse = Some((plate_id, -impulse.y / PLATE_MASS, 0.));
         }
         body.particle.impulse(impulse);
         body.support = None;
@@ -146,10 +136,20 @@ pub(super) fn solve(
         play.as_mut().unwrap().launched = true;
         play_changed = true;
     } else if was_grounded {
-        let desired = (goal - before) * Vec3::new(1., 0., 1.) / dt;
-        let current = (body.particle.velocity() - base) * Vec3::new(1., 0., 1.);
-        let impulse =
-            ((desired - current) * mass).clamp_length_max(TRACTION * mass * body.gravity * dt);
+        let desired_horiz = (goal - before) * Vec3::new(1., 0., 1.) / dt;
+        let impulse = if let Some(face) = support_face.filter(|f| f.normal.y < 0.9999) {
+            // Project desired horizontal velocity onto the support tangent plane so slopes
+            // preserve horizontal speed without slamming into the slope normal.
+            let desired_tangent = face.project_horizontal_velocity(desired_horiz);
+            let rel = body.particle.velocity() - base;
+            let current_tangent = rel - face.normal * rel.dot(face.normal);
+            ((desired_tangent - current_tangent) * mass)
+                .clamp_length_max(TRACTION * mass * body.gravity * dt)
+        } else {
+            let current_horiz = (body.particle.velocity() - base) * Vec3::new(1., 0., 1.);
+            ((desired_horiz - current_horiz) * mass)
+                .clamp_length_max(TRACTION * mass * body.gravity * dt)
+        };
         body.particle.impulse(impulse);
     }
     let mut acceleration = -body.gravity * Vec3::Y;
@@ -171,14 +171,7 @@ pub(super) fn solve(
     };
     if swept.lo.cmplt(area.lo).any() || swept.hi.cmpgt(area.hi).any() {
         candidates = query.near(s.actor, body.capsule, area.union(swept));
-        floors = support_faces(
-            &candidates,
-            s.binding.plate,
-            plate,
-            spring_active,
-            saved_faces,
-            dt,
-        );
+        floors = support_faces(s.actor, &candidates, springs, query, saved_faces, dt);
     }
     let blocking_normal = collide_solids(&mut body, before, &candidates, dt);
     let end = body.particle.position;
@@ -222,7 +215,7 @@ pub(super) fn solve(
         }
     }
     if let Some((fraction, surf, at)) = contact {
-        let movable = spring_active && surf.id == s.binding.plate;
+        let movable = springs.is_active(surf.id);
         let inv_mass = if movable { 1. / PLATE_MASS } else { 0. };
         let impulse = body.particle.contact(
             surf.normal,
@@ -242,9 +235,15 @@ pub(super) fn solve(
         }
         if movable {
             let dv = -impulse.y / PLATE_MASS;
-            plate_velocity_delta += dv;
             let remaining = if grounded { dt } else { dt * (1. - fraction) };
-            plate_height_delta += dv * remaining;
+            let dy = dv * remaining;
+            match &mut spring_impulse {
+                Some((id, prev_dv, prev_dy)) if *id == surf.id => {
+                    *prev_dv += dv;
+                    *prev_dy += dy;
+                }
+                _ => spring_impulse = Some((surf.id, dv, dy)),
+            }
         }
         if !grounded {
             body.landing_impulse = impulse.dot(surf.normal);
@@ -258,21 +257,20 @@ pub(super) fn solve(
         }
     }
     body.base_velocity = if body.support == previous_support && body.support.is_some() {
-        // The applied carrier impulse used the point velocity at the start of the step.
-        // Keep that sample so a rotating carrier supplies the next centripetal change.
         base
     } else {
         body.support
             .and_then(|id| floors.iter().find(|s| s.id == id))
             .map_or(Vec3::ZERO, |s| s.velocity_at(body.particle.position))
     };
-    if spring_active && body.support == Some(s.binding.plate) {
+    if body.support.is_some_and(|id| springs.is_active(id)) {
         body.base_velocity.y = 0.;
     }
     body.previous_faces.clear();
     body.previous_faces
         .extend(floors.iter().map(|s| (s.id, PreviousFace::of(*s))));
     Ok(Solved {
+        actor: s.actor,
         step: motion.step,
         blocking_normal,
         before: before_root,
@@ -284,8 +282,7 @@ pub(super) fn solve(
             state.play = play;
             state
         }),
-        plate_velocity_delta,
-        plate_height_delta,
+        spring_impulse,
         faces: floors,
     })
 }

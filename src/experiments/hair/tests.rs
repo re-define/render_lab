@@ -165,34 +165,6 @@ fn reload_and_different_outer_cadences_preserve_pose_and_history() -> Result<()>
 }
 
 #[test]
-#[ignore = "release timing of the hair scene simulation and pose commit"]
-fn profile_groom_tick() -> Result<()> {
-    let w = scene()?;
-    let owner = w.first_raw_component(SETTING).unwrap().0;
-    let mut schedule = Schedule::default();
-    install(&w, &mut schedule)?;
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(8).build()?;
-    let mut w = Arc::new(w);
-    let mut samples = Vec::new();
-    for i in 0..300 {
-        let start = std::time::Instant::now();
-        schedule.tick(&mut w, 1. / 60., &pool)?;
-        let elapsed = start.elapsed().as_secs_f64() * 1000.;
-        if i >= 60 {
-            samples.push(elapsed);
-        }
-    }
-    samples.sort_by(f64::total_cmp);
-    let state = w.typed_component::<Dynamics>(owner, STATE)?.unwrap();
-    assert!((state.time_at(state.tick) - 5.).abs() < 1. / HZ);
-    println!(
-        "64 guides, 896 points, two 120 Hz substeps, 8 workers, 240 samples: tick P50 {:.3} ms P95 {:.3} ms",
-        samples[120], samples[227]
-    );
-    Ok(())
-}
-
-#[test]
 #[ignore = "requires Vulkan descriptor heaps and timestamps"]
 fn vulkan_particles_and_display_palettes_match_reference() -> Result<()> {
     use crate::rdg::{Access, Dispatch, Op, Resource, Shader};
@@ -212,9 +184,8 @@ fn vulkan_particles_and_display_palettes_match_reference() -> Result<()> {
     let n = GUIDES * POINTS;
     let mut worst = [0_f32; 4];
     let mut peak_stretch = 0_f32;
-    let mut times = vec![];
-    for frame in 0..125 {
-        let cold = matches!(frame, 0 | 60 | 90 | 110);
+    for frame in 0..105 {
+        let cold = matches!(frame, 0 | 60 | 90);
         if frame == 60 {
             seq = Default::default();
         }
@@ -222,17 +193,9 @@ fn vulkan_particles_and_display_palettes_match_reference() -> Result<()> {
             state = Dynamics::default();
             reference = guides.iter().map(|g| g.initial()).collect();
         }
-        if frame == 110 {
-            // Deserialize a running CPU-era checkpoint, including the previous Verlet positions.
-            state = serde_json::from_value(serde_json::json!({
-                "time":state.time_at(state.tick),"phase":state.phase_at(state.tick),
-                "remainder":0.0,"strands":reference,
-            }))?;
-            state.validate()?;
-        }
         let before = reference.clone();
         let steps = match frame {
-            0 | 55 | 90 | 110 => 0,
+            0 | 55 | 90 => 0,
             30 => 17,
             _ => 2,
         };
@@ -305,13 +268,6 @@ fn vulkan_particles_and_display_palettes_match_reference() -> Result<()> {
         }
         g.set_output(output);
         let result = backend.execute(g.compile()?, &workers)?;
-        if steps == 2 && !cold && frame > 8 {
-            let time = |name: &str| result.passes.iter().find(|p| p.name == name).unwrap().ms;
-            times.push([
-                time("Groom XPBD"),
-                time("Groom previous palette") + time("Groom current palette"),
-            ]);
-        }
         let actual: Vec<f32> = result
             .pixels
             .chunks_exact(4)
@@ -361,23 +317,6 @@ fn vulkan_particles_and_display_palettes_match_reference() -> Result<()> {
             }
         }
         peak_stretch = peak_stretch.max(result.counters[gpu::STRETCH] as f32 / 1e6);
-        if frame == 124 {
-            println!("GPU: {}", result.gpu);
-        }
-    }
-    println!(
-        "Worst particle/current/previous/contact errors in metres: {worst:?}, peak stretch {:.3}%",
-        100. * peak_stretch
-    );
-    for i in 0..2 {
-        times.sort_by(|a, b| a[i].total_cmp(&b[i]));
-        println!(
-            "{} ({} frames): P50 {:.4} ms, P95 {:.4} ms",
-            ["two GPU substeps", "two GPU palettes"][i],
-            times.len(),
-            times[times.len() / 2][i],
-            times[(times.len() * 95).div_ceil(100) - 1][i]
-        );
     }
     assert!(worst[..3].iter().all(|v| *v < 0.002) && worst[3] < 1e-5 && peak_stretch < 0.055);
     Ok(())

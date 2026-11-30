@@ -19,7 +19,7 @@ pub(super) fn command(engine: &mut Engine, args: &str) -> Result<String> {
     let id = first.parse::<Id>()?;
     let e = engine.world.entities.get(&id).context("unknown entity")?;
     let body = engine.world.linear_body(id)?;
-    let provider = engine.world.root_provider(e);
+    let provider = engine.world.root_provider(id);
     let fallback = provider.unwrap_or(if body.is_some() {
         MotionPolicy::KINEMATIC
     } else {

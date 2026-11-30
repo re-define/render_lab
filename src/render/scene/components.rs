@@ -39,7 +39,9 @@ pub struct SnapshotContext<'a> {
 
 impl SnapshotContext<'_> {
     pub fn raw(&self) -> &Value {
-        &self.world.entities[&self.owner].components[self.key]
+        self.world
+            .raw_component(self.owner, self.key)
+            .expect("component key")
     }
 
     pub fn typed<T: Clone + DeserializeOwned + 'static>(&self) -> Result<Cow<'_, T>> {
@@ -138,14 +140,13 @@ impl ComponentOwner {
         transforms: &TransformCache,
         outputs: &mut ComponentOutputs,
     ) -> Result<()> {
-        let values = &world.entities[&self.id].components;
         for key in spec
             .related_settings
             .iter()
             .copied()
             .chain(spec.copy_setting.then_some(spec.key))
         {
-            if let Some(value) = values.get(key) {
+            if let Some(value) = world.raw_component(self.id, key) {
                 if outputs.settings.get(key) != Some(value) {
                     outputs.settings.insert(key, value.clone());
                 }
@@ -197,6 +198,9 @@ impl SceneExtractor {
             pose_budget: None,
             focused_actor: None,
             pending_visual: false,
+            substep_interpolation: false,
+            last_interpolated: Default::default(),
+            last_clock_alpha: Default::default(),
             palettes: Default::default(),
             pose_tasks: None,
             previous: None,

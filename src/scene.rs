@@ -12,11 +12,10 @@ pub(crate) use changes::{Cursor as ChangeCursor, PublishedPose, Write as EntityW
 pub use changes::{Entities, LocalPose, PoseLayout};
 mod component_set;
 pub use component_set::ComponentSet;
-pub(crate) use component_set::Field;
 mod components;
-pub mod regions;
-pub(crate) use components::Stored;
 mod geometry_assets;
+pub(crate) mod pool;
+pub mod regions;
 pub use geometry_assets::{GeometryAssets, LocalBounds};
 mod gi;
 mod material;
@@ -31,6 +30,7 @@ pub use motion_policy::{MOTION_POLICY, Mobility, MotionPolicy, PhysicsParticipat
 mod tick;
 pub use tick::{ClockCheckpoint, TickRate};
 pub type Id = u64;
+pub const EMITTER: &str = "lab.lighting.emitter";
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Mesh {
@@ -78,7 +78,6 @@ pub struct Edge {
 }
 /// Rest-space rig for procedural foliage and its optional distant representation.
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(from = "PlantGeometryData")]
 pub struct PlantGeometry {
     pub bones: Vec<PlantBone>,
     pub displacement_bound: f32,
@@ -86,38 +85,11 @@ pub struct PlantGeometry {
     pub voxel_cell_size: Option<f32>,
 }
 
-#[derive(Deserialize)]
-struct PlantGeometryData {
-    bones: Vec<PlantBone>,
-    displacement_bound: f32,
-    voxel_cell_size: Option<f32>,
-    // Older scenes stored a part-wide occupancy grid. Its cell size carries
-    // over as the starting scale for building local voxel candidates.
-    voxels: Option<LegacyVoxelGrid>,
-}
-
-impl From<PlantGeometryData> for PlantGeometry {
-    fn from(data: PlantGeometryData) -> Self {
-        Self {
-            bones: data.bones,
-            displacement_bound: data.displacement_bound,
-            voxel_cell_size: data
-                .voxel_cell_size
-                .or_else(|| data.voxels.map(|v| v.cell_size)),
-        }
-    }
-}
-
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct PlantBone {
     pub parent: Option<u16>,
     pub pivot: [f32; 3],
     pub bend: f32,
-}
-
-#[derive(Deserialize)]
-struct LegacyVoxelGrid {
-    cell_size: f32,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Texture {
@@ -171,8 +143,6 @@ pub struct Instance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub geometry_assets: Option<Id>,
     pub material: Option<Id>,
-    #[serde(default, rename = "shading", skip_serializing)]
-    pub(crate) legacy_shading: Option<Shading>,
     pub outline: bool,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -208,7 +178,6 @@ impl Instance {
             mesh,
             geometry_assets: None,
             material,
-            legacy_shading: None,
             outline: false,
         }
     }
@@ -281,6 +250,10 @@ pub struct World {
     #[serde(skip)]
     binding_edits: BTreeMap<&'static str, u64>,
     #[serde(skip)]
+    pub(crate) substep_history: Arc<BTreeMap<Id, (&'static str, crate::animation::TransformTRS)>>,
+    #[serde(skip)]
+    pub(crate) clock_alpha: BTreeMap<&'static str, f32>,
+    #[serde(skip)]
     pub(crate) simulation_resources: BTreeMap<&'static str, Arc<dyn std::any::Any + Send + Sync>>,
 }
 impl Default for World {
@@ -297,6 +270,8 @@ impl Default for World {
             control_target: ControlTarget::Automatic,
             entities: Entities::default(),
             binding_edits: Default::default(),
+            substep_history: Default::default(),
+            clock_alpha: Default::default(),
             simulation_resources: Default::default(),
         }
     }
@@ -304,6 +279,21 @@ impl Default for World {
 impl World {
     pub fn time_seconds(&self) -> f64 {
         self.time_seconds
+    }
+
+    pub(crate) fn interpolated_local(&self, id: Id, enabled: bool) -> Mat4 {
+        let curr = self.entities[&id].local;
+        if !enabled {
+            return curr;
+        }
+        let Some(&(clock, prev_trs)) = self.substep_history.get(&id) else {
+            return curr;
+        };
+        let Some(&alpha) = self.clock_alpha.get(clock) else {
+            return curr;
+        };
+        let curr_trs = crate::animation::TransformTRS::from_mat4(curr);
+        prev_trs.blend(curr_trs, alpha).to_mat4()
     }
 
     /// Absent selects the default driver. Explicit null keeps input released, including in archives.
@@ -579,41 +569,6 @@ impl World {
             Arc::make_mut(index).relocate(path.parent().unwrap_or(Path::new(".")))?;
         }
         world.validate()?;
-        // v1 stored the shading path on each use. Split only mismatching legacy uses
-        // and share a material variant between all uses with the same old model.
-        let mut variants = BTreeMap::new();
-        let legacy: Vec<_> = world
-            .entities
-            .iter_mut()
-            .filter_map(|(&id, e)| {
-                let i = e.instance.as_mut()?;
-                Some((id, i.material, i.legacy_shading.take()?))
-            })
-            .collect();
-        for (id, source, model) in legacy {
-            let mut m = source
-                .and_then(|k| world.entities[&k].material.clone())
-                .unwrap_or_default();
-            if m.shading == model {
-                continue;
-            }
-            let variant = *variants.entry((source, model.clone())).or_insert_with(|| {
-                m.shading = model;
-                world.spawn(Entity {
-                    name: "Migrated material".into(),
-                    material: Some(m),
-                    ..Default::default()
-                })
-            });
-            world
-                .entities
-                .get_mut(&id)
-                .unwrap()
-                .instance
-                .as_mut()
-                .unwrap()
-                .material = Some(variant);
-        }
         Ok(world)
     }
     pub fn demo() -> Self {

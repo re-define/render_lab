@@ -23,7 +23,7 @@ impl Backend {
             let mut sampled = false;
             let valid = plan.commands.steps.iter().all(|s| {
                 for &(r, access) in &plan.commands.pass_uses[s.index] {
-                    if r != image {
+                    if plan.commands.graph.root_resource(r) != image {
                         continue;
                     }
                     if !seen && s.index == step.index {
@@ -252,10 +252,7 @@ mod tests {
                 }
                 let image = g.resource(
                     "physical tiles",
-                    Storage::Image(ImageDesc {
-                        extent: [8, 4],
-                        format: ImageFormat::Rgba8,
-                    }),
+                    Storage::Image(ImageDesc::new([8, 4], ImageFormat::Rgba8)),
                 );
                 g.pass(
                     "upload tiles",
@@ -297,7 +294,7 @@ mod tests {
                 for (bytes, color) in frame
                     .pixels
                     .chunks_exact(4)
-                    .zip([70, right, 70u8.max(right)])
+                    .zip([70, right, 70u8.min(right)])
                 {
                     assert!(
                         (f32::from_le_bytes(bytes.try_into().unwrap()) - f32::from(color) / 255.)
@@ -358,10 +355,7 @@ mod tests {
             let src = graph.addresses[&view.table][part.first_page as usize];
             let atlas = graph.resource(
                 "One pixel",
-                Storage::Image(ImageDesc {
-                    extent: [1, 1],
-                    format: ImageFormat::Rgba8,
-                }),
+                Storage::Image(ImageDesc::new([1, 1], ImageFormat::Rgba8)),
             );
             graph.pass(
                 "Copy last texel",

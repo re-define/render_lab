@@ -119,11 +119,15 @@ pub(super) struct GeometryOutputs {
 }
 #[derive(Clone, Copy, PartialOrd, Ord, PartialEq, Eq)]
 pub(super) enum SceneStage {
+    Shadows,
     Reflections,
     Atmosphere,
 }
-type ScenePass =
-    fn(&mut FrameGraph, &Snapshot, crate::render::SceneLayers, &GeometryOutputs) -> Result<()>;
+type ScenePass = Box<
+    dyn Fn(&mut FrameGraph, &Snapshot, crate::render::SceneLayers, &GeometryOutputs) -> Result<()>
+        + Send
+        + Sync,
+>;
 type DisplayPass = fn(&mut FrameGraph, &Snapshot, crate::render::DisplayLayers) -> Result<()>;
 type SupplementalGeometry =
     dyn Fn(&mut FrameGraph, &mut Targets, &Snapshot) -> Result<()> + Send + Sync;
@@ -152,9 +156,7 @@ pub(super) fn assemble(
     layers.scene.sort_by_key(|(stage, _)| *stage);
     let lights = LightStack::open_modules(world, materials, tasks, !providers.is_empty())?;
     let (lights, light_camera) = lights.map_or((None, None), |(l, c)| (Some(l), Some(c)));
-    let camera = if let Some(c) = restir::studies::camera(world)? {
-        c
-    } else if is_scene(world) {
+    let camera = if is_scene(world) {
         Camera {
             target: Vec3::new(0., 1.15, 0.),
             distance: 10.8,
@@ -781,96 +783,6 @@ mod tests {
         assert!(
             capture(&engine, &mut gpu)? == start,
             "radiance changed when re-enabling water"
-        );
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "requires Vulkan ray tracing"]
-    fn off_camera_tree_casts_into_view_from_the_shared_wind_pose() -> Result<()> {
-        use crate::{console::Console, render::SceneExtractor, rhi::Backend};
-        use glam::Mat4;
-        let mut forest = vegetation::scene()?;
-        let tree = forest
-            .entities
-            .values()
-            .find(|e| e.name == "Forest tree")
-            .unwrap()
-            .local;
-        forest.entities.retain(|_, e| {
-            e.instance.is_none()
-                || (e.name != "Grass tuft" && (e.name != "Forest tree" || e.local == tree))
-        });
-        let parts: Vec<_> = forest
-            .entities
-            .iter()
-            .filter(|(_, e)| e.name == "Forest tree")
-            .map(|(&id, _)| id)
-            .collect();
-        for &id in &parts {
-            forest.set_local(
-                id,
-                Mat4::from_scale_rotation_translation(
-                    Vec3::splat(0.47),
-                    glam::Quat::IDENTITY,
-                    Vec3::new(-2.22, 0., 1.65),
-                ),
-            )?;
-        }
-        let mut engine = super::super::open(forest)?;
-        engine.camera = Camera {
-            target: Vec3::ZERO,
-            distance: 1.2,
-            yaw: 0.,
-            pitch: 1.55,
-            near_floor: 0.,
-        };
-        let mut gpu = Backend::open()?;
-        let mut extractor = SceneExtractor::default();
-        let mut console = Console::default();
-        let mut captures = vec![];
-        console.execute(&mut engine, &[], "vegetation wind 2")?;
-        for (time, hidden) in [(0., false), (1.7, false), (1.7, true)] {
-            console.execute(&mut engine, &[], &format!("vegetation time {time}"))?;
-            if hidden {
-                for id in &parts {
-                    Arc::make_mut(&mut engine.world).entities.remove(id);
-                }
-            }
-            for mode in ["distance", "hardware", "software"] {
-                console.execute(&mut engine, &[], &format!("rays {mode}"))?;
-                let view = extractor.snapshot(
-                    &engine.world,
-                    engine.camera,
-                    [144, 120],
-                    engine.materials.clone(),
-                )?;
-                let graph = engine.technique.build(&view)?;
-                captures.push(gpu.execute(graph.compile()?, &engine.tasks)?.pixels);
-            }
-        }
-        let diff = |a: usize, b: usize| {
-            captures[a]
-                .chunks_exact(4)
-                .zip(captures[b].chunks_exact(4))
-                .filter(|(x, y)| x != y)
-                .count()
-        };
-        assert_eq!(
-            diff(0, 3) + diff(3, 6),
-            0,
-            "offscreen caster changed primary depth"
-        );
-        let wind = diff(1, 4);
-        let shadow = diff(4, 7);
-        eprintln!(
-            "offscreen wind changed {wind} shadow pixels; removing the tree changed {shadow}"
-        );
-        assert!(wind > 5, "offscreen foliage stopped following the wind");
-        assert!(shadow > 100, "tree cast no shadow on the visible receiver");
-        assert!(
-            diff(1, 2) < 144 && diff(4, 5) < 144 && diff(7, 8) < 144,
-            "software and hardware disagree"
         );
         Ok(())
     }

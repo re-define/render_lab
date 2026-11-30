@@ -1,4 +1,5 @@
-//! Continuous upright capsule against an affine box, including its rounded edge/corner contacts.
+//! Continuous upright capsule against an affine box, including rounded edge/corner contacts
+//! and initial overlap depenetration.
 //! Separation is the segment-to-convex-hull distance minus the radius.
 use super::Capsule;
 use glam::{Mat4, Vec3};
@@ -94,11 +95,85 @@ fn separation(p: Vec3, q: Vec3, corners: &[Vec3; 8]) -> Vec3 {
     }
     best
 }
+
 /// The signed vector from the closest point on an axis-aligned box to a vertical segment.
 fn axis_separation(p: Vec3, q: Vec3, lo: Vec3, hi: Vec3) -> Vec3 {
     let mut gap = p - p.clamp(lo, hi);
     gap.y = (p.y - hi.y).max(0.) + (q.y - lo.y).min(0.);
     gap
+}
+
+fn box_corners(box_world: Mat4) -> Option<[Vec3; 8]> {
+    let [x, y, z, _] = box_world.to_cols_array_2d();
+    let axis_aligned =
+        x[1] == 0. && x[2] == 0. && y[0] == 0. && y[2] == 0. && z[0] == 0. && z[1] == 0.;
+    (!axis_aligned).then(|| {
+        std::array::from_fn(|i| {
+            box_world.transform_point3(Vec3::new(
+                (i & 1) as f32 - 0.5,
+                ((i >> 1) & 1) as f32 - 0.5,
+                ((i >> 2) & 1) as f32 - 0.5,
+            ))
+        })
+    })
+}
+
+/// Compute minimum translational pushout `(outward_normal, depth)` when an upright capsule
+/// at `at` overlaps `box_world`. Works both for shallow shell overlaps and deep segment overlaps.
+pub(crate) fn depenetrate_capsule(
+    shape: Capsule,
+    at: Vec3,
+    box_world: Mat4,
+) -> Option<(Vec3, f32)> {
+    if !box_world.is_finite() || box_world.determinant().abs() <= 1e-12 {
+        return None;
+    }
+    let p = at + Vec3::Y * shape.radius;
+    let q = at + Vec3::Y * (shape.height - shape.radius);
+    let [x, y, z, _] = box_world.to_cols_array_2d();
+    let center = box_world.w_axis.truncate();
+    let half = Vec3::new(x[0], y[1], z[2]).abs() * 0.5;
+    let delta = match box_corners(box_world) {
+        Some(corners) => separation(p, q, &corners),
+        None => axis_separation(p, q, center - half, center + half),
+    };
+    let distance = delta.length();
+    if distance >= shape.radius - 1e-5 {
+        return None;
+    }
+    if distance > 1e-6 {
+        return Some((delta / distance, shape.radius - distance));
+    }
+    // Deep overlap: the capsule's central segment intersects the box hull.
+    // Evaluate all 6 face half-spaces to find the minimum separating pushout.
+    let normal_mat = box_world.inverse().transpose();
+    let mut best: Option<(Vec3, f32)> = None;
+    for local_n in [
+        Vec3::X,
+        Vec3::NEG_X,
+        Vec3::Z,
+        Vec3::NEG_Z,
+        Vec3::Y,
+        Vec3::NEG_Y,
+    ] {
+        let mut n = normal_mat.transform_vector3(local_n).normalize_or_zero();
+        if n == Vec3::ZERO {
+            continue;
+        }
+        if n.dot(box_world.transform_vector3(local_n)) < 0. {
+            n = -n;
+        }
+        let face_center = box_world.transform_point3(0.5 * local_n);
+        let deepest = (p - face_center).dot(n).min((q - face_center).dot(n));
+        let depth = shape.radius - deepest;
+        if depth <= 0. {
+            return None;
+        }
+        if best.is_none_or(|(_, prev_d)| depth < prev_d) {
+            best = Some((n, depth));
+        }
+    }
+    best
 }
 
 /// Cast the capsule sole from start to end. The box can translate over the substep.
@@ -112,22 +187,12 @@ pub(crate) fn sweep_capsule(
 ) -> Option<(f32, Vec3)> {
     let motion = end - start - box_delta;
     if motion.length_squared() < 1e-16 {
-        return None;
+        return depenetrate_capsule(shape, start + box_delta, box_end).map(|(n, _)| (0., n));
     }
     let [x, y, z, _] = box_end.to_cols_array_2d();
-    let axis_aligned =
-        x[1] == 0. && x[2] == 0. && y[0] == 0. && y[2] == 0. && z[0] == 0. && z[1] == 0.;
     let center = box_end.w_axis.truncate();
     let half = Vec3::new(x[0], y[1], z[2]).abs() * 0.5;
-    let corners = (!axis_aligned).then(|| {
-        std::array::from_fn(|i| {
-            box_end.transform_point3(Vec3::new(
-                (i & 1) as f32 - 0.5,
-                ((i >> 1) & 1) as f32 - 0.5,
-                ((i >> 2) & 1) as f32 - 0.5,
-            ))
-        })
-    });
+    let corners = box_corners(box_end);
     let mut time = 0.;
     for _ in 0..24 {
         let at = start + box_delta + time * motion;
@@ -140,14 +205,21 @@ pub(crate) fn sweep_capsule(
         let distance = delta.length();
         let normal = if distance > 1e-7 {
             delta / distance
+        } else if time == 0.
+            && let Some((push_n, _)) = depenetrate_capsule(shape, at, box_end)
+        {
+            push_n
         } else {
             -motion.normalize()
         };
         let closing = -normal.dot(motion);
+        let gap = distance - shape.radius;
+        if time == 0. && gap < -1e-4 && closing >= -1e-5 {
+            return Some((0., normal));
+        }
         if closing <= 1e-7 {
             return None;
         }
-        let gap = distance - shape.radius;
         if gap <= 1e-5 {
             return Some((time, normal));
         }
@@ -158,10 +230,12 @@ pub(crate) fn sweep_capsule(
     }
     None
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use glam::Quat;
+
     #[test]
     fn swept_capsule_hits_affine_wall_and_ceiling_and_clears_rounded_corner() {
         let c = Capsule {
@@ -203,5 +277,37 @@ mod tests {
         )
         .unwrap();
         assert!(hit.1.x < -0.999);
+    }
+
+    #[test]
+    fn depenetrate_capsule_recovers_shallow_and_deep_wall_overlaps() {
+        let c = Capsule {
+            radius: 0.2,
+            height: 1.6,
+            ..Default::default()
+        };
+        let wall = Mat4::from_scale_rotation_translation(
+            Vec3::new(0.4, 4., 4.),
+            Quat::IDENTITY,
+            Vec3::new(1., 1., 0.),
+        );
+        // Wall spans x in [0.8, 1.2]. Capsule at x = 0.65 overlaps by 0.05m.
+        let (n, depth) = depenetrate_capsule(c, Vec3::new(0.65, 0., 0.), wall).unwrap();
+        assert!(n.abs_diff_eq(Vec3::NEG_X, 1e-5) && (depth - 0.05).abs() < 1e-5);
+        // Parallel slide along Z while initially overlapping still reports hit at t=0.
+        let hit = sweep_capsule(
+            c,
+            Vec3::new(0.65, 0., 0.),
+            Vec3::new(0.65, 0., 1.),
+            wall,
+            Vec3::ZERO,
+        )
+        .unwrap();
+        assert_eq!(hit.0, 0.);
+        assert!(hit.1.abs_diff_eq(Vec3::NEG_X, 1e-5));
+
+        // Deep overlap: capsule segment at x = 0.85 is inside the wall [0.8, 1.2].
+        let (deep_n, deep_d) = depenetrate_capsule(c, Vec3::new(0.85, 0., 0.), wall).unwrap();
+        assert!(deep_n.abs_diff_eq(Vec3::NEG_X, 1e-5) && (deep_d - 0.25).abs() < 1e-5);
     }
 }

@@ -10,15 +10,15 @@ struct Suspended {
 }
 
 pub(super) fn switch(w: &mut World, actor: Id, active: bool) -> Result<()> {
-    let e = w.entities.get(&actor).context("unknown character")?;
+    ensure!(w.entities.contains_key(&actor), "unknown character");
     ensure!(
-        e.components.contains_key(PLAYER),
+        w.entities.has_component(actor, PLAYER),
         "entity has no motion player"
     );
-    let attached = e.components.contains_key(SETTING);
+    let attached = w.entities.has_component(actor, SETTING);
     if active == attached {
         ensure!(
-            active || e.components.contains_key(PARKED),
+            active || w.entities.has_component(actor, PARKED),
             "entity has no contact rig"
         );
         return Ok(());
@@ -29,8 +29,8 @@ pub(super) fn switch(w: &mut World, actor: Id, active: bool) -> Result<()> {
             .context("entity has no suspended rig")?
             .into_owned();
         ensure!(
-            !e.components
-                .contains_key(crate::movement::linear::LINEAR_BODY),
+            !w.entities
+                .has_component(actor, crate::movement::linear::LINEAR_BODY),
             "another solver owns the character root"
         );
         suspended.policy.validate()?;
@@ -71,7 +71,7 @@ mod tests {
             .unwrap()
             .into_owned();
         traversal::Section::Gap.practice(&mut w, id, &mut rig)?;
-        w.set_typed_component(rig.floor, dynamics::TURNTABLE, 0.8f32);
+        w.set_turntable(rig.floor, 0.8)?;
         w.set_typed_component(id, SETTING, rig);
         let mut source_schedule = Schedule::default();
         install(&w, &mut source_schedule)?;

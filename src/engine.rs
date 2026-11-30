@@ -66,8 +66,8 @@ pub struct Engine {
     pub(crate) window: Option<isize>,
     pub world: Arc<World>,
     pub residency: Option<crate::scene::regions::Residency>,
-    pub interaction_sources: Vec<glam::Vec3>,
     pub camera: Camera,
+    pub camera_control: crate::render::CameraControl,
     pub camera_route: Option<crate::render::CameraRoute>,
     pub post: post::Settings,
     dlss_unavailable: Option<String>,
@@ -75,6 +75,7 @@ pub struct Engine {
     pub audio: crate::audio::Audio,
     pub schedule: Schedule,
     pub movement: MovementControls,
+    pub sim_lod: crate::animation::SimLodConfig,
     pub technique: Arc<dyn Technique>,
     pub tasks: Arc<ThreadPool>,
     admission: Arc<AtomicBool>,
@@ -117,9 +118,9 @@ impl Engine {
             window: None,
             materials: Default::default(),
             residency: crate::scene::regions::Residency::open(&world)?,
-            interaction_sources: Vec::new(),
             world: Arc::new(world),
             camera: Camera::default(),
+            camera_control: Default::default(),
             camera_route: None,
             post: Default::default(),
             dlss_unavailable: device.dlss_unavailable,
@@ -127,6 +128,7 @@ impl Engine {
             audio: Default::default(),
             schedule: Schedule::default(),
             movement: Default::default(),
+            sim_lod: Default::default(),
             technique,
             tasks,
             pipeline,
@@ -166,7 +168,7 @@ impl Engine {
             if let Some(camera) = secondary_camera {
                 self.technique.residency_views(camera, &mut views);
             }
-            let mut actors = self.interaction_sources.clone();
+            let mut actors = Vec::new();
             for mut id in self.movement.candidates(&self.world) {
                 let mut pos = glam::Mat4::IDENTITY;
                 loop {
@@ -178,6 +180,19 @@ impl Engine {
                 actors.push(pos.w_axis.truncate());
             }
             residency.advance(Arc::make_mut(&mut self.world), &views, &actors)?;
+        }
+        self.sim_lod.camera_eye = self.camera.eye();
+        self.sim_lod.focused_actor = self.movement.target(&self.world);
+        let lod_changed = self
+            .world
+            .simulation_resources
+            .get(crate::animation::SIM_LOD_CONFIG)
+            .and_then(|v| v.downcast_ref::<crate::animation::SimLodConfig>())
+            .is_none_or(|cur| *cur != self.sim_lod);
+        if lod_changed {
+            Arc::make_mut(&mut self.world)
+                .simulation_resources
+                .insert(crate::animation::SIM_LOD_CONFIG, Arc::new(self.sim_lod));
         }
         self.schedule.tick(&mut self.world, dt, &self.tasks)?;
         self.tick_id += 1;
@@ -258,6 +273,12 @@ impl Engine {
     /// ordered reader falls behind; simulation continues advancing on each tick.
     pub fn set_ordered_completions(&mut self, ordered: bool) {
         self.pipeline.completions().set_ordered(ordered);
+    }
+    pub fn set_substep_interpolation(&mut self, enabled: bool) {
+        self.extraction.set_substep_interpolation(enabled);
+    }
+    pub fn substep_interpolation(&self) -> bool {
+        self.extraction.substep_interpolation()
     }
     pub fn take_frame(&self) -> Option<FrameResult> {
         self.pipeline.completions().take(false)

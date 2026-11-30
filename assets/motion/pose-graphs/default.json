@@ -1,20 +1,16 @@
 {
-  "output": "hand",
-  "nodes": {
-    "authored": {
-      "op": "input"
+  "base": {
+    "trait": "input_pose"
+  },
+  "traits": [
+    {
+      "trait": "physical_limbs"
     },
-    "limbs": {
-      "op": "physical_limbs",
-      "input": "authored"
+    {
+      "trait": "foot_placement"
     },
-    "feet": {
-      "op": "foot_placement",
-      "input": "limbs"
-    },
-    "hand": {
-      "op": "hand_ik",
-      "input": "feet"
+    {
+      "trait": "hand_ik"
     }
-  }
+  ]
 }

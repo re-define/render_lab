@@ -416,7 +416,7 @@ mod tests {
         };
         let root = g.input("root", vec![0; 48]);
         let eye = Vec3::Z * 4.;
-        let vp = Mat4::perspective_rh(55f32.to_radians(), 1., 0.1, 30.)
+        let vp = crate::render::perspective_reverse_rh(55f32.to_radians(), 1., 0.1, 30.)
             * Mat4::look_at_rh(eye, Vec3::ZERO, Vec3::Y);
         let mut params = bytemuck::cast_slice(&vp.to_cols_array()).to_vec();
         params.extend_from_slice(bytemuck::bytes_of(&eye.extend(1.).to_array()));

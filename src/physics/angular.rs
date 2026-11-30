@@ -68,6 +68,12 @@ impl AngularBody {
     }
 }
 impl World {
+    pub fn angular_body(&self, id: Id) -> Result<Option<AngularBody>> {
+        Ok(self
+            .typed_component::<AngularBody>(id, ANGULAR_BODY)?
+            .map(|body| *body))
+    }
+
     pub fn set_angular_body(&mut self, id: Id, body: AngularBody) -> Result<()> {
         ensure!(
             self.linear_body(id)?.is_some(),
@@ -77,55 +83,55 @@ impl World {
         self.set_typed_component(id, ANGULAR_BODY, body);
         Ok(())
     }
+
+    /// Impulse is in N·s, the optional application point in parent-space metres.
+    /// The ordinary rigid body uses its entity origin as its centre of mass.
+    pub fn apply_body_impulse(&mut self, id: Id, impulse: Vec3, point: Option<Vec3>) -> Result<()> {
+        use crate::scene::MotionPolicy;
+        use anyhow::Context;
+        ensure!(
+            self.motion_policy(id, MotionPolicy::KINEMATIC)? == MotionPolicy::DYNAMIC,
+            "impulses require a movable, simulated body"
+        );
+        let mut linear = self
+            .linear_body(id)?
+            .context("impulse requires an ordinary linear body")?;
+        linear.validate()?;
+        let center = self.entities[&id].local.w_axis.truncate();
+        let at = point.unwrap_or(center);
+        ensure!(
+            impulse.is_finite() && at.is_finite() && center.is_finite(),
+            "non-finite impulse or point"
+        );
+        let mut particle = Particle {
+            position: center,
+            mass: linear.mass,
+            momentum: linear.momentum,
+        };
+        let mut angular = self.angular_body(id)?;
+        if let Some(a) = &mut angular {
+            a.validate()?;
+            a.impulse_at(&mut particle, at, impulse)?;
+        } else {
+            ensure!(
+                (at - center).cross(impulse) == Vec3::ZERO,
+                "an off-centre torque requires angular inertia"
+            );
+            particle.impulse(impulse);
+        }
+        // Stage both momentum changes before publishing either component.
+        linear.momentum = particle.momentum;
+        self.set_linear_body(id, linear)?;
+        if let Some(a) = angular {
+            self.set_typed_component(id, ANGULAR_BODY, a);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn optional_angular_body_runs_on_the_movement_clock_and_reloads() -> Result<()> {
-        use crate::{
-            engine::Schedule,
-            experiments::movement_lab,
-            movement::linear::{self, LINEAR_BODY},
-        };
-        use std::sync::Arc;
-        let mut w = movement_lab::scene()?;
-        let id = w.entities.component_owners(LINEAR_BODY)[2];
-        let (scale, orientation, _) = w.entities[&id].local.to_scale_rotation_translation();
-        w.set_angular_body(
-            id,
-            AngularBody {
-                inertia: Vec3::splat(2.),
-                momentum: Vec3::Y * 4.,
-                torque: Vec3::ZERO,
-            },
-        )?;
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
-        let mut w = Arc::new(w);
-        let mut schedule = Schedule::default();
-        linear::register(&mut schedule)?;
-        for _ in 0..30 {
-            schedule.tick(&mut w, 1. / 60., &pool)?;
-        }
-        let (s, q, _) = w.entities[&id].local.to_scale_rotation_translation();
-        assert!(s.abs_diff_eq(scale, 1e-5));
-        assert!(q.dot(Quat::from_rotation_y(1.) * orientation).abs() > 0.99999);
-        let dir = tempfile::tempdir()?;
-        let file = dir.path().join("spin.json");
-        w.save(&file)?;
-        let mut loaded = Arc::new(World::load(&file)?);
-        let mut second = Schedule::default();
-        linear::register(&mut second)?;
-        second.tick(&mut loaded, 1. / 60., &pool)?;
-        schedule.tick(&mut w, 1. / 60., &pool)?;
-        assert!(
-            loaded.entities[&id]
-                .local
-                .abs_diff_eq(w.entities[&id].local, 1e-6)
-        );
-        Ok(())
-    }
     #[test]
     fn eccentric_impulse_free_precession_and_applied_torque() -> Result<()> {
         let mut p = Particle {

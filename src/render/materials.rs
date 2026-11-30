@@ -179,15 +179,12 @@ impl MaterialPrograms {
             !name.trim().is_empty() && !self.kernels.iter().any(|k| k.label == name),
             "duplicate or empty shading program name"
         );
-        ensure!(
-            std::iter::once(shader)
-                .chain(scene_lit)
-                .flat_map(|s| std::iter::once(s.display).chain(s.linear))
-                .all(|spirv| spirv.len() >= 20
-                    && spirv.len().is_multiple_of(4)
-                    && spirv[..4] == 0x07230203u32.to_le_bytes()),
-            "invalid material SPIR-V"
-        );
+        for spirv in std::iter::once(shader)
+            .chain(scene_lit)
+            .flat_map(|s| std::iter::once(s.display).chain(s.linear))
+        {
+            crate::rdg::validate_material_spirv(spirv)?;
+        }
         let id = Shading::Custom(name.into());
         self.kernels.push(MaterialKernel {
             key: id.clone(),

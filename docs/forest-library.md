@@ -1,41 +1,34 @@
-# 森林页包与联合渲染验证
+# 流式森林驻留与人群巡逻（`forest-library`）
 
-这项实验追踪一个按需页从磁盘进入 GPU，直到它对可见表面产生贡献。森林中的橡树共享几何和树皮页包，林地纹理独立选页，阴影按太阳投影选页。下表是读取回放 CSV 的依据。[资产库与烘焙](../assets/README.md) · [当前林道、人数与复现命令](forest-patrol.md)
+`forest-library` 用于验证**核外（Out-of-Core）树冠簇/体素流式分页、虚拟树皮/地表纹理页池、代理投射物虚拟阴影图（VSM）以及大规模角色群组在流式碰撞体上的物理巡逻**。场景构建位于 [vegetation/streaming/world.rs](../src/experiments/vegetation/streaming/world.rs)，离线基准入口位于 [examples/world_residency.rs](../examples/world_residency.rs)。
 
-## 怎样验证选页结果
+## 三层流式与渲染管线
 
-| 系统 | 场景中实际处理的对象 | 验收依据 |
-| --- | --- | --- |
-| 世界分区与资源流送 | 根据相机位置异步读取区域代理；橡树共享一份几何与材质页包，颗粒度为区域放置记录与资源物理页。 | `pages`、`proxy_count`、`page_uploads`。 |
-| 虚拟几何体 | GPU 按投影误差与依赖选择树冠所属 DAG 的可绘制切面；缺细页时保留粗级。 | `canopy_groups`、`canopy_triangles`。 |
-| 体素化 | 橡树的部分树冠替代簇使用 4³ 稀疏砖，细级和根级使用同一套砖求交与深度测试。 | `selected_voxel_bricks` 记提交数，`streamed_voxel_pixels` 只计最终可见的按需页像素。 |
-| 虚拟贴图 | 根据 UV 足迹反馈需求，树皮与林地分别选择瓦片，细页未到时采样常驻 mip。 | `fine_pixels` 是精细树皮像素，`fine_ground_pixels` 是精细林地像素。 |
-| 虚拟阴影贴图 | 接收面按需申请太阳阴影页，优先读取有效缓存，缺页时向粗层回退。 | 逐帧校验请求恒等于命中、更新、空页与延期之和；`vsm_shadowed_pixels` 检查最终着色。 |
+1. **区域与碰撞驻留**：世界按空间网格划分为独立区域包（[regions.rs](../src/scene/regions.rs)）。相机与巡逻角色共同提交驻留视点；当某个角色所在区域的碰撞盒尚未就绪时，`world.region_waiting` 会挂起 `character` 接触时钟而不阻塞世界渲染与流式 I/O。
+2. **树冠混合簇/体素与虚拟纹理分页**：橡树树冠与树干页包由 [cook.rs](../src/experiments/vegetation/streaming/cook.rs) 生成。每帧根据 Reverse-Z Hi-Z 可见性与像素误差阈值向 [streaming.rs](../src/streaming.rs) 提交页请求，按收益/代价优先级在固定容量页池内准入或淘汰；树皮与林地地表共享 12 槽 RGBA8 虚拟纹理图集（[atlas.rs](../src/experiments/vegetation/streaming/atlas.rs)）。
+3. **代理投射物 VSM 阴影**：太阳方向光通过 [render/vsm.rs](../src/render/vsm.rs) 的 `ProxyCasters` 维护五级 8×8 Clipmap 虚拟阴影页表。接收面像素先标记所需阴影页，静态帧实现零脏页重绘，仅在新区域流入或风场改变代理包络时增量光栅脏页。
 
-默认几何误差上限为 1.25 像素。投影误差超过该预算的 75% 时可以提前申请下一层，达到细化阈值且细页就绪后才切换。同一预算覆盖近处和远处。[簇组遍历与反馈](algorithms/virtual-resources.md)
+## 林间角色巡逻、避障与仿真 LOD
 
-每棵橡树共享 88 个常驻根砖。两个可流送组分别含 118 和 137 个砖，位于页包中两个独立的对齐文件区间，有效载荷分别为 6,280 与 12,692 字节。载荷以簇组为单位从磁盘调入；一次请求可带回多块砖。林地、树皮、树叶和岩柱可以接收太阳阴影，当前 VSM 的投影几何来自橡树代理。草使用专用 mesh shader，岩柱是常规材质网格。[几何选页与计数语义](algorithms/virtual-resources.md) · [阴影页生命周期和限制](algorithms/virtual-shadow-maps.md)
+通过 `--npcs N`（或在 `world_residency` 中指定角色数）可在林间起伏小径上生成 0–128+ 名巡逻角色（[patrol.rs](../src/experiments/motion/silver/contact/patrol.rs)）：
+- **地形跟随与弹簧木板耦合**：角色根部在 60 Hz 固定子步上与流式地形支撑面及林间弹簧木板发生动量守恒碰撞；双脚通过解析双骨骼 IK 锁定在支撑面局部坐标上，抑制陡坡滑步。
+- **群体避障与三级 `SimLod`**：巡逻角色通过 `CrowdSnapshot` 执行 RVO 速度避让与水平胶囊体分离；近景角色（默认 `<= 28 m`）运行完整 60 Hz 动作匹配、UAF 姿态图与手足 IK，中景角色（`<= 65 m`）裁剪次级物理肢体与手部 IK，远景角色降频至 30 Hz 骨架发布并在重新靠近镜头时以 C1 惯性化平滑过渡。
+- **角色空间蒙皮提取**：[render/scene/pose_space.rs](../src/render/scene/pose_space.rs) 在角色根空间缓存蒙皮调色板，纯根部平移或旋转不触发关节矩阵重算；叶节点碰撞盒流式装卸仅增量更新变换表，不会引起整场重绑尖峰。
 
-## 历史基线 · 无 NPC 的短路线
+## 复现命令与验证
 
-[20 秒 H.264 录像](../captures/forest-library/library.mp4) · [同一路径上的六帧](../captures/forest-library/views.jpg) · [中点原始截图](../captures/forest-library/library.png) · [联测逐帧 CSV](../captures/forest-library/library.csv) · [严格误差对照 CSV](../captures/forest-library/strict-1.25px.csv)
+```powershell
+# 交互打开流式森林并配置 32 名林间巡逻角色
+cargo run --release --locked -- --experiment forest-library --npcs 32
 
-以下数据和录像取自改动前版本 `d4b93bf`。RTX 5070，驱动 621.14，Release，1920 × 1080 原生离屏。同一林地、同一相机路径、每档 600 个录像帧。下表排除最初 12 个预热帧。像素数在各帧间求和，同一表面可被多帧观察到。
+# 运行核外流式驻留与巡逻统计（参数：模式 输出目录 [帧数] [宽度] [像素误差] [角色数]）
+cargo run --release --locked --example world_residency -- library target/forest-library 180 640 1.25 16
 
-| 指标 | 1.25 像素 | 7.5 像素 |
-| --- | ---: | ---: |
-| 五项同时有证据的帧数 | 5 | 551 |
-| 最终可见像素使用过细级体素页的帧数 | 5 | 557 |
-| 可流送体素页贡献的像素总数 | 1,926,874 | 12,536,508 |
-| 含常驻根砖在内的体素像素总数 | 1,926,874 | 22,524,425 |
-| 提交树冠三角形数中位数 | 2,183,087 | 460,503 |
-| GPU 整帧中位数，ms | 9.65 | 8.84 |
-| GPU 整帧 P95，ms | 12.66 | 10.99 |
+# 运行严苛页池预算下的分页淘汰回归与纯吞吐基准
+cargo run --release --locked --example world_residency -- library-paging target/forest-paging
+cargo run --release --locked --example world_residency -- library-bench target/forest-bench 180 1280 1.25 32
 
-联测逐帧要求区域已驻留、树冠有细组且仍绘制三角形、细级体素页有最终像素、树皮与林地都有精细瓦片像素、VSM 有受影像素。7.5 像素这一档，已加载区域页数在 32 至 40 之间，最多同时有 2,880 个代理。连同预热，RHI 记录到 660 次主机上传，DirectStorage 上传为零。本次实际验证的是便携上传路径。
-
-录像段内，太阳阴影页累计命中 37,549 次，更新 239 次；页命中按帧累计，已缓存的同一页可多次命中。更宽松的屏幕误差让中远处更多树冠保留体素表示。GPU 时间来自这条离屏录制路径的单次测量，不能直接换算为窗口持续帧率。发布视频从引擎完成帧编码，分发版再次以 H.264 压缩，逐帧计数取自压缩之前的同一趟渲染。
-
-`forest-karst` 与 `vegetation` 的常规混合簇路径仍由场景资产表提供砖数据。本页的磁盘按需流送结论适用于接入森林页包的橡树，单独打开库里的植被存档走常规簇路径。[常规簇资产绑定](../src/experiments/clusters/gpu.rs) · [流式森林的页绑定](../src/experiments/vegetation/streaming/raster.rs)
-
-另外运行了跨物理页读取体素属性、VSM 缓存失效、分配压力下粗级覆盖、深度遮挡反馈四个 Vulkan 设备用例。密林回归的第二视图正常，离场后受跟踪的流式分配为零。银狼回归跨过区域边界，移动 6.23 米，交互实体峰值为 10，离场后同样归零。这两个固定输入保留在 `world_residency` 示例中。[回放与断言](../examples/world_residency.rs)
+# 单元测试：橡树页包完整性、等待碰撞体时不丢步、VSM 阴影页缓存
+cargo test --release --locked --lib experiments::vegetation::streaming::
+cargo test --release --locked --lib file_backed_forest_advances_world_time_while_character_waits_for_colliders
+```

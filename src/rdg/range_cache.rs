@@ -6,6 +6,7 @@ type Bindings = Vec<(Resource, Access)>;
 
 pub(super) struct Expansion {
     pub physical: Vec<Resource>,
+    pub track_ranges: Vec<Option<ImageRange>>,
     pub uses: Vec<Bindings>,
 }
 
@@ -19,6 +20,7 @@ impl Expansion {
             .collect();
         Self {
             physical: tracks.physical,
+            track_ranges: tracks.track_ranges,
             uses,
         }
     }
@@ -26,8 +28,9 @@ impl Expansion {
 
 struct Entry {
     resources: usize,
-    // Buffer size determines whether a declaration ends at an interior interval boundary.
-    sizes: Vec<usize>,
+    // Buffer/image dimensions determine whether a declaration ends at an interior boundary.
+    sizes: Vec<[usize; 2]>,
+    views: Vec<(usize, Resource, ImageRange)>,
     declarations: ranges::Declarations,
     raw: Vec<Bindings>,
     result: Arc<Expansion>,
@@ -51,11 +54,21 @@ pub(super) fn expand(
         return Some(build());
     };
     let sizes: Vec<_> = graph.range_sizes().collect();
+    let views: Vec<_> = graph
+        .resources
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, (_, s))| match *s {
+            Storage::ImageView { parent, range } => Some((idx, parent, range)),
+            _ => None,
+        })
+        .collect();
     {
         let slot = cache.0.lock().unwrap();
         if let Some(entry) = slot.as_ref()
             && entry.resources == graph.resources.len()
             && entry.sizes == sizes
+            && entry.views == views
             && entry.declarations == graph.subranges
             && entry.raw == raw
         {
@@ -73,6 +86,7 @@ pub(super) fn expand(
         let next = Entry {
             resources: graph.resources.len(),
             sizes,
+            views,
             declarations: graph.subranges.clone(),
             raw: raw.to_vec(),
             result: result.clone(),
@@ -160,44 +174,6 @@ mod tests {
         other_ranges.subranges = Default::default();
         other_ranges.buffer_ranges(0, Resource(0), vec![(4..16, Access::ComputeWrite)])?;
         assert!(!Arc::ptr_eq(&old, &expanded(&other_ranges, &cache)));
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "release CPU microbenchmark of interval expansion and complete RDG compilation"]
-    fn range_topology_compile_profile() -> Result<()> {
-        let cache = Cache::default();
-        let mut times = [Vec::new(), Vec::new()];
-        let mut expansions = [Vec::new(), Vec::new()];
-        // 32 independent buffers, 8 overlapping level operations and one export each.
-        for frame in 0..112u32 {
-            for cached in [frame % 2 == 0, frame % 2 != 0] {
-                let graph = workload(32, 8, frame)?;
-                let uses: Vec<_> = graph.passes.iter().map(|p| graph.uses(&p.op)).collect();
-                let cache = cached.then_some(&cache);
-                let start = std::time::Instant::now();
-                let result = expand(&graph, &uses, cache).unwrap();
-                std::hint::black_box(&result);
-                let us = start.elapsed().as_secs_f64() * 1e6;
-                let plan = graph.compile_with_ranges(cache)?;
-                std::hint::black_box(&plan.steps);
-                if frame >= 16 {
-                    times[usize::from(cached)].push(plan.compile_ms * 1000.);
-                    expansions[usize::from(cached)].push(us);
-                }
-            }
-        }
-        for (label, mut series) in [("expanded bindings", expansions), ("full compile", times)] {
-            for (mode, samples) in ["uncached", "cached"].into_iter().zip(&mut series) {
-                samples.sort_by(f64::total_cmp);
-                println!(
-                    "{label} {mode}: P50 {:.2} P95 {:.2} us ({} samples)",
-                    samples[47],
-                    samples[91],
-                    samples.len()
-                );
-            }
-        }
         Ok(())
     }
 }

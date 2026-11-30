@@ -18,6 +18,11 @@ impl Graph {
         if std::env::var_os("RENDER_LAB_REFERENCE_RDG").is_some_and(|v| v == "1") {
             let mut graph = self;
             graph.subranges = Default::default();
+            for (_, s) in &graph.resources {
+                if let Storage::ImageView { parent, .. } = s {
+                    graph.subranges.split.insert(*parent);
+                }
+            }
             return graph.compile();
         }
         let mut plan = self.compile_with(compiler)?;
@@ -32,8 +37,10 @@ impl Graph {
                     Op::HostRead(_) | Op::Counters { .. } | Op::Present(_) | Op::Dlss(_)
                 )
                 || plan.pass_uses[i].iter().any(|(r, access)| {
+                    let root = graph.root_resource(*r);
                     access.writes()
-                        && (graph.histories.contains_key(r) || graph.cluster_caches.contains_key(r))
+                        && (graph.histories.contains_key(&root)
+                            || graph.cluster_caches.contains_key(&root))
                 });
             if live[i] {
                 for &parent in &step.parents {
@@ -80,6 +87,13 @@ impl Graph {
         for pass in &plan.pass_uses {
             for &(r, _) in pass {
                 used[r.0] = true;
+            }
+        }
+        for idx in 0..graph.resources.len() {
+            if used[idx]
+                && let Storage::ImageView { parent, .. } = graph.resources[idx].1
+            {
+                used[parent.0] = true;
             }
         }
         // The driver consumes topology and device addresses indirectly, even for address-copy passes.
@@ -217,6 +231,100 @@ mod tests {
         g.pass("all", Op::HostRead(r));
         assert!(
             g.compile_frame()
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("uninitialized")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn image_views_track_mips_and_layers_independently_and_coalesce_barriers() -> Result<()> {
+        let mut g = Graph::new([64, 64]);
+        let pyramid = g.resource(
+            "pyramid",
+            Storage::Image(ImageDesc::new([64, 64], ImageFormat::Rgba32Float).with_mips(3)),
+        );
+        let mip0_store = g.image_view("mip0 write", pyramid, ImageRange::mip(0))?;
+        let mip0_sample = g.image_view("mip0 sample", pyramid, ImageRange::mip(0))?;
+        let mip1_store = g.image_view("mip1 write", pyramid, ImageRange::mip(1))?;
+        let mip2_store = g.image_view("mip2 write", pyramid, ImageRange::mip(2))?;
+        let unused_view = g.image_view("unused mip2", pyramid, ImageRange::mip(2))?;
+
+        let seed = compute(&mut g, "seed mip0", mip0_store, Access::ImageWrite);
+        // Mip 1 downsamples from mip 0 while mip 2 is independently cleared in parallel!
+        let down = g.pass(
+            "downsample mip0 -> mip1",
+            Op::Compute {
+                program: Dispatch {
+                    shader: Shader::Compute(&[]),
+                    bindings: vec![
+                        (mip0_sample, Access::ComputeSample),
+                        (mip1_store, Access::ImageWrite),
+                    ],
+                    push: vec![],
+                },
+                groups: [4, 4, 1],
+            },
+        );
+        let clear_mip2 = compute(&mut g, "clear mip2", mip2_store, Access::ImageWrite);
+        let out = g.input("out", vec![0; 16]);
+        let final_sample = g.pass(
+            "sample full pyramid",
+            Op::Compute {
+                program: Dispatch {
+                    shader: Shader::Compute(&[]),
+                    bindings: vec![
+                        (pyramid, Access::ComputeSample),
+                        (out, Access::ComputeWrite),
+                    ],
+                    push: vec![],
+                },
+                groups: [1, 1, 1],
+            },
+        );
+        g.pass("export", Op::HostRead(out));
+
+        let plan = g.compile_frame()?;
+        assert!(plan.unused.contains(&unused_view));
+        assert!(!plan.unused.contains(&pyramid));
+        let step_of = |i| plan.steps.iter().find(|s| s.index == i).unwrap();
+        // clear_mip2 has no dependency on seed or down!
+        assert!(step_of(clear_mip2).parents.is_empty());
+        assert_eq!(step_of(down).parents, vec![seed]);
+        assert!(
+            step_of(final_sample).parents.contains(&down)
+                && step_of(final_sample).parents.contains(&clear_mip2)
+        );
+        // In final_sample: mip0 was already in ComputeSample (no transition needed), while
+        // mip1 and mip2 were both in ImageWrite and coalesce into one [mip 1..3] barrier!
+        let final_barriers = &step_of(final_sample).barriers;
+        assert_eq!(final_barriers.len(), 1);
+        assert_eq!(
+            final_barriers[0].range,
+            Some(ImageRange {
+                base_mip: 1,
+                mip_count: 2,
+                base_layer: 0,
+                layer_count: 1,
+            })
+        );
+        assert_eq!(final_barriers[0].from, vec![Access::ImageWrite]);
+        assert_eq!(final_barriers[0].to, Access::ComputeSample);
+
+        // Reading full pyramid when mip2 was never written must fail uninitialized check.
+        let mut incomplete = Graph::new([32, 32]);
+        let img = incomplete.resource(
+            "incomplete",
+            Storage::Image(ImageDesc::new([32, 32], ImageFormat::Rgba8).with_mips(2)),
+        );
+        let m0 = incomplete.image_view("m0", img, ImageRange::mip(0))?;
+        compute(&mut incomplete, "write m0 only", m0, Access::ImageWrite);
+        compute(&mut incomplete, "sample all", img, Access::ComputeSample);
+        assert!(
+            incomplete
+                .compile()
                 .err()
                 .unwrap()
                 .to_string()

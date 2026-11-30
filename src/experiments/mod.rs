@@ -9,7 +9,6 @@ pub mod hair;
 pub mod ibl;
 mod light_stack;
 use assembly::SceneConfiguration;
-pub mod lighting;
 pub mod mixed;
 pub mod motion;
 pub mod movement_lab;
@@ -78,13 +77,7 @@ pub(crate) fn snapshot_components() -> impl Iterator<Item = SnapshotComponent> {
         cartoon::SNAPSHOT,
         SnapshotComponent::setting(effects::SETTING),
         SnapshotComponent::setting(composition::SETTING),
-        // The reference matcher's render input is the joint pose; its controller state stays on the CPU.
-        SnapshotComponent {
-            copy_setting: false,
-            ..SnapshotComponent::setting(motion::PLAYER)
-        },
         clusters::SNAPSHOT,
-        SnapshotComponent::setting(lighting::SETTING),
         SnapshotComponent::setting(vegetation::SETTING),
     ]
     .into_iter()
@@ -116,7 +109,6 @@ pub fn replace(engine: &mut Engine, mut world: World) -> Result<()> {
     let residency = crate::scene::regions::Residency::open(&world)?;
     engine.audio.stop_all();
     engine.residency = residency;
-    engine.interaction_sources.clear();
     engine.world = Arc::new(world);
     prepared.apply(engine);
     Ok(())

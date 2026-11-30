@@ -16,7 +16,7 @@ impl Backend for Nvidia {
         let output_extent = graph.output_extent();
         let hdr = inputs.color.encoding == ColorEncoding::LinearRgba32;
         let image = |g: &mut FrameGraph, name, format, extent| {
-            g.resource(name, Storage::Image(ImageDesc { extent, format }))
+            g.resource(name, Storage::Image(ImageDesc::new(extent, format)))
         };
         let buffer = |g: &mut FrameGraph, name, [width, height]: [u32; 2], stride| {
             g.local_buffer(name, width as usize * height as usize * stride)

@@ -6,6 +6,7 @@ use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
 
 pub const COLLIDER: &str = "engine.physics.box";
+pub const CAPSULE: &str = "engine.physics.capsule";
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -59,8 +60,17 @@ impl World {
             "unknown collider owner {id}"
         );
         collider.validate()?;
-        // Shape definitions are authored data, including when entities are cloned for another lane.
-        self.set_setting(id, COLLIDER, serde_json::to_value(collider)?);
+        self.set_typed_component(id, COLLIDER, collider);
+        Ok(())
+    }
+
+    pub fn set_capsule_collider(&mut self, id: Id, capsule: Capsule) -> Result<()> {
+        ensure!(
+            self.entities.contains_key(&id),
+            "unknown capsule owner {id}"
+        );
+        capsule.validate()?;
+        self.set_typed_component(id, CAPSULE, capsule);
         Ok(())
     }
 }
@@ -243,59 +253,5 @@ mod tests {
             actual.sort_unstable();
             assert_eq!(actual, expected);
         }
-    }
-    #[test]
-    #[ignore = "500 moving character queries against 3,000 boxes; CPU benchmark"]
-    fn profile_shared_collision_queries() {
-        let bounds: Vec<_> = (0..3000)
-            .map(|i| {
-                Bounds::for_box(Mat4::from_scale_rotation_translation(
-                    Vec3::new(1.8, 0.6, 4.6),
-                    glam::Quat::IDENTITY,
-                    Vec3::new((i % 60) as f32 * 2.5, 0., (i / 60) as f32 * 4.0),
-                ))
-            })
-            .collect();
-        let index = BoxIndex::build(&bounds);
-        let mut times = [Vec::new(), Vec::new()];
-        let mut count = 0;
-        for frame in 0..100 {
-            let mut counts = [0, 0];
-            for i in [frame % 2, 1 - frame % 2] {
-                let now = std::time::Instant::now();
-                for actor in 0..500 {
-                    let p = Vec3::new(
-                        (actor % 30) as f32 * 4.95 + frame as f32 * 0.013,
-                        0.,
-                        (actor / 30) as f32 * 10.1,
-                    );
-                    let area = Bounds {
-                        lo: p - Vec3::ONE,
-                        hi: p + Vec3::ONE,
-                    };
-                    if i == 0 {
-                        counts[i] += bounds.iter().filter(|b| b.overlaps(area)).count();
-                    } else {
-                        index.query(area, |_| counts[i] += 1);
-                    }
-                }
-                if frame >= 4 {
-                    times[i].push(now.elapsed().as_secs_f64() * 1e3);
-                }
-            }
-            assert_eq!(counts[0], counts[1]);
-            count += counts[1];
-        }
-        for (i, t) in times.iter_mut().enumerate() {
-            t.sort_by(f64::total_cmp);
-            eprintln!(
-                "500 queries, method {i}, query P50/P95 {:.4}/{:.4} ms",
-                t[47], t[91]
-            );
-        }
-        eprintln!(
-            "candidates per character {:.2}, exhaustive 3000",
-            count as f64 / 50000.
-        );
     }
 }

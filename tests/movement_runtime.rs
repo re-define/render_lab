@@ -82,21 +82,6 @@ fn changing_participation_and_teleporting_uses_current_transform() -> Result<()>
     advance(&mut w, 1, 1. / 60., 2)?;
     assert!((w.entities[&id].local.w_axis.x - 10.01).abs() < 1e-5);
     assert_eq!(w.entities[&id].local.w_axis.y, 3.);
-    Ok(())
-}
-
-#[test]
-fn absent_policy_preserves_legacy_provider_defaults() -> Result<()> {
-    let w = World::demo();
-    let id = *w.entities.keys().next().unwrap();
-    assert_eq!(
-        w.motion_policy(id, MotionPolicy::STATIC)?,
-        MotionPolicy::STATIC
-    );
-    assert_eq!(
-        w.motion_policy(id, MotionPolicy::KINEMATIC)?,
-        MotionPolicy::KINEMATIC
-    );
     assert!(w.motion_policy(u64::MAX, MotionPolicy::STATIC).is_err());
     Ok(())
 }

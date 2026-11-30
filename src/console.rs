@@ -1,9 +1,7 @@
 //! Shared debug commands for the GPUI console and integration tests.
 use crate::{
     engine::Engine,
-    experiments::{
-        self, cartoon, clusters, gaussian, ibl, lighting, motion, restir, texture, vegetation,
-    },
+    experiments::{self, cartoon, clusters, gaussian, ibl, motion, restir, texture, vegetation},
     import,
     render::{
         Camera,
@@ -15,27 +13,24 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use std::{path::Path, sync::Arc};
 mod audio;
+mod camera;
 mod lights;
 mod memory;
 mod object;
 
 const HELP: &str = concat!(
-    "fit · pause · rdg · timeline FILE.json · hud on/off · post off/taa/dlss/dlaa/reset/status",
-    " · post view motion/reprojection/off · stats · schedule [profile on/off] · tick [MODULE HZ/frame/default] · memory idle/alloc/driver [NAME or #OWNER]",
-    " · light list/point/sun/move/aim/power/color/enable/angular-radius · import/save/load PATH · lod PIXELS",
-    " · lodview on/off · vegetation auto/triangles/voxels/pixels/wind/time/view/camera",
-    " · audio status/play/stop/volume/cues",
-    " · hair status/wind/stiffness/head/view/reset",
-    " · control [ENTITY] · drive SIDE FORWARD · motion SPEED TURN [STRAFE] · motionroot controller/clip · motionsearch kd/scan · motionbudget N/off · record PATH · stoprecord",
-    " · contact status/physics/auto/manual/target/hand/grip/limbs/feet/view/action/graph · contact mode free/contact · contact gravity G · contact impulse J · contact spin DEG/S",
+    "fit · camera [orbit/fly/toggle/speed/pos/target/angles/distance/near] · pause · rdg · timeline FILE.json · hud on/off · post off/taa/dlss/dlaa/reset/status",
+    " · post view motion/reprojection/off · stats · schedule [profile on/off] · tick [MODULE HZ/frame/default] · interp [on/off/status] · simlod [status/off/on [FULL_M MEDIUM_M]]",
+    " · memory idle/alloc/driver [NAME or #OWNER] · light list/point/sun/move/aim/power/color/sky/enable/angular-radius · import/save/load PATH · lod PIXELS",
+    " · lodview on/off · vegetation auto/triangles/voxels/raster/pixels/cache/shadows/wind/time/view/camera",
+    " · audio status/play/stop/volume/cues · hair status/wind/stiffness/head/view/reset",
+    " · control [ENTITY] · drive SIDE FORWARD [camera] [orient|strafe] · motion SPEED TURN [STRAFE] · motionroot controller/clip · motionsearch kd/scan · motionbudget N/off · record PATH · stoprecord",
+    " · contact status/physics/auto/manual/target/hand/grip/limbs/feet/view/action/graph/param/inject · contact mode free/contact · contact gravity G · contact impulse J · contact spin DEG/S",
     " · toon outline/width/light/threshold/sdf/view · texture neural/original/stats",
-    " · gaussian tile/bvh/compact-tile/compact-bvh/scan/original/stats",
-    " · gi off/ssgi/probes/ray/view/camera · shadow hard/pcf/pcss/ray/size/bias/view/camera",
-    " · object [ID [static|movable off|query|simulated] | velocity X Y Z | drive SPEED/off | impulse JX JY JZ [at PX PY PZ]] · rt view/camera",
-    " · restir uniform/ris/reuse/reference/denoise/source/lights/candidates/samples/ev/camera/history-stats",
-    " · ibl ev/yaw/view/sky · effect restart/time SECONDS",
-    " · rays hardware/software/normals/distance/off",
-    " · feature forest/water/actor/ibl/restir on/off",
+    " · gaussian load/tile/bvh/compact-tile/compact-bvh/scan/original/stats",
+    " · object [ID [static|movable off|query|simulated] | velocity X Y Z | drive SPEED/off | impulse JX JY JZ [at PX PY PZ]]",
+    " · restir gi/uniform/ris/reuse/reference/rays/denoise/source/lights/candidates/samples/ev/camera/history-stats",
+    " · ibl ev/yaw/view/sky · effect restart/time SECONDS · rays hardware/software/normals/distance/off · feature forest/water/actor/ibl/restir on/off",
 );
 
 pub struct Console {
@@ -68,7 +63,11 @@ impl Console {
     ) -> Result<String> {
         let line = line.trim();
         let (verb, arg) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-        let arg = arg.trim().trim_matches('"');
+        let arg = arg.trim();
+        let arg = arg
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(arg);
         match verb {
             "help" => return Ok(HELP.into()),
             "timeline" => {
@@ -77,23 +76,94 @@ impl Console {
                 return Ok(format!("GPU timeline saved to {arg}"));
             }
             "audio" => return audio::command(&mut engine.audio, arg),
+            "camera" => return camera::command(engine, arg),
             "object" => return object::command(engine, arg),
             "memory" => return memory::describe(engine.last_memory().as_ref(), arg),
             "drive" => {
                 let mut words = arg.split_whitespace();
-                let side = words.next().context("drive SIDE FORWARD")?.parse()?;
-                let forward = words.next().context("drive SIDE FORWARD")?.parse()?;
-                ensure!(words.next().is_none(), "drive SIDE FORWARD");
+                let side = words
+                    .next()
+                    .context("drive SIDE FORWARD [camera] [orient|strafe]")?
+                    .parse()?;
+                let forward = words
+                    .next()
+                    .context("drive SIDE FORWARD [camera] [orient|strafe]")?
+                    .parse()?;
+                let mut space = crate::movement::InputSpace::ParentLocal;
+                let mut facing = engine.movement.facing_mode();
+                for token in words {
+                    match token {
+                        "camera" => {
+                            space = crate::movement::InputSpace::CameraRelative {
+                                yaw: engine.camera.yaw,
+                            };
+                        }
+                        "orient" => {
+                            facing = crate::movement::FacingMode::OrientToMovement;
+                            engine.movement.set_facing_mode(facing);
+                        }
+                        "strafe" => {
+                            facing = crate::movement::FacingMode::Strafe;
+                            engine.movement.set_facing_mode(facing);
+                        }
+                        _ => bail!("drive SIDE FORWARD [camera] [orient|strafe]"),
+                    }
+                }
                 let id = engine
                     .movement
                     .target(&engine.world)
                     .context("select a controlled entity")?;
-                engine.movement.apply_analog(
+                engine.movement.apply_analog_with_context(
                     Arc::make_mut(&mut engine.world),
                     id,
                     crate::movement::AnalogMove { side, forward },
+                    crate::movement::MoveContext { space, facing },
                 )?;
-                return Ok(format!("Entity {id}: axes {side}, {forward}"));
+                return Ok(format!(
+                    "Entity {id}: axes {side}, {forward} ({space:?}, {facing:?})"
+                ));
+            }
+            "interp" => {
+                match arg {
+                    "" | "status" => {}
+                    "on" => engine.set_substep_interpolation(true),
+                    "off" => engine.set_substep_interpolation(false),
+                    _ => bail!("interp [on|off|status]"),
+                }
+                return Ok(format!(
+                    "Substep render interpolation: {}",
+                    if engine.substep_interpolation() {
+                        "on"
+                    } else {
+                        "off"
+                    }
+                ));
+            }
+            "simlod" => {
+                let parts: Vec<_> = arg.split_whitespace().collect();
+                match parts.as_slice() {
+                    [] | ["status"] => {}
+                    ["off"] => engine.sim_lod.enabled = false,
+                    ["on"] => engine.sim_lod.enabled = true,
+                    ["on", full, medium] => {
+                        let f: f32 = full.parse()?;
+                        let m: f32 = medium.parse()?;
+                        ensure!(
+                            f.is_finite() && m.is_finite() && f > 0. && m > f,
+                            "simlod on FULL_M MEDIUM_M requires 0 < FULL_M < MEDIUM_M"
+                        );
+                        engine.sim_lod.enabled = true;
+                        engine.sim_lod.full_distance = f;
+                        engine.sim_lod.medium_distance = m;
+                    }
+                    _ => bail!("simlod [status | off | on [FULL_M MEDIUM_M]]"),
+                }
+                return Ok(format!(
+                    "SimLOD {} · full <= {:.1} m · medium <= {:.1} m",
+                    if engine.sim_lod.enabled { "on" } else { "off" },
+                    engine.sim_lod.full_distance,
+                    engine.sim_lod.medium_distance
+                ));
             }
             "control" => {
                 if !arg.is_empty() {
@@ -177,6 +247,7 @@ impl Console {
                     near_floor,
                     ..Camera::fit(&engine.world)?
                 };
+                engine.camera_control.speed_scale = 1.;
                 engine.post.reset();
             }
             "pause" => self.toggle_pause(engine),
@@ -310,9 +381,6 @@ impl Console {
             "vegetation" => return vegetation::command(engine, arg),
             "gaussian" => return gaussian::command(engine, arg),
             "texture" => return texture::command(engine, arg),
-            "gi" => return lighting::command(engine, lighting::Kind::Gi, arg),
-            "shadow" => return lighting::command(engine, lighting::Kind::Shadow, arg),
-            "rt" => return lighting::command(engine, lighting::Kind::Rt, arg),
             "ibl" => return ibl::command(engine, arg),
             "restir" => return restir::command(engine, arg),
             "motionbudget" => {
@@ -345,25 +413,16 @@ impl Console {
                     .split_whitespace()
                     .map(str::parse)
                     .collect::<Result<_, _>>()?;
-                if engine
-                    .world
-                    .first_raw_component(motion::silver::PLAYER)
-                    .is_some()
-                {
-                    ensure!(
-                        (2..=3).contains(&values.len()),
-                        "motion SPEED TURN [STRAFE]"
-                    );
-                    motion::silver::set_goal(
-                        Arc::make_mut(&mut engine.world),
-                        values[0],
-                        values[1],
-                        values.get(2).copied().unwrap_or(0.),
-                    )?;
-                } else {
-                    ensure!(values.len() == 2, "motion SPEED TURN");
-                    motion::set_goal(Arc::make_mut(&mut engine.world), values[0], values[1])?;
-                }
+                ensure!(
+                    (2..=3).contains(&values.len()),
+                    "motion SPEED TURN [STRAFE]"
+                );
+                motion::silver::set_goal(
+                    Arc::make_mut(&mut engine.world),
+                    values[0],
+                    values[1],
+                    values.get(2).copied().unwrap_or(0.),
+                )?;
             }
             _ => bail!("Unknown command '{verb}'. Type help."),
         }

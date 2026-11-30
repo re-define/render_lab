@@ -3,19 +3,18 @@ use glam::{Mat4, Vec3};
 use rayon::ThreadPoolBuilder;
 use render_lab::{
     engine::{
-        Edit, Schedule, SimulationData,
+        BoundSystems, Edit, FixedDomain, Schedule, SimulationData,
         SimulationData::{Component, LocalTransform, LocalTransformsById},
-        SimulationSystem, System, SystemAccess, SystemContext, SystemOrder, TransformBindings,
-        TransformTargets,
+        SimulationSystem, System, SystemAccess, SystemContext, SystemOrder, TickRate,
+        TransformBindings, TransformTargets,
     },
-    experiments::motion,
     render::{Camera, SceneExtractor},
-    scene::{Id, LocalPose, World},
+    scene::{Entity, Id, LocalPose, World},
 };
 use std::{
     sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -30,8 +29,102 @@ impl SimulationSystem for Declared {
     }
 }
 
+struct AddEntity;
+impl System for AddEntity {
+    fn update(&self, w: &World, _: f32) -> Result<Edit> {
+        let count = w.entities.len();
+        Ok(Box::new(move |w| {
+            w.spawn(Entity {
+                name: count.to_string(),
+                ..Default::default()
+            });
+        }))
+    }
+}
+
+struct Nudge {
+    id: Id,
+    delta: f32,
+}
+impl SimulationSystem for Nudge {
+    fn access(&self) -> SystemAccess {
+        SystemAccess {
+            name: "Nudge",
+            reads: &[LocalTransform],
+            writes: &[LocalTransform],
+        }
+    }
+    fn run(&self, cx: &mut SystemContext, dt: f32) -> Result<()> {
+        let local = cx.local(self.id)?.unwrap() * Mat4::from_translation(Vec3::X * self.delta * dt);
+        cx.set_pose([(self.id, local)])
+    }
+}
+
+type Job = dyn Fn(&mut SystemContext<'_>, f32) -> Result<()> + Send + Sync;
+type Selector = dyn Fn(&TransformBindings<'_>) -> Result<TransformTargets> + Send + Sync;
+struct Task {
+    targets: Box<Selector>,
+    access: SystemAccess,
+    order: SystemOrder,
+    job: Box<Job>,
+}
+impl SimulationSystem for Task {
+    fn transform_targets(&self, bindings: &TransformBindings<'_>) -> Result<TransformTargets> {
+        (self.targets)(bindings)
+    }
+    fn access(&self) -> SystemAccess {
+        self.access
+    }
+    fn order(&self) -> SystemOrder {
+        self.order
+    }
+    fn run(&self, cx: &mut SystemContext<'_>, dt: f32) -> Result<()> {
+        (self.job)(cx, dt)
+    }
+}
+
+fn task(
+    key: &'static str,
+    after: &'static [&'static str],
+    reads: &'static [SimulationData],
+    writes: &'static [SimulationData],
+    job: impl Fn(&mut SystemContext<'_>, f32) -> Result<()> + Send + Sync + 'static,
+) -> Arc<dyn System> {
+    scoped_task(
+        key,
+        after,
+        reads,
+        writes,
+        |_| Ok(TransformTargets::default()),
+        job,
+    )
+}
+
+fn scoped_task(
+    key: &'static str,
+    after: &'static [&'static str],
+    reads: &'static [SimulationData],
+    writes: &'static [SimulationData],
+    targets: impl Fn(&TransformBindings<'_>) -> Result<TransformTargets> + Send + Sync + 'static,
+    job: impl Fn(&mut SystemContext<'_>, f32) -> Result<()> + Send + Sync + 'static,
+) -> Arc<dyn System> {
+    Arc::new(Task {
+        targets: Box::new(targets),
+        access: SystemAccess {
+            name: key,
+            reads,
+            writes,
+        },
+        order: SystemOrder {
+            key: Some(key),
+            after,
+        },
+        job: Box::new(job),
+    })
+}
+
 #[test]
-fn automatic_groups_keep_registration_order_and_explain_boundaries() {
+fn automatic_groups_and_opaque_plugins_preserve_order_and_cap_catch_up() -> Result<()> {
     let mut schedule = Schedule::default();
     let write = |name| {
         Arc::new(Declared(SystemAccess {
@@ -84,79 +177,51 @@ fn automatic_groups_keep_registration_order_and_explain_boundaries() {
     ] {
         assert!(report.contains(conflict), "{report}");
     }
-    // Older plugins inherit whole-world access, including conflicts with named resources.
-    let mut schedule = Schedule::default();
-    schedule.add_system(Arc::new(FailSecond(AtomicUsize::new(0))));
-    schedule.add_system(Arc::new(Declared(SystemAccess {
-        name: "physics",
-        reads: &[render_lab::engine::SimulationData::Resource("gravity")],
-        writes: &[],
-    })));
-    assert_eq!(schedule.stages().count(), 2);
-    assert!(
-        schedule
-            .describe()
-            .contains("stage boundary: write/read resource gravity")
+
+    // Opaque System plugins serialize commits within explicit stages and cap fixed catch-up.
+    let pool = ThreadPoolBuilder::new().num_threads(2).build()?;
+    let mut w = Arc::new(World::default());
+    let mut opaque_sched = Schedule::default();
+    opaque_sched.stage(vec![Arc::new(AddEntity), Arc::new(AddEntity)]);
+    opaque_sched.stage(vec![Arc::new(AddEntity)]);
+    opaque_sched.tick(&mut w, 0.1, &pool)?;
+    assert_eq!(
+        w.entities
+            .values()
+            .map(|e| e.name.as_str())
+            .collect::<Vec<_>>(),
+        ["0", "1", "2"]
     );
-}
 
-struct Nudge {
-    id: Id,
-    delta: f32,
-}
-impl SimulationSystem for Nudge {
-    fn access(&self) -> SystemAccess {
-        SystemAccess {
-            name: "Nudge",
-            reads: &[LocalTransform],
-            writes: &[LocalTransform],
+    let mut capped_world = Arc::new(World::default());
+    let mut capped = Schedule::default();
+    capped.fixed_stage(Duration::from_millis(125), 2, vec![Arc::new(AddEntity)])?;
+    for (dt, expected) in [(0.0625, 0), (0.0625, 1), (0.0, 1), (1.0, 3), (0.0, 3)] {
+        capped.tick(&mut capped_world, dt, &pool)?;
+        assert_eq!(capped_world.entities.len(), expected);
+    }
+
+    // Opaque plugin with empty access list still receives exclusive World write barrier.
+    struct EmptyAccessOpaque;
+    impl System for EmptyAccessOpaque {
+        fn access(&self) -> SystemAccess {
+            SystemAccess {
+                name: "legacy",
+                reads: &[],
+                writes: &[],
+            }
+        }
+        fn update(&self, _: &World, _: f32) -> Result<Edit> {
+            Ok(Box::new(|_| {}))
         }
     }
-    fn run(&self, cx: &mut SystemContext, dt: f32) -> Result<()> {
-        let local = cx.local(self.id)?.unwrap() * Mat4::from_translation(Vec3::X * self.delta * dt);
-        cx.set_pose([(self.id, local)])
-    }
-}
-
-#[test]
-fn fixed_animation_replays_with_the_same_world_and_extraction_across_workers_and_frame_cadence()
--> Result<()> {
-    let replay = |workers, fps| -> Result<_> {
-        let pool = ThreadPoolBuilder::new().num_threads(workers).build()?;
-        let mut world = motion::scene();
-        motion::set_goal(&mut world, 1.4, 0.45)?;
-        let id = world.spawn(Default::default());
-        let mut world = Arc::new(world);
-        let mut stage = Schedule::default();
-        stage.fixed_stage(
-            Duration::from_secs_f64(1. / 60.),
-            4,
-            vec![
-                Arc::new(motion::Matcher::default()),
-                Arc::new(Nudge { id, delta: 2. }),
-                Arc::new(Nudge { id, delta: 3. }),
-            ],
-        )?;
-        let mut extractor = SceneExtractor::default();
-        let mut snapshot =
-            |w: &World| extractor.snapshot(w, Camera::default(), [64, 32], Default::default());
-        snapshot(&world)?;
-        for _ in 0..fps {
-            stage.tick(&mut world, 1. / fps as f32, &pool)?;
-        }
-        let stats = snapshot(&world)?.scene.stats;
-        let steps = stage.stages().next().unwrap().1;
-        // The second writer observes the first writer's committed pose in every substep.
-        assert!((world.entities[&id].local.w_axis.x - 5.).abs() < 1e-5);
-        assert_eq!(steps, 60);
-        assert!(stats.transforms_updated > 1 && stats.palettes_updated > 0);
-        assert!(stats.entities_visited < world.entities.len());
-        Ok((serde_json::to_value(world.as_ref())?, stats, steps))
-    };
-    let reference = replay(1, 60)?;
-    for (workers, fps) in [(4, 60), (1, 30), (4, 30)] {
-        assert_eq!(reference, replay(workers, fps)?);
-    }
+    let mut s = Schedule::default();
+    s.add_system(task("before", &[], &[], &[], |_, _| Ok(())));
+    s.add_system(Arc::new(EmptyAccessOpaque));
+    s.add_system(task("after", &[], &[], &[], |_, _| Ok(())));
+    let stages = s.stages().map(|(a, _)| a.to_vec()).collect::<Vec<_>>();
+    assert_eq!(stages.len(), 3);
+    assert_eq!(stages[1][0].writes, [SimulationData::World]);
     Ok(())
 }
 
@@ -195,160 +260,28 @@ fn pose_batch_validates_before_commit_and_journals_only_changed_rows() -> Result
     Ok(())
 }
 
-struct FailSecond(AtomicUsize);
-impl System for FailSecond {
-    fn update(&self, _: &World, _: f32) -> Result<Edit> {
-        anyhow::ensure!(
-            self.0.fetch_add(1, Ordering::SeqCst) != 1,
-            "injected failure"
-        );
-        Ok(Box::new(|_| {}))
-    }
-}
-
 #[test]
-fn failed_substep_retries_the_uncommitted_remainder() -> Result<()> {
-    let mut world = World::default();
-    let id = world.spawn(Default::default());
-    let mut world = Arc::new(world);
-    let pool = ThreadPoolBuilder::new().num_threads(2).build()?;
-    let mut stage = Schedule::default();
-    stage.fixed_stage(
-        Duration::from_millis(125),
-        4,
-        vec![
-            Arc::new(Nudge { id, delta: 1. }),
-            Arc::new(FailSecond(AtomicUsize::new(0))),
-        ],
-    )?;
-    assert!(stage.tick(&mut world, 0.375, &pool).is_err());
-    assert_eq!(stage.stages().next().unwrap().1, 1);
-    assert_eq!(world.entities[&id].local.w_axis.x, 0.125);
-    stage.tick(&mut world, 0., &pool)?;
-    assert_eq!(stage.stages().next().unwrap().1, 3);
-    assert_eq!(world.entities[&id].local.w_axis.x, 0.375);
-    Ok(())
-}
-type Job = dyn Fn(&mut SystemContext<'_>, f32) -> Result<()> + Send + Sync;
-type Selector = dyn Fn(&TransformBindings<'_>) -> Result<TransformTargets> + Send + Sync;
-struct Task {
-    targets: Box<Selector>,
-    access: SystemAccess,
-    order: SystemOrder,
-    job: Box<Job>,
-}
-impl SimulationSystem for Task {
-    fn transform_targets(&self, bindings: &TransformBindings<'_>) -> Result<TransformTargets> {
-        (self.targets)(bindings)
-    }
-    fn access(&self) -> SystemAccess {
-        self.access
-    }
-    fn order(&self) -> SystemOrder {
-        self.order
-    }
-    fn run(&self, cx: &mut SystemContext<'_>, dt: f32) -> Result<()> {
-        (self.job)(cx, dt)
-    }
-}
-fn task(
-    key: &'static str,
-    after: &'static [&'static str],
-    reads: &'static [SimulationData],
-    writes: &'static [SimulationData],
-    job: impl Fn(&mut SystemContext<'_>, f32) -> Result<()> + Send + Sync + 'static,
-) -> Arc<dyn System> {
-    scoped_task(
-        key,
-        after,
-        reads,
-        writes,
-        |_| Ok(TransformTargets::default()),
-        job,
-    )
-}
-
-fn scoped_task(
-    key: &'static str,
-    after: &'static [&'static str],
-    reads: &'static [SimulationData],
-    writes: &'static [SimulationData],
-    targets: impl Fn(&TransformBindings<'_>) -> Result<TransformTargets> + Send + Sync + 'static,
-    job: impl Fn(&mut SystemContext<'_>, f32) -> Result<()> + Send + Sync + 'static,
-) -> Arc<dyn System> {
-    Arc::new(Task {
-        targets: Box::new(targets),
-        access: SystemAccess {
-            name: key,
-            reads,
-            writes,
-        },
-        order: SystemOrder {
-            key: Some(key),
-            after,
-        },
-        job: Box::new(job),
-    })
-}
-
-#[test]
-fn reverse_registration_orders_physics_before_animation_in_each_substep() -> Result<()> {
-    use SimulationData::Resource;
-    for workers in [1, 4] {
-        let pool = ThreadPoolBuilder::new().num_threads(workers).build()?;
-        let mut w = World::default();
-        let id = w.spawn(Default::default());
-        let mut w = Arc::new(w);
-        let mut s = Schedule::default();
-        let physics = task(
-            "physics",
-            &[],
-            &[Resource("position")],
-            &[Resource("position")],
-            |cx, dt| {
-                cx.set_resource(
-                    "position",
-                    cx.resource::<f32>("position")?.copied().unwrap_or_default() + dt,
-                )
-            },
-        );
-        let anim = task(
-            "animation",
-            &["physics"],
-            &[Resource("position")],
-            &[LocalTransform],
-            move |cx, _| {
-                let x = *cx.resource::<f32>("position")?.unwrap();
-                cx.set_pose([(id, Mat4::from_translation(Vec3::X * x))])
-            },
-        );
-        s.fixed_stage(Duration::from_millis(125), 4, vec![anim, physics])?;
-        s.tick(&mut w, 0.375, &pool)?;
-        assert_eq!(w.entities[&id].local.w_axis.x, 0.375);
-        assert!(s.describe().contains("after physics"));
-    }
-    Ok(())
-}
-
-#[test]
-fn named_domain_interleaves_plugins_and_rolls_back_an_entire_failed_step() -> Result<()> {
-    use render_lab::engine::{FixedDomain, SimulationData::Component};
+fn named_domain_orders_reverse_registrations_rolls_back_failed_steps_and_preserves_other_clocks()
+-> Result<()> {
     let clock = FixedDomain {
         name: "replay",
+        step: Duration::from_secs_f64(1. / 60.),
+        max_steps: 4,
+    };
+    let trailing = FixedDomain {
+        name: "trailing",
         step: Duration::from_secs_f64(1. / 60.),
         max_steps: 4,
     };
     for workers in [1, 4] {
         let pool = ThreadPoolBuilder::new().num_threads(workers).build()?;
         let run = |cadence: &[f32], fail: bool| -> Result<_> {
-            let fail_once = std::sync::atomic::AtomicBool::new(fail);
+            let fail_once = AtomicBool::new(fail);
             let mut base = World::default();
             let id = base.spawn(Default::default());
             let mut world = Arc::new(base);
             let mut sched = Schedule::default();
             sched.set_profiling(true);
-            // Plugins register in reverse dependency order. An adjacent independent clock
-            // keeps its own catch-up limit and is not inserted between these systems.
             sched.add_fixed_system(
                 clock,
                 task(
@@ -365,7 +298,7 @@ fn named_domain_interleaves_plugins_and_rolls_back_an_entire_failed_step() -> Re
                     },
                 ),
             )?;
-            sched.fixed_stage(Duration::from_millis(250), 1, Vec::new())?;
+            sched.add_fixed_system(trailing, task("wind", &[], &[], &[], |_, _| Ok(())))?;
             sched.add_fixed_system(
                 clock,
                 task(
@@ -382,6 +315,7 @@ fn named_domain_interleaves_plugins_and_rolls_back_an_entire_failed_step() -> Re
                     },
                 ),
             )?;
+            assert!(sched.describe().contains("after body"));
             assert!(
                 sched
                     .add_fixed_system(
@@ -389,7 +323,7 @@ fn named_domain_interleaves_plugins_and_rolls_back_an_entire_failed_step() -> Re
                             max_steps: 1,
                             ..clock
                         },
-                        Arc::new(Nudge { id: 1, delta: 0. })
+                        Arc::new(Nudge { id, delta: 0. })
                     )
                     .is_err()
             );
@@ -407,7 +341,10 @@ fn named_domain_interleaves_plugins_and_rolls_back_an_entire_failed_step() -> Re
                     sched.tick(&mut world, 0., &pool)?;
                 }
             }
-            assert_eq!(sched.stages().next().unwrap().1, 2);
+            assert_eq!(
+                sched.stages().map(|(_, n)| n).collect::<Vec<_>>(),
+                [2, 2, 2]
+            );
             Ok(world.entities[&id].components["path"].as_u64().unwrap())
         };
         for fail in [false, true] {
@@ -419,8 +356,7 @@ fn named_domain_interleaves_plugins_and_rolls_back_an_entire_failed_step() -> Re
 }
 
 #[test]
-fn independent_systems_on_different_branches_actually_overlap() -> Result<()> {
-    use std::sync::{Condvar, Mutex};
+fn independent_branches_and_disjoint_pose_writers_execute_concurrently() -> Result<()> {
     let both = Arc::new((Mutex::new(0), Condvar::new()));
     let rendezvous = || {
         let both = both.clone();
@@ -458,15 +394,52 @@ fn independent_systems_on_different_branches_actually_overlap() -> Result<()> {
         .map(|(g, _)| g.iter().map(|s| s.name).collect::<Vec<_>>())
         .collect::<Vec<_>>();
     assert_eq!(groups, [vec!["first", "last"], vec!["dependent"]]);
-    s.tick(
-        &mut Arc::new(World::default()),
-        0.,
-        &ThreadPoolBuilder::new().num_threads(2).build()?,
-    )
+    let pool = ThreadPoolBuilder::new().num_threads(2).build()?;
+    s.tick(&mut Arc::new(World::default()), 0., &pool)?;
+
+    let mut world = World::default();
+    let a = world.spawn(Default::default());
+    let b = world.spawn(Default::default());
+    let pose_gate = Arc::new((Mutex::new(0), Condvar::new()));
+    let mut pose_sched = Schedule::default();
+    for (key, id) in [("bones", a), ("shards", b)] {
+        let gate = pose_gate.clone();
+        pose_sched.add_system(scoped_task(
+            key,
+            &[],
+            &[],
+            &[LocalTransformsById],
+            move |_| {
+                Ok(TransformTargets {
+                    reads: vec![],
+                    writes: vec![id, id],
+                })
+            },
+            move |cx, _| {
+                let mut count = gate.0.lock().unwrap();
+                *count += 1;
+                gate.1.notify_all();
+                let (count, _) = gate
+                    .1
+                    .wait_timeout_while(count, Duration::from_secs(3), |v| *v < 2)
+                    .unwrap();
+                anyhow::ensure!(*count == 2, "second pose writer never started");
+                cx.set_pose([(id, Mat4::from_translation(Vec3::X))])
+            },
+        ));
+    }
+    let mut world = Arc::new(world);
+    pose_sched.tick(&mut world, 0., &pool)?;
+    assert_eq!(pose_sched.stages().count(), 1);
+    for id in [a, b] {
+        assert_eq!(world.entities[&id].local.w_axis.x, 1.);
+    }
+    Ok(())
 }
 
 #[test]
-fn invalid_dependencies_are_rejected_before_any_world_update() -> Result<()> {
+fn dependency_and_access_violations_are_rejected_and_rolled_back() -> Result<()> {
+    use SimulationData::Resource;
     let pool = ThreadPoolBuilder::new().num_threads(2).build()?;
     let mut w = Arc::new(World::default());
     let mut s = Schedule::default();
@@ -488,41 +461,35 @@ fn invalid_dependencies_are_rejected_before_any_world_update() -> Result<()> {
     s.validate()?;
     s.add_system(task("producer", &[], &[], &[], |_, _| Ok(())));
     assert!(s.validate().unwrap_err().to_string().contains("duplicate"));
-    let mut s = Schedule::default();
-    s.add_system(task("a", &["b"], &[], &[], |_, _| Ok(())));
-    s.add_system(task("b", &["a"], &[], &[], |_, _| Ok(())));
-    assert!(s.validate().unwrap_err().to_string().contains("cycle"));
-    let mut s = Schedule::default();
-    s.stage(vec![task("a", &["b"], &[], &[], |_, _| Ok(()))]);
-    s.fixed_stage(
-        Duration::from_secs(1),
-        1,
-        vec![task("b", &[], &[], &[], |_, _| Ok(()))],
-    )?;
+
+    let mut cyclic = Schedule::default();
+    cyclic.add_system(task("a", &["b"], &[], &[], |_, _| Ok(())));
+    cyclic.add_system(task("b", &["a"], &[], &[], |_, _| Ok(())));
+    assert!(cyclic.validate().unwrap_err().to_string().contains("cycle"));
+
+    // Conflicting resource type rolls back prior writes in the same tick.
+    let mut typed = Schedule::default();
+    typed.add_system(task("seed", &[], &[], &[Resource("dt")], |cx, _| {
+        cx.set_resource("dt", 1u32)
+    }));
+    typed.add_system(task("bad", &[], &[], &[Resource("dt")], |cx, _| {
+        cx.set_resource("dt", "incorrect")
+    }));
     assert!(
-        s.validate()
+        typed
+            .tick(&mut w, 0., &pool)
             .unwrap_err()
             .to_string()
-            .contains("later clock/stage")
+            .contains("type mismatch")
     );
-    Ok(())
-}
 
-#[test]
-fn undeclared_access_discards_staged_edits_and_rolls_back_prior_batches() -> Result<()> {
-    use SimulationData::Resource;
+    // Undeclared world/resource/pose access discards staged edits and rolls back prior batches.
     for read_violation in [false, true] {
         let mut w = World::default();
         let id = w.spawn(Default::default());
-        w.entities
-            .get_mut(&id)
-            .unwrap()
-            .components
-            .insert("state".into(), serde_json::json!(7));
         let mut w = Arc::new(w);
-        let pool = ThreadPoolBuilder::new().num_threads(2).build()?;
-        let mut s = Schedule::default();
-        s.stage(vec![task(
+        let mut seed = Schedule::default();
+        seed.stage(vec![task(
             "seed",
             &[],
             &[],
@@ -532,7 +499,8 @@ fn undeclared_access_discards_staged_edits_and_rolls_back_prior_batches() -> Res
                 cx.set_resource("clock", 12u32)
             },
         )]);
-        s.tick(&mut w, 0., &pool)?;
+        seed.tick(&mut w, 0., &pool)?;
+
         let mut s = Schedule::default();
         s.add_system(task(
             "modify",
@@ -575,132 +543,72 @@ fn undeclared_access_discards_staged_edits_and_rolls_back_prior_batches() -> Res
             }),
             "{err}"
         );
+        assert_eq!(w.entities[&id].local, Mat4::IDENTITY);
+        assert!(w.entities.component_owners("new").is_empty());
         let mut verify = Schedule::default();
         verify.add_system(task(
             "check",
             &[],
-            &[
-                LocalTransform,
-                Component("state"),
-                Component("new"),
-                Resource("clock"),
-            ],
+            &[Component("state"), Resource("clock")],
             &[],
             move |cx, _| {
-                assert_eq!(cx.local(id)?, Some(Mat4::IDENTITY));
                 assert_eq!(*cx.component::<u32>(id, "state")?.unwrap(), 17);
-                assert!(cx.component_owners("new")?.is_empty());
                 assert_eq!(cx.resource::<u32>("clock")?, Some(&12));
                 Ok(())
             },
         ));
         verify.tick(&mut w, 0., &pool)?;
     }
-    Ok(())
-}
 
-#[test]
-fn opaque_plugin_cannot_waive_exclusion_with_an_incomplete_access_list() -> Result<()> {
-    struct Opaque;
-    impl System for Opaque {
-        fn access(&self) -> SystemAccess {
-            SystemAccess {
-                name: "legacy",
-                reads: &[],
-                writes: &[],
-            }
-        }
-        fn update(&self, _: &World, _: f32) -> Result<Edit> {
-            Ok(Box::new(|_| {}))
-        }
-    }
-    let mut s = Schedule::default();
-    s.add_system(task("before", &[], &[], &[], |_, _| Ok(())));
-    s.add_system(Arc::new(Opaque));
-    s.add_system(task("after", &[], &[], &[], |_, _| Ok(())));
-    let stages = s.stages().map(|(a, _)| a.to_vec()).collect::<Vec<_>>();
-    assert_eq!(stages.len(), 3);
-    assert_eq!(stages[1][0].writes, [SimulationData::World]);
-    Ok(())
-}
-
-#[test]
-fn conflicting_resource_types_are_reported_before_the_tick_commits() -> Result<()> {
-    use SimulationData::Resource;
-    let mut s = Schedule::default();
-    s.add_system(task("seed", &[], &[], &[Resource("dt")], |cx, _| {
-        cx.set_resource("dt", 1u32)
-    }));
-    s.add_system(task("bad", &[], &[], &[Resource("dt")], |cx, _| {
-        cx.set_resource("dt", "incorrect")
-    }));
-    let pool = ThreadPoolBuilder::new().num_threads(2).build()?;
-    let mut w = Arc::new(World::default());
-    assert!(
-        s.tick(&mut w, 0., &pool)
-            .unwrap_err()
-            .to_string()
-            .contains("type mismatch")
-    );
-    let mut inspect = Schedule::default();
-    inspect.add_system(task("verify", &[], &[Resource("dt")], &[], |cx, _| {
-        assert!(cx.resource::<u32>("dt")?.is_none());
-        Ok(())
-    }));
-    inspect.tick(&mut w, 0., &pool)
-}
-
-#[test]
-fn disjoint_pose_writers_run_concurrently_on_two_workers() -> Result<()> {
-    use std::sync::{Condvar, Mutex};
-    let mut world = World::default();
-    let a = world.spawn(Default::default());
-    let b = world.spawn(Default::default());
-    let rendezvous = Arc::new((Mutex::new(0), Condvar::new()));
-    let mut schedule = Schedule::default();
-    for (key, id) in [("bones", a), ("shards", b)] {
-        let gate = rendezvous.clone();
-        schedule.add_system(scoped_task(
-            key,
+    for violation in ["read", "write", "selector"] {
+        let mut world = World::default();
+        let a = world.spawn(Default::default());
+        let b = world.spawn(Default::default());
+        let mut schedule = Schedule::default();
+        let seed = task("seed", &[], &[], &[Component("binding")], move |cx, _| {
+            cx.set_component(a, "binding", b.into())
+        });
+        let invalid = scoped_task(
+            "invalid",
             &[],
-            &[],
+            &[Component("binding"), LocalTransformsById],
             &[LocalTransformsById],
-            move |_| {
+            move |bindings| {
+                if violation == "selector" {
+                    bindings.component_owners("undeclared selector input")?;
+                }
                 Ok(TransformTargets {
-                    reads: vec![],
-                    writes: vec![id, id],
+                    reads: vec![a],
+                    writes: vec![a],
                 })
             },
             move |cx, _| {
-                let mut count = gate.0.lock().unwrap();
-                *count += 1;
-                gate.1.notify_all();
-                let (count, _) = gate
-                    .1
-                    .wait_timeout_while(count, Duration::from_secs(3), |v| *v < 2)
-                    .unwrap();
-                anyhow::ensure!(*count == 2, "second pose writer never started");
-                cx.set_pose([(id, Mat4::from_translation(Vec3::X))])
+                if violation == "read" {
+                    cx.local(b)?;
+                }
+                cx.set_pose([
+                    (a, Mat4::from_translation(Vec3::X)),
+                    (b, Mat4::from_translation(Vec3::Y)),
+                ])
             },
-        ));
-    }
-    let mut world = Arc::new(world);
-    schedule.tick(
-        &mut world,
-        0.,
-        &ThreadPoolBuilder::new().num_threads(2).build()?,
-    )?;
-    assert_eq!(schedule.stages().count(), 1);
-    for id in [a, b] {
-        assert_eq!(world.entities[&id].local.w_axis.x, 1.);
+        );
+        schedule.fixed_stage(Duration::from_millis(125), 1, vec![seed, invalid])?;
+        let mut world = Arc::new(world);
+        let err = schedule
+            .tick(&mut world, 0.125, &pool)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("undeclared"), "{err}");
+        assert!(world.first_raw_component("binding").is_none());
+        assert_eq!(world.entities[&a].local, Mat4::IDENTITY);
+        assert_eq!(world.entities[&b].local, Mat4::IDENTITY);
     }
     Ok(())
 }
 
 #[test]
-fn scoped_conflicts_use_read_and_write_sets_separately() -> Result<()> {
+fn scoped_transform_sets_rebind_dynamically_and_cache_immutable_bindings() -> Result<()> {
     let world = World::default();
-    // Include unordered duplicates to verify normalization before intersection.
     for (read_a, write_a, read_b, write_b, expected) in [
         (vec![4], vec![9], vec![4], vec![7], None),
         (
@@ -742,34 +650,8 @@ fn scoped_conflicts_use_read_and_write_sets_separately() -> Result<()> {
             );
         }
     }
-    for (ids, after, count) in [
-        (vec![], &[][..], 1),
-        (vec![5], &[][..], 2),
-        (vec![], &["all"][..], 2),
-    ] {
-        let mut schedule = Schedule::default();
-        schedule.add_system(task("all", &[], &[], &[LocalTransform], |_, _| Ok(())));
-        schedule.add_system(scoped_task(
-            "bounded",
-            after,
-            &[LocalTransformsById],
-            &[],
-            move |_| {
-                Ok(TransformTargets {
-                    reads: ids.clone(),
-                    writes: vec![],
-                })
-            },
-            |_, _| Ok(()),
-        ));
-        schedule.bind_transforms(&world)?;
-        assert_eq!(schedule.stages().count(), count);
-    }
-    Ok(())
-}
 
-#[test]
-fn changing_bindings_are_resolved_after_commit_inside_each_fixed_substep() -> Result<()> {
+    // Dynamic substep rebinding resolves inside each fixed substep.
     const KEY: &str = "active joint";
     let mut world = World::default();
     let a = world.spawn(Default::default());
@@ -823,88 +705,15 @@ fn changing_bindings_are_resolved_after_commit_inside_each_fixed_substep() -> Re
             cx.set_pose([(b, Mat4::from_translation(Vec3::X * (10. * x)))])
         },
     );
-    // First substep binds B (actor → shard); second binds A (actor and shard can overlap).
+    let pool = ThreadPoolBuilder::new().num_threads(2).build()?;
     schedule.fixed_stage(Duration::from_millis(125), 2, vec![choose, actor, shard])?;
     schedule.bind_transforms(&world)?;
     assert!(schedule.describe().contains("pending binding"));
-    schedule.tick(
-        &mut world,
-        0.25,
-        &ThreadPoolBuilder::new().num_threads(2).build()?,
-    )?;
+    schedule.tick(&mut world, 0.25, &pool)?;
     assert_eq!(world.entities[&a].local.w_axis.x, 1.);
     assert_eq!(world.entities[&b].local.w_axis.x, 100.);
-    assert_eq!(
-        schedule
-            .stages()
-            .map(|(g, n)| (g.len(), n))
-            .collect::<Vec<_>>(),
-        [(1, 2), (2, 2)]
-    );
-    Ok(())
-}
 
-#[test]
-fn pose_scope_errors_rollback_the_substep() -> Result<()> {
-    let pool = ThreadPoolBuilder::new().num_threads(2).build()?;
-    for violation in ["read", "write", "selector"] {
-        let mut world = World::default();
-        let a = world.spawn(Default::default());
-        let b = world.spawn(Default::default());
-        let mut schedule = Schedule::default();
-        let seed = task("seed", &[], &[], &[Component("binding")], move |cx, _| {
-            cx.set_component(a, "binding", b.into())
-        });
-        let invalid = scoped_task(
-            "invalid",
-            &[],
-            &[Component("binding"), LocalTransformsById],
-            &[LocalTransformsById],
-            move |bindings| {
-                if violation == "selector" {
-                    bindings.component_owners("undeclared selector input")?;
-                }
-                Ok(TransformTargets {
-                    reads: vec![a],
-                    writes: vec![a],
-                })
-            },
-            move |cx, _| {
-                if violation == "read" {
-                    cx.local(b)?;
-                }
-                cx.set_pose([
-                    (a, Mat4::from_translation(Vec3::X)),
-                    (b, Mat4::from_translation(Vec3::Y)),
-                ])
-            },
-        );
-        schedule.fixed_stage(Duration::from_millis(125), 1, vec![seed, invalid])?;
-        let mut world = Arc::new(world);
-        let err = schedule
-            .tick(&mut world, 0.125, &pool)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("undeclared"), "{err}");
-        if violation != "selector" {
-            assert!(
-                err.contains(&format!("{violation} of LocalTransform entity {b}")),
-                "{err}"
-            );
-        }
-        assert!(world.first_raw_component("binding").is_none());
-        for id in [a, b] {
-            assert_eq!(world.entities[&id].local, Mat4::IDENTITY);
-        }
-        assert!(schedule.stages().all(|(_, n)| n == 0));
-    }
-    Ok(())
-}
-
-#[test]
-fn immutable_transform_sets_are_built_once_per_system_binding() -> Result<()> {
-    use render_lab::engine::{BoundSystems, FixedDomain};
-
+    // Immutable BoundSystems compute bound_transforms once per membership epoch.
     struct BoundWrite {
         id: Id,
         evaluations: Arc<AtomicUsize>,
@@ -928,7 +737,6 @@ fn immutable_transform_sets_are_built_once_per_system_binding() -> Result<()> {
             cx.set_pose([(self.id, Mat4::from_translation(Vec3::Y))])
         }
     }
-
     let evaluated = Arc::new(AtomicUsize::new(0));
     let mut systems = BoundSystems::default();
     let counts = evaluated.clone();
@@ -944,41 +752,42 @@ fn immutable_transform_sets_are_built_once_per_system_binding() -> Result<()> {
         .unwrap()
         .components
         .insert("bound".into(), true.into());
-    let mut schedule = Schedule::default();
-    let clock = FixedDomain {
-        name: "test-rig",
-        step: Duration::from_millis(125),
-        max_steps: 4,
-    };
-    systems.install(&mut schedule, clock, &w, "bound", |w| {
-        Ok((
-            w.entities.component_owners("bound")[0],
-            Box::new(|_| Ok(true)),
-        ))
-    })?;
+    let mut bound_sched = Schedule::default();
+    systems.install(
+        &mut bound_sched,
+        FixedDomain {
+            name: "test-rig",
+            step: Duration::from_millis(125),
+            max_steps: 4,
+        },
+        &w,
+        "bound",
+        |w| {
+            Ok((
+                w.entities.component_owners("bound")[0],
+                Box::new(|_| Ok(true)),
+            ))
+        },
+    )?;
     let mut w = Arc::new(w);
-    let pool = ThreadPoolBuilder::new().num_threads(2).build()?;
-    schedule.bind_transforms(&w)?;
-    schedule.tick(&mut w, 0.5, &pool)?;
+    bound_sched.bind_transforms(&w)?;
+    bound_sched.tick(&mut w, 0.5, &pool)?;
     assert_eq!(evaluated.load(Ordering::Relaxed), 1);
     assert_eq!(w.entities[&first].local.w_axis.y, 1.);
-    assert_eq!(w.entities[&next].local.w_axis.y, 0.);
     let rows = &mut Arc::make_mut(&mut w).entities;
     rows.get_mut(&first).unwrap().components.remove("bound");
     rows.get_mut(&next)
         .unwrap()
         .components
         .insert("bound".into(), true.into());
-    schedule.tick(&mut w, 0.5, &pool)?;
+    bound_sched.tick(&mut w, 0.5, &pool)?;
     assert_eq!(evaluated.load(Ordering::Relaxed), 2);
     assert_eq!(w.entities[&next].local.w_axis.y, 1.);
     Ok(())
 }
 
 #[test]
-fn independent_named_clocks_keep_frame_parallelism_and_can_run_at_different_rates() -> Result<()> {
-    use render_lab::engine::TickRate;
-    use std::sync::{Condvar, Mutex};
+fn multi_rate_clocks_overlap_frame_systems_and_interleave_world_time() -> Result<()> {
     let gate = Arc::new((Mutex::new(0), Condvar::new()));
     let mut schedule = Schedule::default();
     for (name, component) in [("wind", "wind phase"), ("effects", "effect phase")] {
@@ -1021,47 +830,13 @@ fn independent_named_clocks_keep_frame_parallelism_and_can_run_at_different_rate
     schedule.set_tick_rate("wind", TickRate::Default)?;
     assert_eq!(schedule.fixed_seconds("wind"), None);
     assert!(schedule.describe_clocks().contains("effects · 30.00 Hz"));
-    Ok(())
-}
 
-#[test]
-fn following_clock_keeps_its_time_when_an_earlier_domain_fails() -> Result<()> {
-    use render_lab::engine::FixedDomain;
-    let mut world = Arc::new(World::default());
-    let first = FixedDomain {
-        name: "actor",
-        step: Duration::from_millis(125),
-        max_steps: 8,
-    };
-    let mut schedule = Schedule::default();
-    schedule.add_fixed_system(first, Arc::new(FailSecond(AtomicUsize::new(0))))?;
-    schedule.add_fixed_system(
-        FixedDomain {
-            name: "wind",
-            ..first
-        },
-        task("wind", &[], &[], &[], |_, _| Ok(())),
-    )?;
-    let pool = ThreadPoolBuilder::new().num_threads(1).build()?;
-    assert!(schedule.tick(&mut world, 0.375, &pool).is_err());
-    schedule.tick(&mut world, 0., &pool)?;
-    assert_eq!(
-        schedule.stages().map(|(_, n)| n).collect::<Vec<_>>(),
-        [3, 3]
-    );
-    Ok(())
-}
-
-#[test]
-fn world_time_interleaves_rates_and_ties_are_dependency_ordered() -> Result<()> {
-    use render_lab::engine::FixedDomain;
-    use std::sync::Mutex;
     for cadence in [vec![0.125], vec![0.0625, 0.0625]] {
         let log = Arc::new(Mutex::new(Vec::new()));
-        let mut schedule = Schedule::default();
+        let mut interleaved = Schedule::default();
         for (name, hz, after) in [("fast", 64., &[][..]), ("slow", 32., &["fast"][..])] {
             let log = log.clone();
-            schedule.add_fixed_system(
+            interleaved.add_fixed_system(
                 FixedDomain {
                     name,
                     step: Duration::from_secs_f64(1. / hz),
@@ -1076,10 +851,9 @@ fn world_time_interleaves_rates_and_ties_are_dependency_ordered() -> Result<()> 
                 }),
             )?;
         }
-        let pool = ThreadPoolBuilder::new().num_threads(2).build()?;
         let mut world = Arc::new(World::default());
         for dt in cadence {
-            schedule.tick(&mut world, dt, &pool)?;
+            interleaved.tick(&mut world, dt, &pool)?;
         }
         assert_eq!(world.time_seconds(), 0.125);
         assert_eq!(

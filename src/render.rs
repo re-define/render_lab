@@ -36,7 +36,7 @@ pub struct CameraRoute {
     pub sample: fn(f32) -> Camera,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Camera {
     pub target: Vec3,
     pub distance: f32,
@@ -66,11 +66,22 @@ impl Camera {
                     self.yaw.cos() * self.pitch.cos(),
                 )
     }
+    pub fn forward(self) -> Vec3 {
+        (self.target - self.eye()).normalize_or_zero()
+    }
+    pub fn right(self) -> Vec3 {
+        self.forward().cross(Vec3::Y).normalize_or_zero()
+    }
     pub fn translate(&mut self, side: f32, forward: f32, dt: f32) {
-        let direction = (self.target - self.eye()).normalize_or_zero();
+        let direction = self.forward();
         let right = direction.cross(Vec3::Y).normalize_or_zero();
         let delta = (direction * forward + right * side).clamp_length_max(1.);
         self.target += delta * (self.distance * 0.6).max(0.1) * dt;
+    }
+    pub fn move_local(&mut self, side: f32, vertical: f32, forward: f32, speed: f32, dt: f32) {
+        let delta = (self.right() * side + Vec3::Y * vertical + self.forward() * forward)
+            .clamp_length_max(1.);
+        self.target += delta * speed.max(0.) * dt;
     }
     pub fn look(&mut self, dx: f32, dy: f32) {
         let eye = self.eye();
@@ -78,13 +89,29 @@ impl Camera {
         self.pitch = (self.pitch + dy).clamp(-1.55, 1.55);
         self.target += eye - self.eye();
     }
+    pub fn orbit(&mut self, dx: f32, dy: f32) {
+        self.yaw -= dx;
+        self.pitch = (self.pitch + dy).clamp(-1.55, 1.55);
+    }
+    pub fn pan(&mut self, dx: f32, dy: f32) {
+        let forward = self.forward();
+        let right = forward.cross(Vec3::Y).normalize_or_zero();
+        let up = right.cross(forward).normalize_or_zero();
+        let scale = (self.distance * 0.0015).max(1e-4);
+        self.target += (-right * dx + up * dy) * scale;
+    }
+    pub fn zoom(&mut self, steps: f32) {
+        if steps != 0. {
+            self.distance = (self.distance * (-steps * 0.12).exp()).clamp(0.05, 50_000.);
+        }
+    }
     pub fn near_plane(self) -> f32 {
         (self.distance * 0.001)
             .max(self.near_floor.min(self.distance * 0.5))
             .max(0.0001)
     }
     pub fn view_projection(self, [w, h]: [u32; 2]) -> Mat4 {
-        let mut p = Mat4::perspective_rh(
+        let mut p = perspective_reverse_rh(
             50f32.to_radians(),
             w as f32 / h as f32,
             self.near_plane(),
@@ -118,6 +145,127 @@ impl Camera {
         } else {
             Self::default()
         })
+    }
+}
+
+/// Right-handed Reverse-Z perspective matrix mapping `z_near -> 1.0` and `z_far -> 0.0`.
+pub fn perspective_reverse_rh(
+    fov_y_radians: f32,
+    aspect_ratio: f32,
+    z_near: f32,
+    z_far: f32,
+) -> Mat4 {
+    let (sin_fov, cos_fov) = (0.5 * fov_y_radians).sin_cos();
+    let h = cos_fov / sin_fov;
+    let w = h / aspect_ratio;
+    let r = z_near / (z_far - z_near);
+    Mat4::from_cols(
+        glam::Vec4::new(w, 0.0, 0.0, 0.0),
+        glam::Vec4::new(0.0, h, 0.0, 0.0),
+        glam::Vec4::new(0.0, 0.0, r, -1.0),
+        glam::Vec4::new(0.0, 0.0, r * z_far, 0.0),
+    )
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CameraMode {
+    #[default]
+    Orbit,
+    FreeFly,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CameraInput {
+    pub drag: [f32; 2],
+    pub pan: [f32; 2],
+    pub move_axes: [f32; 3],
+    pub scroll_steps: f32,
+    pub fast: bool,
+    pub slow: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CameraControl {
+    pub mode: CameraMode,
+    pub speed_override: Option<f32>,
+    pub speed_scale: f32,
+    pub fast_multiplier: f32,
+    pub slow_multiplier: f32,
+    pub sensitivity: f32,
+}
+
+impl Default for CameraControl {
+    fn default() -> Self {
+        Self {
+            mode: CameraMode::Orbit,
+            speed_override: None,
+            speed_scale: 1.,
+            fast_multiplier: 3.,
+            slow_multiplier: 0.25,
+            sensitivity: 0.003,
+        }
+    }
+}
+
+impl CameraControl {
+    pub fn toggle_mode(&mut self) -> CameraMode {
+        self.mode = match self.mode {
+            CameraMode::Orbit => CameraMode::FreeFly,
+            CameraMode::FreeFly => CameraMode::Orbit,
+        };
+        self.mode
+    }
+
+    pub fn effective_speed(&self, camera: Camera, fast: bool, slow: bool) -> f32 {
+        let base = self
+            .speed_override
+            .unwrap_or_else(|| (camera.distance * 0.6).max(0.1))
+            * self.speed_scale;
+        let factor = if fast && !slow {
+            self.fast_multiplier
+        } else if slow && !fast {
+            self.slow_multiplier
+        } else {
+            1.
+        };
+        base * factor
+    }
+
+    pub fn apply(&mut self, camera: &mut Camera, input: CameraInput, dt: f32) -> bool {
+        let before = *camera;
+        let [dx, dy] = input.drag;
+        let [px, py] = input.pan;
+        let [side, vertical, forward] = input.move_axes;
+        match self.mode {
+            CameraMode::Orbit => {
+                if dx != 0. || dy != 0. {
+                    camera.orbit(dx * self.sensitivity, dy * self.sensitivity);
+                }
+                if px != 0. || py != 0. {
+                    camera.pan(px, py);
+                }
+                if input.scroll_steps != 0. {
+                    camera.zoom(input.scroll_steps);
+                }
+            }
+            CameraMode::FreeFly => {
+                if dx != 0. || dy != 0. {
+                    camera.look(dx * self.sensitivity, dy * self.sensitivity);
+                }
+                if px != 0. || py != 0. {
+                    camera.pan(px, py);
+                }
+                if input.scroll_steps != 0. {
+                    self.speed_scale =
+                        (self.speed_scale * (input.scroll_steps * 0.15).exp()).clamp(0.01, 100.);
+                }
+            }
+        }
+        if side != 0. || vertical != 0. || forward != 0. {
+            let speed = self.effective_speed(*camera, input.fast, input.slow);
+            camera.move_local(side, vertical, forward, speed, dt);
+        }
+        *camera != before
     }
 }
 fn joint_palette(w: &World, e: &Entity, transforms: &BTreeMap<Id, Mat4>) -> Option<Vec<Mat4>> {
@@ -663,3 +811,4 @@ pub(crate) fn build_frame_with_lighting(
 }
 mod tables;
 mod visibility;
+pub(crate) mod vsm;

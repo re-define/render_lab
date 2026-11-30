@@ -105,7 +105,8 @@ extern "C" uint32_t lab_ngx_evaluate(
             ? NVSDK_NGX_PerfQuality_Value_DLAA : NVSDK_NGX_PerfQuality_Value_MaxQuality;
         NVSDK_NGX_DLSS_Create_Params create{};
         create.Feature = {input.width, input.height, output.width, output.height, mode};
-        create.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_MVLowRes;
+        create.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_MVLowRes
+            | NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
         if (hdr) {
             create.InFeatureCreateFlags |= NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
         }

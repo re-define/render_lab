@@ -1,7 +1,7 @@
+use super::geometry;
 use super::*;
 use crate::experiments::light_stack::{Samples, SurfaceLighting, pass, pixel_buffer};
 use crate::{
-    experiments::lighting::geometry,
     rdg::{Access, Op, PassPhase},
     render::{ResolveInputs, rays::RayScene},
 };
@@ -24,6 +24,7 @@ struct Uniform {
     viewport: [u32; 4],
     controls: [f32; 4],
     canopy_sky: [f32; 4],
+    view_projection: [f32; 16],
 }
 
 #[cfg(test)]
@@ -131,7 +132,7 @@ pub(super) fn receivers(
         RayScene::build(g, backend, cfg.indirect(), packed(rigid.occlusion))?
     };
     let config = Uniform {
-        reprojection: [jitter[0], jitter[1], 0., 0.],
+        reprojection: [jitter[0], jitter[1], 1.2, 0.],
         options: [
             cfg.sampling as u32,
             amount,
@@ -158,6 +159,7 @@ pub(super) fn receivers(
         } else {
             [0.; 4]
         },
+        view_projection: s.view_projection().to_cols_array(),
     };
     let config = g.input("ReSTIR controls", bytemuck::bytes_of(&config).to_vec());
     let lights = if authored {
@@ -166,6 +168,7 @@ pub(super) fn receivers(
         g.resident_input("Point light table", technique.lights.clone())
     };
     let current = pixel_buffer(g, "World normal, position and instance ID", 32);
+    let surface_hits = pixel_buffer(g, "Visible surface UV and GI material", 8);
     pass(
         g,
         PassPhase::Lighting,
@@ -177,6 +180,7 @@ pub(super) fn receivers(
             (current, W),
             (addresses, R),
             (camera, R),
+            (surface_hits, W),
         ],
         vec![],
     );
@@ -279,6 +283,7 @@ pub(super) fn receivers(
         .transpose()?;
     Ok(SurfaceLighting {
         current,
+        surface_hits,
         config,
         lights,
         history,
@@ -558,6 +563,7 @@ mod tests {
                     viewport: [8, 1, 0, 1],
                     controls: [0.; 4],
                     canopy_sky: [0.; 4],
+                    view_projection: [0.; 16],
                 })
                 .to_vec(),
             );

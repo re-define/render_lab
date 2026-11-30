@@ -1,0 +1,91 @@
+//! Critically damped C1-continuous Inertialization offsets for UAF trait transitions and LOD promotions.
+use super::pose::TransformTRS;
+use glam::{Quat, Vec3};
+use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_DECAY_RATE: f32 = 24.0;
+pub const DEFAULT_HORIZON_SECONDS: f32 = 0.4;
+
+/// Critically damped spring offset preserving position and first-derivative velocity across a pose cut.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct InertialOffset {
+    pub value: Vec3,
+    pub velocity: Vec3,
+}
+
+impl InertialOffset {
+    #[inline]
+    pub fn at(self, elapsed: f32) -> Vec3 {
+        self.at_with_rate(elapsed, DEFAULT_DECAY_RATE)
+    }
+
+    #[inline]
+    pub fn at_with_rate(self, elapsed: f32, rate: f32) -> Vec3 {
+        (self.value + (self.velocity + self.value * rate) * elapsed) * (-rate * elapsed).exp()
+    }
+}
+
+/// Shortest-arc scaled-axis rotation difference `end * start^-1`.
+#[inline]
+pub fn rotation_difference(start: Quat, end: Quat) -> Vec3 {
+    let relative = (end * start.conjugate()).normalize();
+    (if relative.w < 0. { -relative } else { relative }).to_scaled_axis()
+}
+
+/// Per-actor inertialization state across skeletal joints and pelvis translation.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct InertialState {
+    pub elapsed: f32,
+    pub hip: InertialOffset,
+    pub joints: Vec<InertialOffset>,
+}
+
+impl InertialState {
+    pub fn advance(&mut self, dt: f32, expected_joints: usize) -> bool {
+        self.elapsed += dt;
+        self.elapsed < DEFAULT_HORIZON_SECONDS && self.joints.len() == expected_joints
+    }
+
+    /// Capture an instantaneous pose discontinuity (e.g. LOD promotion or state injection) with zero initial velocity.
+    pub fn from_pose_cut(
+        previous: &[TransformTRS],
+        target: &[TransformTRS],
+        pelvis: usize,
+    ) -> Option<Self> {
+        if previous.len() != target.len() || pelvis >= previous.len() {
+            return None;
+        }
+        let joints = previous
+            .iter()
+            .zip(target)
+            .map(|(prev, dst)| InertialOffset {
+                value: rotation_difference(dst.rotation, prev.rotation),
+                velocity: Vec3::ZERO,
+            })
+            .collect();
+        Some(Self {
+            elapsed: 0.,
+            hip: InertialOffset {
+                value: previous[pelvis].translation - target[pelvis].translation,
+                velocity: Vec3::ZERO,
+            },
+            joints,
+        })
+    }
+
+    /// Apply active inertial offsets onto `pose` in `TransformTRS` space without matrix decomposition.
+    pub fn apply(&self, pose: &mut [TransformTRS], pelvis: usize) {
+        if self.joints.len() != pose.len() {
+            return;
+        }
+        for (i, joint) in pose.iter_mut().enumerate() {
+            let offset = self.joints[i].at(self.elapsed);
+            if offset != Vec3::ZERO {
+                joint.rotation = (Quat::from_scaled_axis(offset) * joint.rotation).normalize();
+            }
+            if i == pelvis {
+                joint.translation += self.hip.at(self.elapsed);
+            }
+        }
+    }
+}

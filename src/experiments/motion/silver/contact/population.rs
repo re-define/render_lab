@@ -33,7 +33,10 @@ fn populate(
         .typed_component::<Contact>(actor, SETTING)?
         .unwrap()
         .into_owned();
-    let mut supports = vec![prototype.floor, prototype.plate, prototype.target];
+    let mut supports = vec![prototype.floor, prototype.target];
+    if let Some(plate) = prototype.plate {
+        supports.push(plate);
+    }
     if let Some(f) = prototype.course {
         supports.extend([f.landing, f.station, f.ramp, f.rail, f.gate]);
         supports.extend(f.service);
@@ -119,18 +122,22 @@ fn populate(
             if !show_lanes && i != 0 && patrol.is_none() && supports.contains(&k) {
                 row.instance = None;
             }
-            // Runtime-typed components keep a null marker on the serialized entity.
-            let policy = row
-                .components
-                .contains_key(MOTION_POLICY)
+            let policy = seed
+                .entities
+                .has_component(k, MOTION_POLICY)
                 .then(|| seed.motion_policy(k, MotionPolicy::STATIC))
                 .transpose()?;
-            if policy.is_some() {
-                row.components.remove(MOTION_POLICY);
-            }
+            let collider = seed
+                .typed_component::<crate::physics::BoxCollider>(k, crate::physics::COLLIDER)?
+                .map(|c| *c);
+            row.components.remove(MOTION_POLICY);
+            row.components.remove(crate::physics::COLLIDER);
             w.entities.insert(map(k), row);
             if let Some(policy) = policy {
                 w.set_motion_policy(map(k), policy)?;
+            }
+            if let Some(collider) = collider {
+                w.set_box_collider(map(k), collider)?;
             }
         }
         let mut p = player(seed, actor)?.into_owned();
@@ -158,16 +165,18 @@ fn populate(
             w.set_typed_component(map(actor), PROPOSED, proposed);
         }
         c.finger.iter_mut().for_each(|m| m.joint = map(m.joint));
-        let spring = seed
-            .typed_component::<dynamics::Spring>(prototype.plate, dynamics::SPRING)?
-            .unwrap()
-            .into_owned();
-        w.set_typed_component(map(prototype.plate), dynamics::SPRING, spring);
+        if let Some(plate) = prototype.plate {
+            let spring = seed
+                .typed_component::<Spring>(plate, SPRING)?
+                .unwrap()
+                .into_owned();
+            w.set_typed_component(map(plate), SPRING, spring);
+        }
         for foot in &mut c.feet {
             foot.anchor = foot.anchor.map(|(k, p)| (map(k), p));
         }
         c.floor = map(c.floor);
-        c.plate = map(c.plate);
+        c.plate = c.plate.map(map);
         c.target = map(c.target);
         c.course = c.course.map(|f| course::Fixtures {
             landing: map(f.landing),
@@ -212,9 +221,9 @@ fn populate(
     Ok(w)
 }
 
-pub(super) fn alternate_rig(w: &mut World, id: Id) -> Result<(Id, FingerMarker)> {
-    let children = rig::children(w);
-    let alternate = Rig::bind(w, id, &children)?;
+pub(super) fn alternate_rig(w: &mut World, id: Id) -> Result<(Id, FingerOverride)> {
+    let children = children_map(&w.entities);
+    let alternate = rig::bind(w, id, &children)?;
     let fingertip = alternate.ids[alternate.finger];
     // A second skeleton keeps the bank's semantic joints, with an extra spacer between
     // forearm and wrist and a different arm length. Exercise traversal by ID, not by name.
@@ -246,7 +255,7 @@ pub(super) fn alternate_rig(w: &mut World, id: Id) -> Result<(Id, FingerMarker)>
     for &joint in &alternate.ids {
         w.entities.get_mut(&joint).unwrap().name = format!("alternative rig joint {joint}");
     }
-    let marker = FingerMarker {
+    let marker = FingerOverride {
         joint: fingertip,
         offset: profile::DEFAULT.rig.fingertip_offset,
     };

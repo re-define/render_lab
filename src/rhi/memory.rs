@@ -86,15 +86,6 @@ impl AllocationActivity {
     pub fn is_empty(&self) -> bool {
         self.allocations == 0 && self.frees == 0
     }
-    /// Both samples must come from the same backend in submission order.
-    pub fn since(&self, previous: &Self) -> Self {
-        Self {
-            allocations: self.allocations - previous.allocations,
-            allocated_bytes: self.allocated_bytes - previous.allocated_bytes,
-            frees: self.frees - previous.frees,
-            freed_bytes: self.freed_bytes - previous.freed_bytes,
-        }
-    }
     pub(super) fn allocated(&mut self, bytes: u64) {
         self.allocations += 1;
         self.allocated_bytes += bytes;

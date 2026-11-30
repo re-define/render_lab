@@ -30,6 +30,9 @@ pub struct TransformBindings<'w> {
     pub(super) access: SystemAccess,
 }
 impl<'w> TransformBindings<'w> {
+    pub(crate) fn world(&self) -> &'w World {
+        self.world
+    }
     pub fn component_owners(&self, key: &'static str) -> Result<&'w [Id]> {
         self.access.require(SimulationData::Component(key), false)?;
         Ok(self.world.entities.component_owners(key))

@@ -24,11 +24,15 @@ impl Target {
                 ),
             }
         }
-        (
-            result.memory_requirements,
-            dedicated.requires_dedicated_allocation != 0
-                || dedicated.prefers_dedicated_allocation != 0,
-        )
+        let req = result.memory_requirements;
+        let requires_dedicated = match self {
+            Self::Buffer(..) => {
+                dedicated.requires_dedicated_allocation != 0
+                    || dedicated.prefers_dedicated_allocation != 0
+            }
+            Self::Image(_) => dedicated.requires_dedicated_allocation != 0,
+        };
+        (req, requires_dedicated)
     }
 
     fn allocate_memory(
@@ -151,6 +155,53 @@ impl Allocator {
         backing.capacity = capacity;
         backing.used = capacity;
         Ok((backing, info))
+    }
+
+    pub fn allocate_arena(
+        &mut self,
+        g: &Gpu,
+        ty: u32,
+        bytes: u64,
+        tag: Purpose<'_>,
+    ) -> Result<(Backing, AllocationInfo)> {
+        let class = tag.class;
+        let ty_info = g.memory.memory_types[ty as usize];
+        let heap_index = ty_info.heap_index;
+        let local = g.memory.memory_heaps[heap_index as usize]
+            .flags
+            .contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
+        if !self.stats.allows(local, bytes) {
+            return Err(memory::BudgetExceeded {
+                live: self.stats.device_local.total(),
+                request: bytes,
+                limit: self.stats.budget_bytes.expect("explicit limit"),
+            }
+            .into());
+        }
+        let info = vk::MemoryAllocateInfo::builder()
+            .allocation_size(bytes)
+            .memory_type_index(ty);
+        let memory = unsafe { g.dev.allocate_memory(&info, None)? };
+        let id = self.tracker.identify(tag, heap_index, local);
+        self.stats.allocate(class, local, bytes);
+        self.tracker.row(id).driver_allocated(bytes);
+        self.tracker.row(id).bind(bytes, bytes);
+        Ok((
+            Backing {
+                memory,
+                purpose: id,
+                capacity: bytes,
+                used: bytes,
+                mapping: None,
+            },
+            AllocationInfo {
+                allocated_bytes: bytes,
+                memory_type: ty,
+                heap_index,
+                device_local: local,
+                ..Default::default()
+            },
+        ))
     }
 
     pub fn use_bytes(&mut self, backing: &mut Backing, used: u64) {
@@ -452,7 +503,7 @@ mod tests {
     #[test]
     #[ignore = "requires a Vulkan device"]
     fn buffers_share_aligned_blocks_and_return_ranges_after_drop() -> Result<()> {
-        let gpu = Gpu::open(false)?;
+        let gpu = Gpu::open()?;
         let make = |name, bytes| {
             Buffer::new(
                 &gpu,

@@ -1,5 +1,6 @@
-//! Sample selection, root extraction, retargeting and inertial pose transitions.
+//! Sample selection, root extraction, TRS retargeting, SyncGroup phase publication, and inertial transitions.
 use super::*;
+use crate::animation::{InertialOffset, InertialState, TransformTRS, rotation_difference};
 
 impl SilverMatcher {
     pub(super) fn step(&self, p: &mut State) -> Result<Option<(usize, usize)>> {
@@ -15,9 +16,6 @@ impl SilverMatcher {
             let delta = predicted.heading - self.poses[p.sample].heading;
             p.yaw = (p.yaw + delta.sin().atan2(delta.cos())) % std::f32::consts::TAU;
         }
-        // Once the controller settles, keep start/stop clips out of the steady
-        // loop. During acceleration, braking and changes of direction all poses
-        // remain available.
         let target = p
             .observed
             .map_or(p.target_velocity(), |m| m.allowed(p.target_velocity()));
@@ -50,7 +48,8 @@ impl SilverMatcher {
             .partition_point(|(range, _)| range.end <= hit.sample);
         p.clip.clone_from(&self.clips[clip].1);
         let jumped = hit.sample != next;
-        p.search_in = if jumped { 7 } else { 4 };
+        let mult = p.search_stride.max(1);
+        p.search_in = (if jumped { 7 } else { 4 }) * mult;
         Ok(jumped.then_some((outgoing, next)))
     }
 
@@ -77,9 +76,12 @@ impl SilverMatcher {
             p.acceleration = Vec2::ZERO;
         }
         p.observed = None;
-        let (mut requested, joints) = self.sample_pose(p, root, dt, |_, id| {
-            cx.local(id)?.context("missing motion joint")
+        let (mut requested, joints_trs) = self.sample_pose_trs(p, root, dt, |_, id| {
+            Ok(TransformTRS::from_mat4(
+                cx.local(id)?.context("missing motion joint")?,
+            ))
         })?;
+        let joints: Vec<Mat4> = joints_trs.into_iter().map(TransformTRS::to_mat4).collect();
         if let Some(velocity) = inherited {
             requested.w_axis = (root.w_axis.truncate() + velocity * dt).extend(1.);
         }
@@ -98,14 +100,15 @@ impl SilverMatcher {
         cx.publish_pose(id, p.layout.as_ref().unwrap().clone(), joints)
     }
 
-    /// The caller owns the previous base pose. Contact corrections must not feed into inertialization.
-    pub(super) fn sample_pose(
+    /// Data-oriented TRS pose sampling without per-bone matrix polar decompositions.
+    /// Also updates `p.gait_phase` (`[0.0, 1.0)`) for UAF `SyncGroupTable` followers.
+    pub(super) fn sample_pose_trs(
         &self,
         p: &mut State,
         root: Mat4,
         dt: f32,
-        mut previous_local: impl FnMut(usize, Id) -> Result<Mat4>,
-    ) -> Result<(Mat4, Vec<Mat4>)> {
+        mut previous_local: impl FnMut(usize, Id) -> Result<TransformTRS>,
+    ) -> Result<(Mat4, Vec<TransformTRS>)> {
         ensure!(
             p.sample < self.poses.len()
                 && (0. ..1.).contains(&p.fraction)
@@ -114,13 +117,14 @@ impl SilverMatcher {
         );
         let time = dt.min(0.25);
         let scale = root.to_scale_rotation_translation().0;
-        let mut root = root.w_axis.truncate();
+        let mut root_pos = root.w_axis.truncate();
         let clip_root = p.move_root && matches!(p.root_source, profile::RootSource::Clip);
         if p.move_root {
+            p.refresh_world_drive();
             let travel = p.advance(time);
             let delta = travel.displacement;
             if !clip_root {
-                root += Quat::from_rotation_y(p.yaw) * Vec3::new(delta.x, 0., delta.y);
+                root_pos += Quat::from_rotation_y(p.yaw) * Vec3::new(delta.x, 0., delta.y);
                 p.yaw = (p.yaw + travel.turn).rem_euclid(std::f32::consts::TAU);
             }
             p.velocity = travel.velocity;
@@ -132,8 +136,6 @@ impl SilverMatcher {
             let motion = self.poses[p.sample].ground_velocity;
             let speed = motion.length();
             if speed > 0.25 && p.velocity.dot(motion) > 0. {
-                // Adapt cadence within a small range while the controller
-                // and baked clip are moving in the same direction.
                 playback = (p.velocity.dot(motion) / speed.powi(2)).clamp(0.85, 1.15);
             }
         }
@@ -144,9 +146,8 @@ impl SilverMatcher {
             if clip_root {
                 let pose = &self.poses[p.sample];
                 let delta = pose.root_step * weight;
-                // All fractions of a sample share its original facing, including after a save/reload.
                 let facing = p.yaw - p.fraction * pose.turn_step;
-                root += Quat::from_rotation_y(facing) * Vec3::new(delta.x, 0., delta.y);
+                root_pos += Quat::from_rotation_y(facing) * Vec3::new(delta.x, 0., delta.y);
                 p.yaw += pose.turn_step * weight;
             }
             samples -= weight;
@@ -156,15 +157,16 @@ impl SilverMatcher {
                 jump = self.step(p)?.or(jump);
             }
         }
-        let pose = &self.poses[p.sample];
-        let end = self
+        let span = &self
             .clips
             .iter()
             .find(|(r, _)| r.contains(&p.sample))
             .unwrap()
-            .0
-            .end;
-        let after = &self.poses[(p.sample + 1).min(end - 1)];
+            .0;
+        p.gait_phase = (((p.sample - span.start) as f32 + p.fraction) / span.len().max(1) as f32)
+            .rem_euclid(1.0);
+        let pose = &self.poses[p.sample];
+        let after = &self.poses[(p.sample + 1).min(span.end - 1)];
         let rig = p.rig.as_deref().unwrap_or(&profile::DEFAULT.rig);
         let mut transition = jump.map(|(old, next)| {
             let old = &self.poses[old];
@@ -172,9 +174,9 @@ impl SilverMatcher {
             (
                 old,
                 old_next,
-                locomotion::Transition {
+                InertialState {
                     elapsed: 0.,
-                    hip: locomotion::Offset {
+                    hip: InertialOffset {
                         value: Vec3::ZERO,
                         velocity: rig.hip_offset((old_next.hip - old.hip) - (after.hip - pose.hip))
                             * HZ,
@@ -183,25 +185,25 @@ impl SilverMatcher {
                 },
             )
         });
-        if let Some(active) = &mut p.transition {
-            active.elapsed += time;
-            if active.elapsed >= 0.4 || active.joints.len() != p.bones.len() {
-                p.transition = None;
-            }
+        if let Some(active) = &mut p.transition
+            && !active.advance(time, p.bones.len())
+        {
+            p.transition = None;
         }
         let target_hip = p.hip_origin + rig.hip_offset(pose.hip.lerp(after.hip, p.fraction));
         let mut joints = Vec::with_capacity(p.bones.len());
         for (i, &bone) in p.bones.iter().enumerate() {
-            let (scale, previous, mut translation) =
-                previous_local(i, bone)?.to_scale_rotation_translation();
+            let prev_trs = previous_local(i, bone)?;
+            let previous = prev_trs.rotation;
+            let mut translation = prev_trs.translation;
             let target = rig.rotation(i, pose.rotations[i].slerp(after.rotations[i], p.fraction));
             let rotation = if let Some((old, next, blend)) = &mut transition {
-                blend.joints.push(locomotion::Offset {
-                    value: locomotion::rotation_difference(target, previous),
-                    velocity: (locomotion::rotation_difference(
+                blend.joints.push(InertialOffset {
+                    value: rotation_difference(target, previous),
+                    velocity: (rotation_difference(
                         rig.rotation(i, old.rotations[i]),
                         rig.rotation(i, next.rotations[i]),
-                    ) - locomotion::rotation_difference(
+                    ) - rotation_difference(
                         rig.rotation(i, pose.rotations[i]),
                         rig.rotation(i, after.rotations[i]),
                     )) * HZ,
@@ -222,17 +224,13 @@ impl SilverMatcher {
                             .map_or(Vec3::ZERO, |blend| blend.hip.at(blend.elapsed));
                 }
             }
-            joints.push(Mat4::from_scale_rotation_translation(
-                scale,
-                rotation.normalize(),
-                translation,
-            ));
+            joints.push(TransformTRS::new(translation, rotation, prev_trs.scale));
         }
         if let Some((_, _, blend)) = transition {
             p.transition = Some(blend);
         }
         Ok((
-            Mat4::from_scale_rotation_translation(scale, Quat::from_rotation_y(p.yaw), root),
+            Mat4::from_scale_rotation_translation(scale, Quat::from_rotation_y(p.yaw), root_pos),
             joints,
         ))
     }

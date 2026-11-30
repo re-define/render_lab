@@ -25,7 +25,7 @@ void main() {
             bool silhouette = current == 0u && neighbor != 0u;
             float nearDepth=texelFetch(sceneDepth,renderPixel(q),0).x;
             bool depthEdge=current != 0u && neighbor != 0u &&
-                depth-nearDepth > 0.023 * max(1e-6, 1.0 - nearDepth);
+                nearDepth-depth > 0.023 * max(1e-6, nearDepth);
             if (silhouette || depthEdge)
                 edge = max(edge, clamp(p.width + 1.0 - length(vec2(offsets[j] * r)), 0.0, 1.0));
         }

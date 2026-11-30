@@ -22,9 +22,9 @@ pub(super) struct PoseSpace {
 impl PoseSpace {
     pub fn bind(world: &World, cache: &TransformCache, slots: &[usize]) -> Option<Self> {
         let mut anchor = *slots.first()?;
-        while !world.entities[&cache.rows[anchor].id]
-            .components
-            .contains_key(MOTION_POLICY)
+        while !world
+            .entities
+            .has_component(cache.rows[anchor].id, MOTION_POLICY)
         {
             anchor = cache.rows[anchor].parent_slot?;
         }
@@ -49,9 +49,9 @@ impl PoseSpace {
         }
         // A skin spanning independently movable actors has no common character space.
         if used.keys().any(|&row| {
-            world.entities[&cache.rows[row].id]
-                .components
-                .contains_key(MOTION_POLICY)
+            world
+                .entities
+                .has_component(cache.rows[row].id, MOTION_POLICY)
         }) {
             return None;
         }

@@ -1,16 +1,28 @@
-//! Rigid motion, collision geometry and pose constraints in SI units. The caller owns the fixed clock.
+//! Rigid motion, collision geometry, shared collision BVH, crowd proxies, and pose constraints in SI units.
+//! The caller owns the fixed clock.
 mod angular;
 pub mod articulation;
-mod impulse;
-pub use angular::{ANGULAR_BODY, AngularBody};
 pub(crate) mod collision;
+mod crowd;
+mod platforms;
 mod support;
 mod sweep;
-pub use collision::{BoxCollider, BoxSurface, COLLIDER, Capsule};
+pub mod world;
+
+pub use angular::{ANGULAR_BODY, AngularBody};
+pub use collision::{BoxCollider, BoxSurface, CAPSULE, COLLIDER, Capsule};
+pub use crowd::{CROWD_SNAPSHOT, CharacterProxy, CrowdSnapshot};
 use glam::Vec3;
+pub use platforms::{
+    PLATE_MASS, PredictedSpring, SPRING, Spring, SpringSet, TURNTABLE, Turntables,
+};
 use serde::{Deserialize, Serialize};
 pub use support::SupportFace;
-pub(crate) use sweep::sweep_capsule;
+pub(crate) use sweep::{depenetrate_capsule, sweep_capsule};
+pub use world::{
+    CHARACTER_COLLISION, ColliderCandidate, CollisionPublisherSpec, CollisionWorld,
+    LINEAR_COLLISION,
+};
 
 impl crate::scene::World {
     pub(crate) fn validate_physics_components(&self) -> anyhow::Result<()> {
@@ -18,6 +30,11 @@ impl crate::scene::World {
         for &id in self.entities.component_owners(COLLIDER) {
             self.typed_component::<BoxCollider>(id, COLLIDER)?
                 .context("missing box shape")?
+                .validate()?;
+        }
+        for &id in self.entities.component_owners(CAPSULE) {
+            self.typed_component::<Capsule>(id, CAPSULE)?
+                .context("missing capsule shape")?
                 .validate()?;
         }
         for &id in self.entities.component_owners(ANGULAR_BODY) {

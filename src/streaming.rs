@@ -197,7 +197,8 @@ impl Streamer {
             last_error: None,
         })
     }
-    pub fn bind(&mut self, g: &mut Graph, adapter: Option<[u8; 8]>) -> Result<View> {
+    #[cfg(test)]
+    pub(crate) fn bind(&mut self, g: &mut Graph, adapter: Option<[u8; 8]>) -> Result<View> {
         self.bind_view(g, adapter, true)
     }
     pub(crate) fn bind_view(
@@ -479,7 +480,8 @@ impl Streamer {
         })
     }
     /// Detach an asset now. Existing frame graphs keep their immutable binding and GPU leases.
-    pub fn unload_part(&mut self, part: usize) -> Result<()> {
+    #[cfg(test)]
+    pub(crate) fn unload_part(&mut self, part: usize) -> Result<()> {
         let entry = self
             .parts
             .get_mut(part)
@@ -531,7 +533,8 @@ impl Streamer {
         self.cache_frames = frames;
     }
     /// A world/physics consumer can pin the minimum detail of a unit. Zero removes its vote.
-    pub fn set_minimum(&mut self, unit: usize, level: usize) -> Result<()> {
+    #[cfg(test)]
+    pub(crate) fn set_minimum(&mut self, unit: usize, level: usize) -> Result<()> {
         let part = self
             .parts
             .get(unit)
@@ -544,11 +547,6 @@ impl Streamer {
             self.minimum
                 .insert(unit, ((level as u32) << 24) | PRIORITY_MASK);
         }
-        Ok(())
-    }
-    pub fn set_target_frame_ms(&mut self, ms: f64) -> Result<()> {
-        ensure!(ms.is_finite() && ms > 0., "invalid frame-time target");
-        self.frame_budget_ms = ms;
         Ok(())
     }
 }

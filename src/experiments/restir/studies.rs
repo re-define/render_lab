@@ -1,27 +1,10 @@
 use super::{DiffuseGi, RayBackend, SETTING, Settings};
 use crate::{
-    assets::primitives::cube,
-    experiments::{cartoon, motion, vegetation},
-    render::Camera,
-    scene::{Entity, GiTexture, Light, Shading, World},
+    experiments::vegetation,
+    scene::{Entity, GiTexture, Shading, World},
 };
 use anyhow::Result;
-use glam::{Mat4, Vec3};
 
-const SILVER_CAMERA: &str = "lab.gi12.camera";
-pub(in crate::experiments) fn camera(world: &World) -> Result<Option<Camera>> {
-    let Some((_, value)) = world.first_raw_component(SILVER_CAMERA) else {
-        return Ok(None);
-    };
-    let (target, distance): (Vec3, f32) = serde_json::from_value(value.clone())?;
-    Ok(Some(Camera {
-        target,
-        distance,
-        yaw: 0.10,
-        pitch: 0.07,
-        near_floor: 0.,
-    }))
-}
 fn enable(world: &mut World, rays: RayBackend) -> Result<()> {
     world.spawn(Entity {
         name: "Diffuse transport comparison".into(),
@@ -65,30 +48,6 @@ pub fn karst_study() -> Result<World> {
     shade_forest(vegetation::karst_forest()?, RayBackend::Hardware)
 }
 
-/// A river reach with the original placements and terrain, sized for per-frame CLAS builds.
-pub fn river_shadow_study() -> Result<World> {
-    let mut world = vegetation::river_forest()?;
-    world.entities.retain(|_, e| {
-        let p = e.local.w_axis;
-        let bank = crate::experiments::effects::river::shore(p.x, p.z);
-        // A trunk and its crown share a location and must survive thinning together.
-        let hash = (p.x.to_bits().rotate_left(13) ^ p.z.to_bits()).wrapping_mul(0x85eb_ca6b);
-        let distant_sample = (hash ^ (hash >> 16)).is_multiple_of(3);
-        match e.name.as_str() {
-            "Forest tree" => {
-                (-145.0..=55.0).contains(&p.z)
-                    && bank < 37.0
-                    && ((-69.0..=6.0).contains(&p.z) && bank < 15.0 || distant_sample)
-            }
-            "Grass tuft" => {
-                (-77.0..=0.0).contains(&p.z) && bank < 8.0 && (p.z > -54.0 || distant_sample)
-            }
-            _ => true,
-        }
-    });
-    shade_forest(world, RayBackend::Auto)
-}
-
 fn shade_forest(mut world: World, rays: RayBackend) -> Result<World> {
     for e in world.entities.values_mut() {
         if let Some(m) = &mut e.material
@@ -97,7 +56,6 @@ fn shade_forest(mut world: World, rays: RayBackend) -> Result<World> {
             match program.as_str() {
                 "Vegetation pixels" => *program = "GI foliage".into(),
                 "Tree bark" => *program = "GI bark".into(),
-                "Riverbank soil" => *program = "GI river soil".into(),
                 "Meadow ground" => {
                     *program = "GI soil".into();
                     m.gi_hit.reflectance = Some([0.19, 0.23, 0.085]);
@@ -108,71 +66,6 @@ fn shade_forest(mut world: World, rays: RayBackend) -> Result<World> {
         }
     }
     enable(&mut world, rays)?;
-    Ok(world)
-}
-pub fn silver_study() -> Result<World> {
-    let mut world = motion::silver::scene()?;
-    let camera = cartoon::camera(&world, "full")?;
-    for e in world.entities.values_mut() {
-        e.components.remove(cartoon::SETTING);
-        if let Some(m) = &mut e.material {
-            m.shading = Shading::Toon;
-        }
-    }
-    world.spawn(Entity {
-        name: "Character framing".into(),
-        components: [(
-            SILVER_CAMERA.into(),
-            serde_json::to_value((camera.target, camera.distance * 1.25))?,
-        )]
-        .into(),
-        ..Default::default()
-    });
-    let mesh = super::scene::mesh(&mut world, "Studio panels", cube());
-    for (name, position, scale, color) in [
-        (
-            "Matte floor",
-            [0., -0.075, 0.],
-            [6., 0.15, 7.],
-            [0.59, 0.57, 0.52],
-        ),
-        (
-            "Studio backdrop",
-            [0., 1.7, -1.45],
-            [5., 3.5, 0.15],
-            [0.46, 0.51, 0.56],
-        ),
-        (
-            "Warm bounce card",
-            [-1.23, 1.5, 0.],
-            [0.12, 3., 3.],
-            [0.79, 0.25, 0.095],
-        ),
-        (
-            "Cool bounce card",
-            [1.48, 1.5, -0.2],
-            [0.12, 3., 2.6],
-            [0.13, 0.46, 0.74],
-        ),
-    ] {
-        let mat = super::scene::material(&mut world, name, color);
-        world
-            .entities
-            .get_mut(&mat)
-            .unwrap()
-            .material
-            .as_mut()
-            .unwrap()
-            .shading = Shading::Pbr;
-        super::scene::object(&mut world, mesh, mat, name, position, scale);
-    }
-    world.spawn(Entity {
-        name: "Studio key".into(),
-        local: Mat4::from_translation(Vec3::new(-0.78, 2.55, 1.1)),
-        light: Some(Light::point([1., 0.92, 0.82], 4.5, 8.)),
-        ..Default::default()
-    });
-    enable(&mut world, RayBackend::Auto)?;
     Ok(world)
 }
 
@@ -188,12 +81,8 @@ mod tests {
             (defaults.gi, defaults.rays),
             (DiffuseGi::Multi, RayBackend::Hardware)
         );
-        let mut raw = serde_json::to_value(defaults)?;
-        raw.as_object_mut().unwrap().remove("rays");
-        for (old, expected) in [(true, RayBackend::Hardware), (false, RayBackend::Auto)] {
-            raw["hardware_proxy_rays"] = old.into();
-            assert_eq!(super::super::decode(&raw)?.rays, expected);
-        }
+        let raw = serde_json::to_value(defaults)?;
+        assert_eq!(super::super::decode(&raw)?.rays, RayBackend::Hardware);
         Ok(())
     }
 

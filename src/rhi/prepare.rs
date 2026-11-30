@@ -171,6 +171,30 @@ impl Backend {
             })
             .collect();
         let mut claimed = BTreeSet::new();
+        let mut prior_arenas = std::mem::take(&mut slot.image_arenas);
+        let mut frame_arenas = Vec::with_capacity(reuse.image_arenas.len());
+        for arena_plan in &reuse.image_arenas {
+            let reusable = prior_arenas.iter().position(|existing| {
+                existing.allocation.memory_type == arena_plan.memory_type
+                    && existing.allocation.allocated_bytes == arena_plan.size
+            });
+            let arena = match reusable {
+                Some(idx) => prior_arenas.swap_remove(idx),
+                None => Arc::new(device::ImageArena::new(
+                    g,
+                    arena_plan.memory_type,
+                    arena_plan.size,
+                    Purpose {
+                        name: &arena_plan.leader_name,
+                        class: Class::Transient,
+                        owner: None,
+                        slot: Some(index),
+                    },
+                )?),
+            };
+            frame_arenas.push(arena);
+        }
+        // Any non-matching arena drops after we finish rebinding or replacing aliased images below.
         for (i, (name, s)) in graph.resources.iter().enumerate() {
             let resource = Resource(i);
             if plan.unused.contains(&resource) {
@@ -428,7 +452,44 @@ impl Backend {
                 slot.heap.slots[i] = None;
                 continue;
             }
+            if let Storage::ImageView { parent, range } = s {
+                let parent_img = slot.resources[parent.0].image();
+                let view_matches = matches!(
+                    &slot.resources[i],
+                    Physical::ImageView(sub)
+                        if sub.parent_raw == parent_img.raw
+                            && sub.format == parent_img.format
+                            && sub.range.base_mip_level == range.base_mip
+                            && sub.range.level_count == range.mip_count
+                            && sub.range.base_array_layer == range.base_layer
+                            && sub.range.layer_count == range.layer_count
+                );
+                if !view_matches {
+                    slot.heap.slots[i] = None;
+                    slot.resources[i] =
+                        Physical::ImageView(device::ImageSubView::new(g, parent_img, *range)?);
+                }
+                let Physical::ImageView(sub) = &slot.resources[i] else {
+                    unreachable!()
+                };
+                if plan.image_usage[i].descriptor_sampled || plan.image_usage[i].descriptor_storage
+                {
+                    slot.heap.write_image_view(
+                        g,
+                        i,
+                        super::heap::ImageViewDesc {
+                            raw: sub.parent_raw,
+                            format: sub.format,
+                            view_type: sub.view_type,
+                            range: sub.range,
+                        },
+                        plan.image_usage[i].descriptor_storage,
+                    )?;
+                }
+                continue;
+            }
             let growable = graph.scratch_owners.contains_key(&resource);
+            let image_alias = reuse.image_aliases.get(&resource).copied();
             let matches = match (&slot.resources[i], s) {
                 (Physical::Buffer(b), Storage::Buffer { bytes, .. }) => {
                     let fits = if growable {
@@ -441,13 +502,24 @@ impl Backend {
                 (Physical::Clusters(c), Storage::Acceleration(shape)) => c.shape == *shape,
                 (Physical::Acceleration(a), Storage::Acceleration(shape)) => a.shape == *shape,
                 (Physical::Image(image, desc), _) => {
-                    s.image(graph.extent) == Some(*desc)
+                    let arena_ok = match (&image.arena, image_alias) {
+                        (Some(bound), Some(alias)) => {
+                            Arc::ptr_eq(bound, &frame_arenas[alias.arena])
+                                && image.alias_offset == alias.offset
+                        }
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    arena_ok
+                        && s.image(graph.extent) == Some(*desc)
                         && image.usage == Image::usage_for(desc.format, plan.image_usage[i])
                 }
                 _ => false,
             };
             if !matches {
                 slot.heap.slots[i] = None;
+                // Destroy any prior aliased VkImage before creating a replacement on the arena.
+                slot.resources[i] = Physical::Vacant;
                 let item = match s {
                     Storage::Buffer { bytes, .. } if growable => {
                         Physical::Buffer(slot::allocate_scratch(g, *bytes as u64, usage, tag)?)
@@ -460,19 +532,25 @@ impl Backend {
                         ensure!(
                             desc.extent
                                 .iter()
-                                .all(|&dim| dim != 0 && dim <= g.limits.max_image_dimension_2d),
-                            "image extent exceeds device limits"
+                                .all(|&dim| dim != 0 && dim <= g.limits.max_image_dimension_2d)
+                                && desc.array_layers <= g.limits.max_image_array_layers,
+                            "image extent or array layers exceed device limits"
                         );
-                        Physical::Image(
-                            Image::new(
+                        let img_usage = Image::usage_for(desc.format, plan.image_usage[i]);
+                        let img = if let Some(alias) = image_alias {
+                            Image::new_aliased(
                                 g,
                                 desc,
-                                Image::usage_for(desc.format, plan.image_usage[i]),
-                                tag,
-                            )?,
-                            desc,
-                        )
+                                img_usage,
+                                frame_arenas[alias.arena].clone(),
+                                alias.offset,
+                            )?
+                        } else {
+                            Image::new(g, desc, img_usage, tag)?
+                        };
+                        Physical::Image(img, desc)
                     }
+                    Storage::ImageView { .. } => unreachable!(),
                     Storage::Acceleration(
                         shape @ (AccelerationShape::TriangleClusters { .. }
                         | AccelerationShape::ClusterBottom { .. }),
@@ -527,11 +605,15 @@ impl Backend {
                 slot.heap.write(g, i, b, *bytes as u64)?;
             }
             if let Physical::Image(image, ..) = &slot.resources[i]
-                && image.usage.contains(vk::ImageUsageFlags::SAMPLED)
+                && (plan.image_usage[i].descriptor_sampled
+                    || plan.image_usage[i].descriptor_storage)
             {
-                slot.heap.write_image(g, i, image)?;
+                slot.heap
+                    .write_image(g, i, image, plan.image_usage[i].descriptor_storage)?;
             }
         }
+        drop(prior_arenas);
+        slot.image_arenas = frame_arenas;
         for cache in graph.cluster_caches.values() {
             let Physical::Clusters(owner) = &mut slot.resources[cache.output.0] else {
                 unreachable!()
@@ -619,7 +701,7 @@ impl Backend {
                 let key = (d.shader, d.bindings.len());
                 if let std::collections::hash_map::Entry::Vacant(e) = self.pipes.entry(key) {
                     let start = Instant::now();
-                    e.insert(Pipeline::new(g, d, slot.heap.stride)?);
+                    e.insert(Pipeline::new(g, d, slot.heap.stride, ray_bytes)?);
                     pipeline_ms += start.elapsed().as_secs_f64() * 1000.;
                     pipelines += 1;
                 }

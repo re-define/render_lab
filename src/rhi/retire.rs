@@ -165,15 +165,6 @@ impl Backend {
                 passes.push(PassReport {
                     batch: batch.clone(),
                     interval,
-                    raster: if matches!(plan.graph.passes[step.index].op, Op::Draw { .. }) {
-                        r.raster
-                            .get(offset)
-                            .and_then(Option::as_ref)
-                            .map(|q| q.counts())
-                            .transpose()?
-                    } else {
-                        None
-                    },
                     phase: plan.graph.passes[step.index].phase,
                     queue: plan.graph.passes[step.index].queue,
                     name: plan.graph.passes[step.index].name.clone(),
@@ -261,6 +252,7 @@ impl Backend {
         };
         account(&slot.heap._buffer.allocation);
         let mut shared = BTreeSet::new();
+        let mut shared_arenas = BTreeSet::new();
         #[cfg(lab_directstorage)]
         let mut external = BTreeSet::new();
         for r in &slot.resources {
@@ -275,14 +267,22 @@ impl Backend {
                         });
                     }
                 }
-                Physical::Vacant => continue,
+                Physical::Vacant | Physical::ImageView(_) => continue,
                 Physical::Buffer(b) => account(&b.allocation),
                 Physical::SharedBuffer(b) => {
                     if shared.insert(b.address) {
                         account(&b.allocation);
                     }
                 }
-                Physical::Image(i, ..) => account(&i.allocation),
+                Physical::Image(i, ..) => {
+                    if let Some(arena) = &i.arena {
+                        if shared_arenas.insert(arena.backing.memory.as_raw()) {
+                            account(&arena.allocation);
+                        }
+                    } else {
+                        account(&i.allocation);
+                    }
+                }
                 Physical::Clusters(a) => a.allocations().for_each(&mut account),
                 Physical::StaticBlas { blas, scratch } => {
                     if shared.insert(blas.acceleration.address) {
@@ -348,6 +348,7 @@ impl Backend {
                 }
             }
         }
+        self.timelines.cost_history.observe(&passes);
         profile.recording_workers = workers.len();
         profile.recording_chunks = recorders.len();
         profile.overlapping_recordings = peak as usize;

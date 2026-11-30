@@ -12,13 +12,13 @@ layout(binding=5,std430) buffer Demand {uint demand[];};
 // Project an enclosing box. Any near-plane intersection, sky sample or uncertain bound admits the request.
 bool hidden(mat4 clip, vec4 sphere) {
     vec2 lo=vec2(1),hi=vec2(-1);
-    float nearest=1.;
+    float nearest=0.;
     for(uint k=0;k<8u;k++){
         vec3 d=vec3(k&1u,(k>>1)&1u,k>>2)*2.-1.;
         vec4 q=clip*vec4(sphere.xyz+d*sphere.w,1.);
-        if(q.w<=.0001 || q.z<=0.)return false;
+        if(q.w<=.0001 || q.z>=q.w)return false;
         vec3 ndc=q.xyz/q.w;
-        lo=min(lo,ndc.xy);hi=max(hi,ndc.xy);nearest=min(nearest,ndc.z);
+        lo=min(lo,ndc.xy);hi=max(hi,ndc.xy);nearest=max(nearest,ndc.z);
     }
     if(any(greaterThan(lo,vec2(1))) || any(lessThan(hi,vec2(-1))))return true;
     vec2 size=vec2(f.size.xy);
@@ -31,7 +31,7 @@ bool hidden(mat4 clip, vec4 sphere) {
     a/=stepSize;b/=stepSize;
     if(any(greaterThan(b-a,uvec2(7))))return false;
     for(uint y=a.y;y<=b.y;y++)for(uint x=a.x;x<=b.x;x++)
-        if(depth[offset+y*grid.x+x]>=nearest-.0001)return false;
+        if(depth[offset+y*grid.x+x]<=nearest+.0001)return false;
     return true;
 }
 void main() {

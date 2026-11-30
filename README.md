@@ -1,35 +1,38 @@
 # Render Lab
 
-Render Lab 是一个用 Rust 编写的 Windows x64 / Vulkan 1.4 实验引擎。同一个 ECS 世界可以驱动角色运动、物理模拟和多个视图。主线程提交场景快照，渲染线程构建 RDG，RHI 线程录制并提交 GPU 工作。窗口通过交换链显示，离屏运行可输出截图、录像与逐帧计数。[架构图与一帧的数据流](docs/architecture/README.md)
+基于 Rust 2024 与 Vulkan 1.4 的实验性实时渲染、物理与角色动画引擎（Windows x64）。引擎采用 **ECS 世界模拟 / 增量快照提取与 RDG 编译 / Vulkan RHI 多队列录制** 三阶段流水线，支持 Reverse-Z 可见性缓冲、层级网格簇与稀疏体素细节、通用虚拟阴影图（VSM）、ReSTIR DI + GI-1.2 屏幕预追踪与世界辐射度缓存、GPU 发丝 XPBD，以及对齐虚幻引擎 Mover 2.0 与 UAF（AnimNext）的角色运动与姿态虚拟机。
 
-## 启动引擎
+## 环境要求
 
-安装 x64 MSVC Rust 工具链和 Vulkan SDK，把 `glslc` 加入 PATH，或用 `GLSLC` 指定编译器。设备需支持 Vulkan 1.4、`VK_EXT_descriptor_heap`、mesh shader、缓冲设备地址、时间线信号量、动态渲染和同步 2。引擎分别检测 KHR 光追管线、内联 ray query 与 NV 簇加速结构。DLSS/DLAA 还需要构建时配置 NGX SDK，并通过运行时能力检测。[构建脚本](build.rs) · [设备选择](src/rhi/device.rs)
+- **操作系统与工具链**：Windows x64，Rust 2024（使用仓库锁定的 `Cargo.lock`），C++ 构建工具。
+- **图形接口**：Vulkan 1.4 驱动与 Vulkan SDK（构建期通过 `glslangValidator` 或 `glslc` 编译着色器并追踪头文件与宏指纹），需支持 `VK_EXT_descriptor_heap`、`VK_EXT_mesh_shader`、`VK_KHR_acceleration_structure` 与 `VK_KHR_ray_query`。
+- **可选组件**：硬件光线追踪管线（`VK_KHR_ray_tracing_pipeline`，用于硬件光线检视）、NVIDIA NGX SDK（设置 `NGX_SDK_ROOT` 启用 DLSS / DLAA）、FFmpeg（用于 MP4 / GIF 录制导出）。
 
-在仓库根目录列出实验并启动森林窗口。
-
-```powershell
-cargo run --release --locked -- --list-experiments
-cargo run --release --locked -- --experiment forest-library --npcs 8
-```
-
-森林窗口按 **R** 播放预设路线，**WASD** 移动，按住**鼠标右键**转向，**F** 重新取景。按 **Enter** 或 **/** 打开控制台。`help` 列出命令，`schedule` 查看系统调度，`rdg` 切换渲染图面板。[完整实验目录](docs/experiment-catalog.md) · [控制台实现](src/console.rs)
-
-## 运行实验与复现测量
-
-| 研究问题 | 入口 | 结果与说明 |
-| --- | --- | --- |
-| 高精度植被、建筑簇和分页立面在城市远近景如何切换？ | `city`、`city-gi` 窗口与 `city_tour` 离屏回放 | [三分钟实录、街区与行人](docs/city-tour.md) · [同机位直接光、单跳与双跳](docs/city-tour.md#城市的漫反射-gi) |
-| 林道上增加角色会怎样影响场景提取？ | `forest-library` 窗口与 `world_residency` 离屏回放 | [录像、人数对照和提取 P95](docs/forest-patrol.md) |
-| 怎样确认体素细页、精细贴图和阴影页都参与了最终画面？ | `world_residency` 的 `library-paging` 模式 | [逐帧指标与页包](docs/forest-library.md) |
-| 根运动、物理支撑和接触 IK 怎样配合？ | `silver-contact` 和 `movement` | [角色子步协议](docs/architecture/character-motion.md) |
-| 岩柱森林里的光照与队列耗时来自哪里？ | `forest-karst` 窗口基准 | [GPU 跨度、队列和窗口帧间隔](docs/architecture/performance.md) |
+## 快速开始
 
 ```powershell
-cargo run --release --locked --example world_residency -- library-bench target/forest-64 420 1920 1.25 64
-cargo run --release --locked -- --experiment movement --capture target/movement.png --size 640x360
-cargo run --release --locked -- --experiment silver-contact --record target/contact.mp4 --fps 30 --duration 5
-cargo run --release --locked -- --experiment forest-karst --benchmark 240
+# 打开默认交互窗口（也可追加 --experiment <预设名>）
+cargo run --release --locked
+
+# 打开双角色障碍与接触实验（含不同手腕拓扑重定向、弹簧踏板与控制台触碰）
+cargo run --release --locked -- --experiment silver-contact-duo
+
+# 打开城市街区 GI-1.2 场景（含流式建筑立面、行道树簇、动态角色 VSM 阴影与 RVO 人群避障）
+cargo run --release --locked -- --experiment city-gi
+
+# 离线导出固定步长 PNG 或视频序列
+cargo run --release --locked -- --experiment confluence --record target/confluence.mp4 --frames 180 --fps 60
 ```
 
-录像需要 PATH 中的 FFmpeg，也可用 `RENDER_LAB_FFMPEG` 指定。森林回放用固定世界步长并读回完成帧；窗口吞吐取自相邻帧的退役时刻。[文档索引](docs/README.md) · [开发与验证](CONTRIBUTING.md) · [资产库与许可](assets/README.md)
+## 交互控制与调试入口
+
+- **相机导航**：`Tab` 切换 `Orbit`（左键旋转、中键平移、滚轮缩放）与 `FreeFly`（右键观察、`WASD` 水平移动、`Q/E/Space` 升降、`Shift` 加速、`Ctrl` 减速、滚轮调节飞行速度）。
+- **受控实体与角色移动**：`IJKL` 在当前相机参考系下驱动受控刚体或角色移动；控制台支持 `drive SIDE FORWARD [camera] [orient|strafe]`、`control [ENTITY]`、`interp [on|off|status]`（高刷固定子步渲染插值）与 `simlod`（三级角色仿真 LOD）。
+- **面板与控制台**：在底部控制台输入 `help` 查看全部命令，或运行 `rdg`、`stats`、`schedule profile on`、`memory`、`timeline FILE.json` 检视渲染图、调度批次、显存与 GPU 时间线。
+
+## 文档导航
+
+- [文档总览](docs/README.md) · [实验预设与控制台目录](docs/experiment-catalog.md) · [开发与验证规范](CONTRIBUTING.md)
+- **架构设计**：[三线程与模块边界](docs/architecture/README.md) · [ECS 世界与多频时钟](docs/architecture/world-runtime.md) · [Mover、UAF 动画与物理协同](docs/architecture/character-motion.md) · [增量提取与子步插值](docs/architecture/extraction.md) · [RDG 与 Vulkan RHI](docs/architecture/render-graph.md) · [三级流式驻留](docs/architecture/entity-resource-streaming.md)
+- **核心算法**：[Mover、UAF 虚拟机与共享物理](docs/algorithms/animation-physics.md) · [可见性缓冲、ReSTIR 与 GI-1.2](docs/algorithms/visibility-lighting.md) · [通用虚拟阴影图](docs/algorithms/virtual-shadow-maps.md) · [混合簇与体素光栅](docs/algorithms/cluster-voxels.md) · [流式虚拟资源](docs/algorithms/virtual-resources.md) · [GPU 发丝模拟](docs/algorithms/hair-simulation.md)
+- **场景专题与对照**：[城市漫游与 GI-1.2](docs/city-tour.md) · [流式森林与人群巡逻](docs/forest-library.md) · [与 Unreal Engine 5.8 架构对照](docs/unreal/README.md) · [资产与许可署名](assets/README.md)

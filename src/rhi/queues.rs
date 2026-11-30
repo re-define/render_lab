@@ -3,51 +3,174 @@ use vk::PipelineStageFlags2 as Stage;
 
 use std::ops::Range;
 
-/// Choose a physical mapping from the live GPU workload. Explicit device queue counts
-/// are also the reference paths for timestamped comparisons.
-pub(super) fn queue_count_for_frame(
-    device: &str,
-    available: usize,
-    explicit: bool,
-    plan: &Plan,
-) -> usize {
-    if explicit || available == 1 || !plan.graph.page_copies.is_empty() {
-        return available;
-    }
-    if plan
-        .steps
-        .windows(2)
-        .all(|pair| pair[1].parents.contains(&pair[0].index))
-    {
-        return 1;
-    }
-    // The 1080p timestamp replay on this GPU favors one queue for raster Hi-Z +
-    // conventional RT + denoise + temporal post. CLAS and vendor upscaling have
-    // different scheduling costs and retain their own mapping.
-    if device == "NVIDIA GeForce RTX 5070" && plan.graph.extent == [1920, 1080] {
-        use crate::rdg::PassPhase;
-        let mut pyramids = false;
-        let mut ray_pipeline = false;
-        let mut denoise = false;
-        let mut post = false;
-        for pass in &plan.graph.passes {
-            match pass.op {
-                Op::BuildClusters { .. } | Op::Dlss(_) => return available,
-                Op::TraceRays { .. } => ray_pipeline = true,
-                _ => {}
+const HANDOFF_MS: f64 = 0.035;
+const SUBMIT_OVERHEAD_MS: f64 = 0.025;
+const PROMOTE_GAIN_MS: f64 = 0.08;
+const DEMOTE_GAIN_MS: f64 = 0.03;
+
+/// Device-agnostic multi-queue cost & critical-path overlap estimator driven by
+/// exponentially smoothed hardware pass timestamps, with analytical cold-start priors.
+#[derive(Default)]
+pub(super) struct PassCostHistory {
+    by_pass: HashMap<(PassPhase, String), f64>,
+    by_phase: [Option<f64>; 16],
+    last_multi_queue: bool,
+}
+
+impl PassCostHistory {
+    pub fn observe(&mut self, passes: &[PassReport]) {
+        for p in passes {
+            if !p.ms.is_finite() || p.ms < 0.0 {
+                continue;
             }
-            match pass.phase {
-                PassPhase::Pyramids => pyramids = true,
-                PassPhase::Denoise => denoise = true,
-                PassPhase::Post => post = true,
-                _ => {}
+            if matches!(p.phase, PassPhase::Counters) && p.ms == 0.0 {
+                continue;
             }
+            let clamped = p.ms.clamp(0.0005, 500.0);
+            self.by_pass
+                .entry((p.phase, p.name.clone()))
+                .and_modify(|ema| *ema = *ema * 0.8 + clamped * 0.2)
+                .or_insert(clamped);
+            let slot = &mut self.by_phase[p.phase as usize];
+            *slot = Some(slot.map_or(clamped, |ema| ema * 0.85 + clamped * 0.15));
         }
-        if pyramids && ray_pipeline && denoise && post {
+        if self.by_pass.len() > 2048 {
+            self.by_pass.clear();
+        }
+    }
+
+    pub fn estimate(&self, graph: &Graph, pass: &Pass) -> f64 {
+        if matches!(pass.op, Op::HostRead(_) | Op::Counters { .. }) {
+            return 0.0;
+        }
+        if let Some(&measured) = self.by_pass.get(&(pass.phase, pass.name.clone())) {
+            return measured;
+        }
+        let cold = analytical_pass_ms(graph, pass);
+        match self.by_phase[pass.phase as usize] {
+            Some(phase_ema) => cold * 0.65 + phase_ema * 0.35,
+            None => cold,
+        }
+    }
+
+    pub fn choose_queue_count(&mut self, available: usize, explicit: bool, plan: &Plan) -> usize {
+        if explicit || available <= 1 || !plan.graph.page_copies.is_empty() {
+            return available.max(1);
+        }
+        if plan.steps.len() <= 1
+            || plan
+                .steps
+                .windows(2)
+                .all(|pair| pair[1].parents.contains(&pair[0].index))
+        {
+            self.last_multi_queue = false;
             return 1;
         }
+        let costs: Vec<f64> = plan
+            .graph
+            .passes
+            .iter()
+            .map(|p| self.estimate(&plan.graph, p))
+            .collect();
+        let single_ms: f64 = plan.steps.iter().map(|s| costs[s.index]).sum();
+        if single_ms <= PROMOTE_GAIN_MS {
+            self.last_multi_queue = false;
+            return 1;
+        }
+        let mut queue_ready = vec![0.0_f64; available];
+        let mut finish = vec![0.0_f64; plan.graph.passes.len()];
+        let mut assigned = vec![0usize; plan.graph.passes.len()];
+        let mut runs = 0usize;
+        let mut prev_q = None;
+        let mut active_mask = 0u32;
+        for step in &plan.steps {
+            let q = physical_queue(plan.graph.passes[step.index].queue, available);
+            if costs[step.index] > 0.0 {
+                active_mask |= 1 << q;
+            }
+            if prev_q != Some(q) {
+                runs += 1;
+                prev_q = Some(q);
+            }
+            let mut start = queue_ready[q];
+            for &parent in &step.parents {
+                let penalty = if assigned[parent] != q {
+                    HANDOFF_MS
+                } else {
+                    0.0
+                };
+                start = start.max(finish[parent] + penalty);
+            }
+            let end = start + costs[step.index];
+            queue_ready[q] = end;
+            finish[step.index] = end;
+            assigned[step.index] = q;
+        }
+        if active_mask.count_ones() <= 1 {
+            self.last_multi_queue = false;
+            return 1;
+        }
+        let multi_ms = queue_ready.into_iter().fold(0.0_f64, f64::max)
+            + (runs.saturating_sub(1) as f64) * SUBMIT_OVERHEAD_MS;
+        let net_gain = single_ms - multi_ms;
+        let threshold = if self.last_multi_queue {
+            DEMOTE_GAIN_MS
+        } else {
+            PROMOTE_GAIN_MS
+        };
+        let multi = net_gain >= threshold;
+        self.last_multi_queue = multi;
+        if multi { available } else { 1 }
     }
-    available
+}
+
+fn analytical_pass_ms(graph: &Graph, pass: &Pass) -> f64 {
+    match &pass.op {
+        Op::HostRead(_) | Op::Counters { .. } => 0.0,
+        Op::CopyStreamPage { bytes, .. } => 0.02 + (*bytes as f64) / 16e6,
+        Op::UploadAtlas { spans, .. } => {
+            let bytes: u64 = spans
+                .iter()
+                .map(|s| u64::from(s.extent[0]) * u64::from(s.extent[1]) * 4)
+                .sum();
+            0.02 + (bytes as f64) / 16e6
+        }
+        Op::ReadPixels { image, .. } | Op::WritePixels { image, .. } => {
+            let pixels = graph
+                .image_desc(*image)
+                .map_or(0.0, |d| f64::from(d.extent[0]) * f64::from(d.extent[1]));
+            0.03 + pixels / 50e6
+        }
+        Op::Present(_) => {
+            let [w, h] = graph.output_extent();
+            0.04 + (f64::from(w) * f64::from(h)) / 60e6
+        }
+        Op::Draw { color, .. } => {
+            let pixels = graph
+                .image_desc(*color)
+                .map_or(0.0, |d| f64::from(d.extent[0]) * f64::from(d.extent[1]));
+            0.08 + pixels * 1.2e-7
+        }
+        Op::Compute { groups, .. } => {
+            let g = f64::from(groups[0]) * f64::from(groups[1]) * f64::from(groups[2]);
+            let weight = if matches!(pass.phase, PassPhase::Denoise | PassPhase::Lighting) {
+                2.5e-6
+            } else {
+                1.5e-6
+            };
+            0.02 + g * weight
+        }
+        Op::ComputeIndirect { .. } => 0.08,
+        Op::BuildClusters { .. } | Op::BuildClusterBottom { .. } => 0.45,
+        Op::BuildBlas { .. } => 0.30,
+        Op::BuildTlas { instances, .. } => 0.05 + (instances.len() as f64) * 0.002,
+        Op::RayQuery { groups, .. } => {
+            let g = f64::from(groups[0]) * f64::from(groups[1]) * f64::from(groups[2]);
+            0.08 + g * 6e-6
+        }
+        Op::TraceRays { extent, .. } => 0.12 + (f64::from(extent[0]) * f64::from(extent[1])) * 4e-7,
+        Op::Dlss(_) => 0.55,
+    }
 }
 
 /// A command buffer never straddles a semaphore signal or a vendor call.
@@ -172,6 +295,7 @@ pub(super) struct Timelines {
     sems: Vec<vk::Semaphore>,
     values: Vec<u64>,
     pub(super) histories: HashMap<u64, Vec<u64>>,
+    pub(super) cost_history: PassCostHistory,
     release_ready: bool,
 }
 impl Timelines {
@@ -188,6 +312,7 @@ impl Timelines {
             gpu: g.clone(),
             sems: vec![],
             histories: HashMap::new(),
+            cost_history: Default::default(),
             values: vec![0; g.queues.len()],
         };
         for _ in &g.queues {
@@ -270,8 +395,9 @@ impl Timelines {
                         let stages = uses[step.index]
                             .iter()
                             .filter(|(r, access)| {
+                                let root_r = p.graph.root_resource(*r);
                                 uses[parent].iter().any(|(prior, source)| {
-                                    prior == r
+                                    p.graph.root_resource(*prior) == root_r
                                         && (source.writes()
                                             || access.writes()
                                             || p.graph.image_desc(*r).is_some())
@@ -486,9 +612,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn queue_policy_preserves_explicit_replay_and_independent_work() -> Result<()> {
-        let make = |chain: bool| -> Result<Plan> {
-            let mut g = Graph::new([1, 1]);
+    fn queue_policy_preserves_explicit_replay_and_models_overlap_with_telemetry() -> Result<()> {
+        let make_serial = || -> Result<Plan> {
+            let mut g = Graph::new([1920, 1080]);
             for _ in 0..3 {
                 let id = g.pass(
                     "dispatch",
@@ -498,19 +624,139 @@ mod tests {
                             bindings: vec![],
                             push: vec![],
                         },
-                        groups: [1; 3],
+                        groups: [64, 64, 1],
                     },
                 );
-                if chain && id != 0 {
+                if id != 0 {
                     g.passes[id].after.push(id - 1);
                 }
             }
             g.compile()
         };
-        let serial = make(true)?;
-        assert_eq!(queue_count_for_frame("test", 3, false, &serial), 1);
-        assert_eq!(queue_count_for_frame("test", 3, true, &serial), 3);
-        assert_eq!(queue_count_for_frame("test", 3, false, &make(false)?), 3);
+        let make_chained_pipeline = || -> Result<Plan> {
+            let mut g = Graph::new([1920, 1080]);
+            let color = g.resource("color", Storage::Color);
+            let depth = g.resource("depth", Storage::Depth);
+            let draw = g.pass(
+                "raster",
+                Op::Draw {
+                    program: Dispatch {
+                        shader: Shader::Mesh(&[], &[]),
+                        bindings: vec![],
+                        push: vec![],
+                    },
+                    color,
+                    depth,
+                    clear: true,
+                    count: DrawCount::Mesh([16, 1, 1]),
+                },
+            );
+            let setup = g.pass(
+                "tiny setup",
+                Op::Compute {
+                    program: Dispatch {
+                        shader: Shader::Compute(&[]),
+                        bindings: vec![],
+                        push: vec![],
+                    },
+                    groups: [1, 1, 1],
+                },
+            );
+            let shade = g.pass_in(
+                PassPhase::Denoise,
+                "denoise",
+                Op::Compute {
+                    program: Dispatch {
+                        shader: Shader::Compute(&[]),
+                        bindings: vec![(depth, Access::ComputeSample)],
+                        push: vec![],
+                    },
+                    groups: [240, 135, 1],
+                },
+            );
+            g.passes[shade].after.extend([draw, setup]);
+            let out = g.input("out", vec![0; 1920 * 1080 * 4]);
+            let present = g.pass("present", Op::Present(out));
+            g.passes[present].after.push(shade);
+            g.compile()
+        };
+        let make_parallel = || -> Result<Plan> {
+            let mut g = Graph::new([1920, 1080]);
+            let color = g.resource("color", Storage::Color);
+            let depth = g.resource("depth", Storage::Depth);
+            g.pass(
+                "heavy raster",
+                Op::Draw {
+                    program: Dispatch {
+                        shader: Shader::Mesh(&[], &[]),
+                        bindings: vec![],
+                        push: vec![],
+                    },
+                    color,
+                    depth,
+                    clear: true,
+                    count: DrawCount::Mesh([256, 1, 1]),
+                },
+            );
+            g.pass_in(
+                PassPhase::Denoise,
+                "async compute",
+                Op::Compute {
+                    program: Dispatch {
+                        shader: Shader::Compute(&[]),
+                        bindings: vec![],
+                        push: vec![],
+                    },
+                    groups: [512, 512, 1],
+                },
+            );
+            g.compile()
+        };
+
+        let mut history = PassCostHistory::default();
+        let serial = make_serial()?;
+        assert_eq!(history.choose_queue_count(3, false, &serial), 1);
+        assert_eq!(history.choose_queue_count(3, true, &serial), 3);
+
+        // Chained Graphics -> Compute -> Graphics with negligible overlap collapses to 1 queue on any GPU.
+        let chained = make_chained_pipeline()?;
+        assert_eq!(history.choose_queue_count(3, false, &chained), 1);
+
+        // Genuine independent Graphics + Compute overlap promotes to multi-queue.
+        let parallel = make_parallel()?;
+        assert_eq!(history.choose_queue_count(3, false, &parallel), 3);
+
+        // Feeding GPU timestamp reports showing async compute actually takes 0.002 ms demotes back to 1 queue.
+        let dummy_batch = Arc::new(frame::QueueBatch {
+            queue: 0,
+            signal: 1,
+            waits: vec![],
+        });
+        for _ in 0..24 {
+            history.observe(&[
+                PassReport {
+                    batch: dummy_batch.clone(),
+                    interval: None,
+                    phase: PassPhase::Raster,
+                    queue: Queue::Graphics,
+                    name: "heavy raster".into(),
+                    parents: vec![],
+                    barriers: vec![],
+                    ms: 0.40,
+                },
+                PassReport {
+                    batch: dummy_batch.clone(),
+                    interval: None,
+                    phase: PassPhase::Denoise,
+                    queue: Queue::Compute,
+                    name: "async compute".into(),
+                    parents: vec![],
+                    barriers: vec![],
+                    ms: 0.002,
+                },
+            ]);
+        }
+        assert_eq!(history.choose_queue_count(3, false, &parallel), 1);
         Ok(())
     }
 

@@ -1,46 +1,35 @@
-//! A display pose has one mutable owner. Compile named pose links and read-only clip
-//! inputs into a linear evaluation program before dispatching character workers.
-mod program;
-pub use program::{Operation, PoseProgram, RotationLayer};
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+//! Unreal Animation Framework (`UAF` / `AnimNext`) aligned data-oriented animation architecture:
+//! - `TransformTRS` decomposed joint transforms with uniform-scale fast-path FK,
+//! - Strongly-typed `MoverDataInterface`, `ParameterBag` blackboards, and `SimLod` tiers,
+//! - `SyncGroupTable` (`IGroupSynchronization`) leader/follower phase synchronization,
+//! - Composable `PoseGraph` (`BaseTrait` + `StackedTrait`) and `InjectionSite` dynamic hooks,
+//! - Two-phase `IUpdate` (`PoseProgram::update`) -> `EvaluationPlan` -> `IEvaluate` virtual machine.
+pub mod data_interface;
+pub mod graph;
+pub mod inertialize;
+pub mod pose;
+pub mod rig;
+pub mod sync;
+pub mod traits;
+pub mod vm;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PoseGraph {
-    pub output: String,
-    pub nodes: BTreeMap<String, Node>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Node {
-    Input,
-    Clip {
-        clip: String,
-        #[serde(default = "one")]
-        speed: f32,
-    },
-    MaskedBlend {
-        input: String,
-        overlay: String,
-        mask: BTreeMap<String, f32>,
-        #[serde(default = "one")]
-        weight: f32,
-        /// Seconds since graph activation: start, full weight, start of release, end.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        window: Option<[f32; 4]>,
-    },
-    PhysicalLimbs {
-        input: String,
-    },
-    FootPlacement {
-        input: String,
-    },
-    HandIk {
-        input: String,
-    },
-}
-fn one() -> f32 {
-    1.
-}
+pub use data_interface::{
+    InjectedPose, MoverDataInterface, ParamValue, ParameterBag, SIM_LOD_CONFIG, SimLod,
+    SimLodConfig,
+};
+pub use graph::{
+    AdditiveLayer, CompiledSample1D, LayerSource, Operation, PoseGraph, PoseProgram, RotationLayer,
+};
+pub use inertialize::{InertialOffset, InertialState, rotation_difference};
+pub use pose::TransformTRS;
+pub use rig::{
+    ChannelBasis, FingerOverride, HumanoidRig, PalmMarker, PoseScratch, RigMap, RigPose,
+    children_map,
+};
+pub use sync::SyncGroupTable;
+pub use traits::{BaseTrait, BlendSample1D, StackedTrait};
+pub use vm::{
+    AdditiveTask, EvalTask, EvaluationPlan, ResolvedSource, SampleCache, SamplePair, UpdateContext,
+    apply_additive_rotations, apply_masked_rotations, blend_rotation_layers,
+    sample_resolved_rotation,
+};

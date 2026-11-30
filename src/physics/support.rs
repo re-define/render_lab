@@ -1,6 +1,15 @@
-//! Finite support queries shared by character dynamics and animation contact IK.
+//! Finite support queries shared by character dynamics, rigid bodies, and animation contact IK.
 use crate::scene::Id;
 use glam::{Mat4, Quat, Vec3};
+
+const LOCAL_FACES: [(Vec3, [usize; 2]); 6] = [
+    (Vec3::Y, [0, 2]),
+    (Vec3::NEG_Y, [0, 2]),
+    (Vec3::X, [1, 2]),
+    (Vec3::NEG_X, [1, 2]),
+    (Vec3::Z, [0, 1]),
+    (Vec3::NEG_Z, [0, 1]),
+];
 
 #[derive(Clone, Copy)]
 pub struct SupportFace {
@@ -14,10 +23,14 @@ pub struct SupportFace {
     pub velocity: Vec3,
     pub angular_velocity: Vec3,
     pub(crate) rotation: Quat,
+    pub(crate) local_normal: Vec3,
+    tangent_axes: [usize; 2],
     min_normal_y: f32,
 }
+
 impl SupportFace {
-    /// The local box spans -0.5 to 0.5 on each axis. Only its positive Y face is walkable.
+    /// The local box spans -0.5 to 0.5 on each axis. Selects whichever of the six
+    /// local faces points most upward in world space so rotated boxes remain walkable.
     pub fn from_box(id: Id, world: Mat4, min_normal_y: f32) -> Option<Self> {
         if !world.is_finite()
             || world.determinant().abs() <= 1e-12
@@ -26,8 +39,22 @@ impl SupportFace {
             return None;
         }
         let inverse = world.inverse();
-        let normal = inverse.transpose().transform_vector3(Vec3::Y).normalize();
-        let center = world.transform_point3(0.5 * Vec3::Y);
+        let normal_mat = inverse.transpose();
+        let mut best: Option<(Vec3, [usize; 2], Vec3)> = None;
+        for (local_n, axes) in LOCAL_FACES {
+            let mut n = normal_mat.transform_vector3(local_n).normalize_or_zero();
+            if n == Vec3::ZERO {
+                continue;
+            }
+            if n.dot(world.transform_vector3(local_n)) < 0. {
+                n = -n;
+            }
+            if best.is_none_or(|(_, _, prev_n)| n.y > prev_n.y + 1e-6) {
+                best = Some((local_n, axes, n));
+            }
+        }
+        let (local_normal, tangent_axes, normal) = best?;
+        let center = world.transform_point3(0.5 * local_normal);
         Some(Self {
             id,
             min_normal_y,
@@ -37,19 +64,31 @@ impl SupportFace {
             velocity: Vec3::ZERO,
             angular_velocity: Vec3::ZERO,
             rotation: world.to_scale_rotation_translation().1.normalize(),
+            local_normal,
+            tangent_axes,
             center,
             pivot: center,
         })
     }
-    /// Estimate the rigid twist from two simulation samples. Legacy saves contain only a center.
-    pub(crate) fn set_previous(&mut self, center: Vec3, rotation: Option<Quat>, dt: f32) {
+
+    /// Sample the center and orientation of this same material face on an earlier box transform.
+    pub(crate) fn prior_pose_on(self, old_world: Mat4) -> Option<(Vec3, Quat)> {
+        if !old_world.is_finite() || old_world.determinant().abs() <= 1e-12 {
+            return None;
+        }
+        Some((
+            old_world.transform_point3(0.5 * self.local_normal),
+            old_world.to_scale_rotation_translation().1.normalize(),
+        ))
+    }
+
+    /// Estimate the rigid twist from two simulation samples.
+    pub(crate) fn set_previous(&mut self, center: Vec3, rotation: Quat, dt: f32) {
         self.pivot = self.center;
         self.velocity = (self.center - center) / dt;
         self.angular_velocity = Vec3::ZERO;
-        if let Some(old) = rotation
-            && old != self.rotation
-        {
-            let delta = self.rotation * old.conjugate();
+        if rotation != self.rotation {
+            let delta = self.rotation * rotation.conjugate();
             let shortest = if delta.w < 0. { -delta } else { delta };
             self.angular_velocity = shortest.to_scaled_axis() / dt;
         }
@@ -83,17 +122,30 @@ impl SupportFace {
         self.pivot + Quat::from_scaled_axis(self.angular_velocity * dt) * (point - previous_pivot)
     }
 
+    /// Project a horizontal velocity `(vx, 0, vz)` onto this support's tangent plane
+    /// while preserving its horizontal `(x, z)` components.
+    pub fn project_horizontal_velocity(self, horizontal: Vec3) -> Vec3 {
+        if self.normal.y <= 1e-4 {
+            return horizontal;
+        }
+        let vy = -(horizontal.x * self.normal.x + horizontal.z * self.normal.z) / self.normal.y;
+        Vec3::new(horizontal.x, vy, horizontal.z)
+    }
+
     fn clearance(self, p: Vec3) -> f32 {
         (p - self.center).dot(self.normal)
     }
+
     pub fn below(self, p: Vec3) -> Option<Vec3> {
         if self.normal.y <= 0. || self.normal.y < self.min_normal_y {
             return None;
         }
         let at = p - Vec3::Y * self.clearance(p) / self.normal.y;
-        let q = self.inverse.transform_point3(at);
-        (q.x.abs() <= 0.50001 && q.z.abs() <= 0.50001).then_some(at)
+        let q = self.inverse.transform_point3(at).to_array();
+        let [u, v] = self.tangent_axes;
+        (q[u].abs() <= 0.50001 && q[v].abs() <= 0.50001).then_some(at)
     }
+
     /// Predict a landing on a finite support assuming its current linear and angular velocities persist.
     /// Rotating faces refine the first descending crossing in a bounded look-ahead window.
     pub fn landing_time(self, at: Vec3, velocity: Vec3, gravity: f32) -> Option<f32> {
@@ -151,6 +203,7 @@ impl SupportFace {
         let point = at + relative * time - 0.5 * Vec3::Y * gravity * time * time;
         self.below(point).map(|_| time)
     }
+
     // Intersect the swept sole point against the finite top face in the translating support frame.
     pub fn sweep(self, start: Vec3, end: Vec3, support_delta: Vec3) -> Option<(f32, Vec3)> {
         let old = start + support_delta;
@@ -161,6 +214,7 @@ impl SupportFace {
         let t = (a / (a - b)).clamp(0., 1.);
         self.below(old.lerp(end, t)).map(|p| (t, p))
     }
+
     pub fn highest_below(p: Vec3, surfaces: &[Self], max_y: f32) -> Option<(Self, Vec3)> {
         surfaces
             .iter()
@@ -220,5 +274,31 @@ mod tests {
         };
         let landing = moving.landing_time(at, Vec3::X * 10., 10.).unwrap();
         assert!(landing < t && (1. - 5. * landing * landing - landing).abs() < 1e-5);
+    }
+
+    #[test]
+    fn rotated_and_flipped_boxes_expose_their_upward_face_and_footprint() {
+        // Rotate 90 deg around Z so local -X becomes world +Y, with world extents X=4, Y=0.4, Z=2.
+        let rotated_z = Mat4::from_scale_rotation_translation(
+            Vec3::new(0.4, 4.0, 2.0),
+            Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+            Vec3::new(0., 0.8, 0.),
+        );
+        let face = SupportFace::from_box(7, rotated_z, 0.65).unwrap();
+        assert!(face.normal.abs_diff_eq(Vec3::Y, 1e-5));
+        assert!((face.center.y - 1.0).abs() < 1e-5);
+        assert!(face.below(Vec3::new(1.9, 2.0, 0.9)).is_some());
+        assert!(face.below(Vec3::new(2.1, 2.0, 0.0)).is_none());
+        assert!(face.below(Vec3::new(0.0, 2.0, 1.1)).is_none());
+
+        // Flip 180 deg upside down so local -Y becomes world +Y.
+        let upside_down = Mat4::from_scale_rotation_translation(
+            Vec3::new(3.0, 0.6, 3.0),
+            Quat::from_rotation_x(std::f32::consts::PI),
+            Vec3::new(0., -0.3, 0.),
+        );
+        let flipped = SupportFace::from_box(8, upside_down, 0.65).unwrap();
+        assert!(flipped.normal.abs_diff_eq(Vec3::Y, 1e-5));
+        assert!(flipped.below(Vec3::new(1.4, 1.0, -1.4)).unwrap().y.abs() < 1e-5);
     }
 }

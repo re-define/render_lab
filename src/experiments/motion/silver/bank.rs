@@ -1,4 +1,4 @@
-//! Motion-bank manifest, binary pose tracks and searchable clip ranges.
+//! Motion-bank manifest, binary pose tracks, pre-extracted contact curves, and searchable clip ranges.
 use super::*;
 
 pub(super) const INDEX: &str = include_str!("../../../../assets/motion/bank.json");
@@ -35,6 +35,8 @@ impl Index {
 }
 pub(super) struct Pose {
     pub(super) feet: [f32; 12],
+    /// Pre-extracted foot stance flags `[right, left]` from baked ankle height & ground-relative speed.
+    pub(super) planted: [bool; 2],
     pub(super) heading: f32,
     pub(super) hip: Vec3,
     pub(super) rotations: Vec<Quat>,
@@ -78,12 +80,19 @@ impl SilverMatcher {
                 "invalid motion rotation"
             );
             raw_features.push(f[..24].try_into()?);
+            let feet: [f32; 12] = f[12..24].try_into()?;
+            let ground_velocity = Vec2::from_slice(&f[..2]) / HORIZONS[0];
+            let left_planted = feet[1] < 0.085
+                && (Vec2::new(feet[6], feet[8]) + ground_velocity).length_squared() < 0.32 * 0.32;
+            let right_planted = feet[4] < 0.085
+                && (Vec2::new(feet[9], feet[11]) + ground_velocity).length_squared() < 0.32 * 0.32;
             poses.push(Pose {
-                feet: f[12..24].try_into()?,
+                feet,
+                planted: [right_planted, left_planted],
                 heading: f[24],
                 hip: Vec3::from_slice(&f[25..28]),
                 rotations,
-                ground_velocity: Vec2::from_slice(&f[..2]) / HORIZONS[0],
+                ground_velocity,
                 root_step: Vec2::ZERO,
                 turn_step: 0.,
             });

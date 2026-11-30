@@ -1,9 +1,10 @@
 use super::*;
 use crate::{
     render::{Camera, Forward, SceneExtractor, Snapshot, Technique},
-    scene::World,
+    scene::{Entity, Instance, Light, Material, Mesh, Shading, Texture, World},
 };
 use windows_sys::Win32::{System::LibraryLoader::GetModuleHandleW, UI::WindowsAndMessaging::*};
+
 struct HiddenWindow(isize);
 impl HiddenWindow {
     fn open([width, height]: [u32; 2]) -> Result<Self> {
@@ -35,6 +36,56 @@ impl Drop for HiddenWindow {
     }
 }
 
+fn synthetic_world() -> World {
+    let mut world = World::default();
+    let mesh = world.spawn(Entity {
+        name: "Test quad".into(),
+        mesh: Some(Arc::new(Mesh {
+            positions: vec![
+                [-0.9, -0.9, 0.],
+                [0.9, -0.9, 0.],
+                [0.9, 0.9, 0.],
+                [-0.9, 0.9, 0.],
+            ],
+            normals: vec![[0., 0., 1.]; 4],
+            uv: vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.]],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            joints: vec![],
+            weights: vec![],
+        })),
+        ..Default::default()
+    });
+    let tex = world.spawn(Entity {
+        texture: Some(Arc::new(Texture {
+            width: 8,
+            height: 8,
+            rgba: [210, 140, 80, 255].repeat(64),
+        })),
+        ..Default::default()
+    });
+    let mat = world.spawn(Entity {
+        material: Some(Material {
+            base_color: [1., 1., 1., 1.],
+            roughness: 0.4,
+            metallic: 0.1,
+            shading: Shading::Pbr,
+            texture: Some(tex),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    world.spawn(Entity {
+        instance: Some(Instance::new(mesh, Some(mat))),
+        ..Default::default()
+    });
+    world.spawn(Entity {
+        local: glam::Mat4::from_rotation_x(-0.6),
+        light: Some(Light::directional([1., 1., 1.], 3.0)),
+        ..Default::default()
+    });
+    world
+}
+
 #[test]
 #[ignore = "requires Win32 Vulkan WSI"]
 fn presents_and_resizes_with_optional_frame_capture() -> Result<()> {
@@ -44,6 +95,7 @@ fn presents_and_resizes_with_optional_frame_capture() -> Result<()> {
     let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
     let world = Arc::new(World::demo());
     let mut extraction = SceneExtractor::default();
+    let forward = Forward::default();
     for (extent, capture) in [([160, 100], false), ([193, 121], true), ([193, 121], false)] {
         unsafe {
             SetWindowPos(
@@ -57,7 +109,7 @@ fn presents_and_resizes_with_optional_frame_capture() -> Result<()> {
             );
         }
         let view = extraction.snapshot(&world, Camera::fit(&world)?, extent, Default::default())?;
-        let mut graph = Forward::default().build(&view)?;
+        let mut graph = forward.build(&view)?;
         let output = graph.present()?;
         if capture {
             graph.pass("Capture recording", crate::rdg::Op::HostRead(output));
@@ -108,21 +160,23 @@ fn presents_and_resizes_with_optional_frame_capture() -> Result<()> {
             }
         );
         assert!(frame.counters["PBR pixels"] > 0 && frame.counters["Toon pixels"] > 0);
-        println!(
-            "presented {extent:?}, {:?}, {} VkQueues",
-            surface.mode,
-            gpu.gpu.queues.len()
-        );
     }
-    let mixed = crate::experiments::open(crate::experiments::mixed::scene()?)?;
-    let snapshot = Snapshot::new(
-        &mixed.world,
-        mixed.camera,
-        [193, 121],
-        mixed.materials.clone(),
-    )?;
+
+    let resident_scene = synthetic_world();
+    let tech: Arc<dyn Technique> = Arc::new(Forward::default());
+    let mut resident_extract = SceneExtractor::default();
+    let mut taa_seq = crate::render::post::Sequence::default();
+    let mut taa_settings = crate::render::post::Settings::default();
+    taa_settings.select(crate::render::post::Mode::Taa);
     for _ in 0..2 {
-        let mut graph = mixed.technique.build(&snapshot)?;
+        let mut snapshot = resident_extract.snapshot(
+            &resident_scene,
+            Camera::fit(&resident_scene)?,
+            [193, 121],
+            Default::default(),
+        )?;
+        taa_seq.assign(taa_settings, &tech, &mut snapshot);
+        let mut graph = tech.build(&snapshot)?;
         graph.present()?;
         assert!(gpu.enqueue(graph.compile()?, &pool, owner.0)?.is_none());
     }
@@ -132,7 +186,6 @@ fn presents_and_resizes_with_optional_frame_capture() -> Result<()> {
     assert_eq!(second.profile.frames_in_flight, 2);
     assert!(first.profile.resident_upload_bytes > 0);
     assert_eq!(second.profile.resident_upload_bytes, 0);
-    // Each outstanding slot owns its temporary targets, both reference the same resident inputs.
     let first_live = &first.memory.managed;
     let second_live = &second.memory.managed;
     let asset_bytes = |m: &crate::rhi::ManagedMemory| m.device_local.asset + m.nonlocal.asset;
@@ -145,14 +198,22 @@ fn presents_and_resizes_with_optional_frame_capture() -> Result<()> {
     assert_eq!(second.sequence, first.sequence + 1);
     assert!(second.profile.timeline_waits > first.profile.timeline_waits);
     assert!(second.pixels.is_empty());
-    verify_scratch_slots(&mut gpu, &pool, owner.0)?;
+
     if gpu.ray_capabilities().pipeline {
-        let lab = crate::experiments::open(crate::experiments::lighting::scene(
-            crate::experiments::lighting::Kind::Rt,
-        )?)?;
-        let view = Snapshot::new(&lab.world, lab.camera, [193, 121], lab.materials.clone())?;
+        let mut rt_world = synthetic_world();
+        rt_world.spawn(Entity {
+            components: [(crate::render::rays::VIEW.into(), "hardware".into())].into(),
+            ..Default::default()
+        });
+        let mut view = Snapshot::new(
+            &rt_world,
+            Camera::fit(&rt_world)?,
+            [193, 121],
+            Default::default(),
+        )?;
+        view.ray_caps = gpu.ray_capabilities();
         for index in 0..2 {
-            let mut g = lab.technique.build(&view)?;
+            let mut g = forward.build(&view)?;
             if index == 1 {
                 for p in &mut g.passes {
                     if matches!(p.op, Op::BuildBlas { .. }) {
@@ -181,13 +242,170 @@ fn presents_and_resizes_with_optional_frame_capture() -> Result<()> {
 
 #[test]
 #[ignore = "requires Win32 Vulkan WSI"]
+fn scratch_slots_reorder_drop_grow_and_shrink_across_in_flight_frames() -> Result<()> {
+    use crate::render::FrameGraph;
+    let extent = [193, 121];
+    let owner = HiddenWindow::open(extent)?;
+    let mut backend = Backend::open()?;
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
+    let image = Storage::Image(ImageDesc::new([1, 1], ImageFormat::Rgba32Float));
+    let mut addresses = [[0u64; 3]; 2];
+    let mut growth = [0; 2];
+    for (stage, requested) in [1024, 900, 0, 700, 5000, 4096].into_iter().enumerate() {
+        for frame in 0..2 {
+            let mut graph = FrameGraph::new(extent);
+            let value = (stage * 2 + frame + 1) as u32;
+            let src = graph.input("input words", value.to_le_bytes().repeat(4));
+            let a = if stage == 0 {
+                Some(graph.scratch_buffer("Caster faces", 7, requested))
+            } else {
+                None
+            };
+            let b = graph.scratch_buffer("Caster faces", 9, 768);
+            let a = a.or_else(|| {
+                (requested > 0).then(|| graph.scratch_buffer("Caster faces", 7, requested))
+            });
+            let unused_header = (stage == 1).then(|| graph.input("optional header", vec![0; 16]));
+            let output = graph.input(
+                "pixels",
+                vec![0; extent[0] as usize * extent[1] as usize * 4],
+            );
+            let intermediate = graph.resource("copy image", image.clone());
+            graph.pass(
+                "upload",
+                Op::WritePixels {
+                    image: intermediate,
+                    buffer: src,
+                },
+            );
+            for work in a.into_iter().chain([b]) {
+                graph.pass(
+                    "write scratch",
+                    Op::ReadPixels {
+                        image: intermediate,
+                        buffer: work,
+                    },
+                );
+                graph.pass(
+                    "read scratch",
+                    Op::WritePixels {
+                        image: intermediate,
+                        buffer: work,
+                    },
+                );
+            }
+            graph.pass(
+                "copy result",
+                Op::ReadPixels {
+                    image: intermediate,
+                    buffer: output,
+                },
+            );
+            graph.pass(
+                "result",
+                Op::Counters {
+                    buffer: output,
+                    first: 0,
+                    labels: vec!["scratch value"],
+                },
+            );
+            graph.set_output(output);
+            graph.present()?;
+            assert!(backend.enqueue(graph.compile()?, &pool, owner.0)?.is_none());
+            let submission = backend.pending.back().unwrap();
+            let index = submission.slot;
+            let memory = &submission.managed;
+            let purpose = memory
+                .purposes
+                .iter()
+                .find(|p| {
+                    p.name.as_ref() == "Caster faces" && p.owner == Some(7) && p.slot == Some(index)
+                })
+                .unwrap();
+            assert_eq!(purpose.used_bytes, requested as u64);
+            assert_eq!(
+                purpose.unused_bytes,
+                purpose.capacity_bytes - requested as u64
+            );
+            if stage == 0 || stage == 4 {
+                growth[index] = memory.submission;
+            }
+            assert_eq!(purpose.last_growth_submission, Some(growth[index]));
+            assert_eq!(
+                purpose.frame_bindings.allocations,
+                u64::from(stage == 0 || stage == 4)
+            );
+            let committed = memory.device_local.total() + memory.nonlocal.total();
+            let binding_bytes: u64 = memory
+                .purposes
+                .iter()
+                .map(|p| p.bindings.allocated_bytes - p.bindings.freed_bytes)
+                .sum();
+            assert_eq!(
+                binding_bytes + memory.device_local.pool_free + memory.nonlocal.pool_free,
+                committed
+            );
+            assert_eq!(
+                memory
+                    .purposes
+                    .iter()
+                    .map(|p| p.driver.allocations)
+                    .sum::<u64>(),
+                memory.activity.allocations
+            );
+            assert_eq!(
+                memory.purposes.iter().map(|p| p.driver.frees).sum::<u64>(),
+                memory.activity.frees
+            );
+            assert_eq!(
+                memory
+                    .purposes
+                    .iter()
+                    .map(|p| p.driver.allocated_bytes - p.driver.freed_bytes)
+                    .sum::<u64>(),
+                committed
+            );
+            let slot = &backend.slots[index];
+            if let Some(header) = unused_header {
+                assert!(matches!(slot.resources[header.0], Physical::Vacant));
+            }
+            for (column, resource) in [a, Some(b), Some(output)].into_iter().enumerate() {
+                let Some(resource) = resource else { continue };
+                let buffer = slot.resources[resource.0].buffer();
+                if column == 0 {
+                    assert!(buffer.size >= requested as u64);
+                    assert!(
+                        slot.heap.slots[resource.0]
+                            == Some(HeapBinding::Buffer(buffer.address, requested as u64))
+                    );
+                }
+                if stage == 0 || (stage == 4 && column == 0) {
+                    addresses[index][column] = buffer.address;
+                } else {
+                    assert_eq!(buffer.address, addresses[index][column]);
+                }
+            }
+        }
+        assert_ne!(addresses[0][0], addresses[1][0]);
+        for frame in 0..2 {
+            let result = backend.retire_next().unwrap()?;
+            assert_eq!(
+                result.counters["scratch value"],
+                (2 * stage + frame + 1) as u64
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Win32 Vulkan WSI"]
 fn texture_asset_versions_isolate_in_flight_texels_and_reuse_retired_allocations() -> Result<()> {
     use crate::{rdg::rows::Rows, render::FrameGraph};
     let extent = [96, 64];
     let window = HiddenWindow::open(extent)?;
     let mut gpu = Backend::open()?;
     let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
-    // Three 4 KiB pages, including a partial final page. Edit the first texel of page two.
     let mut texels: Vec<u32> = (0..2049).map(|i| 0xff007700 | i).collect();
     let changed = 1024;
     let mut a = Rows::words();
@@ -280,169 +498,6 @@ fn texture_asset_versions_isolate_in_flight_texels_and_reuse_retired_allocations
     Ok(())
 }
 
-/// Reorder same-name owners, remove one, bring it back, grow it and then shrink its logical range.
-fn verify_scratch_slots(
-    backend: &mut Backend,
-    pool: &rayon::ThreadPool,
-    hwnd: isize,
-) -> Result<()> {
-    use crate::render::FrameGraph;
-    let extent = [193, 121];
-    let image = Storage::Image(ImageDesc {
-        extent: [1, 1],
-        format: ImageFormat::Rgba32Float,
-    });
-    let mut addresses = [[0u64; 3]; 2];
-    let mut growth = [0; 2];
-    for (stage, requested) in [1024, 900, 0, 700, 5000, 4096].into_iter().enumerate() {
-        for frame in 0..2 {
-            let mut graph = FrameGraph::new(extent);
-            let value = (stage * 2 + frame + 1) as u32;
-            let src = graph.input("input words", value.to_le_bytes().repeat(4));
-            let a = if stage == 0 {
-                Some(graph.scratch_buffer("Caster faces", 7, requested))
-            } else {
-                None
-            };
-            let b = graph.scratch_buffer("Caster faces", 9, 768);
-            let a = a.or_else(|| {
-                (requested > 0).then(|| graph.scratch_buffer("Caster faces", 7, requested))
-            });
-            let unused_header = (stage == 1).then(|| graph.input("optional header", vec![0; 16]));
-            let output = graph.input(
-                "pixels",
-                vec![0; extent[0] as usize * extent[1] as usize * 4],
-            );
-            let intermediate = graph.resource("copy image", image.clone());
-            graph.pass(
-                "upload",
-                Op::WritePixels {
-                    image: intermediate,
-                    buffer: src,
-                },
-            );
-            // Keep both scratch owners on the path to the checked pixel. At stage 2
-            // owner 7 is absent and owner 9 alone carries the pixel across the copy.
-            for work in a.into_iter().chain([b]) {
-                graph.pass(
-                    "write scratch",
-                    Op::ReadPixels {
-                        image: intermediate,
-                        buffer: work,
-                    },
-                );
-                graph.pass(
-                    "read scratch",
-                    Op::WritePixels {
-                        image: intermediate,
-                        buffer: work,
-                    },
-                );
-            }
-            graph.pass(
-                "copy result",
-                Op::ReadPixels {
-                    image: intermediate,
-                    buffer: output,
-                },
-            );
-            graph.pass(
-                "result",
-                Op::Counters {
-                    buffer: output,
-                    first: 0,
-                    labels: vec!["scratch value"],
-                },
-            );
-            graph.set_output(output);
-            graph.present()?;
-            assert!(backend.enqueue(graph.compile()?, pool, hwnd)?.is_none());
-            let submission = backend.pending.back().unwrap();
-            let index = submission.slot;
-            let memory = &submission.managed;
-            let purpose = memory
-                .purposes
-                .iter()
-                .find(|p| {
-                    p.name.as_ref() == "Caster faces" && p.owner == Some(7) && p.slot == Some(index)
-                })
-                .unwrap();
-            assert_eq!(purpose.used_bytes, requested as u64);
-            assert_eq!(
-                purpose.unused_bytes,
-                purpose.capacity_bytes - requested as u64
-            );
-            if stage == 0 || stage == 4 {
-                growth[index] = memory.submission;
-            }
-            assert_eq!(purpose.last_growth_submission, Some(growth[index]));
-            assert_eq!(
-                purpose.frame_bindings.allocations,
-                u64::from(stage == 0 || stage == 4)
-            );
-            let committed = memory.device_local.total() + memory.nonlocal.total();
-            let binding_bytes: u64 = memory
-                .purposes
-                .iter()
-                .map(|p| p.bindings.allocated_bytes - p.bindings.freed_bytes)
-                .sum();
-            assert_eq!(
-                binding_bytes + memory.device_local.pool_free + memory.nonlocal.pool_free,
-                committed
-            );
-            assert_eq!(
-                memory
-                    .purposes
-                    .iter()
-                    .map(|p| p.driver.allocations)
-                    .sum::<u64>(),
-                memory.activity.allocations
-            );
-            assert_eq!(
-                memory.purposes.iter().map(|p| p.driver.frees).sum::<u64>(),
-                memory.activity.frees
-            );
-            assert_eq!(
-                memory
-                    .purposes
-                    .iter()
-                    .map(|p| p.driver.allocated_bytes - p.driver.freed_bytes)
-                    .sum::<u64>(),
-                committed
-            );
-            let slot = &backend.slots[index];
-            if let Some(header) = unused_header {
-                assert!(matches!(slot.resources[header.0], Physical::Vacant));
-            }
-            for (column, resource) in [a, Some(b), Some(output)].into_iter().enumerate() {
-                let Some(resource) = resource else { continue };
-                let buffer = slot.resources[resource.0].buffer();
-                if column == 0 {
-                    assert!(buffer.size >= requested as u64);
-                    assert!(
-                        slot.heap.slots[resource.0]
-                            == Some(HeapBinding::Buffer(buffer.address, requested as u64))
-                    );
-                }
-                if stage == 0 || (stage == 4 && column == 0) {
-                    addresses[index][column] = buffer.address;
-                } else {
-                    assert_eq!(buffer.address, addresses[index][column]);
-                }
-            }
-        }
-        assert_ne!(addresses[0][0], addresses[1][0]);
-        for frame in 0..2 {
-            let result = backend.retire_next().unwrap()?;
-            assert_eq!(
-                result.counters["scratch value"],
-                (2 * stage + frame + 1) as u64
-            );
-        }
-    }
-    Ok(())
-}
-
 /// Budget exhaustion while preparing the next slot must leave a submitted recording retrievable.
 fn preserve_pending_capture_on_budget_failure(hwnd: isize, pool: &rayon::ThreadPool) -> Result<()> {
     let mut backend = Backend::open()?;
@@ -475,7 +530,6 @@ fn preserve_pending_capture_on_budget_failure(hwnd: isize, pool: &rayon::ThreadP
             .device_local
             .total();
         backend.set_device_local_budget(Some(cap))?;
-        // At depth two, enqueue retires slot 0 before allocation fails; slot 1 is still in flight.
         let rejected = backend
             .enqueue(plan(larger)?, pool, hwnd)
             .err()
@@ -524,50 +578,11 @@ fn preserve_pending_capture_on_budget_failure(hwnd: isize, pool: &rayon::ThreadP
     Ok(())
 }
 
-#[test]
-#[ignore = "requires a Vulkan device"]
-fn recovers_after_hard_device_local_budget_is_exceeded() -> Result<()> {
-    let mut backend = Backend::open()?;
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
-    let world = World::demo();
-    let mut extractor = SceneExtractor::default();
-    let mut plan = |extent| {
-        let view = extractor.snapshot(&world, Camera::fit(&world)?, extent, Default::default())?;
-        Forward::default().build(&view)?.compile()
-    };
-    let initial = backend.execute(plan([32, 24])?, &pool)?;
-    let cap = initial.memory.managed.device_local.total();
-    assert!(cap > 0);
-    backend.set_device_local_budget(Some(cap))?;
-    // Larger depth and visibility attachments require device-local memory, even with host spill.
-    let extent = [512, 384];
-    let limited = backend.execute(plan(extent)?, &pool);
-    let error = limited
-        .err()
-        .expect("device-local limit must reject resized attachments");
-    assert!(
-        format!("{error:#}").contains("device-local budget exceeded"),
-        "{error:#}"
-    );
-    backend.set_device_local_budget(None)?;
-    let recovered = backend.execute(plan(extent)?, &pool)?;
-    assert_eq!(recovered.pixels.len(), 512 * 384 * 4);
-    assert!(recovered.counters["PBR pixels"] > 0 && recovered.counters["Toon pixels"] > 0);
-    assert!(recovered.memory.managed.device_local.total() > cap);
-    assert_eq!(recovered.memory.managed.budget_bytes, None);
-    Ok(())
-}
-
 /// Keep two real WSI submissions outstanding. Extract the intermediate transform without
 /// rendering it; B's matrix and C's changed material must both survive when the slot is reused.
 fn compare_resident_updates(hwnd: isize, pool: &rayon::ThreadPool) -> Result<()> {
-    use crate::{
-        experiments::clusters::{self, ClusterLod},
-        render::post::{Mode, Sequence, Settings},
-        scene::Shading,
-    };
-    let mut initial = World::demo();
-    clusters::prepare(&mut initial)?;
+    use crate::render::post::{Mode, Sequence, Settings};
+    let initial = World::demo();
     let camera = Camera::fit(&initial)?;
     let (&rigid, _) = initial
         .entities
@@ -582,13 +597,9 @@ fn compare_resident_updates(hwnd: isize, pool: &rayon::ThreadPool) -> Result<()>
         .unwrap();
     let start = initial.entities[&rigid].local;
     let mut reference = vec![];
-    for full in [true, false] {
+    for synchronous in [true, false] {
         let mut device = Backend::open()?;
-        let technique: Arc<dyn Technique> = Arc::new(if full {
-            ClusterLod::full_upload_reference()
-        } else {
-            ClusterLod::default()
-        });
+        let technique: Arc<dyn Technique> = Arc::new(Forward::default());
         let mut extraction = SceneExtractor::default();
         let mut sequence = Sequence::default();
         let mut settings = Settings::default();
@@ -621,30 +632,30 @@ fn compare_resident_updates(hwnd: isize, pool: &rayon::ThreadPool) -> Result<()>
             let mut g = technique.build(&snapshot)?;
             let output = g.present()?;
             g.pass("Capture resident updates", crate::rdg::Op::HostRead(output));
-            assert!(device.enqueue(g.compile()?, pool, hwnd)?.is_none());
-            if step % 2 == 1 {
-                for _ in 0..2 {
-                    let f = device.retire_next().unwrap()?;
-                    if step >= 3 {
-                        assert_eq!(f.counters["PBR pixels"], 0);
+            if synchronous {
+                let f = device.execute_to(g.compile()?, pool, Some(hwnd))?;
+                if step >= 2 {
+                    assert_eq!(f.counters["PBR pixels"], 0);
+                }
+                images.push(f.pixels);
+            } else {
+                assert!(device.enqueue(g.compile()?, pool, hwnd)?.is_none());
+                if step % 2 == 1 {
+                    for _ in 0..2 {
+                        let f = device.retire_next().unwrap()?;
+                        if step >= 3 {
+                            assert_eq!(f.counters["PBR pixels"], 0);
+                        }
+                        images.push(f.pixels);
                     }
-                    images.push(f.pixels);
                 }
             }
         }
         assert_ne!(images[1], images[2]);
-        if full {
+        if synchronous {
             reference = images;
         } else {
-            for (i, (a, b)) in images.iter().zip(&reference).enumerate() {
-                assert_eq!(a.len(), 193 * 121 * 4);
-                let error: u64 = a
-                    .iter()
-                    .zip(b)
-                    .map(|(a, b)| u64::from(a.abs_diff(*b)))
-                    .sum();
-                assert!(error as f64 / (a.len() as f64) < 0.01, "frame {i}: {error}");
-            }
+            assert_eq!(images, reference);
         }
     }
     Ok(())

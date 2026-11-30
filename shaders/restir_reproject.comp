@@ -30,7 +30,7 @@ uint historyPixel(uvec2 xy, Surface surface, MotionSample sampleValue) {
         if(distance2>=best) continue;
         uint i=indexAt(uvec2(p));
         if(previous[i].tag!=sampleValue.previousTag || dot(previous[i].normal,surfaceNormal(surface))<0.93) continue;
-        if(abs(previous[i].depth-sampleValue.previousDepth)>max(2e-6,0.03*(1.0-sampleValue.previousDepth))) continue;
+        if(abs(previous[i].depth-sampleValue.previousDepth)>max(2e-6,0.03*sampleValue.previousDepth)) continue;
         best=distance2;
         result=i;
     }

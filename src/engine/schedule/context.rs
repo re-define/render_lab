@@ -1,40 +1,257 @@
 use super::{Edit, SimulationData, SystemAccess, TransformTargets};
-use crate::scene::{Field, Id, LocalPose, PoseLayout, Stored, World};
+use crate::scene::{EntityWrite, Id, LocalPose, PoseLayout, World, pool::RestorableTyped};
 use anyhow::{Context, Result, ensure};
 use glam::Mat4;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use std::{borrow::Cow, sync::Arc};
+use std::{
+    any::{Any, TypeId},
+    borrow::Cow,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
-pub(super) enum ComponentUpdate {
+pub(super) trait StagedBatch: Send + Sync {
+    fn key(&self) -> &'static str;
+    fn batch_type_id(&self) -> TypeId;
+    fn as_any_mut(&mut self) -> &mut dyn Any;
+    fn merge_from(&mut self, other: Box<dyn StagedBatch>) -> Result<(), Box<dyn StagedBatch>>;
+    fn apply_timed(
+        self: Box<Self>,
+        world: &mut World,
+        undo: Option<&mut Vec<Undo>>,
+        capture: Option<&mut Duration>,
+        counts: Option<&mut super::CommitCounts>,
+    );
+}
+
+pub(super) trait UndoBatch: Send + Sync {
+    fn restore(self: Box<Self>, world: &mut World);
+}
+
+struct TypedBatch<T> {
+    key: &'static str,
+    entries: Vec<(Id, T, bool)>,
+}
+
+enum PreviousTyped<T> {
+    Absent,
+    Typed(Arc<T>),
     Raw(Value),
-    Binding(Arc<dyn Stored>),
-    State(Arc<dyn Stored>),
+}
+
+struct UndoTypedBatch<T> {
+    key: &'static str,
+    entries: Vec<(Id, PreviousTyped<T>)>,
+}
+
+impl<T: Clone + Serialize + Send + Sync + 'static> UndoBatch for UndoTypedBatch<T> {
+    fn restore(self: Box<Self>, world: &mut World) {
+        for (id, prev) in self.entries.into_iter().rev() {
+            match prev {
+                PreviousTyped::Absent => world.remove_typed_component(id, self.key),
+                PreviousTyped::Raw(val) => {
+                    world.set_setting_if_present(id, self.key, val);
+                }
+                PreviousTyped::Typed(arc) => {
+                    if !world.entities.rows.contains_key(&id) {
+                        continue;
+                    }
+                    let mut had_raw = false;
+                    if world
+                        .entities
+                        .rows
+                        .get(&id)
+                        .is_some_and(|r| r.components.contains_key(self.key))
+                        && let Some(row) = Arc::make_mut(&mut world.entities.rows).get_mut(&id)
+                    {
+                        had_raw = row.components.remove(self.key).is_some();
+                    }
+                    if had_raw {
+                        world.entities.clear_raw_owners();
+                    }
+                    let rows = Arc::make_mut(&mut world.entities.rows);
+                    let col = world.entities.pool.column_mut::<T>(self.key, rows);
+                    let existed = col.contains(id);
+                    col.restore_arc(id, arc);
+                    if !existed {
+                        world.entities.clear_mixed_owners();
+                    }
+                    world.entities.record_write(
+                        id,
+                        if existed || had_raw {
+                            EntityWrite::TypedValue(self.key)
+                        } else {
+                            EntityWrite::TypedMembership(self.key)
+                        },
+                    );
+                    world.binding_changed(self.key);
+                }
+            }
+        }
+    }
+}
+
+impl<T: Clone + Serialize + Send + Sync + 'static> StagedBatch for TypedBatch<T> {
+    fn key(&self) -> &'static str {
+        self.key
+    }
+    fn batch_type_id(&self) -> TypeId {
+        TypeId::of::<T>()
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+    fn merge_from(&mut self, other: Box<dyn StagedBatch>) -> Result<(), Box<dyn StagedBatch>> {
+        if other.key() != self.key || other.batch_type_id() != TypeId::of::<T>() {
+            return Err(other);
+        }
+        let mut other = other;
+        let other_typed = other.as_any_mut().downcast_mut::<Self>().unwrap();
+        self.entries.append(&mut other_typed.entries);
+        Ok(())
+    }
+    fn apply_timed(
+        self: Box<Self>,
+        world: &mut World,
+        undo: Option<&mut Vec<Undo>>,
+        capture: Option<&mut Duration>,
+        counts: Option<&mut super::CommitCounts>,
+    ) {
+        let len = self.entries.len();
+        let mut counts = counts;
+        if let Some(c) = counts.as_deref_mut() {
+            c.writes += len;
+            c.components += len;
+        }
+        let Some(undo_out) = undo else {
+            let mut binding_dirty = false;
+            for (id, value, binding) in self.entries {
+                if world.set_typed_if_present(id, self.key, value, false) && binding {
+                    binding_dirty = true;
+                }
+            }
+            if binding_dirty {
+                world.binding_changed(self.key);
+            }
+            return;
+        };
+
+        let started = capture.as_ref().map(|_| Instant::now());
+        let mut revert_entries = Vec::with_capacity(len);
+        let mut binding_dirty = false;
+        for (id, value, binding) in self.entries {
+            if !world.entities.rows.contains_key(&id) {
+                continue;
+            }
+            let mut prior_raw = None;
+            if world
+                .entities
+                .rows
+                .get(&id)
+                .is_some_and(|r| r.components.contains_key(self.key))
+                && let Some(row) = Arc::make_mut(&mut world.entities.rows).get_mut(&id)
+            {
+                prior_raw = row.components.remove(self.key);
+            }
+            if prior_raw.is_some() {
+                world.entities.clear_raw_owners();
+            }
+            let rows = Arc::make_mut(&mut world.entities.rows);
+            let prior_arc = world
+                .entities
+                .pool
+                .column_mut::<T>(self.key, rows)
+                .upsert_capturing(id, value);
+            if prior_arc.is_none() {
+                world.entities.clear_mixed_owners();
+            }
+            let existed = prior_arc.is_some() || prior_raw.is_some();
+            world.entities.record_write(
+                id,
+                if existed {
+                    EntityWrite::TypedValue(self.key)
+                } else {
+                    EntityWrite::TypedMembership(self.key)
+                },
+            );
+            if binding {
+                binding_dirty = true;
+            }
+            let prev = if let Some(arc) = prior_arc {
+                PreviousTyped::Typed(arc)
+            } else if let Some(raw) = prior_raw {
+                PreviousTyped::Raw(raw)
+            } else {
+                PreviousTyped::Absent
+            };
+            revert_entries.push((id, prev));
+        }
+        if binding_dirty {
+            world.binding_changed(self.key);
+        }
+        let recorded = revert_entries.len();
+        if recorded > 0 {
+            undo_out.push(Undo::TypedBatch(Box::new(UndoTypedBatch {
+                key: self.key,
+                entries: revert_entries,
+            })));
+            if let (Some(total), Some(started)) = (capture, started) {
+                *total += started.elapsed();
+            }
+            if let Some(c) = counts {
+                c.undo_records += recorded;
+            }
+        }
+    }
 }
 
 pub(super) enum Change {
     Pose(LocalPose),
     PublishedPose(Id, PoseLayout, Vec<Mat4>),
-    Component(Id, &'static str, ComponentUpdate),
-    Resource(
-        &'static str,
-        std::sync::Arc<dyn std::any::Any + Send + Sync>,
-    ),
+    RawComponent(Id, &'static str, Value),
+    TypedBatch(Box<dyn StagedBatch>),
+    Resource(&'static str, Arc<dyn Any + Send + Sync>),
     Whole(Edit),
 }
 
 pub(super) enum Undo {
-    Field(Id, &'static str, Option<Field>),
+    Pose(LocalPose),
+    RawComponent {
+        id: Id,
+        key: &'static str,
+        prior_typed: Option<Box<dyn RestorableTyped>>,
+        prior_raw: Option<Value>,
+    },
+    TypedBatch(Box<dyn UndoBatch>),
     Other(Edit),
 }
+
 impl Undo {
     pub fn restore(self, world: &mut World) {
         match self {
-            Self::Field(id, key, Some(value)) => {
-                world.entities.replace_field(id, key, value);
-                world.binding_changed(key);
+            Self::Pose(pose) => pose.apply(world),
+            Self::RawComponent {
+                id,
+                key,
+                prior_typed,
+                prior_raw,
+            } => {
+                if let Some(restorable) = prior_typed {
+                    let rows = Arc::make_mut(&mut world.entities.rows);
+                    restorable.restore(&mut world.entities.pool, rows, id);
+                    world.entities.clear_raw_owners();
+                    world
+                        .entities
+                        .record_write(id, EntityWrite::TypedValue(key));
+                    world.binding_changed(key);
+                } else if let Some(raw) = prior_raw {
+                    world.set_setting_if_present(id, key, raw);
+                } else {
+                    world.remove_typed_component(id, key);
+                }
             }
-            Self::Field(id, key, None) => world.remove_typed_component(id, key),
+            Self::TypedBatch(batch) => batch.restore(world),
             Self::Other(revert) => revert(world),
         }
     }
@@ -45,14 +262,14 @@ impl Change {
         &self,
         world: &World,
         counts: Option<&mut super::CommitCounts>,
-    ) -> Option<Edit> {
+    ) -> Option<Undo> {
         Some(match self {
             Self::Pose(pose) => {
                 let old = pose.previous(world);
                 if let Some(c) = counts {
                     c.undo_pose_bytes += old.matrix_bytes();
                 }
-                Box::new(move |w| old.apply(w))
+                Undo::Pose(old)
             }
             Self::PublishedPose(_, layout, _) => {
                 let old: Vec<_> = layout
@@ -63,67 +280,84 @@ impl Change {
                 if let Some(c) = counts {
                     c.undo_pose_bytes += old.len() * size_of::<Mat4>();
                 }
-                Box::new(move |w| {
+                Undo::Other(Box::new(move |w| {
                     for (id, local) in old {
                         let _ = w.set_local(id, local);
                     }
-                })
+                }))
             }
-            Self::Component(..) => unreachable!("field swaps retain the previous value"),
+            Self::RawComponent(..) | Self::TypedBatch(..) => {
+                unreachable!("component updates capture undo inline")
+            }
             Self::Resource(key, _) => {
                 let key = *key;
                 let old = world.simulation_resources.get(key).cloned();
-                Box::new(move |w| match old {
+                Undo::Other(Box::new(move |w| match old {
                     Some(old) => {
                         w.simulation_resources.insert(key, old);
                     }
                     None => {
                         w.simulation_resources.remove(key);
                     }
-                })
+                }))
             }
             Self::Whole(_) => {
                 let old = world.clone();
-                Box::new(move |w| *w = old)
+                Undo::Other(Box::new(move |w| *w = old))
             }
         })
     }
+
     pub(super) fn apply(self, world: &mut World, undo: Option<&mut Vec<Undo>>) {
-        self.apply_timed(world, undo, None, None);
+        self.apply_timed(world, undo, None, None, None);
     }
+
     pub(super) fn apply_timed(
         self,
         world: &mut World,
         undo: Option<&mut Vec<Undo>>,
-        capture: Option<&mut std::time::Duration>,
+        capture: Option<&mut Duration>,
         mut counts: Option<&mut super::CommitCounts>,
+        fixed_clock: Option<&'static str>,
     ) {
+        if let Self::TypedBatch(batch) = self {
+            batch.apply_timed(world, undo, capture, counts);
+            return;
+        }
         if let Some(c) = counts.as_deref_mut() {
-            c.writes += 1;
             match &self {
-                Self::Component(..) => c.components += 1,
-                Self::Pose(p) => c.pose_bytes += p.matrix_bytes(),
-                Self::PublishedPose(_, _, locals) => c.pose_bytes += size_of_val(locals.as_slice()),
-                _ => {}
+                Self::RawComponent(..) => {
+                    c.writes += 1;
+                    c.components += 1;
+                }
+                Self::Pose(p) => {
+                    c.writes += p.len().max(1);
+                    c.pose_bytes += p.matrix_bytes();
+                }
+                Self::PublishedPose(_, _, locals) => {
+                    c.writes += 1;
+                    c.pose_bytes += size_of_val(locals.as_slice());
+                }
+                _ => c.writes += 1,
             }
         }
-        if let Self::Component(id, key, update) = self {
+        if let Self::RawComponent(id, key, value) = self {
             let started = if undo.is_some() {
-                capture.as_ref().map(|_| std::time::Instant::now())
+                capture.as_ref().map(|_| Instant::now())
             } else {
                 None
             };
-            let binding = !matches!(update, ComponentUpdate::State(_));
-            let field = match update {
-                ComponentUpdate::Raw(v) => Field::Json(v),
-                ComponentUpdate::State(v) | ComponentUpdate::Binding(v) => Field::typed(v),
-            };
-            if let Some(old) = world.entities.replace_field(id, key, field) {
-                if binding {
-                    world.binding_changed(key);
-                }
+            if let Some((prior_typed, prior_raw)) =
+                world.entities.write_raw_capturing(id, key, value)
+            {
+                world.binding_changed(key);
                 if let Some(undo) = undo {
-                    undo.push(Undo::Field(id, key, old));
+                    undo.push(Undo::RawComponent {
+                        id,
+                        key,
+                        prior_typed,
+                        prior_raw,
+                    });
                     if let (Some(total), Some(started)) = (capture, started) {
                         *total += started.elapsed();
                     }
@@ -135,20 +369,44 @@ impl Change {
             return;
         }
         if let Some(undo) = undo
-            && let Some(edit) =
+            && let Some(entry) =
                 super::timed(capture, || self.capture_undo(world, counts.as_deref_mut()))
         {
-            undo.push(Undo::Other(edit));
+            undo.push(entry);
             if let Some(c) = counts {
                 c.undo_records += 1;
             }
         }
         match self {
-            Self::Pose(pose) => pose.apply(world),
+            Self::Pose(pose) => {
+                if let Some(clock) = fixed_clock {
+                    for &(id, next_local) in pose.entries() {
+                        if let Some(e) = world.entities.get(&id)
+                            && e.local != next_local
+                            && !world.substep_history.contains_key(&id)
+                        {
+                            let prior = crate::animation::TransformTRS::from_mat4(e.local);
+                            Arc::make_mut(&mut world.substep_history).insert(id, (clock, prior));
+                        }
+                    }
+                }
+                pose.apply(world);
+            }
             Self::PublishedPose(owner, layout, locals) => {
+                if let Some(clock) = fixed_clock {
+                    for (&id, &next_local) in layout.joints().iter().zip(&locals) {
+                        if let Some(e) = world.entities.get(&id)
+                            && e.local != next_local
+                            && !world.substep_history.contains_key(&id)
+                        {
+                            let prior = crate::animation::TransformTRS::from_mat4(e.local);
+                            Arc::make_mut(&mut world.substep_history).insert(id, (clock, prior));
+                        }
+                    }
+                }
                 world.entities.publish_pose(owner, layout, locals)
             }
-            Self::Component(..) => unreachable!(),
+            Self::RawComponent(..) | Self::TypedBatch(..) => unreachable!(),
             Self::Resource(key, value) => {
                 world.simulation_resources.insert(key, value);
             }
@@ -187,6 +445,51 @@ impl<'w> SystemContext<'w> {
         self.changes
     }
 
+    fn push_coalesced(&mut self, incoming: Change) {
+        match incoming {
+            Change::Pose(pose) => {
+                for existing in self.changes.iter_mut().rev().take(8) {
+                    match existing {
+                        Change::Pose(prev) => {
+                            prev.append(pose);
+                            return;
+                        }
+                        Change::TypedBatch(_) | Change::RawComponent(..) | Change::Resource(..) => {
+                            continue;
+                        }
+                        Change::PublishedPose(..) | Change::Whole(_) => break,
+                    }
+                }
+                self.changes.push(Change::Pose(pose));
+            }
+            Change::TypedBatch(mut batch) => {
+                let key = batch.key();
+                let tid = batch.batch_type_id();
+                for existing in self.changes.iter_mut().rev().take(8) {
+                    match existing {
+                        Change::TypedBatch(prev)
+                            if prev.key() == key && prev.batch_type_id() == tid =>
+                        {
+                            match prev.merge_from(batch) {
+                                Ok(()) => return,
+                                Err(unmerged) => {
+                                    batch = unmerged;
+                                    break;
+                                }
+                            }
+                        }
+                        Change::RawComponent(_, k, _) if *k == key => break,
+                        Change::TypedBatch(prev) if prev.key() == key => break,
+                        Change::Whole(_) => break,
+                        _ => continue,
+                    }
+                }
+                self.changes.push(Change::TypedBatch(batch));
+            }
+            other => self.changes.push(other),
+        }
+    }
+
     /// Evaluate independently against the same immutable substep snapshot. An error
     /// discards the whole group. Successful edit lists retain input order on commit.
     pub fn for_each_parallel<T: Sync>(
@@ -207,17 +510,16 @@ impl<'w> SystemContext<'w> {
     ) -> Result<()> {
         use rayon::prelude::*;
         if items.len() <= 1 {
-            let checkpoint = self.changes.len();
-            if let Some(one) = items.first()
-                && let Err(err) = f(&mut init(), one, self)
-            {
-                self.changes.truncate(checkpoint);
-                return Err(err);
+            let mut single = SystemContext::new(self.world, self.access, self.targets);
+            if let Some(one) = items.first() {
+                f(&mut init(), one, &mut single)?;
+            }
+            for change in single.finish() {
+                self.push_coalesced(change);
             }
             return Ok(());
         }
         let (world, access, targets) = (self.world, self.access, self.targets);
-        // Keep several independent chunks per worker and one ordered edit buffer per chunk.
         let grain = items
             .len()
             .div_ceil(4 * rayon::current_num_threads())
@@ -232,8 +534,11 @@ impl<'w> SystemContext<'w> {
                 Ok(child.finish())
             })
             .collect::<Result<Vec<_>>>()?;
-        self.changes.reserve(batches.iter().map(Vec::len).sum());
-        self.changes.extend(batches.into_iter().flatten());
+        for batch in batches {
+            for change in batch {
+                self.push_coalesced(change);
+            }
+        }
         Ok(())
     }
 
@@ -312,7 +617,7 @@ impl<'w> SystemContext<'w> {
             }
             Ok(())
         })?;
-        self.changes.push(Change::Pose(pose));
+        self.push_coalesced(Change::Pose(pose));
         Ok(())
     }
     /// Publish one complete layout of local joint transforms. Readers that missed
@@ -345,37 +650,52 @@ impl<'w> SystemContext<'w> {
     }
     pub fn set_component(&mut self, id: Id, key: &'static str, value: Value) -> Result<()> {
         self.check_component_target(id, key)?;
-        self.changes
-            .push(Change::Component(id, key, ComponentUpdate::Raw(value)));
+        self.changes.push(Change::RawComponent(id, key, value));
         Ok(())
     }
-    pub fn set_typed_component<T: Serialize + Send + Sync + 'static>(
+    pub fn set_typed_component<T: Clone + Serialize + Send + Sync + 'static>(
         &mut self,
         id: Id,
         key: &'static str,
         value: T,
     ) -> Result<()> {
-        self.check_component_target(id, key)?;
-        self.changes.push(Change::Component(
-            id,
-            key,
-            ComponentUpdate::Binding(Arc::new(value)),
-        ));
-        Ok(())
+        self.stage_typed(id, key, value, true)
     }
     /// Write dynamic state from a bound system whose rig, fixtures and owner stay unchanged.
-    pub(crate) fn set_bound_state<T: Serialize + Send + Sync + 'static>(
+    pub(crate) fn set_bound_state<T: Clone + Serialize + Send + Sync + 'static>(
         &mut self,
         id: Id,
         key: &'static str,
         value: T,
     ) -> Result<()> {
+        self.stage_typed(id, key, value, false)
+    }
+    fn stage_typed<T: Clone + Serialize + Send + Sync + 'static>(
+        &mut self,
+        id: Id,
+        key: &'static str,
+        value: T,
+        changes_binding: bool,
+    ) -> Result<()> {
         self.check_component_target(id, key)?;
-        self.changes.push(Change::Component(
-            id,
+        let tid = TypeId::of::<T>();
+        for existing in self.changes.iter_mut().rev().take(8) {
+            match existing {
+                Change::TypedBatch(prev) if prev.key() == key && prev.batch_type_id() == tid => {
+                    let typed = prev.as_any_mut().downcast_mut::<TypedBatch<T>>().unwrap();
+                    typed.entries.push((id, value, changes_binding));
+                    return Ok(());
+                }
+                Change::RawComponent(_, k, _) if *k == key => break,
+                Change::TypedBatch(prev) if prev.key() == key => break,
+                Change::Whole(_) => break,
+                _ => continue,
+            }
+        }
+        self.changes.push(Change::TypedBatch(Box::new(TypedBatch {
             key,
-            ComponentUpdate::State(Arc::new(value)),
-        ));
+            entries: vec![(id, value, changes_binding)],
+        })));
         Ok(())
     }
     fn check_component_target(&self, id: Id, key: &'static str) -> Result<()> {
@@ -418,20 +738,12 @@ impl<'w> SystemContext<'w> {
             self.access.name
         );
 
-        self.changes
-            .push(Change::Resource(key, std::sync::Arc::new(value)));
+        self.changes.push(Change::Resource(key, Arc::new(value)));
         Ok(())
     }
     pub fn world(&self) -> Result<&'w World> {
         self.access.require(SimulationData::World, false)?;
         Ok(self.world)
-    }
-    pub fn edit_world(&mut self, edit: Edit) -> Result<()> {
-        // A closure with &mut World can both inspect and modify arbitrary data.
-        self.access.require(SimulationData::World, false)?;
-        self.access.require(SimulationData::World, true)?;
-        self.changes.push(Change::Whole(edit));
-        Ok(())
     }
 }
 

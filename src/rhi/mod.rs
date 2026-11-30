@@ -8,11 +8,11 @@ mod heap;
 mod memory;
 mod ngx;
 mod pipeline;
+mod pipeline_cache;
 mod prepare;
 mod present;
 mod purposes;
 mod queues;
-mod raster_queries;
 mod ray;
 mod record;
 mod retire;
@@ -21,10 +21,10 @@ mod streaming;
 pub mod timeline;
 mod transient;
 
-pub use frame::{
-    AllocationInfo, Frame, FrameCounters, FrameMemory, FrameProfile, PassReport, RasterCounts,
-};
+pub use frame::{AllocationInfo, Frame, FrameCounters, FrameMemory, FrameProfile, PassReport};
 use heap::Heap;
+#[cfg(test)]
+use heap::HeapBinding;
 use memory::Class;
 pub use memory::{AllocationActivity, Class as MemoryClass, ManagedMemory, MemoryBreakdown};
 use pipeline::Pipeline;
@@ -53,6 +53,7 @@ enum Physical {
     Buffer(Buffer),
     SharedBuffer(Arc<Buffer>),
     Image(Image, ImageDesc),
+    ImageView(device::ImageSubView),
     Acceleration(Box<ray::Acceleration>),
     StaticBlas {
         blas: Arc<ray::StaticBlas>,
@@ -65,6 +66,22 @@ impl Physical {
     fn image(&self) -> &Image {
         match self {
             Self::Image(i, ..) => i,
+            _ => unreachable!(),
+        }
+    }
+
+    fn attachment_view(&self) -> vk::ImageView {
+        match self {
+            Self::Image(i, ..) => i.view,
+            Self::ImageView(v) => v.view,
+            _ => unreachable!(),
+        }
+    }
+
+    fn image_copy_target(&self) -> (vk::Image, vk::ImageSubresourceRange) {
+        match self {
+            Self::Image(i, ..) => (i.raw, i.range),
+            Self::ImageView(v) => (v.parent_raw, v.range),
             _ => unreachable!(),
         }
     }
@@ -108,6 +125,7 @@ pub struct Backend {
     histories: HistoryBuffers,
     parked_histories: HistoryBuffers,
     parked_waits: HashMap<u64, Vec<u64>>,
+    parked_costs: queues::PassCostHistory,
     secondary_active: bool,
     frame_numbers: [u64; 2],
     submitted_frames: u64,
@@ -148,16 +166,7 @@ impl Backend {
     }
 
     pub fn open() -> Result<Self> {
-        Self::open_device(false)
-    }
-
-    /// Count native fragment invocations and depth-passing samples per draw.
-    pub fn open_with_raster_queries() -> Result<Self> {
-        Self::open_device(true)
-    }
-
-    fn open_device(raster_queries: bool) -> Result<Self> {
-        let gpu = Gpu::open(raster_queries)?;
+        let gpu = Gpu::open()?;
         if let Some(value) = std::env::var_os("RENDER_LAB_GPU_BUDGET_MIB") {
             let mib: u64 = value
                 .to_str()
@@ -196,6 +205,7 @@ impl Backend {
             histories: HashMap::new(),
             parked_histories: Default::default(),
             parked_waits: Default::default(),
+            parked_costs: Default::default(),
             secondary_active: false,
             frame_numbers: [0; 2],
             submitted_frames: 0,
@@ -273,11 +283,13 @@ impl Backend {
         if self.secondary_active != secondary {
             std::mem::swap(&mut self.histories, &mut self.parked_histories);
             std::mem::swap(&mut self.timelines.histories, &mut self.parked_waits);
+            std::mem::swap(&mut self.timelines.cost_history, &mut self.parked_costs);
             self.secondary_active = secondary;
         }
         if !has_secondary {
             self.parked_histories.clear();
             self.parked_waits.clear();
+            self.parked_costs = Default::default();
         }
     }
 
@@ -292,6 +304,7 @@ impl Backend {
         self.histories.clear();
         self.parked_histories.clear();
         self.parked_waits.clear();
+        self.parked_costs = Default::default();
         for slot in &mut self.slots {
             slot.clear();
         }
@@ -312,15 +325,17 @@ impl Backend {
         {
             self.surface = Some(present::Surface::new(&self.gpu, hwnd)?);
         }
-        let queue_count = queues::queue_count_for_frame(
-            &self.gpu.name,
+        let queue_count = self.timelines.cost_history.choose_queue_count(
             self.gpu.queues.len(),
             self.gpu.explicit_queue_count,
-            &plan,
+            &plan.commands,
         );
         plan.commands.queue_limit = queue_count;
         queues::remove_semaphore_covered_reads(&mut plan.commands, queue_count);
-        let reuse = transient::Reuse::plan(&mut plan, queue_count);
+        let reuse = transient::Reuse::plan_with(&mut plan, queue_count, |desc, declared| {
+            self.gpu
+                .transient_image_req(desc, Image::usage_for(desc.format, declared))
+        });
         let uploads = self.prepare_with_budget(&plan, index, &reuse)?;
         let (tile_upload, tile_allocation, atlas_versions) =
             Self::prepare_atlases(&mut plan, &mut self.slots[index].resources);

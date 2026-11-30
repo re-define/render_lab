@@ -21,11 +21,6 @@ pub struct FrameProducts {
     pub(crate) atlas_build: (u64, usize),
     pub(crate) instance_visits: usize,
 }
-impl FrameProducts {
-    pub fn cluster_blas(&self) -> Option<Resource> {
-        self.cluster_shadow.map(|cluster| cluster.blas)
-    }
-}
 
 pub struct FrameGraph {
     pub(super) graph: Graph,
@@ -51,9 +46,6 @@ impl FrameGraph {
     }
     pub fn products(&self) -> &FrameProducts {
         &self.products
-    }
-    pub fn products_mut(&mut self) -> &mut FrameProducts {
-        &mut self.products
     }
     /// Select the BGRA display buffer or the explicit byte buffer of an offscreen probe.
     pub fn set_output(&mut self, resource: Resource) {

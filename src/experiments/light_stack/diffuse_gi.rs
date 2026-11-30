@@ -26,6 +26,7 @@ struct Inputs<'a> {
     pub scene: &'a RayScene,
     pub raster: [Resource; 3],
     pub surface: Resource,
+    pub surface_hits: Resource,
     pub config: Resource,
     pub lights: Resource,
     pub history: Resource,
@@ -84,6 +85,7 @@ pub(in crate::experiments) fn stage(s: &Snapshot, mode: DiffuseGi) -> super::Add
                 scene: scene.material_hits.as_ref().unwrap_or(&scene.occluders),
                 raster: scene.raster,
                 surface: scene.current,
+                surface_hits: scene.surface_hits,
                 config: scene.config,
                 lights: scene.lights,
                 history: scene.history,
@@ -202,6 +204,7 @@ fn trace(
     trace_inputs.extend([(cache, RW), (scratch, RW), (paths, W)]);
     if let RayScene::Hardware(native) = i.scene {
         if native.inline_queries {
+            trace_inputs.push((i.surface_hits, R));
             g.pass_in(
                 crate::rdg::PassPhase::Lighting,
                 "GI-1.2 trace inline probe paths",
@@ -222,9 +225,16 @@ fn trace(
                     )
                 })
                 .collect();
-            native.probes(g, [tiles[0] * 8, tiles[1]], bindings, i.raster);
+            native.probes(
+                g,
+                [tiles[0] * 8, tiles[1]],
+                bindings,
+                i.raster,
+                i.surface_hits,
+            );
         }
     } else {
+        trace_inputs.push((i.surface_hits, R));
         dispatch(
             g,
             "GI-1.2 trace diffuse probe paths",

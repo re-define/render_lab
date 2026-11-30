@@ -14,7 +14,7 @@ pub(super) const MODULE: SceneModule = SceneModule {
             if !matches!(read(world)?.1.preset, Preset::City) {
                 a.visibility.layers.scene.push((
                     super::composition::SceneStage::Atmosphere,
-                    |g, s, view, _| super::clusters::ClusterLod::atmosphere(g, s, view),
+                    Box::new(|g, s, view, _| super::clusters::ClusterLod::atmosphere(g, s, view)),
                 ));
             }
         }
@@ -39,8 +39,7 @@ use crate::render::FrameGraph;
 mod generate;
 mod karst;
 mod landscape;
-pub mod library;
-pub use karst::limestone;
+pub(in crate::experiments) mod library;
 mod river_forest;
 pub mod streaming;
 use crate::{
@@ -74,7 +73,6 @@ pub(super) enum Mode {
 pub(super) enum BrickRaster {
     #[default]
     Auto,
-    #[serde(alias = "linear")]
     Compute,
     Mesh,
     Compare,
@@ -166,12 +164,11 @@ impl SimulationSystem for Wind {
 
 const PROGRAM: &str = "Vegetation pixels";
 const GROUND: &str = "Meadow ground";
-const GI_PROGRAMS: [(&str, crate::render::MaterialCode); 6] = [
+const GI_PROGRAMS: [(&str, crate::render::MaterialCode); 5] = [
     ("GI woodland soil", material_code!("gi_woodland_soil.comp")),
     ("GI limestone", material_code!("gi_limestone.comp")),
     ("GI foliage", material_code!("gi_foliage.comp")),
     ("GI bark", material_code!("gi_bark.comp")),
-    ("GI river soil", material_code!("gi_river_soil.comp")),
     ("GI soil", material_code!("gi_soil.comp")),
 ];
 const BARK: &str = "Tree bark";
@@ -220,12 +217,9 @@ pub(super) fn camera(preset: &str) -> Result<Camera> {
         "overview" => ([0., 3.2, -8.], 32., 0.035, 0.13),
         "near" => ([-4.6, 4.1, 6.], 13.4, 0.30, 0.20),
         "far" => ([0., 0.9, -43.], 113., 0.11, 0.42),
-        "forest" => ([0., 4., -173.], 272., 0.12, 0.54),
         "karst" => ([-1., 13., -33.], 88., 0.09, 0.65),
         "karst-grove" => ([1., 12., -39.], 65., -0.52, 0.31),
-        _ => bail!(
-            "vegetation camera overview/near/far/forest/river/basin/grass/glade/karst/karst-grove"
-        ),
+        _ => bail!("vegetation camera overview/near/far/river/basin/grass/glade/karst/karst-grove"),
     };
     Ok(Camera {
         target: target.into(),
@@ -241,7 +235,6 @@ pub(super) fn camera(preset: &str) -> Result<Camera> {
 pub(super) enum Preset {
     #[default]
     Meadow,
-    Forest,
     River,
     Karst,
     City,
@@ -250,7 +243,6 @@ pub(super) enum Preset {
 pub(super) fn initial_camera(world: &World) -> Result<Camera> {
     camera(match read(world)?.1.preset {
         Preset::Meadow | Preset::City => "overview",
-        Preset::Forest => "forest",
         Preset::River => "river",
         Preset::Karst => "karst",
     })
@@ -351,7 +343,7 @@ pub fn command(engine: &mut Engine, args: &str) -> Result<String> {
         ["raster", mode] => {
             s.raster = match *mode {
                 "auto" => BrickRaster::Auto,
-                "compute" | "linear" => BrickRaster::Compute,
+                "compute" => BrickRaster::Compute,
                 "mesh" => BrickRaster::Mesh,
                 "compare" => BrickRaster::Compare,
                 _ => bail!("vegetation raster auto/compute/mesh/compare"),
@@ -382,7 +374,7 @@ pub fn command(engine: &mut Engine, args: &str) -> Result<String> {
             return Ok(format!("vegetation {args}"));
         }
         _ => bail!(
-            "vegetation auto/triangles/voxels · raster auto/compute/linear/mesh/compare · shadows mega/adaptive/coarse · cache on/off · pixels P · wind 0..2 · time S · view paths/beauty · camera overview/near/far/forest/river/basin/grass/glade/karst/karst-grove"
+            "vegetation auto/triangles/voxels · raster auto/compute/mesh/compare · shadows mega/adaptive/coarse · cache on/off · pixels P · wind 0..2 · time S · view paths/beauty · camera overview/near/far/river/basin/grass/glade/karst/karst-grove"
         ),
     }
     let value = serde_json::to_value(s)?;
@@ -450,10 +442,6 @@ pub fn scene() -> Result<World> {
     generate_scene(Preset::Meadow)
 }
 
-pub fn forest() -> Result<World> {
-    generate_scene(Preset::Forest)
-}
-
 type Part = (Id, Id);
 fn tree_prototypes(world: &mut World) -> Vec<[Part; 2]> {
     library::TREES
@@ -514,7 +502,6 @@ fn environment(world: &mut World, preset: Preset) -> Result<()> {
 
 fn generate_scene(preset: Preset) -> Result<World> {
     let mut world = World::default();
-    let forest = matches!(preset, Preset::Forest);
     let (trees, grass) = prototypes(&mut world, false);
     let mut rng = generate::Random::new(0xf82c_98a1);
     let mut crowns = Vec::new();
@@ -527,11 +514,7 @@ fn generate_scene(preset: Preset) -> Result<World> {
     ] {
         crowns.push((place(&mut rng, x, z, [0., 0.], 0.95, 1.18), variant));
     }
-    let (tree_cols, tree_rows, spacing) = if forest {
-        (51, 53, 7.6)
-    } else {
-        (17, 15, 7.15)
-    };
+    let (tree_cols, tree_rows, spacing) = (17, 15, 7.15);
     for row in 0..tree_rows {
         for column in 0..tree_cols {
             let x = (column as f32 - (tree_cols - 1) as f32 * 0.5) * spacing;
@@ -539,7 +522,7 @@ fn generate_scene(preset: Preset) -> Result<World> {
             let model = place(&mut rng, x, z, [3.15, 3.0], 0.66, 1.31);
             let p = model.w_axis;
             if (p.x - landscape::trail(p.z)).abs() < 2.9
-                || (!forest && rng.next() < 0.17 + 0.13 * (0.18 * x + 0.09 * z).sin())
+                || rng.next() < 0.17 + 0.13 * (0.18 * x + 0.09 * z).sin()
             {
                 continue;
             }
@@ -556,11 +539,7 @@ fn generate_scene(preset: Preset) -> Result<World> {
     for &(model, variant) in &crowns {
         spawn(&mut world, "Forest tree", &trees[variant], model);
     }
-    let (grass_cols, grass_rows, dx, dz, start_z) = if forest {
-        (132, 109, 2.8, 3.9, 18.)
-    } else {
-        (64, 66, 0.91, 1.03, 22.)
-    };
+    let (grass_cols, grass_rows, dx, dz, start_z) = (64, 66, 0.91, 1.03, 22.);
     for row in 0..grass_rows {
         for column in 0..grass_cols {
             let x = (column as f32 - (grass_cols - 1) as f32 * 0.5) * dx;
@@ -589,11 +568,7 @@ fn generate_scene(preset: Preset) -> Result<World> {
             );
         }
     }
-    let terrain = if forest {
-        landscape::Terrain::forest()
-    } else {
-        landscape::Terrain::meadow()
-    };
+    let terrain = landscape::Terrain::meadow();
     let (surface, occlusion) = terrain.build(&crowns);
     let shade = world.spawn(Entity {
         name: "Meadow canopy occlusion".into(),
@@ -632,37 +607,6 @@ mod tests {
     };
 
     #[test]
-    fn forest_uses_shared_cluster_assets_and_thousands_of_plants() -> Result<()> {
-        let world = forest()?;
-        world.validate()?;
-        let count = |name| world.entities.values().filter(|e| e.name == name).count();
-        assert!(count("Forest tree") / 2 >= 2500);
-        assert!(count("Grass tuft") >= 10000);
-        assert_eq!(
-            world
-                .entities
-                .values()
-                .filter(|e| e.plant.is_some())
-                .count(),
-            11
-        );
-        assert!(
-            initial_camera(&world)?
-                .eye()
-                .abs_diff_eq(camera("forest")?.eye(), 0.001)
-        );
-        assert_eq!(
-            world
-                .entities
-                .values()
-                .filter(|e| e.light.is_some())
-                .count(),
-            2
-        );
-        Ok(())
-    }
-
-    #[test]
     fn generation_round_trips_cluster_assets_and_rigs() -> Result<()> {
         let world = scene()?;
         let mut bytes = vec![];
@@ -670,24 +614,6 @@ mod tests {
         let restored: World = serde_json::from_slice(&bytes)?;
         restored.validate()?;
         assert_eq!(bytes, serde_json::to_vec(&restored)?);
-        let mut old_rig = serde_json::to_value(
-            restored
-                .entities
-                .values()
-                .filter_map(|entity| entity.plant.as_ref())
-                .find(|rig| rig.voxel_cell_size.is_some())
-                .unwrap(),
-        )?;
-        let size = old_rig
-            .as_object_mut()
-            .unwrap()
-            .remove("voxel_cell_size")
-            .unwrap();
-        old_rig["voxels"] = serde_json::json!({"cell_size": size, "occupied": [[0, 0, 0]]});
-        let migrated: PlantGeometry = serde_json::from_value(old_rig)?;
-        let encoded = serde_json::to_value(migrated)?;
-        assert_eq!(encoded["voxel_cell_size"], size);
-        assert!(encoded.get("voxels").is_none());
         let assets: Vec<_> = restored
             .entities
             .values()

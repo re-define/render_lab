@@ -14,9 +14,29 @@ pub(in crate::experiments) fn sidewalks(w: &mut World, half_length: f32) -> Resu
             Vec3::new(1., 0., -half_length + 1.),
         ]);
         w.entities.get_mut(&contact.floor).unwrap().local.z_axis.z = 2. * (half_length + 2.);
-        let fixture = w.entities.get_mut(&contact.plate).unwrap();
-        fixture.instance = None;
-        fixture.local.w_axis.x += 12.;
+        if let Some(plate) = contact.plate.take() {
+            w.entities.remove(&plate);
+            for foot in &mut contact.feet {
+                if foot.anchor.is_some_and(|(anchor_id, _)| anchor_id == plate) {
+                    *foot = Foot::default();
+                }
+            }
+            if let Some(binding) = &mut contact.source_binding {
+                Arc::make_mut(binding).plate = None;
+            }
+            if let Some(body) = w.typed_component::<dynamics::Body>(id, dynamics::BODY)? {
+                let mut body = body.into_owned();
+                body.forget_support(plate);
+                w.set_typed_component(id, dynamics::BODY, body);
+            }
+            if let Some(resolved) = w.typed_component::<ResolvedMotion>(id, RESOLVED)?
+                && resolved.support == Some(plate)
+            {
+                let mut resolved = resolved.into_owned();
+                resolved.support = None;
+                w.set_typed_component(id, RESOLVED, resolved);
+            }
+        }
         w.set_typed_component(id, SETTING, contact);
     }
     Ok(())

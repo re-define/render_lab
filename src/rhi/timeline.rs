@@ -115,7 +115,6 @@ mod tests {
             parents: Vec::new(),
             barriers: Vec::new(),
             ms: end - start,
-            raster: None,
         };
         let mut passes = [
             pass(0, 24, vec![], 0., 2.),

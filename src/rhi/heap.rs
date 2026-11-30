@@ -13,7 +13,15 @@ pub(super) struct Heap {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum HeapBinding {
     Buffer(u64, u64),
-    Image(vk::Image),
+    Image {
+        raw: vk::Image,
+        base_mip: u32,
+        level_count: u32,
+        base_layer: u32,
+        layer_count: u32,
+        view_type: vk::ImageViewType,
+        storage: bool,
+    },
 }
 
 impl Heap {
@@ -83,21 +91,73 @@ impl Heap {
         };
         self.write_descriptor(g, r, binding, desc, g.heap.buffer_descriptor_size)
     }
+}
 
-    pub(super) fn write_image(&mut self, g: &Gpu, r: usize, image: &Image) -> Result<()> {
-        let binding = HeapBinding::Image(image.raw);
+#[derive(Clone, Copy)]
+pub(super) struct ImageViewDesc {
+    pub raw: vk::Image,
+    pub format: vk::Format,
+    pub view_type: vk::ImageViewType,
+    pub range: vk::ImageSubresourceRange,
+}
+
+impl Heap {
+    pub(super) fn write_image(
+        &mut self,
+        g: &Gpu,
+        r: usize,
+        image: &Image,
+        storage: bool,
+    ) -> Result<()> {
+        self.write_image_view(
+            g,
+            r,
+            ImageViewDesc {
+                raw: image.raw,
+                format: image.format,
+                view_type: image.view_type,
+                range: image.range,
+            },
+            storage,
+        )
+    }
+
+    pub(super) fn write_image_view(
+        &mut self,
+        g: &Gpu,
+        r: usize,
+        desc: ImageViewDesc,
+        storage: bool,
+    ) -> Result<()> {
+        let binding = HeapBinding::Image {
+            raw: desc.raw,
+            base_mip: desc.range.base_mip_level,
+            level_count: desc.range.level_count,
+            base_layer: desc.range.base_array_layer,
+            layer_count: desc.range.layer_count,
+            view_type: desc.view_type,
+            storage,
+        };
         if self.slots[r] == Some(binding) {
             return Ok(());
         }
         let view = vk::ImageViewCreateInfo::builder()
-            .image(image.raw)
-            .view_type(vk::ImageViewType::_2D)
-            .format(image.format)
-            .subresource_range(image.range)
+            .image(desc.raw)
+            .view_type(desc.view_type)
+            .format(desc.format)
+            .subresource_range(desc.range)
             .build();
+        let (ty, layout) = if storage {
+            (vk::DescriptorType::STORAGE_IMAGE, vk::ImageLayout::GENERAL)
+        } else {
+            (
+                vk::DescriptorType::SAMPLED_IMAGE,
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            )
+        };
         let image = vk::ImageDescriptorInfoEXT {
             view: &view,
-            layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            layout,
             ..Default::default()
         };
         self.write_descriptor(
@@ -105,7 +165,7 @@ impl Heap {
             r,
             binding,
             vk::ResourceDescriptorInfoEXT {
-                type_: vk::DescriptorType::SAMPLED_IMAGE,
+                type_: ty,
                 data: vk::ResourceDescriptorDataEXT { image: &image },
                 ..Default::default()
             },

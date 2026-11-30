@@ -22,15 +22,6 @@ pub(crate) struct FrameLighting {
     pub linear_hdr: bool,
 }
 
-impl FrameLighting {
-    pub(crate) fn single(inputs: MaterialInputs) -> Self {
-        Self {
-            materials: vec![inputs],
-            linear_hdr: false,
-        }
-    }
-}
-
 pub(super) fn surface_table<T: bytemuck::Pod>(
     g: &mut FrameGraph,
     name: &str,

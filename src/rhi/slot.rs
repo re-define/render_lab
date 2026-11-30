@@ -13,6 +13,7 @@ pub(super) struct FrameSlot {
     pub recorders: Vec<Recorder>,
     pub heap: Heap,
     pub resources: Vec<Physical>,
+    pub image_arenas: Vec<Arc<device::ImageArena>>,
     layout: Vec<BindingKey>,
     // Only opted-in work buffers survive a missing producer, for a bounded number of slot uses.
     idle: HashMap<BindingKey, (Physical, u64)>,
@@ -24,6 +25,7 @@ impl FrameSlot {
         Ok(Self {
             heap: Heap::new(g, 16, index)?,
             resources: Vec::new(),
+            image_arenas: Vec::new(),
             recorders: Vec::new(),
             layout: Vec::new(),
             idle: HashMap::new(),
@@ -33,6 +35,7 @@ impl FrameSlot {
 
     pub fn clear(&mut self) {
         self.resources.clear();
+        self.image_arenas.clear();
         self.layout.clear();
         self.idle.clear();
         self.heap.slots.fill(None);

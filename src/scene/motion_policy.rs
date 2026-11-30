@@ -75,30 +75,30 @@ impl RootWriter {
         self.delegate = Some(component);
         self
     }
-    pub(crate) fn active(self, entity: &Entity) -> bool {
-        entity.components.contains_key(self.component)
+    pub(crate) fn active(self, entities: &Entities, id: Id) -> bool {
+        entities.has_component(id, self.component)
             && !self
                 .delegate
-                .is_some_and(|other| entity.components.contains_key(other))
+                .is_some_and(|other| entities.has_component(id, other))
     }
 }
 
 impl World {
     /// A contact solver, when installed on an animated root, claims its final translation.
-    pub(crate) fn root_provider(&self, entity: &Entity) -> Option<MotionPolicy> {
+    pub(crate) fn root_provider(&self, id: Id) -> Option<MotionPolicy> {
         self.motion_writers
             .iter()
-            .find(|writer| writer.active(entity))
+            .find(|writer| writer.active(&self.entities, id))
             .map(|writer| writer.policy)
     }
 
     /// Explicit scene data overrides the default supplied by the system owning this entity.
     pub fn motion_policy(&self, id: Id, fallback: MotionPolicy) -> Result<MotionPolicy> {
-        let entity = self
-            .entities
-            .get(&id)
-            .context("motion entity does not exist")?;
-        let policy = match entity.components.read::<MotionPolicy>(MOTION_POLICY)? {
+        ensure!(
+            self.entities.contains_key(&id),
+            "motion entity does not exist"
+        );
+        let policy = match self.typed_component::<MotionPolicy>(id, MOTION_POLICY)? {
             Some(value) => *value,
             None => fallback,
         };
@@ -108,11 +108,11 @@ impl World {
 
     pub fn set_motion_policy(&mut self, id: Id, policy: MotionPolicy) -> Result<()> {
         policy.validate()?;
-        let entity = self
-            .entities
-            .get(&id)
-            .context("motion entity does not exist")?;
-        if entity.components.contains_key(MOTION_POLICY) {
+        ensure!(
+            self.entities.contains_key(&id),
+            "motion entity does not exist"
+        );
+        if self.entities.has_component(id, MOTION_POLICY) {
             let previous = self.motion_policy(id, policy)?;
             if previous == policy {
                 return Ok(());

@@ -13,7 +13,7 @@ impl Graph {
             ensure!(
                 matches!(
                     (&p.op, d.shader),
-                    (Op::Draw { .. }, Shader::Graphics(..) | Shader::Mesh(..))
+                    (Op::Draw { .. }, Shader::Mesh(..))
                         | (
                             Op::Compute { .. } | Op::ComputeIndirect { .. } | Op::RayQuery { .. },
                             Shader::Compute(_)
@@ -29,10 +29,9 @@ impl Graph {
             );
             ensure!(
                 d.bindings.iter().all(|(_, a)| match p.op {
-                    Op::Draw { .. } => matches!(
-                        a,
-                        Access::Vertex | Access::Mesh | Access::MeshFragment | Access::Fragment
-                    ),
+                    Op::Draw { .. } => {
+                        matches!(a, Access::Mesh | Access::MeshFragment | Access::Fragment)
+                    }
                     Op::TraceRays { .. } =>
                         matches!(a, Access::RayRead | Access::RayWrite | Access::RayReadWrite),
                     _ => matches!(
@@ -41,10 +40,19 @@ impl Graph {
                             | Access::ComputeSample
                             | Access::ComputeWrite
                             | Access::ComputeReadWrite
+                            | Access::ImageRead
+                            | Access::ImageWrite
+                            | Access::ImageReadWrite
                     ),
                 }),
                 "invalid shader binding access"
             );
+            let ray_bytes = if matches!(p.op, Op::TraceRays { .. } | Op::RayQuery { .. }) {
+                8
+            } else {
+                0
+            };
+            super::spirv::validate_dispatch(d, ray_bytes)?;
         }
         let acceleration = |r: Resource| match self.resources.get(r.0) {
             Some((_, Storage::Acceleration(shape))) => Some(*shape),
@@ -74,11 +82,22 @@ impl Graph {
                 preserve,
                 ..
             } => {
+                ensure!(
+                    !matches!(
+                        self.resources.get(image.0),
+                        Some((_, Storage::ImageView { .. }))
+                    ),
+                    "atlas destination must be a root image"
+                );
                 let d = self
                     .image_desc(image)
                     .context("atlas destination needs an image")?;
                 ensure!(
-                    !preserve && d.format == ImageFormat::Rgba8 && !spans.is_empty(),
+                    !preserve
+                        && d.format == ImageFormat::Rgba8
+                        && d.mip_levels == 1
+                        && d.array_layers == 1
+                        && !spans.is_empty(),
                     "invalid atlas format or spans"
                 );
                 for span in spans {
@@ -246,35 +265,20 @@ impl Graph {
                 );
             }
             Op::Dlss(dlss) => {
-                let source = |format| {
-                    Some(ImageDesc {
-                        extent: self.extent,
-                        format,
-                    })
-                };
+                let source = |format| Some(ImageDesc::new(self.extent, format));
                 ensure!(
                     self.image_desc(dlss.color) == source(ImageFormat::Rgba32Float)
                         && self.image_desc(dlss.depth) == source(ImageFormat::Depth)
                         && self.image_desc(dlss.motion) == source(ImageFormat::Rg16Float)
                         && self.image_desc(dlss.output)
-                            == Some(ImageDesc {
-                                extent: self.output_extent(),
-                                format: ImageFormat::Rgba32Float,
-                            }),
+                            == Some(ImageDesc::new(
+                                self.output_extent(),
+                                ImageFormat::Rgba32Float
+                            )),
                     "incompatible DLSS image inputs"
                 );
             }
             _ => (),
-        }
-        if let Op::Draw {
-            count: DrawCount::Indirect(r),
-            ..
-        } = p.op
-        {
-            ensure!(
-                matches!(self.resources.get(r.0),Some((_,Storage::Buffer{bytes,..})) if *bytes>=16),
-                "invalid indirect draw buffer"
-            );
         }
         if let Op::ComputeIndirect { args, offset, .. }
         | Op::Draw {
@@ -287,26 +291,15 @@ impl Graph {
                 "invalid indirect argument range"
             );
         }
-        if let Op::Draw {
-            ref program, count, ..
-        } = p.op
-        {
-            ensure!(
-                matches!(
-                    (program.shader, count),
-                    (_, DrawCount::Indirect(_))
-                        | (Shader::Mesh(..), DrawCount::MeshIndirect { .. })
-                        | (Shader::Mesh(..), DrawCount::Mesh(_))
-                        | (Shader::Graphics(..), DrawCount::Vertices(_))
-                ),
-                "draw arguments do not match shader"
-            );
-        }
         if let Op::Draw { color, depth, .. } = p.op {
             let color = self.image_desc(color).context("draw needs a color image")?;
             let depth = self.image_desc(depth).context("draw needs a depth image")?;
             ensure!(
                 color.extent == depth.extent
+                    && color.mip_levels == 1
+                    && color.array_layers == 1
+                    && depth.mip_levels == 1
+                    && depth.array_layers == 1
                     && color.extent.iter().all(|&n| n > 0)
                     && color.format == ImageFormat::Visibility
                     && depth.format == ImageFormat::Depth,
@@ -334,6 +327,10 @@ impl Graph {
             let image = self
                 .image_desc(image)
                 .context("pixel copy needs an image")?;
+            ensure!(
+                image.mip_levels == 1 && image.array_layers == 1,
+                "pixel copy requires a single-mip single-layer image or image view"
+            );
             let pixels = u64::from(image.extent[0]) * u64::from(image.extent[1]);
             ensure!(
                 matches!(self.resources.get(buffer.0),Some((_,Storage::Buffer{bytes:n,..})) if *n as u64 / image.format.bytes_per_pixel() >= pixels),
@@ -358,6 +355,9 @@ impl Storage {
                     | Access::CopySrc
                     | Access::CopyDst
                     | Access::ComputeSample
+                    | Access::ImageRead
+                    | Access::ImageWrite
+                    | Access::ImageReadWrite
                     | Access::SdkImageRead
             ),
             Storage::Depth
@@ -379,11 +379,15 @@ impl Storage {
             }) => matches!(
                 a,
                 Access::ComputeSample
+                    | Access::ImageRead
+                    | Access::ImageWrite
+                    | Access::ImageReadWrite
                     | Access::SdkImageRead
                     | Access::SdkImageWrite
                     | Access::CopySrc
                     | Access::CopyDst
             ),
+            Storage::ImageView { .. } => false,
             Storage::Buffer { .. } => !matches!(
                 a,
                 Access::ColorLoad
@@ -395,6 +399,9 @@ impl Storage {
                     | Access::ComputeAcceleration
                     | Access::RayAcceleration
                     | Access::ComputeSample
+                    | Access::ImageRead
+                    | Access::ImageWrite
+                    | Access::ImageReadWrite
                     | Access::SdkImageRead
                     | Access::SdkImageWrite
             ),
@@ -476,5 +483,44 @@ mod tests {
                 .to_string()
                 .contains("topology")
         );
+    }
+
+    #[test]
+    fn invalid_graphs_and_aliased_history_keys_fail_before_recording() {
+        let compute = |g: &mut Graph, name: &str, bindings: Vec<(Resource, Access)>| {
+            g.pass(
+                name,
+                Op::Compute {
+                    program: Dispatch {
+                        shader: Shader::Compute(&[]),
+                        bindings,
+                        push: vec![],
+                    },
+                    groups: [1; 3],
+                },
+            )
+        };
+        let mut g = Graph::new([1, 1]);
+        let r = g.resource(
+            "empty",
+            Storage::Buffer {
+                bytes: 8,
+                initial: None,
+            },
+        );
+        compute(&mut g, "bad", vec![(r, Access::ComputeRead)]);
+        assert!(g.compile().is_err());
+
+        let mut g = Graph::new([1, 1]);
+        let a = compute(&mut g, "a", vec![]);
+        let b = compute(&mut g, "b", vec![]);
+        g.passes[a].after.push(b);
+        g.passes[b].after.push(a);
+        assert!(g.compile().is_err());
+
+        let mut g = Graph::new([32, 32]);
+        g.history_buffer("first", 17, 16);
+        g.history_buffer("second", 17, 16);
+        assert!(g.compile().is_err());
     }
 }

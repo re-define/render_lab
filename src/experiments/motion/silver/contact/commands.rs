@@ -35,11 +35,15 @@ pub fn command(engine: &mut Engine, arg: &str) -> Result<String> {
             if c.source.is_empty() {
                 return Ok("Waiting for the first contact substep".into());
             }
-            let spring = engine
-                .world
-                .typed_component::<dynamics::Spring>(c.plate, dynamics::SPRING)?
-                .context("missing spring plate")?;
-            let deflection = spring.rest_y - engine.world.entities[&c.plate].local.w_axis.y;
+            let deflection = if let Some(plate) = c.plate {
+                let spring = engine
+                    .world
+                    .typed_component::<Spring>(plate, SPRING)?
+                    .context("missing spring plate")?;
+                spring.rest_y - engine.world.entities[&plate].local.w_axis.y
+            } else {
+                0.
+            };
             return Ok(format!(
                 "{} · Finger {:.3} mm · reach {:.2} · planted {} · plate {:.1} mm",
                 if c.course.is_some() {
@@ -104,7 +108,7 @@ pub fn command(engine: &mut Engine, arg: &str) -> Result<String> {
             );
             ensure!(rate.is_finite(), "invalid turntable speed");
             let floor = c.floor;
-            Arc::make_mut(&mut engine.world).set_typed_component(floor, dynamics::TURNTABLE, rate);
+            Arc::make_mut(&mut engine.world).set_turntable(floor, rate)?;
             return Ok(format!("Launch deck spinning at {speed} degrees/s"));
         }
         ["target", x, y, z] => {
@@ -163,6 +167,38 @@ fn edit_controller(engine: &mut Engine, id: Id, mut c: Contact, words: &[&str]) 
             c.grip_fraction = fraction;
         }
         ["feet", v @ ("on" | "off")] => c.foot_ik = *v == "on",
+        ["param", key, value] => {
+            if let Ok(b) = value.parse::<bool>() {
+                c.parameters.set_bool(*key, b);
+            } else {
+                c.parameters.set_float(*key, value.parse::<f32>()?)?;
+            }
+        }
+        ["inject", slot, "clear"] => {
+            c.injections.remove(*slot);
+        }
+        ["inject", slot, clip, rest @ ..] => {
+            let weight: f32 = rest.first().map_or(Ok(1.0), |w| w.parse())?;
+            ensure!(
+                (0.0..=1.0).contains(&weight),
+                "inject weight must be in 0..=1"
+            );
+            let index: Index = serde_json::from_str(INDEX)?;
+            ensure!(
+                index.clip_ranges()?.iter().any(|(_, name)| name == clip),
+                "unknown clip {clip}"
+            );
+            c.injections.insert(
+                (*slot).to_owned(),
+                InjectedPose::AdditiveClip {
+                    clip: (*clip).to_owned(),
+                    reference_frame: 0,
+                    speed: 1.0,
+                    weight,
+                    mask: BTreeMap::new(),
+                },
+            );
+        }
         ["action", name] => {
             let section = match *name {
                 "jump" => traversal::Section::Gap,

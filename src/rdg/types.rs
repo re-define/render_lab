@@ -13,6 +13,10 @@ pub enum Storage {
     Color,
     Depth,
     Image(ImageDesc),
+    ImageView {
+        parent: Resource,
+        range: ImageRange,
+    },
     Acceleration(AccelerationShape),
 }
 
@@ -53,7 +57,7 @@ pub struct RayInstance {
     pub first_triangle: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ImageFormat {
     Visibility,
     Depth,
@@ -72,23 +76,163 @@ impl ImageFormat {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ImageDesc {
     pub extent: [u32; 2],
     pub format: ImageFormat,
+    pub mip_levels: u32,
+    pub array_layers: u32,
+}
+
+impl ImageDesc {
+    pub const fn new(extent: [u32; 2], format: ImageFormat) -> Self {
+        Self {
+            extent,
+            format,
+            mip_levels: 1,
+            array_layers: 1,
+        }
+    }
+
+    pub const fn with_mips(mut self, mip_levels: u32) -> Self {
+        self.mip_levels = mip_levels;
+        self
+    }
+
+    pub const fn with_layers(mut self, array_layers: u32) -> Self {
+        self.array_layers = array_layers;
+        self
+    }
+
+    pub fn max_mips(self) -> u32 {
+        let max_dim = self.extent[0].max(self.extent[1]);
+        if max_dim == 0 {
+            0
+        } else {
+            32 - max_dim.leading_zeros()
+        }
+    }
+
+    pub const fn mip_extent(self, mip: u32) -> [u32; 2] {
+        if mip >= 32 {
+            [1, 1]
+        } else {
+            let w = self.extent[0] >> mip;
+            let h = self.extent[1] >> mip;
+            [if w > 1 { w } else { 1 }, if h > 1 { h } else { 1 }]
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ImageRange {
+    pub base_mip: u32,
+    pub mip_count: u32,
+    pub base_layer: u32,
+    pub layer_count: u32,
+}
+
+impl ImageRange {
+    pub const fn full(desc: ImageDesc) -> Self {
+        Self {
+            base_mip: 0,
+            mip_count: desc.mip_levels,
+            base_layer: 0,
+            layer_count: desc.array_layers,
+        }
+    }
+
+    pub const fn mip(mip: u32) -> Self {
+        Self {
+            base_mip: mip,
+            mip_count: 1,
+            base_layer: 0,
+            layer_count: 1,
+        }
+    }
+
+    pub const fn layer(layer: u32, mip_count: u32) -> Self {
+        Self {
+            base_mip: 0,
+            mip_count,
+            base_layer: layer,
+            layer_count: 1,
+        }
+    }
+
+    pub const fn subresource(mip: u32, layer: u32) -> Self {
+        Self {
+            base_mip: mip,
+            mip_count: 1,
+            base_layer: layer,
+            layer_count: 1,
+        }
+    }
+
+    pub fn in_bounds(self, desc: ImageDesc) -> bool {
+        self.mip_count > 0
+            && self.layer_count > 0
+            && self
+                .base_mip
+                .checked_add(self.mip_count)
+                .is_some_and(|end| end <= desc.mip_levels)
+            && self
+                .base_layer
+                .checked_add(self.layer_count)
+                .is_some_and(|end| end <= desc.array_layers)
+    }
+
+    pub fn overlaps(self, other: Self) -> bool {
+        let mip_end = self.base_mip.saturating_add(self.mip_count);
+        let other_mip_end = other.base_mip.saturating_add(other.mip_count);
+        let layer_end = self.base_layer.saturating_add(self.layer_count);
+        let other_layer_end = other.base_layer.saturating_add(other.layer_count);
+        self.base_mip < other_mip_end
+            && other.base_mip < mip_end
+            && self.base_layer < other_layer_end
+            && other.base_layer < layer_end
+    }
+
+    pub(crate) fn coalesce(self, other: Self) -> Option<Self> {
+        if self.base_layer == other.base_layer && self.layer_count == other.layer_count {
+            if self.base_mip.saturating_add(self.mip_count) == other.base_mip {
+                return Some(Self {
+                    mip_count: self.mip_count + other.mip_count,
+                    ..self
+                });
+            }
+            if other.base_mip.saturating_add(other.mip_count) == self.base_mip {
+                return Some(Self {
+                    base_mip: other.base_mip,
+                    mip_count: self.mip_count + other.mip_count,
+                    ..self
+                });
+            }
+        }
+        if self.base_mip == other.base_mip && self.mip_count == other.mip_count {
+            if self.base_layer.saturating_add(self.layer_count) == other.base_layer {
+                return Some(Self {
+                    layer_count: self.layer_count + other.layer_count,
+                    ..self
+                });
+            }
+            if other.base_layer.saturating_add(other.layer_count) == self.base_layer {
+                return Some(Self {
+                    base_layer: other.base_layer,
+                    layer_count: self.layer_count + other.layer_count,
+                    ..self
+                });
+            }
+        }
+        None
+    }
 }
 
 impl Storage {
     pub(crate) fn image(&self, extent: [u32; 2]) -> Option<ImageDesc> {
         match self {
-            Self::Color => Some(ImageDesc {
-                extent,
-                format: ImageFormat::Visibility,
-            }),
-            Self::Depth => Some(ImageDesc {
-                extent,
-                format: ImageFormat::Depth,
-            }),
+            Self::Color => Some(ImageDesc::new(extent, ImageFormat::Visibility)),
+            Self::Depth => Some(ImageDesc::new(extent, ImageFormat::Depth)),
             Self::Image(image) => Some(*image),
             _ => None,
         }
@@ -97,7 +241,6 @@ impl Storage {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Access {
-    Vertex,
     Mesh,
     MeshFragment,
     Fragment,
@@ -105,6 +248,9 @@ pub enum Access {
     ComputeSample,
     ComputeWrite,
     ComputeReadWrite,
+    ImageRead,
+    ImageWrite,
+    ImageReadWrite,
     SdkImageRead,
     SdkImageWrite,
     Indirect,
@@ -132,6 +278,8 @@ impl Access {
             self,
             Self::ComputeWrite
                 | Self::ComputeReadWrite
+                | Self::ImageWrite
+                | Self::ImageReadWrite
                 | Self::SdkImageWrite
                 | Self::ColorClear
                 | Self::ColorLoad
@@ -148,6 +296,7 @@ impl Access {
         !matches!(
             self,
             Self::ComputeWrite
+                | Self::ImageWrite
                 | Self::SdkImageWrite
                 | Self::ColorClear
                 | Self::DepthClear
@@ -160,7 +309,6 @@ impl Access {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Shader {
-    Graphics(&'static [u8], &'static [u8]),
     Compute(&'static [u8]),
     Mesh(&'static [u8], &'static [u8]),
     ClusterShadows(&'static [u8], &'static [u8], &'static [u8]),
@@ -185,9 +333,7 @@ pub struct Dispatch {
 
 #[derive(Clone, Copy, Debug)]
 pub enum DrawCount {
-    Vertices(u32),
     Mesh([u32; 3]),
-    Indirect(Resource),
     MeshIndirect { args: Resource, offset: u64 },
 }
 
@@ -342,7 +488,7 @@ impl Op {
                         Access::DepthLoad
                     },
                 ));
-                if let DrawCount::Indirect(r) | DrawCount::MeshIndirect { args: r, .. } = count {
+                if let DrawCount::MeshIndirect { args: r, .. } = count {
                     out.push((r, Access::Indirect));
                 }
             }
@@ -447,7 +593,7 @@ pub enum Queue {
 }
 
 /// Stable profiling category, independent of queue, command type and display name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PassPhase {
     Culling,
     Pyramids,
@@ -503,6 +649,8 @@ pub struct Barrier {
     pub resource: Resource,
     pub from: Vec<Access>,
     pub to: Access,
+    pub range: Option<ImageRange>,
+    pub discard: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

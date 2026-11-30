@@ -14,6 +14,6 @@ vec2 unitOrZero(vec2 v) { return v * inversesqrt(max(dot(v, v), 1e-18)); }
 bool front(vec3 a, vec3 b, vec3 c) { return dot(cross(b - a, c - a), eye.xyz - a) > 0.0; }
 vec4 expandPixel(vec4 clip, vec2 unitPixel) {
     clip.xy += unitPixel * (2.0 * width / screen) * clip.w;
-    clip.z += 0.000002 * clip.w;
+    clip.z -= 0.000002 * clip.w;
     return clip;
 }

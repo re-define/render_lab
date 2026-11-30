@@ -5,12 +5,12 @@ use super::light_stack::{
 };
 use crate::render::FrameGraph;
 use crate::render::rays::Traversal;
+pub(super) mod geometry;
 pub(super) mod graph;
 mod ray_scene;
 pub(super) mod studies;
-pub use studies::{forest_study, karst_study, river_shadow_study, silver_study};
+pub use studies::{forest_study, karst_study};
 pub(super) mod scene;
-pub use scene::scene;
 
 use crate::{
     engine::Engine,
@@ -26,7 +26,6 @@ use std::sync::{
 };
 
 pub const SETTING: &str = "lab.restir";
-const PROGRAM: &str = "Many-light diffuse";
 const LIGHT_MAX: u32 = 65536;
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 
@@ -65,11 +64,7 @@ pub(super) struct Settings {
     light_source: LightSource,
     #[serde(default)]
     history_stats: bool,
-    #[serde(
-        default,
-        alias = "hardware_proxy_rays",
-        deserialize_with = "read_ray_backend"
-    )]
+    #[serde(default)]
     rays: RayBackend,
 }
 
@@ -81,20 +76,6 @@ enum RayBackend {
     Hardware,
     Inline,
     Software,
-}
-
-fn read_ray_backend<'de, D: serde::Deserializer<'de>>(d: D) -> Result<RayBackend, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Saved {
-        Backend(RayBackend),
-        Legacy(bool),
-    }
-    Ok(match Saved::deserialize(d)? {
-        Saved::Backend(backend) => backend,
-        Saved::Legacy(true) => RayBackend::Hardware,
-        Saved::Legacy(false) => RayBackend::Auto,
-    })
 }
 
 impl Default for Settings {
@@ -274,7 +255,7 @@ pub fn command(engine: &mut Engine, args: &str) -> Result<String> {
         ["uniform"] => cfg.sampling = Sampling::Uniform,
         ["ris"] => cfg.sampling = Sampling::Ris,
         ["reuse"] => cfg.sampling = Sampling::Restir,
-        ["rays" | "proxy-rays", "hardware"] => cfg.rays = RayBackend::Hardware,
+        ["rays", "hardware"] => cfg.rays = RayBackend::Hardware,
         ["rays", "status"] => {
             let caps = engine.ray_caps;
             let active = cfg.selected_rays(
@@ -291,7 +272,7 @@ pub fn command(engine: &mut Engine, args: &str) -> Result<String> {
         }
         ["rays", "auto"] => cfg.rays = RayBackend::Auto,
         ["rays", "inline"] => cfg.rays = RayBackend::Inline,
-        ["rays" | "proxy-rays", "software"] => cfg.rays = RayBackend::Software,
+        ["rays", "software"] => cfg.rays = RayBackend::Software,
         ["rays", "toggle"] => {
             let vegetation = engine.world.first_raw_component(super::vegetation::SETTING);
             (cfg.rays, selected) = if cfg
@@ -360,12 +341,6 @@ pub(super) const REGISTRATION: super::light_stack::Registration =
         validate_device: Some(validate_device),
         key: SETTING,
         feature: "restir",
-        inputs: crate::render::LightingInput::DIRECT_DIFFUSE,
-        material: super::light_stack::MaterialShader {
-            name: PROGRAM,
-            display: include_bytes!(concat!(env!("OUT_DIR"), "/restir_material.comp.spv")),
-            linear: include_bytes!(concat!(env!("OUT_DIR"), "/restir_material_hdr.comp.spv")),
-        },
         open: open_producer,
         camera: || camera("overview"),
     };
@@ -469,13 +444,9 @@ mod tests {
 
     fn snapshot() -> Result<Snapshot> {
         let mut materials = MaterialPrograms::default();
-        materials.register_lighting(
-            PROGRAM,
-            include_bytes!(concat!(env!("OUT_DIR"), "/restir_material.comp.spv")),
-            REGISTRATION.inputs,
-        )?;
+        super::super::light_stack::LightStack::register_builtin(&mut materials);
         Snapshot::new(
-            &scene()?,
+            &scene::scene()?,
             camera("overview")?,
             [127, 79],
             Arc::new(materials),
@@ -485,7 +456,7 @@ mod tests {
     fn temporal_technique() -> Result<Arc<dyn crate::render::Technique>> {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
         Ok(super::super::light_stack::LightStack::open(
-            &scene()?,
+            &scene::scene()?,
             &mut MaterialPrograms::default(),
             &pool,
         )?
@@ -536,11 +507,7 @@ mod tests {
         assert!(shadow.parents.contains(&spatial.index));
         assert!(moments.parents.contains(&shadow.index));
         assert!(commit.parents.contains(&moments.index));
-        assert!(
-            step("Shade Many-light diffuse")
-                .parents
-                .contains(&last_filter.index)
-        );
+        assert!(step("Shade PBR").parents.contains(&last_filter.index));
         Ok(())
     }
 
@@ -550,7 +517,7 @@ mod tests {
             SceneExtractor,
             post::{self, Mode},
         };
-        let mut world = scene()?;
+        let mut world = scene::scene()?;
         let (entity, mut cfg) = read(&world)?;
         let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
         let mut programs = MaterialPrograms::default();
@@ -612,7 +579,7 @@ mod tests {
             render::SceneExtractor,
             scene::{Entity, Light},
         };
-        let mut world = scene()?;
+        let mut world = scene::scene()?;
         let light = world.spawn(Entity {
             local: Light::aiming(Vec3::new(0.3, -1., -0.25))?,
             light: Some(Light::directional([1., 0.6, 0.2], 2.)),
@@ -620,7 +587,7 @@ mod tests {
         });
         let mut materials = MaterialPrograms::default();
         let technique = Restir::new();
-        materials.register_lighting(PROGRAM, REGISTRATION.material.display, REGISTRATION.inputs)?;
+        super::super::light_stack::LightStack::register_builtin(&mut materials);
         let materials = Arc::new(materials);
         let mut extractor = SceneExtractor::default();
         let mut gpu = Backend::open()?;
@@ -670,7 +637,7 @@ mod tests {
             scene::{Entity, Instance, Skin},
         };
         use glam::Mat4;
-        let mut world = scene()?;
+        let mut world = scene::scene()?;
         let mut mesh = crate::assets::primitives::cube();
         mesh.joints = vec![[0; 4]; mesh.positions.len()];
         mesh.weights = vec![[1., 0., 0., 0.]; mesh.positions.len()];
@@ -701,7 +668,7 @@ mod tests {
         world.validate()?;
         let mut materials = MaterialPrograms::default();
         let technique = Restir::new();
-        materials.register_lighting(PROGRAM, REGISTRATION.material.display, REGISTRATION.inputs)?;
+        super::super::light_stack::LightStack::register_builtin(&mut materials);
         let materials = Arc::new(materials);
         let mut extractor = SceneExtractor::default();
         let camera = camera("overview")?;

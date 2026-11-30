@@ -205,7 +205,7 @@ fn silhouette_edges(mesh: &Mesh) -> Vec<Edge> {
 pub fn scene() -> Result<World> {
     from_gltf(crate::assets::library::SILVER_WOLF.path())
 }
-pub fn from_gltf(path: &Path) -> Result<World> {
+fn from_gltf(path: &Path) -> Result<World> {
     let mut w = World::default();
     import::import(&mut w, path)?;
     let head = w

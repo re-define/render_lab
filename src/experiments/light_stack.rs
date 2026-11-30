@@ -20,16 +20,9 @@ type DeviceCheck = fn(&World, crate::rhi::RayCapabilities) -> Result<()>;
 pub(super) struct Registration {
     pub key: &'static str,
     pub feature: &'static str,
-    pub material: MaterialShader,
-    pub inputs: &'static [LightingInput],
     pub open: fn(&World, &rayon::ThreadPool) -> Result<Box<dyn Producer>>,
     pub camera: fn() -> Result<Camera>,
     pub validate_device: Option<DeviceCheck>,
-}
-pub(super) struct MaterialShader {
-    pub name: &'static str,
-    pub display: &'static [u8],
-    pub linear: &'static [u8],
 }
 
 pub(super) type Backdrop = fn(&mut FrameGraph, Resource, Resource, (Resource, Resource), bool);
@@ -126,53 +119,34 @@ impl LightStack {
             if super::composition::enabled(world, registration.feature) {
                 producer.prepare(world, tasks)?;
             }
-            let MaterialShader {
-                name,
-                display,
-                linear,
-            } = registration.material;
-            if world
-                .entities
-                .values()
-                .filter_map(|e| e.material.as_ref())
-                .any(|m| matches!(&m.shading,Shading::Custom(s) if s==name))
-            {
-                programs.register_lighting(
-                    name,
-                    crate::render::MaterialCode {
-                        display,
-                        linear: Some(linear),
-                    },
-                    registration.inputs,
-                )?;
-            }
             producers.push(producer);
         }
         for material in world.entities.values().filter_map(|e| e.material.as_ref()) {
             programs.bin(&material.shading)?;
         }
         if builtin_lighting {
-            programs.replace_builtin(
-                crate::render::MaterialCode {
-                    display: include_bytes!(concat!(
-                        env!("OUT_DIR"),
-                        "/mixed_material_ldr.comp.spv"
-                    )),
-                    linear: Some(include_bytes!(concat!(
-                        env!("OUT_DIR"),
-                        "/mixed_material.comp.spv"
-                    ))),
-                },
-                crate::render::MaterialCode {
-                    display: include_bytes!(concat!(env!("OUT_DIR"), "/mixed_toon_ldr.comp.spv")),
-                    linear: Some(include_bytes!(concat!(
-                        env!("OUT_DIR"),
-                        "/mixed_toon.comp.spv"
-                    ))),
-                },
-            );
+            Self::register_builtin(programs);
         }
         Ok(Some((Self { producers, hdr }, camera)))
+    }
+
+    pub(super) fn register_builtin(programs: &mut MaterialPrograms) {
+        programs.replace_builtin(
+            crate::render::MaterialCode {
+                display: include_bytes!(concat!(env!("OUT_DIR"), "/mixed_material_ldr.comp.spv")),
+                linear: Some(include_bytes!(concat!(
+                    env!("OUT_DIR"),
+                    "/mixed_material.comp.spv"
+                ))),
+            },
+            crate::render::MaterialCode {
+                display: include_bytes!(concat!(env!("OUT_DIR"), "/mixed_toon_ldr.comp.spv")),
+                linear: Some(include_bytes!(concat!(
+                    env!("OUT_DIR"),
+                    "/mixed_toon.comp.spv"
+                ))),
+            },
+        );
     }
 }
 impl Technique for LightStack {
@@ -290,7 +264,7 @@ pub(super) fn build_modules(
                         Some(resource) => resource,
                         // Mixed kernels detect disabled controls or an empty irradiance buffer.
                         None if optional => *neutral.entry(input).or_insert_with(|| {
-                            g.input(&format!("Disabled {input:?}"), vec![0; 112])
+                            g.input(&format!("Disabled {input:?}"), vec![0; 144])
                         }),
                         None => anyhow::bail!("{name} requires a producer for {input:?}"),
                     };
@@ -317,13 +291,15 @@ pub(super) fn build_modules(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::LightingInput::{Environment, EnvironmentControls};
 
     #[test]
     fn rejects_a_display_only_material_in_a_linear_composition() -> Result<()> {
         let world = World::demo();
         let mut materials = MaterialPrograms::default();
-        materials.register("Packed-only shader", ibl::REGISTRATION.material.display)?;
+        materials.register(
+            "Packed-only shader",
+            include_bytes!(concat!(env!("OUT_DIR"), "/texture_grid.comp.spv")),
+        )?;
         let view = Snapshot::new(&world, Camera::default(), [16, 16], Arc::new(materials))?;
         let error = build_modules(
             &view,
@@ -347,12 +323,8 @@ mod tests {
     fn custom_bin_uses_its_declared_resources_in_shader_order() -> Result<()> {
         let world = World::demo();
         let mut programs = MaterialPrograms::default();
-        let shader = ibl::REGISTRATION.material.display;
-        programs.register_lighting(
-            "Independent material",
-            shader,
-            &[Environment, EnvironmentControls],
-        )?;
+        let shader = include_bytes!(concat!(env!("OUT_DIR"), "/character_gi.comp.spv"));
+        programs.register_lighting("Independent material", shader, LightingInput::INDIRECT)?;
         let view = Snapshot::new(&world, Camera::fit(&world)?, [32, 32], Arc::new(programs))?;
         let build = |layers| {
             build_modules(
@@ -368,29 +340,35 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("Independent material requires a producer for Environment")
+                .contains("Independent material requires a producer for DirectControls")
         );
-        let source = AddLight::new("test environment", &[], Signal::Environment, |g, _, _| {
-            Ok(Contribution::Environment(
-                (
-                    g.input("Custom tables", vec![0; 16]),
-                    g.input("Custom controls", vec![0; 112]),
-                ),
-                None,
+        let direct = AddLight::new("test direct", &[], Signal::Direct, |g, _, _| {
+            Ok(Contribution::Direct(
+                g.input("Direct radiance", vec![0; 16]),
+                g.input("Direct controls", vec![0; 16]),
             ))
         });
-        let graph = build(vec![source])?;
+        let indirect = AddLight::new("test diffuse", &[], Signal::IndirectDiffuse, |g, _, _| {
+            Ok(Contribution::IndirectDiffuse(
+                g.input("Custom irradiance", vec![0; 16]),
+            ))
+        });
+        let graph = build(vec![direct, indirect])?;
         let pass = graph
             .passes
             .iter()
             .find(|p| p.name == "Shade Independent material")
             .expect("registered bin");
         let bindings = &pass.op.program().unwrap().bindings;
-        let tail: Vec<_> = bindings[bindings.len() - 2..]
-            .iter()
-            .map(|(r, _)| graph.resources[r.0].0.as_str())
-            .collect();
-        assert_eq!(tail, ["Custom tables", "Custom controls"]);
+        let len = bindings.len();
+        assert_eq!(
+            graph.resources[bindings[len - 2].0.0].0.as_str(),
+            "Direct controls"
+        );
+        assert_eq!(
+            graph.resources[bindings[len - 1].0.0].0.as_str(),
+            "Custom irradiance"
+        );
         Ok(())
     }
 }

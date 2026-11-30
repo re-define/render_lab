@@ -2,8 +2,7 @@ use super::*;
 use crate::render::{GpuLight, pack_lights};
 use crate::{
     assets::primitives::{cube, sphere},
-    experiments::lighting::EMITTER,
-    scene::{Entity, Instance, Material, Mesh, Shading},
+    scene::{EMITTER, Entity, Instance, Material, Mesh, Shading},
 };
 use glam::{Mat4, Quat};
 
@@ -41,7 +40,7 @@ pub(super) fn lights() -> Arc<[u8]> {
     pack_lights(&lights)
 }
 
-pub fn scene() -> Result<World> {
+pub(in crate::experiments) fn scene() -> Result<World> {
     let mut world = World::default();
     let box_mesh = mesh(&mut world, "Hall boxes", cube());
     let sphere_mesh = mesh(&mut world, "Test sphere", sphere(20, 10));
@@ -182,7 +181,7 @@ pub(super) fn material(world: &mut World, name: &str, rgb: [f32; 3]) -> Id {
     world.spawn(Entity {
         name: name.into(),
         material: Some(Material {
-            shading: Shading::Custom(PROGRAM.into()),
+            shading: Shading::Pbr,
             base_color: Vec3::from_array(rgb).extend(1.).to_array(),
             ..Default::default()
         }),

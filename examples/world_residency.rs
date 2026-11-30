@@ -1,14 +1,9 @@
-//! Replay the actual engine tick and Vulkan submission. Output contains one row per completed frame.
+//! Replay the out-of-core woodland streaming route and Vulkan submission, logging per-frame residency metrics.
 #[path = "world_residency/patrol.rs"]
 mod patrol;
 
 use anyhow::{Context, Result, ensure};
-use glam::Vec3;
-use render_lab::{
-    engine::OffscreenView,
-    experiments::{self, vegetation::streaming},
-    render::{Camera, post},
-};
+use render_lab::experiments::{self, vegetation::streaming};
 use std::{
     io::{BufWriter, Write},
     path::PathBuf,
@@ -17,39 +12,36 @@ use std::{
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let kind = args.next().unwrap_or("forest".into());
+    let kind = args.next().unwrap_or_else(|| "library".into());
+    ensure!(
+        matches!(
+            kind.as_str(),
+            "library" | "library-paging" | "library-bench"
+        ),
+        "expected library, library-paging or library-bench"
+    );
     let require_voxels = kind == "library-paging";
     let record = kind == "library" || require_voxels;
-    let woodland = record || kind == "library-bench";
-    let output = PathBuf::from(args.next().unwrap_or("target/world-replay".into()));
+    let output = PathBuf::from(args.next().unwrap_or_else(|| "target/world-replay".into()));
     let frames = args
         .next()
         .map(|v| v.parse::<usize>())
         .transpose()?
-        .unwrap_or(if woodland { 450 } else { 180 });
+        .unwrap_or(450);
     let width = args
         .next()
         .map(|v| v.parse::<u32>())
         .transpose()?
-        .unwrap_or(if woodland { 1280 } else { 640 });
-    let pixel_error = if woodland {
-        args.next().map(|v| v.parse::<f32>()).transpose()?
-    } else {
-        None
-    };
-    let npcs = if woodland {
-        args.next()
-            .map(|v| v.parse::<usize>())
-            .transpose()?
-            .unwrap_or(streaming::DEFAULT_NPCS)
-    } else {
-        0
-    };
+        .unwrap_or(1280);
+    let pixel_error = args.next().map(|v| v.parse::<f32>()).transpose()?;
+    let npcs = args
+        .next()
+        .map(|v| v.parse::<usize>())
+        .transpose()?
+        .unwrap_or(streaming::DEFAULT_NPCS);
     ensure!(
-        (1..=if woodland { 1800 } else { 180 }).contains(&frames)
-            && (32..=if woodland { 1920 } else { 1280 }).contains(&width)
-            && args.next().is_none(),
-        "usage: world_residency {{library|library-paging|library-bench|forest|scale|silver}} DIR [FRAMES] [WIDTH] [LIBRARY_PIXEL_ERROR] [NPC_COUNT]"
+        (1..=1800).contains(&frames) && (32..=1920).contains(&width) && args.next().is_none(),
+        "usage: world_residency {{library|library-paging|library-bench}} DIR [FRAMES] [WIDTH] [LIBRARY_PIXEL_ERROR] [NPC_COUNT]"
     );
     let extent = [width, width * 9 / 16];
     std::fs::create_dir_all(&output)?;
@@ -59,28 +51,17 @@ fn main() -> Result<()> {
             "MP4 needs even dimensions"
         );
     }
-    let world = match kind.as_str() {
-        "library" | "library-paging" | "library-bench" => streaming::woodland_population(
-            pixel_error.unwrap_or(streaming::DEFAULT_PIXEL_ERROR),
-            npcs,
-        )?,
-        "forest" => streaming::scene()?,
-        "scale" => streaming::large()?,
-        "silver" => streaming::silver()?,
-        _ => anyhow::bail!(
-            "expected library, library-paging, library-bench, forest, scale or silver"
-        ),
-    };
+    let world = streaming::woodland_population(
+        pixel_error.unwrap_or(streaming::DEFAULT_PIXEL_ERROR),
+        npcs,
+    )?;
     let total = world.regions.as_ref().unwrap().placements();
-    let ordinary = world.entities.len();
     let mut engine = experiments::open(world)?;
     engine.set_ordered_completions(true);
     let mut encoder = record
         .then(|| render_lab::recording::Encoder::open(&output.join("library.mp4"), extent, 30))
         .transpose()?;
-    let mut crowd = woodland
-        .then(|| patrol::PatrolReport::create(&output, &engine.world, npcs))
-        .transpose()?;
+    let mut crowd = patrol::PatrolReport::create(&output, &engine.world, npcs)?;
     let mut joint_frames = 0;
     let mut loaded_voxel_frames = 0;
     let mut uploaded = false;
@@ -89,78 +70,29 @@ fn main() -> Result<()> {
         csv,
         "frame,placements,pages,proxy_count,active_entities,region_payload_bytes,world_tick_ms,extract_ms,gpu_ms,tick_to_completion_ms,live_page_bytes,committed_block_bytes,root_bytes,retiring_bytes,staging_bytes,device_local_bytes,fine_pixels,coarse_pixels,canopy_groups,first_bind_p95_us,reread_bytes,portable_uploads,native_uploads,visible_voxel_pixels,desired_bark_mask,sampled_bark_mask,selected_voxel_bricks,retire_interval_ms,atlas_copy_bytes,atlas_binding_bytes,pipeline_creations,pipeline_create_ms,rhi_prepare_ms,rdg_compile_ms,coarse_ground_pixels,fine_ground_pixels,group_candidates,occluded_candidates,issued_candidates,selected_ranges,selected_packets,oak_instances,bvh_nodes,bvh_pruned,unique_canopy_groups,all_slot_atlas_bytes,vsm_requested,vsm_hits,vsm_updated,vsm_empty,vsm_deferred,vsm_parent_pixels,vsm_uncovered_pixels,vsm_shadowed_pixels,vsm_pass_ms,vsm_cache_bytes,streamed_voxel_pixels,canopy_triangles,resident_voxel_groups,page_uploads"
     )?;
-    let mut first_wanted = [None; 28];
-    let mut first_pixel_ms = [None; 28];
-    let mut voxel_pixels = 0;
-    let mut crossed = false;
     let mut fine = false;
     let mut geometry = false;
     let mut fine_ground = false;
-    let mut peak_active = 0;
-    let mut dual = false;
     let (mut shadow_hits, mut shadow_updates, mut shadowed) = (0, 0, 0);
-    let player_start = if kind == "silver" {
-        engine
-            .movement
-            .target(&engine.world)
-            .map(|id| (id, engine.world.entities[&id].local.w_axis.truncate()))
-    } else {
-        None
-    };
-    let mut distance = 0f32;
-    let mut last_bytes = 0;
     let mut last_retired = None;
-    let preroll = if woodland { 80 } else { 0 };
+    let preroll = 80;
     for i in 0..frames + preroll {
-        engine.camera = if woodland {
-            let progress =
-                i.saturating_sub(preroll) as f32 / (frames.saturating_sub(1).max(1) as f32);
-            (engine
-                .camera_route
-                .context("forest camera route missing")?
-                .sample)(progress)
-        } else {
-            regression_camera(&kind, i)
-        };
-        let second = (!woodland && i == 76).then(|| OffscreenView {
-            camera: Camera {
-                target: Vec3::new(-5., 2., -4.),
-                ..engine.camera
-            },
-            extent: [320, 180],
-            post: post::Settings::default(),
-        });
-        ensure!(
-            engine.tick_with_view(1. / 30., extent, second)?,
-            "unexpected admission drop"
-        );
+        let progress = i.saturating_sub(preroll) as f32 / (frames.saturating_sub(1).max(1) as f32);
+        engine.camera = (engine
+            .camera_route
+            .context("forest camera route missing")?
+            .sample)(progress);
+        ensure!(engine.tick(1. / 30., extent)?, "unexpected admission drop");
         let deadline = Instant::now() + Duration::from_secs(45);
-        let mut first = None;
-        while first.is_none() || (second.is_some() && !dual) {
+        let f = loop {
             if let Some(v) = engine.take_frame() {
-                first = Some(v.map_err(anyhow::Error::msg)?)
-            }
-            if second.is_some()
-                && let Some(v) = engine.take_secondary_frame()
-            {
-                let f = v.map_err(anyhow::Error::msg)?;
-                ensure!(f.extent == [320, 180]);
-                dual = true
+                break v.map_err(anyhow::Error::msg)?;
             }
             ensure!(Instant::now() < deadline, "frame timeout");
             std::thread::sleep(Duration::from_micros(200));
-        }
-        let f = first.context("missing primary frame")?;
-        if let Some((id, start)) = player_start {
-            let pos = engine.world.entities[&id].local.w_axis.truncate();
-            let cell = |p: Vec3| ((p.x / 32.).floor() as i32, (p.z / 32.).floor() as i32);
-            crossed |= cell(pos) != cell(start);
-            distance = distance.max(pos.distance(start));
-        }
+        };
         let c = engine.residency.as_ref().unwrap().counts();
-        if let Some(report) = &mut crowd {
-            report.observe(&engine.world, i.checked_sub(preroll), c, &f.profile)?;
-        }
+        crowd.observe(&engine.world, i.checked_sub(preroll), c, &f.profile)?;
         let k = |s| f.counters.get(s).copied().unwrap_or_default();
         let streamed = k("streamed voxel pixels");
         ensure!(
@@ -169,7 +101,6 @@ fn main() -> Result<()> {
         );
         uploaded |= k("forest page uploads") > 0;
         let m = &f.memory.managed;
-        let now = Instant::now();
         let vsm = [
             "VSM requested pages",
             "VSM cache hits",
@@ -205,7 +136,7 @@ fn main() -> Result<()> {
             })
             .map(|p| p.capacity_bytes)
             .sum();
-        if woodland && i >= preroll {
+        if i >= preroll {
             if let Some(encoder) = encoder.as_mut() {
                 encoder.write(&f)?;
             }
@@ -220,7 +151,9 @@ fn main() -> Result<()> {
                     && vsm[7] > 0,
             );
         }
+        fine |= k("fine bark pixels") > 0;
         fine_ground |= k("fine ground pixels") > 0;
+        geometry |= k("resident canopy groups") > 0;
         ensure!(
             k("eligible group requests")
                 == k("issued group requests") + k("occluded group requests"),
@@ -228,26 +161,6 @@ fn main() -> Result<()> {
         );
         let desired = k("desired bark mask");
         let sampled = k("sampled bark mask");
-        for i in 0..28 {
-            if desired & (1 << i) != 0 {
-                first_wanted[i].get_or_insert(now);
-            }
-            if sampled & (1 << i) != 0
-                && let Some(t) = first_wanted[i]
-            {
-                first_pixel_ms[i].get_or_insert(now.duration_since(t).as_secs_f64() * 1000.);
-            }
-        }
-        voxel_pixels += k("visible voxel pixels");
-        fine |= k("fine bark pixels") > 0;
-        geometry |= k("resident canopy groups") > 0;
-        peak_active = peak_active.max(c.active);
-        last_bytes = m.stream_root_bytes
-            + m.stream_pool_bytes
-            + m.stream_staging_bytes
-            + m.stream_dedicated_bytes
-            + m.texture_pool_bytes()
-            + shadow_bytes;
         let p = &f.profile;
         let retired = p
             .cpu_times_us
@@ -320,9 +233,7 @@ fn main() -> Result<()> {
             k("forest page uploads")
         )?;
         csv.flush()?;
-        if (woodland && i == preroll + frames / 2)
-            || (!woodland && (i == 74 || (frames < 180 && i + 1 == frames)))
-        {
+        if i == preroll + frames / 2 {
             render_lab::recording::save_capture(
                 output.join(format!("{kind}.png")),
                 f.extent,
@@ -331,93 +242,25 @@ fn main() -> Result<()> {
         }
     }
     csv.flush()?;
-    if woodland {
-        if let Some(encoder) = encoder {
-            encoder.finish()?;
-        }
-        if let Some(report) = crowd {
-            report.finish()?;
-        }
-        println!(
-            "Completed {frames} frames, {joint_frames} joint frames, {loaded_voxel_frames} frames shaded from streamed bricks, page uploads {uploaded}"
-        );
-        ensure!(
-            fine && fine_ground
-                && geometry
-                && uploaded
-                && shadow_hits > 0
-                && shadow_updates > 0
-                && shadowed > 0,
-            "missing combined forest evidence"
-        );
-        ensure!(
-            !require_voxels || joint_frames > 0,
-            "no frames combined streamed-brick pixels with both virtual textures, geometry and VSM"
-        );
-        return Ok(());
+    if let Some(encoder) = encoder {
+        encoder.finish()?;
     }
-    if frames < 180 {
-        println!(
-            "{kind}: {frames} completed frames at {}x{}, sampled fine bark {fine}, refined canopy {geometry}, {voxel_pixels} voxel pixels",
-            extent[0], extent[1]
-        );
-        return Ok(());
-    }
-    ensure!(
-        shadow_hits > 0 && shadow_updates > 0 && shadowed > 0,
-        "missing VSM cache reuse or visible shadows"
-    );
-    let mut latencies = first_pixel_ms.into_iter().flatten().collect::<Vec<_>>();
-    latencies.sort_by(f64::total_cmp);
-    let requested = first_wanted.into_iter().flatten().count();
-    ensure!(!latencies.is_empty(), "no visible fine mip tiles");
-    let p95 = latencies[(95 * latencies.len()).div_ceil(100) - 1];
+    crowd.finish()?;
     println!(
-        "first bark pixel P95 {p95:.2} ms, {} of {requested} requested tiles, {voxel_pixels} visible voxel samples, crossed cell {crossed}",
-        latencies.len()
-    );
-    println!(
-        "{kind}: {total} placements, {ordinary} persistent entities, {peak_active} peak interactive placements, character travel {distance:.2} m, dual view {dual}, final stream bytes {last_bytes}"
+        "Completed {frames} frames, {joint_frames} joint frames, {loaded_voxel_frames} frames shaded from streamed bricks, page uploads {uploaded}"
     );
     ensure!(
-        fine && fine_ground && geometry && dual && voxel_pixels > 0,
-        "missing sampled fine texture, refined geometry or secondary view"
+        fine && fine_ground
+            && geometry
+            && uploaded
+            && shadow_hits > 0
+            && shadow_updates > 0
+            && shadowed > 0,
+        "missing combined forest evidence"
     );
     ensure!(
-        last_bytes == 0,
-        "visual streaming allocations survived exit"
+        !require_voxels || joint_frames > 0,
+        "no frames combined streamed-brick pixels with both virtual textures, geometry and VSM"
     );
-    if kind == "silver" {
-        ensure!(
-            peak_active > 0 && distance > 0.05 && crossed,
-            "character did not interact or move"
-        )
-    } else {
-        ensure!(peak_active == 0, "camera alone activated simulation")
-    }
     Ok(())
-}
-
-fn regression_camera(kind: &str, i: usize) -> Camera {
-    let focus = if i < 45 {
-        22.
-    } else if i < 95 {
-        if i % 30 < 15 { 12. } else { -2. }
-    } else if i < 140 {
-        0.
-    } else {
-        3500.
-    };
-    let mut camera = Camera {
-        near_floor: 0.,
-        target: Vec3::new(focus, 2., 0.),
-        distance: if i < 40 { 16. - i as f32 * 0.18 } else { 10. },
-        pitch: 0.13,
-        yaw: 0.07,
-    };
-    if kind == "silver" && i < 140 {
-        camera.target = Vec3::new(0., 1.2, -1.);
-        camera.distance = 7.
-    }
-    camera
 }

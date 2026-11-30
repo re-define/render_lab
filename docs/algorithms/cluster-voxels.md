@@ -10,8 +10,8 @@
 
 ## 一帧怎样得到可见表面
 
-GPU 先剔除视锥外的实例，随后从全局工作列表展开 BVH 与候选簇。投影到屏幕上的误差决定采用父层还是继续细化。上一帧的层次深度先筛遮挡，本帧三角绘制产生的新深度用于复查候选。普通网格也可以写入视图的可见性与深度。[遍历与两阶段剔除](../../src/experiments/clusters/gpu.rs) · [普通网格接口](../../src/render/geometry.rs)
+GPU 先剔除视锥外的实例，随后从全局工作列表展开 BVH 与候选簇。投影到屏幕上的误差决定采用父层还是继续细化。在 Reverse-Z（`near = 1.0, far = 0.0`）下，上一帧的层次最小深度金字塔（Hi-Z）先筛除被遮挡候选，本帧三角绘制产生的新深度用于第二阶段复查补绘。普通网格也可以写入视图的可见性与深度。[遍历与两阶段剔除](../../src/experiments/clusters/gpu.rs) · [普通网格接口](../../src/render/geometry.rs)
 
-compute 体素路径在三角深度就绪后统一处理砖。每个工作组投影至多八个砖，计算屏幕矩形，将候选像素分配给线程。通过深度等测试后，像素中心的射线进入砖的局部坐标，用 DDA 逐格检查占用掩码。命中深度和表面标识一起参加 64 位原子竞争，最后解析胜者，供后续材质读取。这个阶段直接利用三角深度，耗时取决于投影覆盖、实际进入 DDA 的次数和深度竞争。[pass 装配](../../src/experiments/clusters/gpu/bricks.rs) · [像素分配](../../shaders/brick_raster.comp) · [砖内求交](../../shaders/brick_trace.glsl)
+compute 体素路径在三角深度就绪后统一处理砖。每个工作组投影至多八个砖，计算屏幕矩形，将候选像素分配给线程。通过 Reverse-Z 深度早期拒绝测试后，像素中心的射线进入砖的局部坐标，用 DDA 逐格检查占用掩码。命中的 Reverse-Z 深度（高 32 位）和表面标识（低 32 位）一起参加 64 位 `atomicMax` 竞争，最后解析胜者，供后续材质读取。这个阶段直接利用三角深度，耗时取决于投影覆盖、实际进入 DDA 的次数和深度竞争。[pass 装配](../../src/experiments/clusters/gpu/bricks.rs) · [像素分配](../../shaders/brick_raster.comp) · [砖内求交](../../shaders/brick_trace.glsl)
 
-判断 overdraw 是否下降，固定原型、风相位、分辨率和相机路径，分别记录候选像素、早期深度拒绝、DDA 次数、命中和原子胜出次数，再核对轮廓、深度差和整帧 GPU P95。树冠变稀也会降低候选数，所以要同时看可见覆盖。[测量计数定义](../../src/experiments/clusters/gpu/bricks.rs) · [森林回放与测量口径](../architecture/performance.md) · [与 Nanite Foliage 的差异](../unreal/rendering.md)
+判断 overdraw 是否下降，固定原型、风相位、分辨率和相机路径，分别记录候选像素、早期深度拒绝、DDA 次数、命中和原子胜出次数，再核对轮廓、深度差和整帧 GPU 时间线。树冠变稀也会降低候选数，所以要同时看可见覆盖。[测量计数定义](../../src/experiments/clusters/gpu/bricks.rs) · [RDG 与 GPU 时间线](../architecture/render-graph.md) · [与 Nanite Foliage 的对照](../unreal/README.md)

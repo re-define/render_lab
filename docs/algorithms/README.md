@@ -1,15 +1,13 @@
-# 算法
+# 核心算法手册索引
 
-| 研究问题 | 输入与输出 | 主要实验 |
-| --- | --- | --- |
-| [太阳阴影如何按接收面分页](virtual-shadow-maps.md) | 视图深度与投影体 → 物理深度页与过滤结果 | `forest-library` |
-| [可见的几何与纹理如何选页](virtual-resources.md) | 视锥、屏幕误差、深度和 UV 足迹 → 簇组页与瓦片请求 | `forest-library` |
-| [怎样构建和绘制稀疏植被](cluster-voxels.md) | 几何与表面属性 → 混合簇层级 → 每像素最近表面 | `clusters`、`forest-karst` |
-| [怎样从可见性得到光照](visibility-lighting.md) | 表面 ID、深度、材质、光源和运动历史 → 直接光、间接光、重建颜色 | `restir`、`gi12-forest`、`mixed` |
-| [怎样选出下一段动作](animation-physics.md) | 输入轨迹、脚的位置与速度、上一子步实际运动 → 基础姿态与期望根位移 | `motion`、`silver-contact` |
-| [怎样给不同角色组合姿态](pose-graphs.md) | 基础动作、片段、骨骼遮罩和接触观测 → 角色的最终局部姿态 | `silver-contact`、`silver-contact-duo` |
-| [怎样承重和对齐目标](physical-animation.md) | 根运动反馈、支撑面、动作姿态和末端目标 → 修正后的骨架 | `silver-contact`、`silver-contact-duo` |
-| [发根运动怎样传到发梢](hair-simulation.md) | 固定时钟、头部姿态、风和约束 → 引导束、当前与上一显示帧的发丝姿态 | `hair` 毛发研究 |
-| [怎样重建水面、碎块和压缩纹理](effects-textures.md) | 发射时间、几何单元或紧凑材质数据 → 可见表面或着色样本 | `water`、`destruction`、`texture`、`gaussian` |
+本目录按子系统说明引擎中各核心算法的数学模型、数据结构、误差边界与复现实验入口。所有预设名称均对应 [实验目录](../experiment-catalog.md) 中的现行预设。
 
-算法页给出计算过程、误差来源和复现实验。更多阴影、卡通描边、独立光追和 IBL 的启动命令见[实验目录](../experiment-catalog.md)。要追踪结果如何跨线程、帧槽或队列传递，可转到[架构图](../architecture/README.md)。
+| 算法专题 | 核心算法与数据结构 | 代表实验预设 | 代码入口 |
+| --- | --- | --- | --- |
+| [Mover、UAF 动画虚拟机与共享物理](animation-physics.md) | 相机参考系输入投影、临界阻尼轨迹与 24 维 PCA/KD 动作匹配、UAF `TraitStack` 两阶段 `IUpdate/IEvaluate` VM、三级 `SimLod`、扫掠盒体 BVH、六面 `SupportFace`、`SpringSet`、RVO 避障、双骨骼 IK、XPBD `LimbIsland` 与李群中点刚体旋转。 | `silver-contact-duo` · `city` · `forest-library` · `movement` | [src/animation.rs](../../src/animation.rs) · [src/movement.rs](../../src/movement.rs) · [src/physics.rs](../../src/physics.rs) |
+| [Reverse-Z 可见性缓冲、ReSTIR 与 GI-1.2](visibility-lighting.md) | 64 位可见性缓冲、材质分箱延迟求值、ReSTIR DI 时空水塘 + SVGF、GI-1.2 屏幕深度 7 步预追踪 + 硬件光追世界辐射度缓存、TAA / DLSS / DLAA。 | `city-gi` · `forest-karst` · `confluence` · `mixed` | [src/render/visibility.rs](../../src/render/visibility.rs) · [src/experiments/light_stack.rs](../../src/experiments/light_stack.rs) |
+| [通用虚拟阴影图（VSM）](virtual-shadow-maps.md) | 5 级 8×8 接收面标记 Clipmap、物理页哈希复用、静态/风动树冠 `ProxyCasters` 与刚体/蒙皮角色 `TriangleCasters` 增量脏页光栅。 | `forest-library` · `city` · `city-gi` | [src/render/vsm.rs](../../src/render/vsm.rs) |
+| [混合网格簇与稀疏体素光栅](cluster-voxels.md) | 层级网格簇 DAG、远景 4³ 稀疏体素砖块保面积拟合、Reverse-Z Hi-Z 双阶段遮挡剔除与 Compute DDA 64 位原子可见性光栅。 | `clusters` · `city` · `forest-karst` · `river-forest` | [src/experiments/clusters.rs](../../src/experiments/clusters.rs) |
+| [流式虚拟几何与虚拟纹理](virtual-resources.md) | 核外树冠 DAG 割集与深度遮挡反馈、12 槽 RGBA8 虚拟树皮/地表纹理页池、收益/字节优先级准入。 | `forest-library` | [src/streaming.rs](../../src/streaming.rs) · [vegetation/streaming.rs](../../src/experiments/vegetation/streaming.rs) |
+| [120 Hz GPU 发丝模拟](hair-simulation.md) | 120 Hz 引导发丝 XPBD 距离与弯曲约束、头部胶囊体推离、切架插值蒙皮与双端 CPU/GPU 一致性验证。 | `hair` | [src/experiments/hair.rs](../../src/experiments/hair.rs) |
+| [水体、破碎与神经/Gaussian 纹理](effects-textures.md) | 场景辐射度水体折射/反射、Voronoi 预破碎与噪声溶解、多分辨率神经特征网格 MLP 与 2D Gaussian 纹理片元求值。 | `confluence` · `river-forest` · `destruction` · `texture` · `gaussian` | [src/experiments/effects.rs](../../src/experiments/effects.rs) · [src/experiments/texture.rs](../../src/experiments/texture.rs) · [src/experiments/gaussian.rs](../../src/experiments/gaussian.rs) |

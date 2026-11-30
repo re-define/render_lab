@@ -10,7 +10,6 @@ pub(super) struct Recorder {
     pub(super) pool: vk::CommandPool,
     pub(super) cmd: vk::CommandBuffer,
     pub(super) query: vk::QueryPool,
-    pub(super) raster: Vec<Option<raster_queries::Pools>>,
 }
 
 impl Recorder {
@@ -26,7 +25,6 @@ impl Recorder {
                 pool,
                 cmd: vk::CommandBuffer::null(),
                 query: vk::QueryPool::null(),
-                raster: Vec::new(),
             };
             r.cmd = g.dev.allocate_command_buffers(
                 &vk::CommandBufferAllocateInfo::builder()
@@ -63,7 +61,6 @@ pub(super) fn scope(a: Access) -> (S, A, L) {
             A::SHADER_STORAGE_READ,
             L::UNDEFINED,
         ),
-        Vertex => (S::VERTEX_SHADER, A::SHADER_STORAGE_READ, L::UNDEFINED),
         Fragment => (S::FRAGMENT_SHADER, A::SHADER_STORAGE_READ, L::UNDEFINED),
         ComputeRead => (S::COMPUTE_SHADER, A::SHADER_STORAGE_READ, L::UNDEFINED),
         ComputeSample => (
@@ -72,6 +69,13 @@ pub(super) fn scope(a: Access) -> (S, A, L) {
             L::SHADER_READ_ONLY_OPTIMAL,
         ),
         ComputeWrite => (S::COMPUTE_SHADER, A::SHADER_STORAGE_WRITE, L::UNDEFINED),
+        ImageRead => (S::COMPUTE_SHADER, A::SHADER_STORAGE_READ, L::GENERAL),
+        ImageWrite => (S::COMPUTE_SHADER, A::SHADER_STORAGE_WRITE, L::GENERAL),
+        ImageReadWrite => (
+            S::COMPUTE_SHADER,
+            A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE,
+            L::GENERAL,
+        ),
         SdkImageRead => (S::ALL_COMMANDS, A::MEMORY_READ, L::GENERAL),
         SdkImageWrite => (S::ALL_COMMANDS, A::MEMORY_WRITE, L::GENERAL),
         ComputeReadWrite => (
@@ -170,7 +174,9 @@ impl Recorder {
                 let (s, m, l) = scope(a);
                 src |= s;
                 access |= m;
-                old = l;
+                if !b.discard {
+                    old = l;
+                }
             }
             let (dst, next, layout) = scope(b.to);
             if b.from.is_empty()
@@ -180,26 +186,38 @@ impl Recorder {
                 old = L::SHADER_READ_ONLY_OPTIMAL;
             }
             match &res[b.resource.0] {
-                Physical::Image(i, ..) => images.push(
-                    vk::ImageMemoryBarrier2::builder()
-                        // Cross-queue waits target the consuming stage. Chain that wait
-                        // into the layout transition itself, including read-to-read moves.
-                        .src_stage_mask(if old != L::UNDEFINED && old != layout {
-                            src | dst
-                        } else {
-                            src
-                        })
-                        .src_access_mask(access)
-                        .dst_stage_mask(dst)
-                        .dst_access_mask(next)
-                        .old_layout(old)
-                        .new_layout(layout)
-                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .image(i.raw)
-                        .subresource_range(i.range)
-                        .build(),
-                ),
+                Physical::Image(i, ..) => {
+                    let subrange = match b.range {
+                        Some(sub) => vk::ImageSubresourceRange::builder()
+                            .aspect_mask(i.range.aspect_mask)
+                            .base_mip_level(sub.base_mip)
+                            .level_count(sub.mip_count)
+                            .base_array_layer(sub.base_layer)
+                            .layer_count(sub.layer_count)
+                            .build(),
+                        None => i.range,
+                    };
+                    images.push(
+                        vk::ImageMemoryBarrier2::builder()
+                            // Cross-queue waits target the consuming stage. Chain that wait
+                            // into the layout transition itself, including read-to-read moves.
+                            .src_stage_mask(if old != L::UNDEFINED && old != layout {
+                                src | dst
+                            } else {
+                                src
+                            })
+                            .src_access_mask(access)
+                            .dst_stage_mask(dst)
+                            .dst_access_mask(next)
+                            .old_layout(old)
+                            .new_layout(layout)
+                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .image(i.raw)
+                            .subresource_range(subrange)
+                            .build(),
+                    );
+                }
                 Physical::Buffer(_)
                 | Physical::SharedBuffer(_)
                 | Physical::StaticBlas { .. }
@@ -299,22 +317,9 @@ impl Recorder {
         }
         self.barriers(plan, step, res);
         let op = &plan.graph.passes[step.index].op;
-        let raster = if gpu.raster_queries && matches!(op, Op::Draw { .. }) {
-            self.raster
-                .resize_with(self.raster.len().max(offset + 1), || None);
-            let pools = &mut self.raster[offset];
-            if pools.is_none() {
-                *pools = Some(raster_queries::Pools::new(&gpu)?);
-            }
-            let pools = pools.as_ref().unwrap();
-            pools.reset(cmd);
-            Some(pools)
-        } else {
-            None
-        };
         if let Some(p) = op.program() {
             let point = match p.shader {
-                Shader::Graphics(..) | Shader::Mesh(..) => vk::PipelineBindPoint::GRAPHICS,
+                Shader::Mesh(..) => vk::PipelineBindPoint::GRAPHICS,
                 Shader::RayTracing(..) | Shader::ClusterShadows(..) | Shader::ClusterRays(..) => {
                     vk::PipelineBindPoint::RAY_TRACING_KHR
                 }
@@ -362,7 +367,7 @@ impl Recorder {
                     vk::AttachmentLoadOp::LOAD
                 };
                 let colors = [vk::RenderingAttachmentInfo::builder()
-                    .image_view(res[color.0].image().view)
+                    .image_view(res[color.0].attachment_view())
                     .image_layout(L::COLOR_ATTACHMENT_OPTIMAL)
                     .load_op(load)
                     .store_op(vk::AttachmentStoreOp::STORE)
@@ -371,13 +376,13 @@ impl Recorder {
                     })
                     .build()];
                 let z = vk::RenderingAttachmentInfo::builder()
-                    .image_view(res[depth.0].image().view)
+                    .image_view(res[depth.0].attachment_view())
                     .image_layout(L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
                     .load_op(load)
                     .store_op(vk::AttachmentStoreOp::STORE)
                     .clear_value(vk::ClearValue {
                         depth_stencil: vk::ClearDepthStencilValue {
-                            depth: 1.,
+                            depth: 0.,
                             stencil: 0,
                         },
                     });
@@ -404,9 +409,6 @@ impl Recorder {
                     }],
                 );
                 d.cmd_set_scissor(cmd, 0, &[rect]);
-                if let Some(q) = raster {
-                    q.begin(cmd);
-                }
                 match count {
                     DrawCount::Mesh([x, y, z]) => d.cmd_draw_mesh_tasks_ext(cmd, x, y, z),
                     DrawCount::MeshIndirect { args, offset } => d.cmd_draw_mesh_tasks_indirect_ext(
@@ -416,18 +418,6 @@ impl Recorder {
                         1,
                         12,
                     ),
-                    DrawCount::Vertices(n) => d.cmd_draw(cmd, n, 1, 0, 0),
-                    DrawCount::Indirect(r)
-                        if matches!(op.program().unwrap().shader, Shader::Mesh(..)) =>
-                    {
-                        d.cmd_draw_mesh_tasks_indirect_ext(cmd, res[r.0].buffer().raw, 0, 1, 12)
-                    }
-                    DrawCount::Indirect(r) => {
-                        d.cmd_draw_indirect(cmd, res[r.0].buffer().raw, 0, 1, 16)
-                    }
-                }
-                if let Some(q) = raster {
-                    q.end(cmd);
                 }
                 d.cmd_end_rendering(cmd);
             }
@@ -599,8 +589,11 @@ impl Recorder {
             }
             Op::ReadPixels { image, buffer } | Op::WritePixels { image, buffer } => {
                 let [width, height] = plan.graph.image_desc(image).unwrap().extent;
+                let (raw_image, sub_range) = res[image.0].image_copy_target();
                 let layers = vk::ImageSubresourceLayers::builder()
-                    .aspect_mask(res[image.0].image().range.aspect_mask)
+                    .aspect_mask(sub_range.aspect_mask)
+                    .mip_level(sub_range.base_mip_level)
+                    .base_array_layer(sub_range.base_array_layer)
                     .layer_count(1);
                 let region = vk::BufferImageCopy::builder()
                     .image_subresource(*layers)
@@ -610,12 +603,11 @@ impl Recorder {
                         depth: 1,
                     })
                     .build();
-                let image = res[image.0].image().raw;
                 let buffer = res[buffer.0].buffer().raw;
                 if matches!(op, Op::ReadPixels { .. }) {
                     d.cmd_copy_image_to_buffer(
                         cmd,
-                        image,
+                        raw_image,
                         L::TRANSFER_SRC_OPTIMAL,
                         buffer,
                         &[region],
@@ -624,7 +616,7 @@ impl Recorder {
                     d.cmd_copy_buffer_to_image(
                         cmd,
                         buffer,
-                        image,
+                        raw_image,
                         L::TRANSFER_DST_OPTIMAL,
                         &[region],
                     );

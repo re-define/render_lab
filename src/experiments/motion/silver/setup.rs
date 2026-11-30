@@ -57,6 +57,9 @@ pub fn scene() -> Result<World> {
         clip: name.clone(),
         cost: 0.,
         fraction: 0.,
+        gait_phase: 0.,
+        search_stride: 1,
+        world_drive: None,
         search_in: 0,
         yaw: 0.,
     };

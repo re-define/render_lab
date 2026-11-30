@@ -28,6 +28,7 @@ impl From<LightingInput> for Signal {
 /// Shared per-pixel receiver data and geometry for shadow and material-hit queries.
 pub(in crate::experiments) struct SurfaceLighting {
     pub current: Resource,
+    pub surface_hits: Resource,
     pub config: Resource,
     pub lights: Resource,
     pub history: Resource,

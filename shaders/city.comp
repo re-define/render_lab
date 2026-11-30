@@ -180,26 +180,13 @@ vec3 road(vec3 p,float aa) {
 }
 vec3 shadeFootprint(uint pixel,vec3 pos,vec3 normal,vec3 view,vec2 uv,Instance obj,vec3 dx,vec3 dy) {
     int kind=int(round(uv.x)); float s=clamp(uv.y,0.,.99999);
-    if(kind==13) {
-#ifdef CITY_RECEIVERS
-        return vec3(0.);
-#else
-        return sky(-view);
-#endif
-    }
+    if(kind==13) return sky(-view);
     float distanceToEye=length(eye.xyz-pos);
     float aa=clamp(distanceToEye*.95/float(screen.y),.012,.45);
     vec2 slope=vec2(uintBitsToFloat(texels[obj.tex.x]),uintBitsToFloat(texels[obj.tex.x+1u]));
     vec3 L=normalize(vec3(slope.x,1.,slope.y));
     float direct=max(dot(L,normal),0.);
     float shadow=direct>0.?sunVisibility(pos,normal,obj.tex.xyz,slope,uintBitsToFloat(texels[obj.tex.x+2u]),dx,dy,kind,distanceToEye):0.;
-#ifdef CITY_RECEIVERS
-    // Encode receiver kind and sun visibility independently of the procedural albedo.
-    return vec3(shadow, pow(float(kind+1)/32.,2.2), 1.);
-#endif
-#ifdef CITY_SHADOW_MASK
-    return kind==0 && normal.y>.99 ? vec3(shadow) : vec3(1.,0.,1.);
-#endif
     vec3 color;
     if(kind==15){
         float patches=noise2(pos.xz*.012)*.66+noise2(pos.xz*.048)*.34;

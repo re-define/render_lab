@@ -17,7 +17,6 @@ pub(super) struct Registration {
 }
 
 pub(super) struct Assembly {
-    pub caps: RayCapabilities,
     pub materials: MaterialPrograms,
     pub schedule: Schedule,
     pub movement: crate::engine::MovementControls,
@@ -42,12 +41,10 @@ const MODULES: &[Registration] = &[
     super::hair::MODULE,
     cartoon::MODULE,
     vegetation::WIND_SYSTEM,
-    motion::MODULE,
     motion::silver::MODULE,
     motion::silver::contact::MODULE,
     vegetation::streaming::MODULE,
     super::city::MODULE,
-    lighting::MODULE,
     gaussian::MODULE,
     texture::MODULE,
 ];
@@ -118,7 +115,6 @@ impl SceneConfiguration {
             );
         }
         let mut a = Assembly {
-            caps,
             materials: MaterialPrograms::default(),
             schedule: Schedule::default(),
             movement: Default::default(),
@@ -292,10 +288,7 @@ mod tests {
         world.spawn(crate::scene::Entity {
             components: [
                 (effects::SHARD.into(), serde_json::Value::Null),
-                (
-                    motion::silver::contact::TURNTABLE.into(),
-                    serde_json::Value::Null,
-                ),
+                (crate::physics::TURNTABLE.into(), serde_json::Value::Null),
             ]
             .into(),
             ..Default::default()
@@ -304,9 +297,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("conflicting root motion providers"));
-        assert!(
-            error.contains(effects::SHARD) && error.contains(motion::silver::contact::TURNTABLE)
-        );
+        assert!(error.contains(effects::SHARD) && error.contains(crate::physics::TURNTABLE));
     }
 
     #[test]

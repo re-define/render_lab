@@ -245,24 +245,13 @@ pub fn terrain() -> Result<World> {
 pub struct ClusterLod {
     cache: Mutex<BTreeMap<MeshId, Arc<bvh::Packed>>>,
     history: u64,
-    full_upload: bool,
 }
 impl Default for ClusterLod {
     fn default() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Self {
             cache: Mutex::default(),
-            full_upload: false,
             history: NEXT.fetch_add(1, Ordering::Relaxed),
-        }
-    }
-}
-impl ClusterLod {
-    /// Full CPU packing baseline for image and upload comparisons.
-    pub fn full_upload_reference() -> Self {
-        Self {
-            full_upload: true,
-            ..Default::default()
         }
     }
 }

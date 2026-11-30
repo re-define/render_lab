@@ -32,11 +32,11 @@ void main(){
         vec2 uv=(vec2(p)+.5)/vec2(size);
         float z=texelFetch(forestDepth,p,0).r;
 #ifdef ACTOR_DEPTH
-        z=min(z,texelFetch(actorDepth,p,0).r);
+        z=max(z,texelFetch(actorDepth,p,0).r);
 #endif
-        if(z<1.)markReceiver(worldPoint(uv,z));
+        if(z>0.)markReceiver(worldPoint(uv,z));
         else {
-            vec3 a=worldPoint(uv,0.),d=worldPoint(uv,1.)-a;
+            vec3 a=worldPoint(uv,1.),d=worldPoint(uv,0.)-a;
             if(a.y>=0. && d.y<-.00001){
                 vec3 w=a-d*(a.y/d.y);
                 if(distance(w,a)<130.)markReceiver(w);

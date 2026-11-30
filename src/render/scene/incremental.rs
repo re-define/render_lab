@@ -165,7 +165,14 @@ impl SceneExtractor {
         let previous = self.previous.as_ref().expect("cursor requires a snapshot");
         let edits: BTreeSet<_> = edits.collect();
         let mut poses = poses.peekable();
+        let interp_dirty = self.substep_interpolation
+            && ((!world.substep_history.is_empty() && world.clock_alpha != self.last_clock_alpha)
+                || self
+                    .last_interpolated
+                    .iter()
+                    .any(|id| !world.substep_history.contains_key(id)));
         if !self.pending_visual
+            && !interp_dirty
             && edits.is_empty()
             && poses.peek().is_none()
             && previous.stats == ExtractionStats::default()
@@ -195,6 +202,28 @@ impl SceneExtractor {
         }
         visited.extend(&structural);
         let mut updates = TransformEdits::default();
+        if self.substep_interpolation {
+            for &id in world.substep_history.keys() {
+                if !structural.contains(&id)
+                    && let Some(&slot) = self.transforms.slots.get(&id)
+                {
+                    updates
+                        .locals
+                        .push((slot, u64::MAX, world.interpolated_local(id, true)));
+                }
+            }
+            for &id in &self.last_interpolated {
+                if !world.substep_history.contains_key(&id)
+                    && !structural.contains(&id)
+                    && let Some(&slot) = self.transforms.slots.get(&id)
+                    && let Some(e) = world.entities.get(&id)
+                {
+                    updates.locals.push((slot, u64::MAX, e.local));
+                }
+            }
+            self.last_interpolated = world.substep_history.keys().copied().collect();
+            self.last_clock_alpha = world.clock_alpha.clone();
+        }
         for pose in poses {
             scene.stats.pose_blocks_read += 1;
             for (id, local) in pose.changes() {
@@ -202,9 +231,14 @@ impl SceneExtractor {
                 if structural.contains(&id) {
                     continue;
                 }
+                let effective = if self.substep_interpolation {
+                    world.interpolated_local(id, true)
+                } else {
+                    local
+                };
                 updates
                     .locals
-                    .push((self.transforms.slots[&id], pose.revision, local));
+                    .push((self.transforms.slots[&id], pose.revision, effective));
             }
         }
         let mut dirty_components = BTreeSet::new();
@@ -284,9 +318,11 @@ impl SceneExtractor {
             if matches!(kind, EntityWrite::Inspect | EntityWrite::Local) {
                 // A direct edit can overlap a pose or undo it. The entity row
                 // contains the final value after every writer, including rollback.
-                updates
-                    .locals
-                    .push((self.transforms.slots[&id], u64::MAX, entity.local));
+                updates.locals.push((
+                    self.transforms.slots[&id],
+                    u64::MAX,
+                    world.interpolated_local(id, self.substep_interpolation),
+                ));
             }
             if matches!(kind, EntityWrite::Inspect | EntityWrite::Material)
                 && let Some(material) = &entity.material

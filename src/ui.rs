@@ -64,7 +64,8 @@ impl Studio {
         let root = self.engine.world.entities[&id].local.w_axis.truncate();
         let keys = self.navigation.motion_keys();
         let new_actor = self.motion_anchor.is_none_or(|(old, _)| old != id);
-        let follows = self.engine.movement.camera_follows(&self.engine.world, id);
+        let follows = self.engine.camera_control.mode == render_lab::render::CameraMode::Orbit
+            && self.engine.movement.camera_follows(&self.engine.world, id);
         let followed = self.motion_anchor.map_or(root, |(old, previous)| {
             if old != id || !follows {
                 return root;
@@ -76,13 +77,14 @@ impl Studio {
         self.motion_anchor = Some((id, followed));
         // An idle keyboard leaves a restored or scripted analog command in control.
         if (keys != self.motion_keys || (new_actor && keys != [0; 2]))
-            && let Err(e) = self.engine.movement.apply(
+            && let Err(e) = self.engine.movement.apply_in_camera(
                 Arc::make_mut(&mut self.engine.world),
                 id,
                 render_lab::engine::MoveIntent {
                     side: keys[0],
                     forward: keys[1],
                 },
+                self.engine.camera.yaw,
             )
         {
             self.message = format!("{e:#}");
@@ -249,6 +251,10 @@ impl Studio {
                 "r" if !event.is_held && self.engine.camera_route.is_some() => {
                     self.route_time = self.route_time.is_none().then_some(0.);
                 }
+                "tab" if !event.is_held && !k.modifiers.control && !k.modifiers.alt => {
+                    let mode = self.engine.camera_control.toggle_mode();
+                    self.message = format!("Camera mode: {mode:?}");
+                }
                 "f" => {
                     self.route_time = None;
                     let _ = self.console.execute(&mut self.engine, &self.passes, "fit");
@@ -266,8 +272,12 @@ impl Render for Studio {
         self.previous = now;
         if !window.is_window_active() || self.command.is_some() {
             self.navigation.clear();
+        } else {
+            self.navigation.set_modifiers(window.modifiers());
         }
-        let manual = self.navigation.advance(&mut self.engine.camera, dt);
+        let manual =
+            self.navigation
+                .advance(&mut self.engine.camera_control, &mut self.engine.camera, dt);
         let keyboard_motion = self.control_motion(dt);
         if manual || self.engine.camera_route.is_none() {
             self.route_time = None;
@@ -369,20 +379,6 @@ impl Render for Studio {
                     p.clip, p.sample, p.cost
                 ))
                 .child(format!("{} · {} poses scored", p.search, p.evaluated));
-        } else if let Some((_, p)) = self.engine.world.first_raw_component(motion::PLAYER) {
-            details = details.child(format!(
-                "Motion · {} · sample {} · cost {:.3}",
-                p["clip"].as_str().unwrap_or("?"),
-                p["sample"],
-                p["cost"].as_f64().unwrap_or_default()
-            ));
-            if let Some(mode) = p["mode"].as_str() {
-                details = details.child(format!(
-                    "{} · {} poses scored",
-                    mode.to_uppercase(),
-                    p["evaluated"]
-                ));
-            }
         }
         for (name, n) in self.counters.iter() {
             if *n > 0 {
@@ -391,10 +387,13 @@ impl Render for Studio {
         }
         let key = render_lab::experiments::clusters::VISUALIZE;
         let entities = &self.engine.world.entities;
-        let visualize = entities
-            .component_owners(key)
-            .iter()
-            .any(|id| entities[id].components[key].as_bool() == Some(true));
+        let visualize = entities.component_owners(key).iter().any(|&id| {
+            self.engine
+                .world
+                .raw_component(id, key)
+                .and_then(|v| v.as_bool())
+                == Some(true)
+        });
         let mut legend = div().flex().gap_2();
         let cartoon = self
             .engine
@@ -482,6 +481,20 @@ impl Render for Studio {
                 })),
             )
             .child(
+                toolbar_button(
+                    "camera-mode",
+                    match self.engine.camera_control.mode {
+                        render_lab::render::CameraMode::Orbit => "Orbit",
+                        render_lab::render::CameraMode::FreeFly => "Free fly",
+                    },
+                    self.engine.camera_control.mode == render_lab::render::CameraMode::FreeFly,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.engine.camera_control.toggle_mode();
+                    cx.notify();
+                })),
+            )
+            .child(
                 toolbar_button("rdg-toggle", "RDG", self.console.show_graph).on_click(cx.listener(
                     |this, _, _, cx| {
                         this.console.show_graph = !this.console.show_graph;
@@ -500,6 +513,11 @@ impl Render for Studio {
             .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
                 this.navigation.key(&event.keystroke, false);
             }))
+            .on_modifiers_changed(cx.listener(
+                |this, event: &ModifiersChangedEvent, _, _| {
+                    this.navigation.set_modifiers(event.modifiers);
+                },
+            ))
             .bg(rgb(0x141b27))
             .text_color(rgb(0xe5edf0))
             .flex()
@@ -552,11 +570,11 @@ impl Render for Studio {
                     .text_xs()
                     .text_color(rgb(0xb3c7ce))
                     .child(if self.engine.camera_route.is_some() {
-                        "R  Play / stop route     WASD  Move camera     Right mouse  Look     /  Console"
+                        "R  Route     Tab  Orbit/Fly     WASD/QE  Move (Shift/Ctrl speed)     Wheel  Zoom/Speed     Right/Mid mouse  Rotate/Pan     /  Console"
                     } else if keyboard_motion {
-                        "IJKL  Move character     WASD  Move camera     Right mouse  Look     /  Console"
+                        "IJKL  Character     Tab  Orbit/Fly     WASD/QE  Camera (Shift/Ctrl)     Wheel  Zoom/Speed     Right/Mid mouse  Rotate/Pan     /  Console"
                     } else {
-                        "WASD  Move     Right mouse  Look     F  Frame scene     /  Console"
+                        "Tab  Orbit/Fly     WASD/QE  Move (Shift/Ctrl speed)     Wheel  Zoom/Speed     Right/Mid mouse  Rotate/Pan     F  Fit     /  Console"
                     }),
             )
             .child(
@@ -571,6 +589,7 @@ impl Render for Studio {
 }
 pub fn run(mut engine: Engine, console: Console, benchmark: Option<usize>) {
     engine.set_ordered_completions(benchmark.is_some());
+    engine.set_substep_interpolation(benchmark.is_none());
     Application::new().run(move |cx| {
         let bounds = Bounds::centered(None, size(px(1120.), px(690.)), cx);
         let studio = cx

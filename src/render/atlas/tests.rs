@@ -1,10 +1,11 @@
-//! Exercise the real forest material bindings, incremental extraction, texture payload and Vulkan slot.
+//! Exercise shared material texture packing, incremental extraction, and Vulkan paged uploads.
 use super::*;
 use crate::{
-    experiments::{self, clusters::ClusterLod, vegetation},
+    render::{Camera, Forward, MaterialPrograms, SceneExtractor, Snapshot, Technique},
     rhi::Backend,
+    scene::{Entity, Instance, Light, Material, Mesh, Shading, Texture, World},
 };
-use std::time::Instant;
+use glam::{Mat4, Vec3};
 
 fn solid(width: u32, height: u32, color: [u8; 4]) -> Arc<Texture> {
     Arc::new(Texture {
@@ -14,16 +15,25 @@ fn solid(width: u32, height: u32, color: [u8; 4]) -> Arc<Texture> {
     })
 }
 
-fn bind_bark(world: &mut World, material_id: Id, texture: Arc<Texture>) -> Result<Id> {
-    let id = world.spawn(Entity {
-        name: "Atlas test texture".into(),
+fn spawn_textured_material(world: &mut World, name: &str, texture: Arc<Texture>) -> (Id, Id) {
+    let tex_id = world.spawn(Entity {
+        name: format!("{name} texture"),
         texture: Some(texture),
         ..Default::default()
     });
-    let mut material = world.entities[&material_id].material.clone().unwrap();
-    material.texture = Some(id);
-    world.set_material(material_id, material)?;
-    Ok(id)
+    let mat_id = world.spawn(Entity {
+        name: format!("{name} material"),
+        material: Some(Material {
+            base_color: [1., 1., 1., 1.],
+            roughness: 0.65,
+            metallic: 0.0,
+            shading: Shading::Pbr,
+            texture: Some(tex_id),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    (tex_id, mat_id)
 }
 
 fn hit_region(view: &Snapshot, material: Id) -> Result<(u64, [u32; 3])> {
@@ -38,92 +48,109 @@ fn hit_region(view: &Snapshot, material: Id) -> Result<(u64, [u32; 3])> {
     ))
 }
 
-fn p95(samples: &mut [f64]) -> f64 {
-    samples.sort_by(f64::total_cmp);
-    samples[(95 * samples.len()).div_ceil(100) - 1]
-}
-
 #[test]
-#[ignore = "full procedural forest and a Vulkan 1.4 device"]
-fn forest_bark_replacement_keeps_other_texels_and_measures_uploads() -> Result<()> {
-    let mut world = vegetation::forest()?;
-    let count = world.entities.len();
-    let barks: Vec<_> = world
-        .entities
-        .iter()
-        .filter(|(_, e)| e.name == "Bark")
-        .map(|(&id, _)| id)
-        .collect();
-    let ground = world
-        .entities
-        .iter()
-        .find(|(_, e)| e.texture.as_ref().is_some_and(|t| t.width == 1024))
-        .map(|(&id, _)| id)
-        .context("forest terrain texture")?;
-    let trees = world.entities.values().filter(|e| {
-        e.name == "Forest tree" && e.instance.as_ref().unwrap().material == Some(barks[0])
+#[ignore = "requires Vulkan 1.4 mesh shaders and descriptor heaps"]
+fn texture_replacement_preserves_other_texels_and_grows_within_slack_before_reallocating()
+-> Result<()> {
+    let mut world = World::default();
+    let quad = world.spawn(Entity {
+        name: "Quad".into(),
+        mesh: Some(Arc::new(Mesh {
+            positions: vec![
+                [-0.8, -0.8, 0.],
+                [0.8, -0.8, 0.],
+                [0.8, 0.8, 0.],
+                [-0.8, 0.8, 0.],
+            ],
+            normals: vec![[0., 0., 1.]; 4],
+            uv: vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.]],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            joints: vec![],
+            weights: vec![],
+        })),
+        ..Default::default()
     });
-    let bark_users = trees.clone().count();
-    assert!(bark_users > 200);
-    let target = trees
-        .map(|e| e.local.transform_point3(Vec3::ZERO))
-        .min_by(|a, b| a.length_squared().total_cmp(&b.length_squared()))
-        .unwrap();
-    let camera = Camera {
-        target: target + Vec3::Y * 1.9,
-        distance: 5.5,
-        yaw: 0.12,
-        pitch: 0.04,
-        near_floor: 0.,
-    };
     let white = solid(64, 64, [255, 255, 255, 255]);
     let red = solid(64, 64, [230, 25, 40, 255]);
     let large = solid(128, 64, [230, 25, 40, 255]);
-    let bark = bind_bark(&mut world, barks[0], white.clone())?;
-    let untouched = bind_bark(&mut world, barks[1], solid(16, 8, [200, 180, 150, 255]))?;
-    let engine = experiments::open(world)?;
-    let config = engine.materials.clone();
-    let mut world = engine.world.clone();
-    drop(engine);
-    let world = Arc::make_mut(&mut world);
+
+    let (ground, ground_mat) =
+        spawn_textured_material(&mut world, "Ground", solid(128, 128, [90, 120, 80, 255]));
+    let (bark, bark_mat) = spawn_textured_material(&mut world, "Bark", white.clone());
+    let (untouched, untouched_mat) =
+        spawn_textured_material(&mut world, "Trim", solid(16, 8, [200, 180, 150, 255]));
+
+    world.spawn(Entity {
+        local: Mat4::from_scale_rotation_translation(
+            Vec3::splat(2.5),
+            glam::Quat::IDENTITY,
+            Vec3::new(0., 0., -0.5),
+        ),
+        instance: Some(Instance::new(quad, Some(ground_mat))),
+        ..Default::default()
+    });
+    for x in [-0.45, 0.45] {
+        world.spawn(Entity {
+            local: Mat4::from_scale_rotation_translation(
+                Vec3::splat(0.55),
+                glam::Quat::IDENTITY,
+                Vec3::new(x, 0., 0.1),
+            ),
+            instance: Some(Instance::new(quad, Some(bark_mat))),
+            ..Default::default()
+        });
+    }
+    world.spawn(Entity {
+        local: Mat4::from_scale_rotation_translation(
+            Vec3::splat(0.25),
+            glam::Quat::IDENTITY,
+            Vec3::new(0., 0.95, 0.05),
+        ),
+        instance: Some(Instance::new(quad, Some(untouched_mat))),
+        ..Default::default()
+    });
+    world.spawn(Entity {
+        local: Mat4::from_rotation_x(-0.55),
+        light: Some(Light::directional([1., 1., 1.], 3.2)),
+        ..Default::default()
+    });
+
+    let camera = Camera {
+        target: Vec3::ZERO,
+        distance: 2.8,
+        yaw: 0.,
+        pitch: 0.,
+        near_floor: 0.,
+    };
+    let config = Arc::new(MaterialPrograms::default());
     let mut extractor = SceneExtractor::default();
     let snapshot = |extractor: &mut SceneExtractor, world: &World| {
-        extractor.snapshot(world, camera, [384, 216], config.clone())
+        extractor.snapshot(world, camera, [192, 128], config.clone())
     };
-    let cold = snapshot(&mut extractor, world)?;
+
+    let cold = snapshot(&mut extractor, &world)?;
     let cold_atlas = Atlas::cached(&cold.scene)?;
     let cold_layout = cold_atlas.locations.clone();
-    let (original_gi, region) = hit_region(&cold, barks[0])?;
+    let (original_gi, region) = hit_region(&cold, bark_mat)?;
     assert_eq!(region, cold_layout[&bark]);
     let bytes = cold_atlas.pixels.bytes();
     let old_word = cold_atlas
         .pixels
         .record(cold_layout[&bark][0] as usize)
         .to_vec();
-    let mut cold_cpu = Vec::new();
-    let mut hot_cpu = Vec::new();
-    let mut edit_cpu = Vec::new();
-    let mut extract_cpu = Vec::new();
-    for i in 0..32 {
-        let now = Instant::now();
+
+    for i in 0..4 {
         let rebuilt =
             AtlasCache::default().get(&cold.scene, &BTreeMap::new(), "Base color texels")?;
-        cold_cpu.push(now.elapsed().as_secs_f64() * 1000.);
         assert_eq!(rebuilt.locations, cold_layout);
         let texture = if i % 2 == 0 { &red } else { &white };
         world.set_texture(bark, texture.clone())?;
-        let now = Instant::now();
-        let changed = snapshot(&mut extractor, world)?;
-        extract_cpu.push(now.elapsed().as_secs_f64() * 1000.);
+        let changed = snapshot(&mut extractor, &world)?;
         assert!(!changed.scene.stats.full_rebuild);
         assert_eq!(changed.scene.stats.entities_visited, 1);
         assert_eq!(changed.scene.stats.instances_updated, 0);
-        let now = Instant::now();
         let a = Atlas::cached(&changed.scene)?;
-        edit_cpu.push(now.elapsed().as_secs_f64() * 1000.);
-        let now = Instant::now();
         let cached = Atlas::cached(&changed.scene)?;
-        hot_cpu.push(now.elapsed().as_secs_f64() * 1000.);
         assert!(Arc::ptr_eq(&cached, &a));
         assert_eq!(a.locations, cold_layout);
         assert_eq!(
@@ -135,25 +162,28 @@ fn forest_bark_replacement_keeps_other_texels_and_measures_uploads() -> Result<(
         cold_atlas.pixels.record(cold_layout[&bark][0] as usize),
         old_word
     );
+
     let gpu = &mut Backend::open()?;
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(8).build()?;
-    let tech = ClusterLod::default();
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
+    let tech = Forward::default();
     let mut render = |mut view: Snapshot| -> Result<_> {
         view.buffer_atomic64 = gpu.buffer_atomic64();
         view.ray_caps = gpu.ray_capabilities();
         gpu.execute(tech.build(&view)?.compile()?, &pool)
     };
-    let first = render(snapshot(&mut extractor, world)?)?;
-    let hot = render(snapshot(&mut extractor, world)?)?;
+    let first = render(snapshot(&mut extractor, &world)?)?;
+    let hot = render(snapshot(&mut extractor, &world)?)?;
     assert_eq!(first.profile.atlas_upload_bytes, bytes as u64);
     assert_eq!(hot.profile.atlas_upload_bytes, 0);
+
     world.set_texture(bark, red.clone())?;
-    let edited_view = snapshot(&mut extractor, world)?;
-    let (edited_gi, region) = hit_region(&edited_view, barks[0])?;
+    let edited_view = snapshot(&mut extractor, &world)?;
+    let (edited_gi, region) = hit_region(&edited_view, bark_mat)?;
     assert_ne!(edited_gi, original_gi);
     assert_eq!(region, cold_layout[&bark]);
     let edited = render(edited_view)?;
     assert_eq!(edited.profile.atlas_upload_bytes, red.rgba.len() as u64);
+
     let color_delta = |a: &[u8], b: &[u8]| {
         a.chunks_exact(4)
             .zip(b.chunks_exact(4))
@@ -163,17 +193,18 @@ fn forest_bark_replacement_keeps_other_texels_and_measures_uploads() -> Result<(
     let noise = color_delta(&first.pixels, &hot.pixels);
     let changed = color_delta(&hot.pixels, &edited.pixels);
     assert!(
-        changed > noise + 8,
-        "visible trunk pixels changed {changed}, same-pose baseline {noise}"
+        changed > noise + 64,
+        "visible quad pixels changed {changed}, same-pose baseline {noise}"
     );
+
     world.set_texture(bark, large)?;
-    let grown = snapshot(&mut extractor, world)?;
+    let grown = snapshot(&mut extractor, &world)?;
     let new = Atlas::cached(&grown.scene)?;
     assert_eq!(new.locations[&ground], cold_layout[&ground]);
     assert_eq!(new.locations[&untouched], cold_layout[&untouched]);
     assert_ne!(new.locations[&bark][0], cold_layout[&bark][0]);
     assert_eq!(&new.locations[&bark][1..], &[128, 64]);
-    let (larger_gi, region) = hit_region(&grown, barks[0])?;
+    let (larger_gi, region) = hit_region(&grown, bark_mat)?;
     assert_ne!(larger_gi, edited_gi);
     assert_eq!(region, new.locations[&bark]);
     for id in [ground, untouched] {
@@ -192,8 +223,9 @@ fn forest_bark_replacement_keeps_other_texels_and_measures_uploads() -> Result<(
         first.memory.atlas.as_ref().unwrap().allocated_bytes,
         resized.memory.atlas.as_ref().unwrap().allocated_bytes
     );
+
     world.set_texture(bark, solid(256, 128, [230, 25, 40, 255]))?;
-    let beyond = snapshot(&mut extractor, world)?;
+    let beyond = snapshot(&mut extractor, &world)?;
     let beyond_bytes = Atlas::cached(&beyond.scene)?.pixels.bytes() as u64;
     let expanded = render(beyond)?;
     assert_eq!(expanded.profile.atlas_upload_bytes, beyond_bytes);
@@ -201,27 +233,13 @@ fn forest_bark_replacement_keeps_other_texels_and_measures_uploads() -> Result<(
         expanded.memory.atlas.as_ref().unwrap().allocated_bytes
             > resized.memory.atlas.as_ref().unwrap().allocated_bytes
     );
+
     world.set_texture(bark, white)?;
-    let restored = render(snapshot(&mut extractor, world)?)?;
+    let restored = render(snapshot(&mut extractor, &world)?)?;
     let restored_delta = color_delta(&hot.pixels, &restored.pixels);
     assert!(
-        restored_delta <= noise + hot.pixels.len() / (4 * 2048),
-        "restoring the bark changed {restored_delta} pixels; baseline {noise}"
-    );
-    println!(
-        "forest atlas: entities={count}, shared bark instances={bark_users}, extent=384x216, samples=32, p95_ms (cold pack/hot cache/edit cache/edit extraction)={:.5}/{:.5}/{:.5}/{:.5}, upload_B (cold/hot/edit/resize/beyond)={}/{}/{}/{}/{}, device_binding_B (cold/resize/beyond)={}/{}/{}, same-camera changed pixels (any RGB channel >8, repeat/edit/restore)={noise}/{changed}/{restored_delta}",
-        p95(&mut cold_cpu),
-        p95(&mut hot_cpu),
-        p95(&mut edit_cpu),
-        p95(&mut extract_cpu),
-        first.profile.atlas_upload_bytes,
-        hot.profile.atlas_upload_bytes,
-        edited.profile.atlas_upload_bytes,
-        resized.profile.atlas_upload_bytes,
-        expanded.profile.atlas_upload_bytes,
-        first.memory.atlas.unwrap().allocated_bytes,
-        resized.memory.atlas.unwrap().allocated_bytes,
-        expanded.memory.atlas.unwrap().allocated_bytes
+        restored_delta <= noise,
+        "restoring the texture changed {restored_delta} pixels; baseline {noise}"
     );
     Ok(())
 }

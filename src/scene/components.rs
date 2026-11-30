@@ -1,20 +1,7 @@
+use super::pool::EntityWithPool;
 use super::*;
 use serde::{Serializer, de::DeserializeOwned};
-use std::{any::Any, borrow::Cow};
-
-pub(crate) trait Stored: Send + Sync {
-    fn value(&self) -> &dyn Any;
-    fn to_json(&self) -> serde_json::Result<Value>;
-}
-
-impl<T: Serialize + Send + Sync + 'static> Stored for T {
-    fn value(&self) -> &dyn Any {
-        self
-    }
-    fn to_json(&self) -> serde_json::Result<Value> {
-        serde_json::to_value(self)
-    }
-}
+use std::borrow::Cow;
 
 impl World {
     pub(crate) fn binding_changed(&mut self, key: &'static str) {
@@ -23,10 +10,18 @@ impl World {
         self.binding_edits
             .insert(key, NEXT.fetch_add(1, Ordering::Relaxed));
     }
+
+    pub fn raw_component(&self, id: Id, key: &str) -> Option<&Value> {
+        if let Ok(Some(v)) = self.entities.pool.raw_json(key, id) {
+            return Some(v);
+        }
+        self.entities.get(&id)?.components.get(key)
+    }
+
     /// First entity (in stable ID order) carrying this serialized extension key.
     pub fn first_raw_component(&self, key: &str) -> Option<(Id, &Value)> {
         let &id = self.entities.component_owners(key).first()?;
-        Some((id, &self.entities[&id].components[key]))
+        Some((id, self.raw_component(id, key)?))
     }
 
     pub(crate) fn typed_component<T: Clone + DeserializeOwned + 'static>(
@@ -34,45 +29,78 @@ impl World {
         id: Id,
         key: &'static str,
     ) -> Result<Option<Cow<'_, T>>> {
+        if !self.entities.contains_key(&id) {
+            return Ok(None);
+        }
+        if let Some(arc) = self.entities.pool.get_arc::<T>(key, id)? {
+            return Ok(Some(Cow::Borrowed(arc.as_ref())));
+        }
         match self.entities.get(&id) {
-            Some(row) => row.components.read(key),
+            Some(row) => row.components.read_raw(key),
             None => Ok(None),
         }
     }
 
-    pub(crate) fn set_typed_component<T: Serialize + Send + Sync + 'static>(
+    pub(crate) fn set_typed_component<T: Clone + Serialize + Send + Sync + 'static>(
         &mut self,
         id: Id,
         key: &'static str,
         value: T,
     ) {
         assert!(
-            self.set_stored_if_present(id, key, Arc::new(value), true),
+            self.set_typed_if_present(id, key, value, true),
             "missing component entity"
         );
     }
+
     pub(crate) fn remove_typed_component(&mut self, id: Id, key: &'static str) {
         self.entities.remove_extension(id, key);
         self.binding_changed(key);
     }
+
     pub(crate) fn binding_version(&self, key: &'static str) -> u64 {
         self.binding_edits.get(key).copied().unwrap_or(0)
     }
+
     /// Dynamic writes preserve the binding version; introducing a key still invalidates membership.
-    pub(crate) fn set_stored_if_present(
+    pub(crate) fn set_typed_if_present<T: Clone + Serialize + Send + Sync + 'static>(
         &mut self,
         id: Id,
         key: &'static str,
-        value: Arc<dyn Stored>,
+        value: T,
         changes_binding: bool,
     ) -> bool {
-        if self
-            .entities
-            .replace_field(id, key, component_set::Field::typed(value))
-            .is_none()
-        {
+        if !self.entities.rows.contains_key(&id) {
             return false;
         }
+        let mut had_raw = false;
+        if self
+            .entities
+            .rows
+            .get(&id)
+            .is_some_and(|r| r.components.contains_key(key))
+            && let Some(row) = Arc::make_mut(&mut self.entities.rows).get_mut(&id)
+        {
+            had_raw = row.components.remove(key).is_some();
+        }
+        if had_raw {
+            self.entities.clear_raw_owners();
+        }
+        let rows = Arc::make_mut(&mut self.entities.rows);
+        let existed = self
+            .entities
+            .pool
+            .column_mut::<T>(key, rows)
+            .upsert_in_place(id, value);
+        if !existed {
+            self.entities.clear_mixed_owners();
+        }
+        let write = if existed || had_raw {
+            super::changes::Write::TypedValue(key)
+        } else {
+            super::changes::Write::TypedMembership(key)
+        };
+        self.entities.record_write(id, write);
         if changes_binding {
             self.binding_changed(key);
         }
@@ -90,7 +118,7 @@ impl World {
             .component_owners(key)
             .iter()
             .copied()
-            .filter(|id| !self.entities[id].components.is_typed(key))
+            .filter(|&id| !self.entities.pool.contains(key, id))
             .map(|id| {
                 serde_json::from_value::<T>(self.entities[&id].components[key].clone())
                     .map(|value| (id, value))
@@ -120,11 +148,13 @@ impl World {
                 &self,
                 serializer: S,
             ) -> std::result::Result<S::Ok, S::Error> {
+                let pool = &self.0.entities.pool;
                 serializer.collect_map(
                     self.0
                         .entities
                         .iter()
-                        .filter(|(id, _)| !self.0.region_live.contains_key(id)),
+                        .filter(|(id, _)| !self.0.region_live.contains_key(id))
+                        .map(|(&id, entity)| (id, EntityWithPool { id, entity, pool })),
                 )
             }
         }

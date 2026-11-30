@@ -3,7 +3,7 @@
 #include "forest_brick.glsl"
 layout(location=0) perprimitiveEXT flat in uvec4 packet;
 layout(location=0) out uvec2 visibility;
-layout(depth_greater) out float gl_FragDepth;
+layout(depth_less) out float gl_FragDepth;
 #define STREAM_BRICK_CELLS
 uvec3 brickGrid(uint v){return uvec3(v,v>>2u,v>>4u)&3u;}
 #include "brick_trace.glsl"
@@ -16,7 +16,7 @@ void main() {
     if(outsideCoverage(woodlandCoverage(f,modelToWorld),gl_FragCoord.xy))discard;
     mat4 inv=inverse(modelToWorld);
     vec2 xy=gl_FragCoord.xy/vec2(f.size.xy)*2.-1.;
-    vec4 atNear=f.inverseVP*vec4(xy,0.,1.);
+    vec4 atNear=f.inverseVP*vec4(xy,1.,1.);
     vec3 origin=((inv*vec4(atNear.xyz/atNear.w,1.)).xyz-grid.xyz)/grid.w;
     vec3 dir=mat3(inv)*(atNear.xyz/atNear.w-f.eye.xyz);
     mat4 clip=f.vp*modelToWorld;
@@ -31,5 +31,5 @@ void main() {
     float nl=dot(normal,normalize(vec3(-.35,.82,.51)));
     float lit=.36+.44*max(nl,0.)+.18*abs(nl);
     visibility=uvec2(packet.w|(uint(clamp(lit,0.,1.)*255.)<<8),getWord(base+7+3*rank));
-    gl_FragDepth=max(gl_FragCoord.z,depth);
+    gl_FragDepth=min(gl_FragCoord.z,depth);
 }

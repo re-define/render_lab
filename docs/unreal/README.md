@@ -1,22 +1,19 @@
-# 与虚幻引擎的差异及改进
+# 与 Unreal Engine 5.8 / UE6 的架构对照
 
-本部分以仓库代码和 Epic 的 **UE 5.8** 公开文档为基线。UAF 和 Mover 在该版仍标为实验性。下文的验证顺序是对 Render Lab 的工程建议；已测量的引擎数据见[性能与复现](../architecture/performance.md)。[Epic UAF](https://dev.epicgames.com/documentation/unreal-engine/API/PluginIndex/UAF?application_version=5.8) · [Epic Mover](https://dev.epicgames.com/documentation/unreal-engine/mover-in-unreal-engine?application_version=5.8)
+本文对照 Unreal Engine 5.8（含实验性 Mover 2.0、UAF / AnimNext、Nanite Foliage 与 MegaLights / Lumen 路线）梳理 Render Lab 在同类问题上的架构取舍与代码入口。
 
-| 关心的系统 | 差距最容易在哪一步看到 | 对照 |
-| --- | --- | --- |
-| 世界数据与系统调度 | 500 个角色共享资产时，每步仍要提交大量角色局部姿态 | [ECS、MassEntity 与工作批次](world-render-graph.md) |
-| 渲染图与 RHI | 图中有可并行的 pass，实际多物理队列仍可能更慢 | [RDG、内存与物理队列](world-render-graph.md) |
-| 几何与照明 | 远景树冠的覆盖误差，以及新显露区域的间接光恢复速度 | [Nanite Foliage 与 Lumen](rendering.md) |
-| 动画、移动与接触 | 给另一种角色组合既有的选姿、分层、IK 和物理反馈 | [姿态图与 UAF](animation-physics.md) · [Mover、物理、动画的交互设计](character-interaction.md) |
-| 毛发 | 将一套 GPU 引导束求解绑定到不同人物，处理快速转头与发梢碰撞 | [Groom 与毛发实验](groom.md) |
+## 子系统逐项对照
 
-## 建议先验证什么
+| 领域 | Unreal Engine 5.8 / UE6 方案 | Render Lab 当前实现 | 代码入口 |
+| --- | --- | --- | --- |
+| **运动框架（Mover）** | Mover 2.0：输入生产 `FMoverInputCmdContext` → 模式模拟生成 `FProposedMove` → 后端提交 `FMoverSyncState`，支持相机相对与重力方向任意化。 | `MovementControls`（`InputSpace::CameraRelative` + `FacingMode::{OrientToMovement, Strafe}`）→ 60 Hz `Prepare` 产出带单调步号的 `ProposedMotion`（含零跨步延迟扶手 `GripSupport`）→ 物理求解器提交 `ResolvedMotion`；`MotionPolicy` + `RootWriter` 编译/装配期静态杜绝双源写根冲突。 | [src/movement.rs](../../src/movement.rs) · [movement/character.rs](../../src/movement/character.rs) |
+| **动画系统（UAF / AnimNext）** | UAF：以可组合 `TraitStack`（`Base` / `Additive` / `Override`）取代传统状态机蓝图，经 `IUpdate` 遍历生成任务计划再在 `TransformArray` 上执行 `IEvaluate`，通过 `MoverDataInterface`、`SyncGroup` 与 `InjectionSite` 通信。 | `src/animation/` 原生实现声明式 `PoseGraph { parameters, base, traits }`，编译融合相邻旋转层；运行期 `PoseProgram::update` 读取 `MoverDataInterface`、`ParameterBag`、`SyncGroupTable`、`InjectedPose` 与三级 `SimLod` 输出字节码 `EvaluationPlan`，在 `TransformTRS` 空间执行稀疏子树 FK、1D BlendSpace、局部叠加与 C1 惯性化。 | [src/animation/graph.rs](../../src/animation/graph.rs) · [src/animation/vm.rs](../../src/animation/vm.rs) |
+| **物理、人群与次级肢体** | Chaos 刚体/角色约束、MassCrowd 避障、Chaos Cloth / RigidBody AnimNode（RBAN）次级物理骨骼。 | 共享 `CollisionWorld` 扫掠盒体 BVH、任意六面 `SupportFace`、`SpringSet` 多占据者确定性踏板归约、`AngularBody` 李群中点陀螺积分、`CrowdSnapshot` RVO 避障 + 胶囊体分离，以及含 `TorsoCapsule` 自碰撞与保扭转回写的 120 Hz XPBD `LimbIsland`。 | [src/physics.rs](../../src/physics.rs) · [physics/articulation.rs](../../src/physics/articulation.rs) |
+| **层级簇、体素植被与流式** | Nanite 网格簇 DAG + Nanite Foliage 远景体素立体表示 + 虚拟纹理流式池。 | 近景 `VK_EXT_mesh_shader` 三角形簇 + 远景保叶面积法线分布的 4³ 稀疏体素砖块 Compute DDA 光栅；三级区域/碰撞/GPU 页流式驻留确保角色在未就绪区块前自动挂起时钟而不穿地。 | [experiments/clusters.rs](../../src/experiments/clusters.rs) · [src/streaming.rs](../../src/streaming.rs) |
+| **全局光照与虚拟阴影** | Lumen（屏幕空间追踪 + 表面缓存 / 硬件光追）+ 16×16 Clipmap VSM（静态与动态页分离缓存）。 | Reverse-Z 64 位可见性缓冲 + ReSTIR DI + GI-1.2（7 步 `intersectScreen` 屏幕深度预追踪 + 硬件 `rayQueryEXT` 世界哈希辐射度缓存）+ 共享 5 级 Clipmap VSM（同时支持森林代理与动态蒙皮角色脏页增量光栅）。 | [experiments/light_stack.rs](../../src/experiments/light_stack.rs) · [render/vsm.rs](../../src/render/vsm.rs) |
+| **ECS、RDG 与 Groom** | MassEntity 原型块存储、UE RDG 子资源屏障与瞬态别名、Niagara Groom XPBD Cosserat 杆发丝。 | `TypedPool` CoW 稀疏集稠密列 + 高刷 `clock_alpha` 子步渲染插值；RDG 字节区间与 `(mip, layer)` 子资源追踪、`ImageArena` 瞬态图像别名、SPIR-V 反射与基于实测 GPU 时间戳的异步计算分流；120 Hz GPU XPBD 引导发丝模拟。 | [scene/pool.rs](../../src/scene/pool.rs) · [src/rdg.rs](../../src/rdg.rs) · [experiments/hair.rs](../../src/experiments/hair.rs) |
 
-| 顺序 | 最小改动 | 采用前要回答的问题 |
-| --- | --- | --- |
-| 1 | [银狼的遮罩和末端 IK 已支持图资产](../algorithms/pose-graphs.md)。下一步试验第二种基础姿态源。 | 基础姿态来源能否独立于骨架和求解器替换？沿用单人和 500 人基准，检查默认图回放、脚锁和求值开销。 |
-| 2 | 针对人群中高频写入的数据试一个连续批次，例如同布局角色的姿态提交；保留实体 ID、回滚和变更记录。 | 对同一组输入，单人与稀疏编辑是否退化？全量与增量矩阵是否一致？用已有的人群及三种森林编辑负载复测提交字节、访问实体和 P95。 |
-| 3 | 给一个确实共享图像的生产者与消费者声明 mip 或层级范围，导出优化前后两条队列时间线。 | 消失的等待能否定位到具体资源？相同森林回放的像素、显存峰值和 GPU P95 怎样变化？Hi-Z 已有缓冲区区间追踪，可充当既有对照。 |
-| 4 | 在森林和毛发的固定输入回放中分别加入覆盖误差与发梢误差观测；给 GI 缓存的未命中、过期和更新预算增加诊断。 | 固定画质阈值后，还有多少 DDA 调用、探针射线或引导点求解可以省下？报告实际整帧耗时、历史恢复帧数及最差轮廓误差。 |
+## 核心设计取舍总结
 
-第一项解决角色行为的组合成本。第二、三项涉及写入布局与资源生命周期，需要分别合入和复测。第四项为三条独立实验线提供质量基线，适合按研究主题单独推进。[角色阶段](../../src/experiments/motion/silver/contact/stage.rs) · [提取基准](../architecture/extraction.md) · [物理队列时间线](../../src/rhi/timeline.rs)
+- **确定性与可回滚优先**：相比通用商业引擎允许脚本在任意回调中直接改写 Actor 变换，Render Lab 通过 `SystemContext` 暂存写入、固定时钟截止时间排序与单子步失败原子回滚，使多线程调度、存档续跑与离线录制在单 worker 与 16 worker 下保持严格可复现。
+- **按实验复杂度裁剪抽象**：保留 UAF `TraitStack` 两阶段 VM、Mover 请求/决议契约、RDG 子资源别名与通用 VSM 等决定扩展上限的核心机制，同时避免引入重量级编辑器反射或复杂凸多面体 GJK/EPA 求解器，保持全栈代码精炼可验证。

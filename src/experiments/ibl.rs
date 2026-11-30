@@ -3,22 +3,19 @@ use crate::rdg::PassPhase;
 use crate::render::FrameGraph;
 mod bake;
 
-use crate::assets::primitives::sphere;
 use crate::{
     engine::Engine,
     rdg::{Access, Dispatch, Op, Resource, Shader},
     render::{Camera, PosedSurface, Snapshot},
-    scene::{Entity, Instance, Material, Shading, World},
+    scene::World,
 };
 use anyhow::{Context, Result, bail, ensure};
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Quat, Vec3};
+use glam::Vec3;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 pub const SETTING: &str = "lab.ibl";
-const PROGRAM: &str = "Environment PBR";
-const MATERIAL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/ibl_material.comp.spv"));
 pub(super) const CAMERA: Camera = Camera {
     target: Vec3::ZERO,
     distance: 8.1,
@@ -70,48 +67,6 @@ pub(super) fn decode(raw: &serde_json::Value) -> Result<Settings> {
         "invalid IBL exposure or rotation"
     );
     Ok(settings)
-}
-
-pub fn scene() -> Result<World> {
-    let mut world = World::default();
-    let mesh = world.spawn(Entity {
-        name: "Smooth sphere geometry".into(),
-        mesh: Some(Arc::new(sphere(48, 24))),
-        ..Default::default()
-    });
-    for (row, metallic) in [0., 0.5, 1.].into_iter().enumerate() {
-        for (col, roughness) in [0.06, 0.19, 0.35, 0.52, 0.73, 0.96].into_iter().enumerate() {
-            let name = format!("Metallic {metallic:.1}, roughness {roughness:.2}");
-            let material = world.spawn(Entity {
-                name: format!("{name} material"),
-                material: Some(Material {
-                    shading: Shading::Custom(PROGRAM.into()),
-                    base_color: [0.83, 0.38, 0.16, 1.],
-                    metallic,
-                    roughness,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            });
-            world.spawn(Entity {
-                name,
-                local: Mat4::from_scale_rotation_translation(
-                    Vec3::splat(1.42),
-                    Quat::IDENTITY,
-                    Vec3::new((col as f32 - 2.5) * 1.66, (1. - row as f32) * 1.69, 0.),
-                ),
-                instance: Some(Instance::new(mesh, Some(material))),
-                ..Default::default()
-            });
-        }
-    }
-    world.spawn(Entity {
-        name: "Studio IBL settings".into(),
-        components: [(SETTING.into(), serde_json::to_value(Settings::default())?)].into(),
-        ..Default::default()
-    });
-    world.validate()?;
-    Ok(world)
 }
 
 pub(super) fn open_producer(world: &World, tasks: &rayon::ThreadPool) -> Result<Box<dyn Producer>> {
@@ -240,12 +195,6 @@ pub(super) const REGISTRATION: super::light_stack::Registration =
         validate_device: None,
         key: SETTING,
         feature: "ibl",
-        inputs: crate::render::LightingInput::IBL,
-        material: super::light_stack::MaterialShader {
-            name: PROGRAM,
-            display: MATERIAL,
-            linear: include_bytes!(concat!(env!("OUT_DIR"), "/ibl_material_hdr.comp.spv")),
-        },
         open: open_producer,
         camera: || Ok(CAMERA),
     };
@@ -273,20 +222,56 @@ impl Producer for Ibl {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{render::MaterialPrograms, rhi::Backend};
+    use crate::{
+        assets::primitives::sphere,
+        render::MaterialPrograms,
+        rhi::Backend,
+        scene::{Entity, Instance, Material, Shading},
+    };
+    use glam::{Mat4, Quat};
 
     #[test]
     #[ignore = "requires Vulkan 1.4 and VK_EXT_descriptor_heap"]
     fn environment_lights_dielectric_diffuse_and_metal_reflection() -> Result<()> {
-        let mut world = scene()?;
+        let mut world = World::default();
+        let mesh = world.spawn(Entity {
+            mesh: Some(Arc::new(sphere(48, 24))),
+            ..Default::default()
+        });
+        for (y, metallic, roughness) in [(1.69, 0.0, 0.25), (-1.69, 1.0, 0.08)] {
+            let mat = world.spawn(Entity {
+                material: Some(Material {
+                    shading: Shading::Pbr,
+                    base_color: [0.83, 0.38, 0.16, 1.],
+                    metallic,
+                    roughness,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            world.spawn(Entity {
+                local: Mat4::from_scale_rotation_translation(
+                    Vec3::splat(1.42),
+                    Quat::IDENTITY,
+                    Vec3::new(-4.15, y, 0.),
+                ),
+                instance: Some(Instance::new(mesh, Some(mat))),
+                ..Default::default()
+            });
+        }
+        let id = world.spawn(Entity {
+            components: [(SETTING.into(), serde_json::to_value(Settings::default())?)].into(),
+            ..Default::default()
+        });
+        world.validate()?;
         let mut materials = MaterialPrograms::default();
-        materials.register_lighting(PROGRAM, MATERIAL, REGISTRATION.inputs)?;
+        super::super::light_stack::LightStack::register_builtin(&mut materials);
         let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build()?;
         let ibl = Ibl(pool.install(bake::tables)?);
         let mut gpu = Backend::open()?;
         let camera = CAMERA;
         let extent = [320, 200];
-        let (id, mut settings) = read(&world)?;
+        let mut settings = Settings::default();
         let mut frame = |cfg: Settings| {
             world
                 .entities
@@ -298,7 +283,7 @@ mod tests {
             let surfaces = crate::render::Forward::default().posed_surfaces(&view, |_| true)?;
             let layer = ibl.prepare(&view, &surfaces)?;
             gpu.execute(
-                super::super::light_stack::build(&view, surfaces, layer, false)?.compile()?,
+                super::super::light_stack::build(&view, surfaces, layer, true)?.compile()?,
                 &pool,
             )
         };

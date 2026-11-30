@@ -15,7 +15,7 @@ void main(){
     uvec2 srcSize=uvec2(p.width,p.height);
     uvec2 dstSize=(srcSize+1)/2,xy=gl_GlobalInvocationID.xy;
     if(any(greaterThanEqual(xy,dstSize)))return;
-    float farthest=0;
+    float farthest=1.0;
     for(uint y=0;y<2;y++)for(uint x=0;x<2;x++){
         uvec2 src=min(xy*2+uvec2(x,y),srcSize-1);
         uint index=p.src+src.y*p.width+src.x;
@@ -25,7 +25,7 @@ void main(){
 #else
         float depth=z[index];
 #endif
-        farthest=max(farthest,depth);
+        farthest=min(farthest,depth);
     }
     z[p.dst+xy.y*dstSize.x+xy.x]=farthest;
     if(all(equal(dstSize,uvec2(1)))){

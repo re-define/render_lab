@@ -70,6 +70,7 @@ impl NativeScene {
         extent: [u32; 2],
         mut bindings: Vec<(Resource, Access)>,
         raster: [Resource; 3],
+        surface_hits: Resource,
     ) {
         let miss = shader!("gi12_hit.rmiss");
         let (name, shader) = if let Some(cluster) = self.cluster {
@@ -77,6 +78,7 @@ impl NativeScene {
                 [cluster.metadata, cluster.view]
                     .into_iter()
                     .chain(raster)
+                    .chain([surface_hits])
                     .map(|r| (r, Access::RayRead)),
             );
             (
@@ -89,6 +91,7 @@ impl NativeScene {
                 ),
             )
         } else {
+            bindings.push((surface_hits, Access::RayRead));
             (
                 "GI-1.2 trace hardware probe paths",
                 Shader::RayTracing(shader!("gi12_proxy.rgen"), miss, shader!("gi12_hit.rchit")),

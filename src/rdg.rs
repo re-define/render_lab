@@ -5,6 +5,7 @@ mod range_cache;
 mod ranges;
 pub(crate) mod rows;
 mod schedule_cache;
+mod spirv;
 mod types;
 mod validate;
 
@@ -12,6 +13,7 @@ pub(crate) use compile::ImageUsage;
 pub use compile::Plan;
 use rows::Rows;
 pub(crate) use schedule_cache::Compiler;
+pub(crate) use spirv::{validate_dispatch, validate_material_spirv};
 pub use types::*;
 
 use anyhow::{Context, Result, ensure};
@@ -62,8 +64,26 @@ impl Graph {
         self.display_extent.unwrap_or(self.extent)
     }
 
+    pub fn root_resource(&self, resource: Resource) -> Resource {
+        match self.resources.get(resource.0) {
+            Some((_, Storage::ImageView { parent, .. })) => *parent,
+            _ => resource,
+        }
+    }
+
     pub(crate) fn image_desc(&self, resource: Resource) -> Option<ImageDesc> {
-        self.resources.get(resource.0)?.1.image(self.extent)
+        match &self.resources.get(resource.0)?.1 {
+            Storage::ImageView { parent, range } => {
+                let base = self.resources.get(parent.0)?.1.image(self.extent)?;
+                Some(ImageDesc {
+                    extent: base.mip_extent(range.base_mip),
+                    format: base.format,
+                    mip_levels: range.mip_count,
+                    array_layers: range.layer_count,
+                })
+            }
+            s => s.image(self.extent),
+        }
     }
 
     pub fn new(extent: [u32; 2]) -> Self {
@@ -135,9 +155,65 @@ impl Graph {
     }
 
     pub fn resource(&mut self, name: &str, storage: Storage) -> Resource {
+        if let Storage::ImageView { parent, .. } = &storage {
+            self.subranges.split.insert(*parent);
+        }
         let r = Resource(self.resources.len());
         self.resources.push((name.into(), storage));
         r
+    }
+
+    pub fn image_view(
+        &mut self,
+        name: &str,
+        parent: Resource,
+        range: ImageRange,
+    ) -> Result<Resource> {
+        let root = self.root_resource(parent);
+        let final_range = match self.resources.get(parent.0) {
+            Some((_, Storage::ImageView { range: outer, .. })) => {
+                ensure!(
+                    range.mip_count > 0
+                        && range.layer_count > 0
+                        && range
+                            .base_mip
+                            .checked_add(range.mip_count)
+                            .is_some_and(|end| end <= outer.mip_count)
+                        && range
+                            .base_layer
+                            .checked_add(range.layer_count)
+                            .is_some_and(|end| end <= outer.layer_count),
+                    "nested image view exceeds parent view range"
+                );
+                ImageRange {
+                    base_mip: outer.base_mip + range.base_mip,
+                    mip_count: range.mip_count,
+                    base_layer: outer.base_layer + range.base_layer,
+                    layer_count: range.layer_count,
+                }
+            }
+            _ => range,
+        };
+        let desc = self
+            .resources
+            .get(root.0)
+            .and_then(|(_, s)| s.image(self.extent))
+            .context("image_view parent must be an image")?;
+        ensure!(
+            desc.mip_levels > 0 && desc.mip_levels <= desc.max_mips() && desc.array_layers > 0,
+            "invalid parent image mip or layer count"
+        );
+        ensure!(
+            final_range.in_bounds(desc),
+            "image view subresource range out of bounds"
+        );
+        Ok(self.resource(
+            name,
+            Storage::ImageView {
+                parent: root,
+                range: final_range,
+            },
+        ))
     }
 
     pub(crate) fn physical_page(&mut self, lease: Arc<crate::streaming::Lease>) -> Resource {

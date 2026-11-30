@@ -31,12 +31,12 @@ bool hidden(vec4 sphere,mat4 model){
     mat4 clip;
     for(uint i=0;i<16;i++)clip[i/4][i%4]=z[view.screen.z+i];
     clip*=model;
-    vec2 lo=vec2(1),hi=vec2(-1);float nearest=1;
+    vec2 lo=vec2(1),hi=vec2(-1);float nearest=0.0;
     for(uint i=0;i<8;i++){
         vec3 corner=vec3((i&1u)!=0u?1:-1,(i&2u)!=0u?1:-1,(i&4u)!=0u?1:-1);
         vec4 v=clip*vec4(sphere.xyz+sphere.w*corner,1);
-        if(v.w<=0.00001 || v.z<=0)return false;
-        vec3 ndc=v.xyz/v.w;lo=min(lo,ndc.xy);hi=max(hi,ndc.xy);nearest=min(nearest,ndc.z);
+        if(v.w<=0.00001 || v.z>=v.w)return false;
+        vec3 ndc=v.xyz/v.w;lo=min(lo,ndc.xy);hi=max(hi,ndc.xy);nearest=max(nearest,ndc.z);
     }
     if(any(lessThan(lo,vec2(-1)))||any(greaterThan(hi,vec2(1)))||any(greaterThan(lo,hi)))return false;
     uvec2 size=view.screen.xy;
@@ -44,9 +44,9 @@ bool hidden(vec4 sphere,mat4 model){
     uvec2 b=min(uvec2(ceil((hi*.5+.5)*vec2(size))),size-1);
     uint offset=0;
     while(any(greaterThan(b-a,uvec2(1)))){offset+=size.x*size.y;size=(size+1)/2;a/=2;b/=2;}
-    float farthest=0;
-    for(uint y=a.y;y<=b.y;y++)for(uint x=a.x;x<=b.x;x++)farthest=max(farthest,z[offset+y*size.x+x]);
-    return nearest>farthest+0.000002;
+    float farthest=1.0;
+    for(uint y=a.y;y<=b.y;y++)for(uint x=a.x;x<=b.x;x++)farthest=min(farthest,z[offset+y*size.x+x]);
+    return nearest+0.000002<farthest;
 }
 void main(){
     uint idx=workIndex();if(idx>=header.x)return;

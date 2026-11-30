@@ -76,3 +76,45 @@ impl Fixture {
         Ok(self.parent_to_actor(&mut local)? * local(self.id)?)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixture_query_tracks_an_independent_moving_parent() -> Result<()> {
+        let mut w = World::default();
+        let common = w.spawn(Entity::default());
+        let carrier = w.spawn(Entity {
+            parent: Some(common),
+            local: Mat4::from_rotation_y(0.9),
+            ..Default::default()
+        });
+        let actor = w.spawn(Entity {
+            parent: Some(carrier),
+            ..Default::default()
+        });
+        let arm = w.spawn(Entity {
+            parent: Some(common),
+            local: Mat4::from_translation(Vec3::new(1., 2., 3.)),
+            ..Default::default()
+        });
+        let marker = w.spawn(Entity {
+            parent: Some(arm),
+            local: Mat4::from_translation(Vec3::Z),
+            ..Default::default()
+        });
+        let target = Fixture::bind(&w, actor, marker)?;
+        assert!(!target.reads().any(|id| id == common));
+        for angle in [0., 0.6, 1.3] {
+            w.set_local(
+                arm,
+                Mat4::from_rotation_z(angle) * Mat4::from_translation(Vec3::X),
+            )?;
+            let matrices = w.transforms()?;
+            let expected = matrices[&carrier].inverse() * matrices[&marker];
+            assert!(expected.abs_diff_eq(target.relative(|id| Ok(w.entities[&id].local))?, 1e-5));
+        }
+        Ok(())
+    }
+}

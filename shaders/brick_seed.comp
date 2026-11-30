@@ -7,5 +7,5 @@ void main() {
     uvec2 xy=gl_GlobalInvocationID.xy, size=uvec2(textureSize(hardwareDepth,0));
     if(any(greaterThanEqual(xy,size))) return;
     float depth=texelFetch(hardwareDepth,ivec2(xy),0).x;
-    winners[xy.x+xy.y*size.x]=uvec2(0u,~floatBitsToUint(depth));
+    winners[xy.x+xy.y*size.x]=uvec2(0u,floatBitsToUint(depth));
 }

@@ -2,7 +2,7 @@
 use anyhow::{Result, bail, ensure};
 use render_lab::{
     experiments::{
-        cartoon, clusters, composition, effects, gaussian, ibl, lighting, mixed, motion, restir,
+        city, clusters, composition, effects, gaussian, hair, mixed, motion, movement_lab, restir,
         texture, vegetation,
     },
     import,
@@ -13,32 +13,20 @@ use std::path::Path;
 type SceneBuilder = fn() -> Result<World>;
 
 pub(super) const PRESETS: &[(&str, SceneBuilder)] = &[
-    ("city", render_lab::experiments::city::scene),
-    ("city-gi", render_lab::experiments::city::gi_scene),
-    ("clusters", clusters::scene),
-    ("vegetation", vegetation::scene),
+    ("city", city::scene),
+    ("city-gi", city::gi_scene),
     ("forest-library", vegetation::streaming::woodland),
-    ("river-forest", vegetation::river_forest),
     ("forest-karst", restir::karst_study),
+    ("river-forest", vegetation::river_forest),
     ("confluence", composition::scene),
-    ("movement", render_lab::experiments::movement_lab::scene),
-    ("hair", render_lab::experiments::hair::scene),
-    ("water", effects::water),
-    ("destruction", effects::destruction),
-    ("motion", motion::silver::scene),
-    ("silver-contact", motion::silver::contact::scene),
     ("silver-contact-duo", motion::silver::contact::duo_scene),
-    ("toon", cartoon::scene),
+    ("clusters", clusters::scene),
+    ("movement", movement_lab::scene),
+    ("hair", hair::scene),
+    ("destruction", effects::destruction),
+    ("mixed", mixed::scene),
     ("texture", texture::scene),
     ("gaussian", || gaussian::scene(None)),
-    ("gi", || lighting::scene(lighting::Kind::Gi)),
-    ("shadow", || lighting::scene(lighting::Kind::Shadow)),
-    ("rt", || lighting::scene(lighting::Kind::Rt)),
-    ("restir", restir::scene),
-    ("gi12-forest", restir::forest_study),
-    ("gi12-silver", restir::silver_study),
-    ("ibl", ibl::scene),
-    ("mixed", mixed::scene),
 ];
 
 pub(super) fn load(name: &str, path: Option<&Path>, npcs: Option<usize>) -> Result<World> {
@@ -66,15 +54,6 @@ pub(super) fn load(name: &str, path: Option<&Path>, npcs: Option<usize>) -> Resu
         .is_some_and(|e| e.eq_ignore_ascii_case("json"));
     match name {
         "gaussian" => gaussian::scene(Some(path)),
-        "toon" if saved => {
-            let world = World::load(path)?;
-            ensure!(
-                world.first_raw_component(cartoon::SETTING).is_some(),
-                "scene has no cartoon settings"
-            );
-            Ok(world)
-        }
-        "toon" => cartoon::from_gltf(path),
         "" | "clusters" => {
             let mut world = if saved {
                 World::load(path)?
@@ -88,7 +67,7 @@ pub(super) fn load(name: &str, path: Option<&Path>, npcs: Option<usize>) -> Resu
             }
             Ok(world)
         }
-        _ => bail!("--scene supports the default, clusters, toon and gaussian loaders"),
+        _ => bail!("--scene supports the default, clusters and gaussian loaders"),
     }
 }
 
@@ -121,15 +100,6 @@ mod tests {
                 catalog.contains(&format!("`{name}`")),
                 "missing experiment {name}"
             );
-        }
-        for retired in [
-            "forest-mega",
-            "forest-stream",
-            "forest-stream-scale",
-            "forest-stream-silver",
-            "vegetation-scale",
-        ] {
-            assert!(load(retired, None, None).is_err());
         }
     }
 }

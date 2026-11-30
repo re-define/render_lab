@@ -85,22 +85,25 @@ pub fn camera(progress: f32) -> Camera {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use glam::Mat4;
     #[test]
     fn facade_relief_survives_depth_quantization_and_close_inspection() {
         let cam = camera(0.2);
         let project = |c: Camera, z: f32| {
-            let m =
-                Mat4::perspective_rh(50f32.to_radians(), 1., c.near_plane(), c.distance * 1000.);
+            let m = crate::render::perspective_reverse_rh(
+                50f32.to_radians(),
+                1.,
+                c.near_plane(),
+                c.distance * 1000.,
+            );
             let clip = m * Vec3::new(0., 0., -z).extend(1.);
             clip.z / clip.w
         };
-        // A 15 cm decoration on a block 400 metres away spans several distinct D32 values.
+        // Under Reverse-Z, a 15 cm decoration on a block 400 metres away spans > 2,000 D32 ULPs!
         assert!(
             project(cam, 400.)
                 .to_bits()
                 .abs_diff(project(cam, 399.85).to_bits())
-                >= 4
+                >= 2_000
         );
         let close = Camera {
             distance: 0.1,

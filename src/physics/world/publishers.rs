@@ -1,0 +1,179 @@
+//! Bound and dynamic `CollisionWorld` snapshot publishers for fixed-clock domains.
+use super::{COLLIDER, CollisionBinding, CollisionWorld, publish_snapshot};
+use crate::{
+    engine::{
+        BoundSystems, FixedDomain, Schedule, SimulationData, SimulationSystem, SystemAccess,
+        SystemContext, SystemOrder, TransformBindings, TransformTargets,
+    },
+    scene::{Id, World},
+};
+use anyhow::Result;
+use std::sync::{Arc, Mutex};
+
+/// Configuration for registering a per-clock `CollisionWorld` publisher.
+#[derive(Clone, Copy)]
+pub struct CollisionPublisherSpec {
+    pub domain: FixedDomain,
+    pub resource_key: &'static str,
+    pub actor_component: &'static str,
+    pub after: &'static [&'static str],
+    pub reads: &'static [SimulationData],
+    pub writes: &'static [SimulationData],
+}
+
+struct BoundPublisher {
+    binding: Arc<CollisionBinding>,
+    spec: CollisionPublisherSpec,
+}
+
+impl SimulationSystem for BoundPublisher {
+    fn order(&self) -> SystemOrder {
+        SystemOrder {
+            key: Some(self.spec.resource_key),
+            after: self.spec.after,
+        }
+    }
+
+    fn access(&self) -> SystemAccess {
+        SystemAccess {
+            name: "Shared character collision BVH",
+            reads: self.spec.reads,
+            writes: self.spec.writes,
+        }
+    }
+
+    fn bound_transforms(&self) -> Option<TransformTargets> {
+        Some(TransformTargets {
+            reads: self.binding.nodes.iter().map(|n| n.0).collect(),
+            writes: Vec::new(),
+        })
+    }
+
+    fn run(&self, cx: &mut SystemContext<'_>, _: f32) -> Result<()> {
+        publish_snapshot(&self.binding, self.spec.resource_key, cx)
+    }
+}
+
+/// Register a bound `CollisionWorld` publisher on `spec.domain` for `spec.actor_component`.
+pub fn register_bound(
+    w: &World,
+    schedule: &mut Schedule,
+    spec: CollisionPublisherSpec,
+) -> Result<()> {
+    let mut systems = BoundSystems::<Arc<CollisionBinding>>::default();
+    systems.register(move |b| BoundPublisher {
+        binding: b.clone(),
+        spec,
+    });
+    let actor_component = spec.actor_component;
+    systems.install(schedule, spec.domain, w, COLLIDER, move |w| {
+        let binding = Arc::new(CollisionBinding::new(w, actor_component)?);
+        let owners: Vec<_> = binding.parents.keys().copied().collect();
+        let shape_version = w.binding_version(COLLIDER);
+        Ok((
+            binding,
+            Box::new(move |world| {
+                Ok(world.entities.component_owners(actor_component) == owners
+                    && world.binding_version(COLLIDER) == shape_version)
+            }),
+        ))
+    })
+}
+
+struct CachedDynamic {
+    hierarchy_source: Arc<()>,
+    hierarchy_revision: u64,
+    collider_version: u64,
+    actor_owners: Vec<Id>,
+    binding: Arc<CollisionBinding>,
+}
+
+struct DynamicPublisher {
+    spec: CollisionPublisherSpec,
+    cache: Mutex<Option<CachedDynamic>>,
+}
+
+impl DynamicPublisher {
+    fn resolve_binding(&self, w: &World) -> Result<Arc<CollisionBinding>> {
+        if w.entities.component_owners(COLLIDER).is_empty() {
+            return Ok(CollisionBinding::empty());
+        }
+        let rev = w.entities.hierarchy_revision();
+        let src = w.entities.hierarchy_source();
+        let col_ver = w.binding_version(COLLIDER);
+        let actors = w.entities.component_owners(self.spec.actor_component);
+        let mut guard = self.cache.lock().expect("dynamic collision binding cache");
+        if let Some(cached) = guard.as_ref()
+            && cached.hierarchy_revision == rev
+            && Arc::ptr_eq(&cached.hierarchy_source, src)
+            && cached.collider_version == col_ver
+            && cached.actor_owners == actors
+        {
+            return Ok(cached.binding.clone());
+        }
+        let binding = Arc::new(CollisionBinding::new(w, self.spec.actor_component)?);
+        *guard = Some(CachedDynamic {
+            hierarchy_source: src.clone(),
+            hierarchy_revision: rev,
+            collider_version: col_ver,
+            actor_owners: actors.to_vec(),
+            binding: binding.clone(),
+        });
+        Ok(binding)
+    }
+}
+
+impl SimulationSystem for DynamicPublisher {
+    fn order(&self) -> SystemOrder {
+        SystemOrder {
+            key: Some(self.spec.resource_key),
+            after: self.spec.after,
+        }
+    }
+
+    fn access(&self) -> SystemAccess {
+        SystemAccess {
+            name: "Linear body collision BVH",
+            reads: self.spec.reads,
+            writes: self.spec.writes,
+        }
+    }
+
+    fn transform_targets(&self, bindings: &TransformBindings<'_>) -> Result<TransformTargets> {
+        let _ = bindings.component_owners(COLLIDER)?;
+        let _ = bindings.component_owners(self.spec.actor_component)?;
+        let binding = self.resolve_binding(bindings.world())?;
+        Ok(TransformTargets {
+            reads: binding.nodes.iter().map(|n| n.0).collect(),
+            writes: Vec::new(),
+        })
+    }
+
+    fn run(&self, cx: &mut SystemContext<'_>, _: f32) -> Result<()> {
+        if cx.component_owners(COLLIDER)?.is_empty() {
+            let snapshot = cx.resource::<CollisionWorld>(self.spec.resource_key)?;
+            if snapshot.is_some_and(|q| !q.is_empty()) {
+                cx.set_resource(self.spec.resource_key, CollisionWorld::empty())?;
+            }
+            return Ok(());
+        }
+        let guard = self.cache.lock().expect("dynamic collision binding cache");
+        let Some(cached) = guard.as_ref() else {
+            return Ok(());
+        };
+        let binding = cached.binding.clone();
+        drop(guard);
+        publish_snapshot(&binding, self.spec.resource_key, cx)
+    }
+}
+
+/// Register a dynamically-bound `CollisionWorld` publisher (no `&World` needed at install time).
+pub fn register_dynamic(schedule: &mut Schedule, spec: CollisionPublisherSpec) -> Result<()> {
+    schedule.add_fixed_system(
+        spec.domain,
+        Arc::new(DynamicPublisher {
+            spec,
+            cache: Mutex::new(None),
+        }),
+    )
+}

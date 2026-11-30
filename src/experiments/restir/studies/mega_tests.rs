@@ -1,5 +1,13 @@
 use super::*;
-use crate::{console::Console, engine::Engine, rdg::*, render::SceneExtractor, rhi::Backend};
+use crate::{
+    console::Console,
+    engine::Engine,
+    rdg::*,
+    render::{Camera, SceneExtractor},
+    rhi::Backend,
+    scene::Light,
+};
+use glam::{Mat4, Vec3};
 use std::sync::Arc;
 fn render(
     engine: &Engine,

@@ -16,6 +16,7 @@ impl AccessHistory {
         access: Access,
         queue: Queue,
         image: bool,
+        range: Option<ImageRange>,
     ) -> Option<Barrier> {
         let current = (access, Some(queue));
         let seen = self.uses.contains(&current);
@@ -34,6 +35,8 @@ impl AccessHistory {
                 resource,
                 from,
                 to: access,
+                range,
+                discard: false,
             }
         });
         if access.writes() || image {
@@ -44,6 +47,36 @@ impl AccessHistory {
         }
         barrier
     }
+}
+
+fn push_coalesced_image_barrier(
+    barriers: &mut Vec<Barrier>,
+    mut incoming: Barrier,
+    full_desc: Option<ImageDesc>,
+) {
+    loop {
+        let merged = barriers.iter().position(|b| {
+            b.resource == incoming.resource
+                && b.from == incoming.from
+                && b.to == incoming.to
+                && b.discard == incoming.discard
+                && b.range
+                    .zip(incoming.range)
+                    .and_then(|(x, y)| x.coalesce(y))
+                    .is_some()
+        });
+        let Some(idx) = merged else {
+            break;
+        };
+        let prev = barriers.remove(idx);
+        incoming.range = prev.range.unwrap().coalesce(incoming.range.unwrap());
+    }
+    if let (Some(r), Some(desc)) = (incoming.range, full_desc)
+        && r == ImageRange::full(desc)
+    {
+        incoming.range = None;
+    }
+    barriers.push(incoming);
 }
 
 pub struct Plan {
@@ -66,6 +99,8 @@ pub(crate) struct ImageUsage {
     pub copy_source: bool,
     pub copy_destination: bool,
     pub storage: bool,
+    pub descriptor_sampled: bool,
+    pub descriptor_storage: bool,
 }
 
 impl Plan {
@@ -146,12 +181,39 @@ impl Graph {
                 );
             }
         }
-        for (_, s) in &self.resources {
-            if let Storage::Buffer { bytes, initial } = s {
-                ensure!(
-                    *bytes > 0 && initial.as_ref().is_none_or(|v| v.len() <= *bytes),
-                    "invalid buffer size"
-                );
+        for (idx, (_, s)) in self.resources.iter().enumerate() {
+            match s {
+                Storage::Buffer { bytes, initial } => {
+                    ensure!(
+                        *bytes > 0 && initial.as_ref().is_none_or(|v| v.len() <= *bytes),
+                        "invalid buffer size"
+                    );
+                }
+                Storage::Image(desc) => {
+                    ensure!(
+                        desc.extent.iter().all(|&d| d > 0)
+                            && desc.mip_levels > 0
+                            && desc.mip_levels <= desc.max_mips()
+                            && desc.array_layers > 0,
+                        "invalid image dimensions or mip/layer count"
+                    );
+                }
+                Storage::ImageView { parent, range } => {
+                    ensure!(
+                        parent.0 < idx,
+                        "image view must reference an earlier parent image"
+                    );
+                    let parent_desc = self
+                        .resources
+                        .get(parent.0)
+                        .and_then(|(_, ps)| ps.image(self.extent))
+                        .context("image view parent must be a root image")?;
+                    ensure!(
+                        range.in_bounds(parent_desc),
+                        "image view subresource range out of bounds"
+                    );
+                }
+                _ => {}
             }
         }
         if let Some(template) = compiler.as_ref().and_then(|c| c.lookup(&self)) {
@@ -162,7 +224,9 @@ impl Graph {
                 self.validate_pass(p, &defined, &mut tlas)?;
                 for &(r, a) in uses {
                     if a.writes() {
+                        let root = self.root_resource(r);
                         defined[r.0] = true;
+                        defined[root.0] = true;
                     }
                 }
             }
@@ -189,13 +253,48 @@ impl Graph {
                 .all(|(r, _)| r.0 < self.resources.len()),
             "unknown resource"
         );
+        let mut image_usage = vec![ImageUsage::default(); self.resources.len()];
+        for uses in &pass_uses {
+            for &(handle, a) in uses {
+                if let Some(desc) = self.image_desc(handle) {
+                    let root = self.root_resource(handle);
+                    let is_storage_desc = matches!(
+                        a,
+                        Access::ImageRead | Access::ImageWrite | Access::ImageReadWrite
+                    );
+                    if is_storage_desc {
+                        ensure!(
+                            desc.mip_levels == 1,
+                            "storage image binding '{}' requires a single mip level; use Graph::image_view",
+                            self.resources[handle.0].0
+                        );
+                    }
+                    image_usage[handle.0].descriptor_sampled |= a == Access::ComputeSample;
+                    image_usage[handle.0].descriptor_storage |= is_storage_desc;
+                    ensure!(
+                        !(image_usage[handle.0].descriptor_sampled
+                            && image_usage[handle.0].descriptor_storage),
+                        "image handle '{}' cannot be bound as both sampled and storage descriptor; use separate image_views",
+                        self.resources[handle.0].0
+                    );
+                    image_usage[root.0].sampled |=
+                        matches!(a, Access::ComputeSample | Access::SdkImageRead);
+                    image_usage[root.0].copy_source |= a == Access::CopySrc;
+                    image_usage[root.0].copy_destination |=
+                        matches!(a, Access::CopyDst | Access::SdkImageWrite);
+                    image_usage[root.0].storage |= a == Access::SdkImageWrite || is_storage_desc;
+                }
+            }
+        }
         let expanded = range_cache::expand(&self, &pass_uses, cache);
         let unpartitioned;
-        let (physical, track_uses) = match expanded.as_deref() {
-            Some(ranges) => (&ranges.physical, &ranges.uses),
+        let no_ranges;
+        let (physical, track_ranges, track_uses) = match expanded.as_deref() {
+            Some(ranges) => (&ranges.physical, &ranges.track_ranges, &ranges.uses),
             None => {
                 unpartitioned = (0..self.resources.len()).map(Resource).collect();
-                (&unpartitioned, &pass_uses)
+                no_ranges = vec![None; self.resources.len()];
+                (&unpartitioned, &no_ranges, &pass_uses)
             }
         };
         let mut deps = vec![BTreeSet::new(); self.passes.len()];
@@ -205,9 +304,7 @@ impl Graph {
             defined.push(defined[r.0]);
         }
         let mut tlas_sources = BTreeMap::new();
-        let mut image_read_epoch: Vec<Option<(Access, Vec<usize>)>> =
-            vec![None; self.resources.len()];
-        let mut image_usage = vec![ImageUsage::default(); self.resources.len()];
+        let mut image_read_epoch: Vec<Option<(Access, Vec<usize>)>> = vec![None; physical.len()];
         for (i, p) in self.passes.iter().enumerate() {
             self.validate_pass(p, &defined, &mut tlas_sources)?;
             let mut seen = BTreeSet::new();
@@ -230,12 +327,6 @@ impl Graph {
                     p.name
                 );
                 if s.image(self.extent).is_some() {
-                    image_usage[r.0].sampled |=
-                        matches!(a, Access::ComputeSample | Access::SdkImageRead);
-                    image_usage[r.0].copy_source |= a == Access::CopySrc;
-                    image_usage[r.0].copy_destination |=
-                        matches!(a, Access::CopyDst | Access::SdkImageWrite);
-                    image_usage[r.0].storage |= a == Access::SdkImageWrite;
                     let epoch = &mut image_read_epoch[r.0];
                     if a.writes() {
                         *epoch = None;
@@ -294,7 +385,7 @@ impl Graph {
             }
         }
         let mut steps = Vec::with_capacity(deps.len());
-        let mut layout_owner: Vec<Option<(Access, usize)>> = vec![None; self.resources.len()];
+        let mut layout_owner: Vec<Option<(Access, usize)>> = vec![None; physical.len()];
         let heights = if compiler
             .as_ref()
             .is_some_and(|c| c.order == Order::Critical)
@@ -326,7 +417,7 @@ impl Graph {
                 let r = physical[track.0];
                 let image = self.image_desc(r).is_some();
                 if image {
-                    match layout_owner[r.0] {
+                    match layout_owner[track.0] {
                         Some((access, owner)) if access == a && !a.writes() => {
                             // The first scheduled reader performed the transition. Consumers
                             // on another queue also need that edge even for read-only fanout.
@@ -334,22 +425,29 @@ impl Graph {
                                 deps[i].insert(owner);
                             }
                         }
-                        _ => layout_owner[r.0] = Some((a, i)),
+                        _ => layout_owner[track.0] = Some((a, i)),
                     }
                 }
-                if let Some(barrier) =
-                    history[track.0].dependency(r, a, self.passes[i].queue, image)
-                {
-                    if self.split_buffer(r)
-                        && let Some(same) = barriers
-                            .iter_mut()
-                            .find(|b: &&mut Barrier| b.resource == r && b.to == a)
+                if let Some(barrier) = history[track.0].dependency(
+                    r,
+                    a,
+                    self.passes[i].queue,
+                    image,
+                    track_ranges[track.0],
+                ) {
+                    if !image
+                        && self.split_buffer(r)
+                        && let Some(same) = barriers.iter_mut().find(|b: &&mut Barrier| {
+                            b.resource == r && b.to == a && b.range.is_none()
+                        })
                     {
                         for prior in barrier.from {
                             if !same.from.contains(&prior) {
                                 same.from.push(prior);
                             }
                         }
+                    } else if image && barrier.range.is_some() {
+                        push_coalesced_image_barrier(&mut barriers, barrier, self.image_desc(r));
                     } else {
                         barriers.push(barrier);
                     }
@@ -393,5 +491,93 @@ impl Graph {
         }
         plan.compile_ms = started.elapsed().as_secs_f64() * 1000.;
         Ok(plan)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn compute(g: &mut Graph, name: &str, bindings: Vec<(Resource, Access)>) -> usize {
+        g.pass(
+            name,
+            Op::Compute {
+                program: Dispatch {
+                    shader: Shader::Compute(&[]),
+                    bindings,
+                    push: vec![],
+                },
+                groups: [1; 3],
+            },
+        )
+    }
+
+    #[test]
+    fn dependencies_cover_fanout_and_overwrite() -> Result<()> {
+        let mut g = Graph::new([32, 32]);
+        let r = g.resource(
+            "data",
+            Storage::Buffer {
+                bytes: 16,
+                initial: None,
+            },
+        );
+        compute(&mut g, "produce", vec![(r, Access::ComputeWrite)]);
+        compute(&mut g, "a", vec![(r, Access::ComputeRead)]);
+        compute(&mut g, "b", vec![(r, Access::ComputeRead)]);
+        compute(&mut g, "overwrite", vec![(r, Access::ComputeWrite)]);
+        let p = g.compile()?;
+        assert_eq!(p.steps()[2].parents, vec![0]);
+        assert!(p.steps()[2].barriers.is_empty());
+        assert_eq!(p.steps()[3].parents, vec![1, 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn submitted_uploads_and_queue_local_read_visibility() -> Result<()> {
+        let mut g = Graph::new([1, 1]);
+        let r = g.input("mapped", vec![0; 16]);
+        compute(
+            &mut g,
+            "first host-backed read",
+            vec![(r, Access::ComputeRead)],
+        );
+        compute(&mut g, "overwrite", vec![(r, Access::ComputeWrite)]);
+        compute(&mut g, "local", vec![(r, Access::ComputeRead)]);
+        compute(&mut g, "local again", vec![(r, Access::ComputeRead)]);
+        let other = compute(&mut g, "other queue", vec![(r, Access::ComputeRead)]);
+        g.passes[other].queue = Queue::Graphics;
+        let plan = g.compile()?;
+        let steps = plan.steps();
+        assert!(steps[0].barriers.is_empty());
+        assert_eq!(steps[1].barriers[0].from, [Access::ComputeRead]);
+        assert_eq!(steps[2].barriers[0].from, [Access::ComputeWrite]);
+        assert!(steps[3].barriers.is_empty());
+        assert_eq!(steps[4].barriers[0].from, [Access::ComputeWrite]);
+        Ok(())
+    }
+
+    #[test]
+    fn sampled_image_fanout_waits_for_the_layout_transition() -> Result<()> {
+        for reverse in [false, true] {
+            let mut g = Graph::new([1, 1]);
+            let image = g.resource("visibility", Storage::Color);
+            let buffer = g.input("input", vec![0; 8]);
+            g.pass("upload", Op::WritePixels { image, buffer });
+            let a = compute(&mut g, "sample A", vec![(image, Access::ComputeSample)]);
+            let b = compute(&mut g, "sample B", vec![(image, Access::ComputeSample)]);
+            g.passes[b].queue = Queue::Graphics;
+            if reverse {
+                g.passes[a].after.push(b);
+            }
+            let plan = g.compile()?;
+            let (first, second) = if reverse { (b, a) } else { (a, b) };
+            assert_eq!(plan.steps()[1].index, first);
+            let reader = &plan.steps()[2];
+            assert_eq!(reader.index, second);
+            assert!(reader.parents.contains(&first));
+            assert!(reader.barriers.is_empty());
+        }
+        Ok(())
     }
 }

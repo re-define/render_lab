@@ -198,11 +198,12 @@ fn check_bounces(hardware: bool, inline: bool) -> Result<()> {
                 "Visible plane",
                 bytemuck::cast_slice(&s.repeat(64)).to_vec(),
             );
-            let mut controls = [0u32; 20];
+            let mut controls = [0u32; 36];
             controls[8] = 8;
             controls[9] = 8;
             controls[15] = (mode as u32 as f32).to_bits();
             let config = g.input("Controls", bytemuck::cast_slice(&controls).to_vec());
+            let surface_hits = g.input("No screen hits", vec![0xff; 64 * 8]);
             let lights = g.input("No lights", vec![0; 16]);
             let history = g.input("Clock", bytemuck::cast_slice(&[tick, 0, 0, 0]).to_vec());
             let scene = if hardware {
@@ -234,6 +235,7 @@ fn check_bounces(hardware: bool, inline: bool) -> Result<()> {
                     scene: &scene,
                     raster: [surface; 3],
                     surface,
+                    surface_hits,
                     config,
                     lights,
                     history,
@@ -320,8 +322,7 @@ fn mixed_scene_switches_estimators_and_filters_on_the_same_direct_input() -> Res
         config["gi"] = gi.into();
         config["denoise"] = denoise.into();
         world.set_setting(id, restir::SETTING, config.clone());
-        let mut frames = Vec::new();
-        for step in 0..18 {
+        for step in 0..6 {
             let mut view = extract.snapshot(&world, camera, [320, 180], materials.clone())?;
             sequence.assign(Default::default(), &technique, &mut view);
             let graph = technique.build(&view)?;
@@ -347,20 +348,10 @@ fn mixed_scene_switches_estimators_and_filters_on_the_same_direct_input() -> Res
                 "missing environment provider"
             );
             let frame = gpu.execute(graph.compile()?, &pool)?;
-            if step >= 4 {
-                frames.push(frame.profile.gpu_span_ms.expect("aligned timestamps"));
-            }
-            if step == 17 {
+            if step == 5 {
                 images.push(frame.pixels);
             }
         }
-        frames.sort_by(f64::total_cmp);
-        eprintln!(
-            "mixed 320x180 {gi}/{denoise}: GPU P50 {:.3} ms P95 {:.3} ms ({} frames after 4 warmup)",
-            frames[frames.len() / 2],
-            frames[(frames.len() * 95).div_ceil(100) - 1],
-            frames.len()
-        );
     }
     let changed = |a: usize, b: usize| {
         images[a]

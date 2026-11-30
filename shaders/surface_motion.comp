@@ -85,7 +85,7 @@ void main() {
         }
     } else {
         if (hasPreviousView == 0u || sameProjection != 0u) {
-            sampleValue.previousDepth = hasPreviousView != 0u ? 1.0 : -1.0;
+            sampleValue.previousDepth = hasPreviousView != 0u ? 0.0 : -1.0;
             samples[i] = sampleValue;
             return;
         }
@@ -94,10 +94,10 @@ void main() {
     }
     vec4 old = previousVP * world;
     if (old.w > 0.0 && !any(isinf(old)) && !any(isnan(old))) {
-        float z = id.x == 0u ? 1.0 : old.z/old.w;
-        if (z >= 0.0 && z <= 1.000001) {
+        float z = id.x == 0u ? 0.0 : old.z/old.w;
+        if (z >= -0.000001 && z <= 1.000001) {
             sampleValue.offset = clamp((old.xy/old.w * 0.5 + 0.5) * size - center + jitter,-size,size);
-            sampleValue.previousDepth = min(z,1.0);
+            sampleValue.previousDepth = clamp(z,0.0,1.0);
         }
     }
     samples[i] = sampleValue;

@@ -448,11 +448,11 @@ mod tests {
         assert_eq!(state.completed, 5);
         assert_eq!(state.pending_seconds, 0.);
         assert_eq!(state.dropped_seconds, 0.375);
-        let mut legacy: World = serde_json::from_str(r#"{"version":1,"entities":{}}"#)?;
+        let mut empty = World::default();
         let mut b = make()?;
-        b.restore_clocks(&legacy)?;
+        b.restore_clocks(&empty)?;
         assert_eq!(b.fixed_seconds("solver"), Some(0.025));
-        legacy.clocks.insert(
+        empty.clocks.insert(
             "parked plugin".into(),
             ClockCheckpoint {
                 rate: TickRate::Hertz(32),
@@ -462,23 +462,23 @@ mod tests {
                 dropped_seconds: 0.,
             },
         );
-        b.restore_clocks(&legacy)?;
+        b.restore_clocks(&empty)?;
         assert!(
             b.set_tick_rate("parked plugin", TickRate::Hertz(60))
                 .is_err()
         );
-        assert_eq!(b.checkpoints(&legacy)["parked plugin"].completed, 3);
+        assert_eq!(b.checkpoints(&empty)["parked plugin"].completed, 3);
         b.add_frame_system("parked plugin", Arc::new(Step))?;
-        b.restore_clocks(&legacy)?;
+        b.restore_clocks(&empty)?;
         assert_eq!(b.fixed_seconds("parked plugin"), Some(1. / 32.));
-        legacy.clocks.insert(
+        empty.clocks.insert(
             "solver".into(),
             ClockCheckpoint {
                 pending_seconds: -2.,
                 ..Default::default()
             },
         );
-        assert!(legacy.validate().is_err());
+        assert!(empty.validate().is_err());
         Ok(())
     }
 }

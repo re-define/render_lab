@@ -36,7 +36,7 @@ layout(binding=12,std430) readonly buffer Actors { uint actor[]; };
 #endif
 #include "forest_virtual_texture.glsl"
 vec2 landUV(vec2 xy) {
-    vec3 a=worldPoint(xy,0.), d=worldPoint(xy,1.)-a;
+    vec3 a=worldPoint(xy,1.), d=worldPoint(xy,0.)-a;
     return (a.xz-d.xz*(a.y/min(d.y,-.00001)))*.125;
 }
 void shadePixel(){
@@ -44,7 +44,7 @@ void shadePixel(){
     if(any(greaterThanEqual(p,size)))return;
 #ifdef ACTOR_DEPTH
     float actorZ=texelFetch(actorDepth,ivec2(p),0).r;
-    if(actorZ<texelFetch(mainDepth,ivec2(p),0).r) {
+    if(actorZ>texelFetch(mainDepth,ivec2(p),0).r) {
         uint i=p.y*size.x+p.x;
         vec4 c=unpackUnorm4x8(actor[i]);
         c.rgb*=sqrt(sunlight(worldPoint((vec2(p)+.5)/vec2(size),actorZ)));
@@ -77,9 +77,9 @@ void shadePixel(){
             color*=mix(vec3(.80,.94,.91),vec3(1.16,1.09,.80),crownTint);
         }
         color*=sqrt(sun)*mix(vec3(.87,.94,1.05),vec3(1.06,1.02,.92),sun);
-        color=mix(color,vec3(.55,.65,.68),.48*smoothstep(23.,120.,length(w-worldPoint(xy,0.))));
+        color=mix(color,vec3(.55,.65,.68),.48*smoothstep(23.,120.,length(w-worldPoint(xy,1.))));
     }else{
-        vec3 a=worldPoint(xy,0.),d=worldPoint(xy,1.)-a;
+        vec3 a=worldPoint(xy,1.),d=worldPoint(xy,0.)-a;
         if(d.y<-.00001 && a.y>=0.){
             vec3 w=a+d*(-a.y/d.y);
             float fog=smoothstep(45.,130.,length(w-a));

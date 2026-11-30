@@ -1,4 +1,4 @@
-use glam::{Quat, Vec2, Vec3};
+use glam::Vec2;
 use serde::{Deserialize, Serialize};
 
 /// Measurements expressed in the character facing frame, in the bank's metres and seconds.
@@ -88,34 +88,10 @@ pub(super) fn travel(
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-pub(super) struct Offset {
-    pub value: Vec3,
-    pub velocity: Vec3,
-}
-
-impl Offset {
-    pub fn at(&self, time: f32) -> Vec3 {
-        let decay = 24.;
-        (self.value + (self.velocity + self.value * decay) * time) * (-decay * time).exp()
-    }
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub(super) struct Transition {
-    pub elapsed: f32,
-    pub hip: Offset,
-    pub joints: Vec<Offset>,
-}
-
-pub(super) fn rotation_difference(start: Quat, end: Quat) -> Vec3 {
-    let relative = (end * start.conjugate()).normalize();
-    (if relative.w < 0. { -relative } else { relative }).to_scaled_axis()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use glam::{Quat, Vec3};
 
     #[test]
     fn forecast_curves_and_matches_substeps_under_held_steering() {

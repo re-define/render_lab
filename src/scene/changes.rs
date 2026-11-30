@@ -1,9 +1,13 @@
 //! Bounded, multi-reader edit history. Each extractor keeps its own cursor.
+use super::pool::{RestorableTyped, TypedPool};
 use super::*;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     ops::Deref,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 const RETAINED_EPOCHS: usize = 8;
@@ -13,6 +17,15 @@ pub struct LocalPose(Vec<(Id, Mat4)>);
 impl LocalPose {
     pub(crate) fn matrix_bytes(&self) -> usize {
         self.0.len() * size_of::<Mat4>()
+    }
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub(crate) fn entries(&self) -> &[(Id, Mat4)] {
+        &self.0
+    }
+    pub(crate) fn append(&mut self, mut other: Self) {
+        self.0.append(&mut other.0);
     }
     pub fn prepare(
         world: &World,
@@ -34,9 +47,12 @@ impl LocalPose {
         Ok(Self(transforms))
     }
     pub(crate) fn previous(&self, world: &World) -> Self {
+        // Capture only the first pre-image per entity so duplicate joint writes roll back to the initial value.
+        let mut seen = HashSet::with_capacity(self.0.len());
         Self(
             self.0
                 .iter()
+                .filter(|(id, _)| seen.insert(*id))
                 .filter_map(|(id, _)| world.entities.get(id).map(|e| (*id, e.local)))
                 .collect(),
         )
@@ -179,7 +195,9 @@ impl Journal {
 #[derive(Default, Deserialize)]
 #[serde(transparent)]
 pub struct Entities {
-    rows: BTreeMap<Id, Entity>,
+    pub(crate) rows: Arc<BTreeMap<Id, Entity>>,
+    #[serde(skip)]
+    pub(crate) pool: TypedPool,
     #[serde(skip)]
     hierarchy_revision: u64,
     // Monotonically allocated IDs use generation zero. Reused or explicitly inserted
@@ -187,21 +205,25 @@ pub struct Entities {
     #[serde(skip)]
     highest_id: Id,
     #[serde(skip)]
-    incarnations: HashMap<Id, u64>,
+    incarnations: Arc<HashMap<Id, u64>>,
     #[serde(skip)]
     journal: Journal,
     #[serde(skip)]
-    owners: std::sync::OnceLock<BTreeMap<String, Vec<Id>>>,
+    raw_owners: OnceLock<BTreeMap<String, Vec<Id>>>,
+    #[serde(skip)]
+    mixed_owners: OnceLock<BTreeMap<String, Vec<Id>>>,
 }
 impl Clone for Entities {
     fn clone(&self) -> Self {
         Self {
             rows: self.rows.clone(),
+            pool: self.pool.clone(),
             hierarchy_revision: self.hierarchy_revision,
             highest_id: self.highest_id,
             incarnations: self.incarnations.clone(),
             journal: Default::default(),
-            owners: Default::default(),
+            raw_owners: Default::default(),
+            mixed_owners: Default::default(),
         }
     }
 }
@@ -218,6 +240,8 @@ impl<'a> IntoIterator for &'a Entities {
         self.rows.iter()
     }
 }
+pub(crate) type PriorRaw = (Option<Box<dyn RestorableTyped>>, Option<Value>);
+
 impl Entities {
     /// Raw row edits may change a name or parent. Typed value and local-pose updates preserve this revision.
     pub(crate) fn hierarchy_source(&self) -> &Arc<()> {
@@ -226,26 +250,74 @@ impl Entities {
     pub(crate) fn hierarchy_revision(&self) -> u64 {
         self.hierarchy_revision
     }
+    pub(crate) fn clear_raw_owners(&mut self) {
+        self.raw_owners.take();
+        self.mixed_owners.take();
+    }
+    pub(crate) fn clear_mixed_owners(&mut self) {
+        self.mixed_owners.take();
+    }
+    pub(crate) fn record_write(&mut self, id: Id, kind: Write) {
+        self.journal.write(id, kind);
+    }
+    pub fn has_component(&self, id: Id, key: &str) -> bool {
+        self.pool.contains(key, id)
+            || self
+                .rows
+                .get(&id)
+                .is_some_and(|e| e.components.contains_key(key))
+    }
+    /// Clone an entity row with any hydrated typed components materialized onto `Entity::components`.
+    pub fn export_entity(&self, id: Id) -> Result<Option<Entity>> {
+        let Some(mut row) = self.rows.get(&id).cloned() else {
+            return Ok(None);
+        };
+        self.pool.export_into(id, &mut row.components)?;
+        Ok(Some(row))
+    }
     fn set_local_if_present(&mut self, id: Id, local: Mat4) -> Option<()> {
-        let row = self.rows.get_mut(&id)?;
-        if row.local != local {
-            row.local = local;
-            self.journal.write(id, Write::Local);
+        if self.rows.get(&id)?.local == local {
+            return Some(());
         }
+        let row = Arc::make_mut(&mut self.rows).get_mut(&id)?;
+        row.local = local;
+        self.journal.write(id, Write::Local);
         Some(())
     }
-    /// Stable ID order, including when a component has several owners.
-    pub fn component_owners(&self, key: &str) -> &[Id] {
-        let index = self.owners.get_or_init(|| {
+    fn raw_owner_map(&self) -> &BTreeMap<String, Vec<Id>> {
+        self.raw_owners.get_or_init(|| {
             let mut index = BTreeMap::<String, Vec<Id>>::new();
-            for (&id, row) in &self.rows {
+            for (&id, row) in self.rows.iter() {
                 for key in row.components.keys() {
                     index.entry(key.clone()).or_default().push(id);
                 }
             }
             index
-        });
-        index.get(key).map_or(&[], Vec::as_slice)
+        })
+    }
+    /// Stable ID order, including when a component has several owners.
+    pub fn component_owners(&self, key: &str) -> &[Id] {
+        let raw = self.raw_owner_map().get(key);
+        let typed = self.pool.owners(key);
+        match (typed, raw) {
+            (Some(t), None) => t,
+            (None, Some(r)) => r.as_slice(),
+            (None, None) => &[],
+            (Some(_), Some(_)) => {
+                let mixed = self.mixed_owners.get_or_init(|| {
+                    let mut map = self.raw_owner_map().clone();
+                    for (k, ids) in &mut map {
+                        if let Some(t) = self.pool.owners(k) {
+                            ids.extend_from_slice(t);
+                            ids.sort_unstable();
+                            ids.dedup();
+                        }
+                    }
+                    map
+                });
+                mixed.get(key).map_or(&[], Vec::as_slice)
+            }
+        }
     }
     pub(crate) fn cursor(&self) -> Cursor {
         self.journal.sealed.store(true, Ordering::Relaxed);
@@ -257,7 +329,15 @@ impl Entities {
     pub(crate) fn publish_pose(&mut self, owner: Id, layout: PoseLayout, locals: Vec<Mat4>) {
         let joints = layout.0;
         debug_assert_eq!(joints.len(), locals.len());
-        let (rows, journal) = (&mut self.rows, &mut self.journal);
+        let any_changed = joints
+            .iter()
+            .zip(&locals)
+            .any(|(id, local)| self.rows.get(id).is_some_and(|r| r.local != *local));
+        if !any_changed {
+            return;
+        }
+        let rows = Arc::make_mut(&mut self.rows);
+        let journal = &mut self.journal;
         let mut changed = joints
             .iter()
             .zip(&locals)
@@ -283,7 +363,6 @@ impl Entities {
             && !Arc::ptr_eq(&old.joints, &joints)
             && *old.joints != *joints
         {
-            // A new binding can omit joints changed earlier in the same epoch.
             for (id, _) in old.changes() {
                 epoch.writes.insert((id, Write::Local));
             }
@@ -313,9 +392,14 @@ impl Entities {
     /// A raw row edit may alter several fields. Asset layouts and extension membership
     /// use full reconciliation; sparse rows are checked against their old bindings.
     pub fn get_mut(&mut self, id: &Id) -> Option<&mut Entity> {
-        let row = self.rows.get_mut(id)?;
+        if !self.rows.contains_key(id) {
+            return None;
+        }
         self.hierarchy_revision = self.hierarchy_revision.wrapping_add(1);
-        self.owners.take();
+        self.raw_owners.take();
+        self.mixed_owners.take();
+        let row = Arc::make_mut(&mut self.rows).get_mut(id)?;
+        self.pool.demote_entity(*id, &mut row.components);
         if Self::inspectable(row) {
             self.journal.write(*id, Write::Inspect);
         } else {
@@ -333,40 +417,58 @@ impl Entities {
             && e.components.is_empty()
     }
     pub(super) fn edit(&mut self, id: Id, kind: Write) -> Option<&mut Entity> {
-        let row = self.rows.get_mut(&id)?;
-        if let Write::Component(key) = kind
-            && !row.components.contains_key(key)
-        {
-            self.owners.take();
+        if !self.rows.contains_key(&id) {
+            return None;
+        }
+        let mut clear = false;
+        if let Write::Component(key) = kind {
+            let removed_typed = self.pool.remove_id(key, id);
+            clear = removed_typed
+                || self
+                    .rows
+                    .get(&id)
+                    .is_some_and(|r| !r.components.contains_key(key));
+        }
+        if clear {
+            self.raw_owners.take();
+            self.mixed_owners.take();
         }
         self.journal.write(id, kind);
-        Some(row)
+        Arc::make_mut(&mut self.rows).get_mut(&id)
     }
-    pub(crate) fn replace_field(
+    pub(crate) fn write_raw_capturing(
         &mut self,
         id: Id,
         key: &'static str,
-        value: super::component_set::Field,
-    ) -> Option<Option<super::component_set::Field>> {
-        let row = self.rows.get_mut(&id)?;
-        let raw = matches!(&value, super::Field::Json(_));
-        let old = row.components.replace(key, value);
-        let write = if old.is_some() {
-            Write::TypedValue(key)
-        } else {
-            self.owners.take();
-            Write::TypedMembership(key)
-        };
-        self.journal
-            .write(id, if raw { Write::Component(key) } else { write });
-        Some(old)
+        value: Value,
+    ) -> Option<PriorRaw> {
+        let row = Arc::make_mut(&mut self.rows).get_mut(&id)?;
+        let prior_typed = self.pool.take_restorable(key, id);
+        let prior_raw = row.components.remove(key);
+        row.components.insert(key.to_owned(), value);
+        if prior_raw.is_none() || prior_typed.is_some() {
+            self.clear_raw_owners();
+        }
+        self.journal.write(id, Write::Component(key));
+        Some((prior_typed, prior_raw))
     }
     pub(super) fn remove_extension(&mut self, id: Id, key: &'static str) {
-        if let Some(e) = self.rows.get_mut(&id)
-            && e.components.contains_key(key)
+        let removed_typed = self.pool.remove_id(key, id);
+        let mut removed_raw = false;
+        if self
+            .rows
+            .get(&id)
+            .is_some_and(|e| e.components.contains_key(key))
+            && let Some(e) = Arc::make_mut(&mut self.rows).get_mut(&id)
         {
-            self.owners.take();
-            e.components.remove(key);
+            removed_raw = e.components.remove(key).is_some();
+        }
+        if removed_raw {
+            self.clear_raw_owners();
+        } else if removed_typed {
+            self.clear_mixed_owners();
+        }
+        if removed_typed || removed_raw {
             self.journal.write(id, Write::Component(key));
         }
     }
@@ -400,7 +502,7 @@ impl Entities {
         self.hierarchy_revision = self.hierarchy_revision.wrapping_add(1);
         let new = self.rows.get(&id);
         if !old.into_iter().chain(new).all(Self::plain_leaf) {
-            self.owners.take();
+            self.clear_raw_owners();
             self.journal.invalidate();
             return;
         }
@@ -410,11 +512,10 @@ impl Entities {
             let before = old.is_some_and(|e| e.components.contains_key(key));
             let after = new.is_some_and(|e| e.components.contains_key(key));
             if before || after {
-                // A subscriber may read the removed value, or a replacement with the same key.
                 writes.insert((id, Write::Component(key)));
             }
             if before != after
-                && let Some(owners) = self.owners.get_mut()
+                && let Some(owners) = self.raw_owners.get_mut()
             {
                 if after {
                     let ids = owners.entry(key.into()).or_default();
@@ -426,6 +527,7 @@ impl Entities {
                 {
                     ids.remove(index);
                 }
+                self.mixed_owners.take();
             }
         }
     }
@@ -433,8 +535,6 @@ impl Entities {
         self.incarnations.get(&id).copied().unwrap_or(0)
     }
     fn remember_highest_id(&mut self) {
-        // Archives store semantic IDs but omit lifetime tokens. Observe their maximum
-        // before any deletion, even when the first operation after loading is a remove.
         if self.highest_id == 0 {
             self.highest_id = self.rows.last_key_value().map_or(0, |(&id, _)| id);
         }
@@ -443,40 +543,59 @@ impl Entities {
         self.remember_highest_id();
         if id <= self.highest_id {
             static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-            self.incarnations
-                .insert(id, NEXT.fetch_add(1, Ordering::Relaxed));
+            Arc::make_mut(&mut self.incarnations).insert(id, NEXT.fetch_add(1, Ordering::Relaxed));
         } else {
             self.highest_id = id;
         }
-        let old = self.rows.insert(id, entity);
+        let mut old = Arc::make_mut(&mut self.rows).insert(id, entity);
+        if let Some(prev) = &mut old {
+            self.pool.demote_entity(id, &mut prev.components);
+        } else {
+            self.pool.remove_entity_all(id);
+        }
         self.structure_changed(id, old.as_ref());
         old
     }
     pub fn remove(&mut self, id: &Id) -> Option<Entity> {
         self.remember_highest_id();
-        let row = self.rows.remove(id)?;
+        if !self.rows.contains_key(id) {
+            return None;
+        }
+        let mut row = Arc::make_mut(&mut self.rows).remove(id)?;
+        self.pool.demote_entity(*id, &mut row.components);
         self.structure_changed(*id, Some(&row));
         Some(row)
     }
     pub fn values_mut(&mut self) -> std::collections::btree_map::ValuesMut<'_, Id, Entity> {
         self.hierarchy_revision = self.hierarchy_revision.wrapping_add(1);
-        self.owners.take();
+        self.raw_owners.take();
+        self.mixed_owners.take();
         self.journal.invalidate();
-        self.rows.values_mut()
+        let rows = Arc::make_mut(&mut self.rows);
+        self.pool.demote_all(rows);
+        rows.values_mut()
     }
     pub fn iter_mut(&mut self) -> std::collections::btree_map::IterMut<'_, Id, Entity> {
         self.hierarchy_revision = self.hierarchy_revision.wrapping_add(1);
-        self.owners.take();
+        self.raw_owners.take();
+        self.mixed_owners.take();
         self.journal.invalidate();
-        self.rows.iter_mut()
+        let rows = Arc::make_mut(&mut self.rows);
+        self.pool.demote_all(rows);
+        rows.iter_mut()
     }
     pub fn retain(&mut self, keep: impl FnMut(&Id, &mut Entity) -> bool) {
-        self.hierarchy_revision = self.hierarchy_revision.wrapping_add(1);
-        self.owners.take();
-        self.journal.invalidate();
         self.remember_highest_id();
-        self.rows.retain(keep);
-        self.incarnations.retain(|id, _| self.rows.contains_key(id));
+        self.hierarchy_revision = self.hierarchy_revision.wrapping_add(1);
+        self.raw_owners.take();
+        self.mixed_owners.take();
+        self.journal.invalidate();
+        let rows = Arc::make_mut(&mut self.rows);
+        self.pool.demote_all(rows);
+        rows.retain(keep);
+        if !self.incarnations.is_empty() {
+            Arc::make_mut(&mut self.incarnations).retain(|id, _| rows.contains_key(id));
+        }
     }
 }
 impl World {
@@ -485,6 +604,9 @@ impl World {
             local.is_finite(),
             "non-finite local transform at entity {id}"
         );
+        if self.substep_history.contains_key(&id) {
+            Arc::make_mut(&mut self.substep_history).remove(&id);
+        }
         self.entities
             .set_local_if_present(id, local)
             .context("missing transform entity")

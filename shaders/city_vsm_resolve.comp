@@ -1,0 +1,33 @@
+#version 460
+#include "visibility_image.glsl"
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=1) uniform texture2D sceneDepth;
+#define SCENE_COLOR_BINDING 2
+#include "effect_color.glsl"
+#define VSM_FRAME 3
+#include "vsm_frame.glsl"
+layout(set=0,binding=4,std430) readonly buffer ShadowTable { uint shadowPages[]; };
+layout(set=0,binding=5,std430) readonly buffer ShadowDepths { uint shadowDepths[]; };
+#include "vsm_sample.glsl"
+
+void main() {
+    uvec2 xy = gl_GlobalInvocationID.xy;
+    uvec2 size = uvec2(textureSize(visibilityImage, 0));
+    if (any(greaterThanEqual(xy, size))) return;
+    if (visibilityAt(xy).x == 0u) return;
+    float z = texelFetch(sceneDepth, ivec2(xy), 0).x;
+    if (z <= 0.0) return;
+    vec2 uv = (vec2(xy) + 0.5) / vec2(size);
+    vec3 w = worldPoint(uv, z);
+    // Pedestrians walk on sidewalks (y = 0.20) and roads (y = -0.02); avoid darkening sky dome or distant peaks.
+    if (w.y < -1.0 || w.y > 12.0) return;
+    vec3 sunDir = vec3(light.worldToSun[0][2], light.worldToSun[1][2], light.worldToSun[2][2]);
+    bool parent, covered;
+    float v = sampleShadow(w + sunDir * 0.025, parent, covered);
+    if (!covered || v >= 0.999) return;
+    uint index = xy.y * size.x + xy.x;
+    vec3 color = loadSceneColor(index);
+    // sampleShadow maps full occlusion to 0.57; remap smoothly into ambient-preserving street shadow factor.
+    float factor = mix(0.46, 1.0, clamp((v - 0.57) / 0.43, 0.0, 1.0));
+    storeSceneColor(index, color * factor);
+}

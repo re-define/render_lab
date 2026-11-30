@@ -651,7 +651,14 @@ impl Schedule {
         }
         for phase in &self.phases {
             if let Some(clock) = phase.clock {
-                let clocks = &mut Arc::make_mut(world).clocks;
+                let w = Arc::make_mut(world);
+                if let Some(f) = &phase.fixed {
+                    let alpha = (f.remainder / f.seconds).clamp(0., 1.) as f32;
+                    w.clock_alpha.insert(clock.name, alpha);
+                } else {
+                    w.clock_alpha.remove(clock.name);
+                }
+                let clocks = &mut w.clocks;
                 if let Some(slot) = clocks.get_mut(clock.name) {
                     *slot = phase.checkpoint();
                 } else {
@@ -715,6 +722,7 @@ impl Schedule {
                                 None,
                                 None,
                                 enabled.then_some(&mut profile.counts),
+                                None,
                             );
                         }
                         phase.frame_due = None;
@@ -761,6 +769,18 @@ fn run_substep(
     enabled: bool,
     profile: &mut TickProfile,
 ) -> Result<()> {
+    let fixed_clock = phase
+        .fixed
+        .as_ref()
+        .and_then(|_| phase.clock.map(|c| c.name));
+    let prior_substep_history = fixed_clock.map(|clock_name| {
+        let previous = world.substep_history.clone();
+        if previous.values().any(|(c, _)| *c == clock_name) {
+            Arc::make_mut(&mut Arc::make_mut(world).substep_history)
+                .retain(|_, (c, _)| *c != clock_name);
+        }
+        previous
+    });
     let mut undo = Vec::new();
     let segment_count = segments.len();
     let result = (|| {
@@ -793,6 +813,7 @@ fn run_substep(
                             more.then_some(&mut undo),
                             enabled.then_some(&mut capture),
                             enabled.then_some(&mut profile.counts),
+                            fixed_clock,
                         );
                     }
                 });
@@ -806,6 +827,9 @@ fn run_substep(
         timed(enabled.then_some(&mut profile.rollback), || {
             for revert in undo.into_iter().rev() {
                 revert.restore(Arc::make_mut(world));
+            }
+            if let Some(previous) = prior_substep_history {
+                Arc::make_mut(world).substep_history = previous;
             }
         });
     }

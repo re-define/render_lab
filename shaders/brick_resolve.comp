@@ -14,12 +14,12 @@ void main() {
     uint pixel=xy.x+xy.y*size.x;
     uvec2 win=winners[pixel];
     uint opaque=floatBitsToUint(texelFetch(triangleDepth,ivec2(xy),0).x);
-    if(win.x==0u || ~win.y>opaque) {
+    if(win.x==0u || win.y<opaque) {
         depth[pixel]=opaque;
         ids[pixel]=visibilityAt(xy);
         return;
     }
-    depth[pixel]=~win.y;
+    depth[pixel]=win.y;
     uint hit=win.x-1u;
     uint lo=0u,hi=uint(ranges.length());
     while(lo+1u<hi) {

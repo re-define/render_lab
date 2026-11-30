@@ -155,7 +155,7 @@ impl TransformCache {
     }
 
     /// Rebuild topology only when extraction has to reconcile a structural edit.
-    pub fn update(&mut self, world: &World) -> Result<usize> {
+    pub fn update(&mut self, world: &World, interpolate: bool) -> Result<usize> {
         let mut children = HashMap::<Id, Vec<Id>>::new();
         let mut pending = Vec::new();
         for (&id, e) in &world.entities {
@@ -175,7 +175,8 @@ impl TransformCache {
         let mut updated = 0;
         while let Some((id, parent_slot)) = pending.pop() {
             let e = &world.entities[&id];
-            let model = parent_slot.map_or(e.local, |s: usize| next.rows[s].world * e.local);
+            let local_m = world.interpolated_local(id, interpolate);
+            let model = parent_slot.map_or(local_m, |s: usize| next.rows[s].world * local_m);
             let version = if let Some(prev) = self
                 .slots
                 .get(&id)
@@ -203,7 +204,7 @@ impl TransformCache {
                 parent: e.parent,
                 parent_slot,
                 end: slot + 1,
-                local: e.local,
+                local: local_m,
                 world: model,
                 version,
                 instance: None,

@@ -91,13 +91,17 @@ fn authored_locomotion_root_reproduces_the_baked_track_and_resumes_mid_sample() 
     p.fraction = 0.;
     p.yaw = 0.;
     p.search_in = 20;
-    let read = |_: usize, id| Ok(world.entities[&id].local);
+    let read = |_: usize, id| {
+        Ok(crate::animation::TransformTRS::from_mat4(
+            world.entities[&id].local,
+        ))
+    };
     let start = p.sample;
-    let (half, _) = bank.sample_pose(&mut p, Mat4::IDENTITY, 0.5 / HZ, read)?;
+    let (half, _) = bank.sample_pose_trs(&mut p, Mat4::IDENTITY, 0.5 / HZ, read)?;
     let encoded = serde_json::to_vec(&p)?;
     let mut loaded: State = serde_json::from_slice(&encoded)?;
-    let (resume, _) = bank.sample_pose(&mut loaded, half, 0.5 / HZ, read)?;
-    let (reference, _) = bank.sample_pose(&mut p, half, 0.5 / HZ, read)?;
+    let (resume, _) = bank.sample_pose_trs(&mut loaded, half, 0.5 / HZ, read)?;
+    let (reference, _) = bank.sample_pose_trs(&mut p, half, 0.5 / HZ, read)?;
     assert!(resume.abs_diff_eq(reference, 1e-6));
     let expected = bank.poses[start].root_step;
     assert!(
@@ -207,12 +211,7 @@ fn idle_pose_keeps_the_support_foot_at_ground_level() -> Result<()> {
 fn keyboard_prediction_matches_root_motion_and_stops_on_release() -> Result<()> {
     let bank = SilverMatcher::load()?;
     let initial = scene()?;
-    let id = *initial
-        .entities
-        .iter()
-        .find(|(_, e)| e.components.contains_key(PLAYER))
-        .unwrap()
-        .0;
+    let id = *initial.entities.component_owners(PLAYER).first().unwrap();
     for (side, forward, expected) in [
         (0, 1, "walk"),
         (0, -1, "backward"),
@@ -250,101 +249,6 @@ fn keyboard_prediction_matches_root_motion_and_stops_on_release() -> Result<()> 
         );
         let clip = player(&world, id)?.clip.clone();
         assert!(clip.starts_with("idle"), "{expected} settled in {clip}");
-    }
-    Ok(())
-}
-
-#[test]
-#[ignore = "release timing with the Silver Wolf asset"]
-fn benchmark_silver_motion() -> Result<()> {
-    use std::time::Instant;
-
-    let bank = SilverMatcher::load()?;
-    let mut world = scene()?;
-    let id = *world
-        .entities
-        .iter()
-        .find(|(_, e)| e.components.contains_key(PLAYER))
-        .unwrap()
-        .0;
-    let mut state = player(&world, id)?.into_owned();
-    let goals = [
-        (0., 0., 0.),
-        (1.35, 0., 0.),
-        (3., 0., 0.),
-        (1.35, -1., 0.),
-        (0., 0., 1.2),
-        (-0.9, 0., 0.),
-    ];
-    let mut kd_queries = Vec::new();
-    let mut scan_queries = Vec::new();
-    let mut kd_evaluated = Vec::new();
-    let mut scan_evaluated = Vec::new();
-    let mut updates_with_search = Vec::new();
-    let mut updates_between_searches = Vec::new();
-    for i in 0..2400 {
-        let (speed, turn, side) = goals[i / 60 % goals.len()];
-        (state.speed, state.turn, state.side, state.search_in) = (speed, turn, side, 0);
-        let mut reference = state.clone();
-        reference.mode = search::Mode::Scan;
-        let measure = |player: &mut State| -> Result<_> {
-            let start = Instant::now();
-            bank.step(std::hint::black_box(player))?;
-            Ok(start.elapsed())
-        };
-        let (kd_time, scan_time) = if i % 2 == 0 {
-            (measure(&mut state)?, measure(&mut reference)?)
-        } else {
-            let scan_time = measure(&mut reference)?;
-            (measure(&mut state)?, scan_time)
-        };
-        assert_eq!(
-            (state.sample, state.cost),
-            (reference.sample, reference.cost)
-        );
-        if i % 60 == 0 {
-            set_goal(&mut world, speed, turn, side)?;
-        }
-        let start = Instant::now();
-        bank.update(&world, 1. / HZ)?(&mut world);
-        let elapsed = start.elapsed();
-        if i >= 240 {
-            kd_queries.push(kd_time);
-            scan_queries.push(scan_time);
-            kd_evaluated.push(state.evaluated);
-            scan_evaluated.push(reference.evaluated);
-            if player(&world, id)?.search_in == 4 {
-                updates_with_search.push(elapsed);
-            } else {
-                updates_between_searches.push(elapsed);
-            }
-        }
-    }
-    for (label, mut samples) in [
-        ("kd_query", kd_queries),
-        ("scan_query", scan_queries),
-        ("update_with_search", updates_with_search),
-        ("update_between_searches", updates_between_searches),
-    ] {
-        samples.sort_unstable();
-        let n = samples.len();
-        let us = |percent: usize| {
-            samples[((n - 1) * percent + 50usize) / 100].as_secs_f64() * 1_000_000.
-        };
-        println!(
-            "{label}: n={n} median_us={:.2} p95_us={:.2}",
-            us(50),
-            us(95)
-        );
-    }
-    for (method, mut counts) in [("kd", kd_evaluated), ("scan", scan_evaluated)] {
-        counts.sort_unstable();
-        println!(
-            "{method}_evaluated: median={} p95={} max={}",
-            counts[counts.len() / 2],
-            counts[counts.len() * 95 / 100],
-            counts.last().unwrap()
-        );
     }
     Ok(())
 }
@@ -424,6 +328,9 @@ fn kimodo_search_tracks_direction_speed_and_strafe() -> Result<()> {
         clip: String::new(),
         cost: 0.,
         fraction: 0.,
+        gait_phase: 0.,
+        search_stride: 1,
+        world_drive: None,
         search_in: 0,
         yaw: 0.,
     };

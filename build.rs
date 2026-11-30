@@ -1,4 +1,14 @@
-use std::{env, path::PathBuf, process::Command};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 fn main() {
     build_storage();
     build_ngx();
@@ -8,7 +18,8 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:windows.manifest");
     }
     println!("cargo:rerun-if-env-changed=GLSLC");
-    println!("cargo:rerun-if-changed=shaders");
+    let mut shader_sources = HashMap::new();
+    collect_shader_files(Path::new("shaders"), &mut shader_sources);
     let shaders = [
         "forest_stream_sky.comp",
         "region_grass.mesh",
@@ -17,6 +28,7 @@ fn main() {
         "vsm_clear.comp",
         "vsm_probe.comp",
         "vsm_raster.comp",
+        "city_vsm_resolve.comp",
         "forest_stream_cut.comp",
         "forest_stream_bvh.comp",
         "forest_stream_requests.comp",
@@ -45,7 +57,6 @@ fn main() {
         "pbr.comp",
         "city.comp",
         "city_feedback.comp",
-        "ibl_material.comp",
         "ibl_sky.comp",
         "mixed_material.comp",
         "restir_reproject.comp",
@@ -62,13 +73,6 @@ fn main() {
         "restir_temporal_filter.comp",
         "restir_atrous.comp",
         "restir_commit.comp",
-        "restir_material.comp",
-        "lighting_direct.comp",
-        "lighting_gi.comp",
-        "lighting_filter.comp",
-        "lighting_probe_bake.comp",
-        "lighting_material.comp",
-        "lighting_shadow.mesh",
         "mega_clusters.comp",
         "mega_shadow.rgen",
         "mega_shadow.rahit",
@@ -109,7 +113,6 @@ fn main() {
         "brick_resolve.comp",
         "brick_compare.comp",
         "brick_clas.comp",
-        "overdraw_visible.comp",
         "plants.comp",
         "surface_motion.comp",
         "motion_view.comp",
@@ -123,20 +126,24 @@ fn main() {
         "dissolve.frag",
     ];
     let variants: &[(&str, &str, &[&str])] = &[
-        (
-            "city_shadow_mask.comp",
-            "city.comp",
-            &["-DCITY_SHADOW_MASK"],
-        ),
         ("city_gi.comp", "city.comp", &["-DCITY_GI"]),
         (
             "character_gi.comp",
             "character.comp",
             &["-DMATERIAL_INDIRECT"],
         ),
-        ("city_receivers.comp", "city.comp", &["-DCITY_RECEIVERS"]),
         ("ordinary_placed.comp", "ordinary_slots.comp", &["-DPLACED"]),
         ("vsm_actor_mark.comp", "vsm_mark.comp", &["-DACTOR_DEPTH"]),
+        (
+            "vsm_raster_triangles.comp",
+            "vsm_raster.comp",
+            &["-DVSM_TRIANGLES"],
+        ),
+        (
+            "city_vsm_resolve_hdr.comp",
+            "city_vsm_resolve.comp",
+            &["-DHDR"],
+        ),
         (
             "forest_actor_resolve.comp",
             "forest_stream_resolve.comp",
@@ -178,11 +185,6 @@ fn main() {
             "vegetation_material.comp",
             &["-DGI_STUDY", "-DGROUND"],
         ),
-        (
-            "gi_river_soil.comp",
-            "vegetation_material.comp",
-            &["-DGI_STUDY", "-DGROUND", "-DRIVER_GROUND"],
-        ),
         ("dissolve.mesh", "plain.mesh", &["-DDISSOLVE"]),
         ("river_previous.comp", "river_surface.comp", &["-DPREVIOUS"]),
         (
@@ -206,25 +208,9 @@ fn main() {
         ("skin_previous.comp", "skin.comp", &["-DPOSITION_ONLY"]),
         ("visibility_plant.frag", "visibility.frag", &["-DPLANTS"]),
         (
-            "coverage_ordinary.frag",
-            "visibility.frag",
-            &["-DCOVERAGE_PROBE"],
-        ),
-        (
-            "coverage_plant.frag",
-            "visibility.frag",
-            &["-DPLANTS", "-DCOVERAGE_PROBE"],
-        ),
-        ("coverage_brick.frag", "brick.frag", &["-DCOVERAGE_PROBE"]),
-        (
             "brick_raster_measure.comp",
             "brick_raster.comp",
             &["-DMEASURE"],
-        ),
-        (
-            "coverage_rect.frag",
-            "brick.frag",
-            &["-DCOVERAGE_PROBE", "-DRECTANGLE_PROBE"],
         ),
         ("classify_hdr.comp", "classify.comp", &["-DHDR"]),
         ("taa_hdr.comp", "taa.comp", &["-DHDR"]),
@@ -242,16 +228,6 @@ fn main() {
             "river_reflections_hdr.comp",
             "river_reflections.comp",
             &["-DHDR"],
-        ),
-        (
-            "restir_material_hdr.comp",
-            "restir_material.comp",
-            &["-DHDR_OUTPUT"],
-        ),
-        (
-            "ibl_material_hdr.comp",
-            "ibl_material.comp",
-            &["-DHDR_OUTPUT"],
         ),
         (
             "restir_reproject_stats.comp",
@@ -382,7 +358,17 @@ fn main() {
         ),
     ];
     let compiler = env::var_os("GLSLC").unwrap_or_else(|| "glslc".into());
+    let compiler_id = Command::new(&compiler)
+        .arg("--version")
+        .output()
+        .map(|out| {
+            let mut id = out.stdout;
+            id.extend_from_slice(&out.stderr);
+            id
+        })
+        .expect("install Vulkan SDK glslc or set GLSLC");
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let mut jobs = Vec::new();
     for (file, source, defines) in shaders
         .into_iter()
         .map(|name| (name, name, &[][..]))
@@ -405,22 +391,234 @@ fn main() {
             .take(if dual_output { 2 } else { 1 })
         {
             let suffix = if linear { ".linear.spv" } else { ".spv" };
-            let status = Command::new(&compiler)
-                .args(linear.then_some("-DHDR_OUTPUT"))
-                .args(defines)
-                .arg("--target-env=vulkan1.2")
-                .arg("-O")
-                .arg(PathBuf::from("shaders").join(source))
-                .arg("-o")
-                .arg(out_dir.join(format!("{file}{suffix}")))
-                .status()
-                .expect("install Vulkan SDK glslc or set GLSLC");
-            assert!(
-                status.success(),
-                "shader compilation failed for {file}{suffix}"
-            );
+            jobs.push(ShaderJob {
+                out_name: format!("{file}{suffix}"),
+                source,
+                defines,
+                linear,
+            });
         }
     }
+    compile_shaders_parallel(&compiler, &compiler_id, &out_dir, &shader_sources, &jobs);
+}
+
+struct ShaderJob<'a> {
+    out_name: String,
+    source: &'a str,
+    defines: &'a [&'a str],
+    linear: bool,
+}
+
+fn normalize_shader_path(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    text.strip_prefix("./").unwrap_or(&text).to_owned()
+}
+
+fn collect_shader_files(dir: &Path, files: &mut HashMap<String, Vec<u8>>) {
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .expect("read shader directory")
+        .map(|entry| entry.expect("shader directory entry").path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            collect_shader_files(&path, files);
+        } else {
+            println!("cargo:rerun-if-changed={}", path.display());
+            let key = normalize_shader_path(&path);
+            let bytes = fs::read(&path).expect("read shader source file");
+            files.insert(key, bytes);
+        }
+    }
+}
+
+fn digest_shader_job(
+    compiler_id: &[u8],
+    job: &ShaderJob<'_>,
+    deps: &[String],
+    files: &HashMap<String, Vec<u8>>,
+) -> Option<String> {
+    let mut hasher = Sha256::new();
+    hasher.update(b"render-lab-spv-v1\0");
+    hasher.update((compiler_id.len() as u64).to_le_bytes());
+    hasher.update(compiler_id);
+    hasher.update([u8::from(job.linear)]);
+    hasher.update((job.defines.len() as u64).to_le_bytes());
+    for def in job.defines {
+        hasher.update((def.len() as u64).to_le_bytes());
+        hasher.update(def.as_bytes());
+    }
+    hasher.update((deps.len() as u64).to_le_bytes());
+    for dep in deps {
+        hasher.update((dep.len() as u64).to_le_bytes());
+        hasher.update(dep.as_bytes());
+        if let Some(bytes) = files.get(dep) {
+            hasher.update((bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
+        } else {
+            let bytes = fs::read(dep).ok()?;
+            hasher.update((bytes.len() as u64).to_le_bytes());
+            hasher.update(&bytes);
+        }
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    Some(hex)
+}
+
+fn parse_depfile(raw: &str) -> Vec<String> {
+    let joined = raw.replace("\\\r\n", " ").replace("\\\n", " ");
+    let body = joined.strip_prefix("spv:").unwrap_or(&joined);
+    let mut deps = Vec::new();
+    let mut token = String::new();
+    let mut chars = body.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' && chars.peek().copied() == Some(' ') {
+            token.push(chars.next().unwrap());
+        } else if c.is_whitespace() {
+            if !token.is_empty() {
+                let norm = normalize_shader_path(Path::new(&token));
+                if !deps.contains(&norm) {
+                    deps.push(norm);
+                }
+                token.clear();
+            }
+        } else {
+            token.push(c);
+        }
+    }
+    if !token.is_empty() {
+        let norm = normalize_shader_path(Path::new(&token));
+        if !deps.contains(&norm) {
+            deps.push(norm);
+        }
+    }
+    deps
+}
+
+fn shader_cache_valid(
+    out_dir: &Path,
+    compiler_id: &[u8],
+    job: &ShaderJob<'_>,
+    files: &HashMap<String, Vec<u8>>,
+) -> bool {
+    let spv_path = out_dir.join(&job.out_name);
+    let Ok(meta_stat) = fs::metadata(&spv_path) else {
+        return false;
+    };
+    if meta_stat.len() < 20 || meta_stat.len() % 4 != 0 {
+        return false;
+    }
+    let meta_path = out_dir.join(format!("{}.meta", job.out_name));
+    let Ok(meta_text) = fs::read_to_string(meta_path) else {
+        return false;
+    };
+    let mut lines = meta_text.lines();
+    let Some(saved_hash) = lines.next() else {
+        return false;
+    };
+    let deps: Vec<String> = lines.filter(|l| !l.is_empty()).map(str::to_owned).collect();
+    if deps.is_empty() {
+        return false;
+    }
+    digest_shader_job(compiler_id, job, &deps, files).as_deref() == Some(saved_hash)
+}
+
+fn compile_shaders_parallel(
+    compiler: &std::ffi::OsStr,
+    compiler_id: &[u8],
+    out_dir: &Path,
+    files: &HashMap<String, Vec<u8>>,
+    jobs: &[ShaderJob<'_>],
+) {
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(jobs.len().max(1));
+    let next = AtomicUsize::new(0);
+    let errors: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= jobs.len() {
+                        break;
+                    }
+                    if !errors.lock().unwrap().is_empty() {
+                        break;
+                    }
+                    let job = &jobs[idx];
+                    if shader_cache_valid(out_dir, compiler_id, job, files) {
+                        continue;
+                    }
+                    let spv_path = out_dir.join(&job.out_name);
+                    let tmp_spv = out_dir.join(format!("{}.tmp.spv", job.out_name));
+                    let dep_path = out_dir.join(format!("{}.d", job.out_name));
+                    let meta_path = out_dir.join(format!("{}.meta", job.out_name));
+                    let output = Command::new(compiler)
+                        .args(job.linear.then_some("-DHDR_OUTPUT"))
+                        .args(job.defines)
+                        .args(["--target-env=vulkan1.2", "-O", "-MD", "-MF"])
+                        .arg(&dep_path)
+                        .args(["-MT", "spv"])
+                        .arg(Path::new("shaders").join(job.source))
+                        .arg("-o")
+                        .arg(&tmp_spv)
+                        .output();
+                    match output {
+                        Ok(out) if out.status.success() => {
+                            let dep_raw = fs::read_to_string(&dep_path).unwrap_or_default();
+                            let _ = fs::remove_file(&dep_path);
+                            let mut deps = parse_depfile(&dep_raw);
+                            if deps.is_empty() {
+                                deps.push(normalize_shader_path(
+                                    &Path::new("shaders").join(job.source),
+                                ));
+                            }
+                            if let Err(err) = fs::rename(&tmp_spv, &spv_path) {
+                                errors
+                                    .lock()
+                                    .unwrap()
+                                    .push(format!("failed to finalize {}: {err}", job.out_name));
+                                continue;
+                            }
+                            if let Some(hash) = digest_shader_job(compiler_id, job, &deps, files) {
+                                let mut meta = hash;
+                                for d in &deps {
+                                    meta.push('\n');
+                                    meta.push_str(d);
+                                }
+                                let _ = fs::write(&meta_path, meta);
+                            }
+                        }
+                        Ok(out) => {
+                            let _ = fs::remove_file(&tmp_spv);
+                            let _ = fs::remove_file(&dep_path);
+                            errors.lock().unwrap().push(format!(
+                                "shader compilation failed for {}:\n{}",
+                                job.out_name,
+                                String::from_utf8_lossy(&out.stderr)
+                            ));
+                        }
+                        Err(err) => {
+                            errors.lock().unwrap().push(format!(
+                                "failed to invoke glslc for {}: {err}",
+                                job.out_name
+                            ));
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let errs = errors.into_inner().unwrap();
+    assert!(errs.is_empty(), "{}", errs.join("\n"));
 }
 
 fn build_ngx() {

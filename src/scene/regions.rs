@@ -284,24 +284,33 @@ pub struct Residency {
     proxies: ProxySet,
     counts: Counts,
 }
-fn changed(row: &LiveRow, current: Option<&Entity>) -> Result<Option<Option<Override>>> {
-    let Some(e) = current else {
+fn changed(id: Id, row: &LiveRow, world: &World) -> Result<Option<Option<Override>>> {
+    let Some(e) = world.entities.get(&id) else {
         return Ok(Some(None));
     };
-    if serde_json::to_vec(e)? == serde_json::to_vec(&row.original)? {
+    let projected = super::pool::EntityWithPool {
+        id,
+        entity: e,
+        pool: &world.entities.pool,
+    };
+    if serde_json::to_vec(&projected)? == serde_json::to_vec(&row.original)? {
         return Ok(None);
     }
+    let exported = world
+        .entities
+        .export_entity(id)?
+        .unwrap_or_else(|| e.clone());
     Ok(Some(Some(Override {
         prototype: row.prototype,
         authored: row.original.local,
-        entity: e.clone(),
+        entity: exported,
     })))
 }
 impl World {
     pub(super) fn saved_region_changes(&self) -> Result<Changes> {
         let mut changes = self.region_changes.clone();
         for (&id, live) in &self.region_live {
-            if let Some(value) = changed(live, self.entities.get(&id))? {
+            if let Some(value) = changed(id, live, self)? {
                 changes.insert(id, value);
             } else {
                 changes.remove(&id);
@@ -310,11 +319,7 @@ impl World {
         Ok(changes)
     }
     fn invalidate_region_bindings(&mut self, id: Id) {
-        if self
-            .entities
-            .get(&id)
-            .is_some_and(|e| e.components.contains_key(crate::physics::COLLIDER))
-        {
+        if self.entities.has_component(id, crate::physics::COLLIDER) {
             self.binding_changed(crate::physics::COLLIDER);
         }
     }
@@ -487,7 +492,7 @@ impl Residency {
                 break;
             }
             let live = world.region_live.remove(&id).unwrap();
-            if let Some(value) = changed(&live, world.entities.get(&id))? {
+            if let Some(value) = changed(id, &live, world)? {
                 world.region_changes.insert(id, value);
             } else {
                 world.region_changes.remove(&id);

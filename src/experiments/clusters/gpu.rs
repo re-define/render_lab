@@ -846,7 +846,7 @@ impl ClusterLod {
             .as_ref()
             .and_then(|f| f.previous_scene.as_ref())
             .is_none_or(|p| s.scene.instances.same_layout(&p.instances));
-        let fast = !self.full_upload && prior_layout_ok;
+        let fast = prior_layout_ok;
         t.full_upload = !fast;
         let mut full = BTreeMap::new();
         let groups = if fast {
@@ -1037,21 +1037,17 @@ impl Technique for ClusterLod {
             |g, t| {
                 self.draw_with(g, t, s, |g, t| {
                     let front = Forward::default();
-                    if self.full_upload {
-                        front.draw_subset(g, t, s, |i| !Self::owns(s, i))
-                    } else {
-                        let slots = &s.scene.routes.ordinary;
-                        g.products.instance_visits += slots.len();
-                        let mut draws = crate::render::OrdinaryDrawList::default();
-                        for surface in front.prepare_surfaces(
-                            s,
-                            slots.iter().map(|&i| &s.scene.instances[i]).collect(),
-                        )? {
-                            let material = t.material(s, surface.instance, Mat4::IDENTITY)?;
-                            surface.draw(g, t, s, material, &mut draws)?;
-                        }
-                        draws.emit(g, t, s)
+                    let slots = &s.scene.routes.ordinary;
+                    g.products.instance_visits += slots.len();
+                    let mut draws = crate::render::OrdinaryDrawList::default();
+                    for surface in front.prepare_surfaces(
+                        s,
+                        slots.iter().map(|&i| &s.scene.instances[i]).collect(),
+                    )? {
+                        let material = t.material(s, surface.instance, Mat4::IDENTITY)?;
+                        surface.draw(g, t, s, material, &mut draws)?;
                     }
+                    draws.emit(g, t, s)
                 })
             },
             |g, inputs| Self::atmosphere(g, s, inputs),
@@ -1079,13 +1075,13 @@ mod pyramid_tests {
                 assert_eq!(dst as usize, expected.len());
                 for y in 0..height.div_ceil(2) {
                     for x in 0..width.div_ceil(2) {
-                        let mut farthest = 0.0_f32;
+                        let mut farthest = 1.0_f32;
                         for dy in 0..2 {
                             for dx in 0..2 {
                                 let i = src
                                     + (2 * y + dy).min(height - 1) * width
                                     + (2 * x + dx).min(width - 1);
-                                farthest = farthest.max(expected[i as usize]);
+                                farthest = farthest.min(expected[i as usize]);
                             }
                         }
                         expected.push(farthest);

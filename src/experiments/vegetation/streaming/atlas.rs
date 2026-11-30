@@ -106,10 +106,10 @@ impl TilePool {
         debug_assert_eq!(units.len(), TILES);
         let image = g.resource(
             "Shared virtual texture pool",
-            Storage::Image(ImageDesc {
-                extent: [(COLUMNS * PITCH) as u32, (tail_y + row) as u32],
-                format: ImageFormat::Rgba8,
-            }),
+            Storage::Image(ImageDesc::new(
+                [(COLUMNS * PITCH) as u32, (tail_y + row) as u32],
+                ImageFormat::Rgba8,
+            )),
         );
         g.pass(
             "Upload changed physical tiles",

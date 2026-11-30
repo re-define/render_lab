@@ -217,10 +217,10 @@ mod tests {
         );
         let mut records = Vec::new();
         for sphere in [
-            [-0.5f32, -0.5, 0.2, 0.02],
-            [-0.5, -0.5, 0.8, 0.02],
-            [0., 0., 0.01, 0.05],
-            [0.75, 0.75, 0.8, 0.02],
+            [-0.5f32, -0.5, 0.8, 0.02],
+            [-0.5, -0.5, 0.2, 0.02],
+            [0., 0., 0.99, 0.05],
+            [0.75, 0.75, 0.2, 0.02],
         ] {
             records.extend(sphere.map(f32::to_bits));
             records.extend([0u32; 8]);
@@ -228,8 +228,8 @@ mod tests {
         let groups = g.input("groups", bytemuck::cast_slice(&records).to_vec());
         let cut = g.input("cut", bytemuck::bytes_of(&[200u32; 4]).to_vec());
         let mut z = [0.5f32; 17];
-        z[15] = 1.;
-        z[16] = 1.;
+        z[15] = 0.;
+        z[16] = 0.;
         let hiz = g.input("depth", bytemuck::bytes_of(&z).to_vec());
         let demand = g.input("demand", vec![0; 16]);
         let stats = g.input("stats", vec![0; 84]);

@@ -58,7 +58,7 @@ vec3 currentColor(uvec2 xy) {
 }
 
 float depthTolerance(float depth) {
-    return max(0.000002,0.06*(1.0-depth));
+    return max(0.000002,0.06*depth);
 }
 
 MotionSample dilateMotion(uvec2 xy, MotionSample center) {
@@ -70,7 +70,7 @@ MotionSample dilateMotion(uvec2 xy, MotionSample center) {
         for (int x=-1; x<=1; ++x) {
             uvec2 p = uvec2(clamp(ivec2(xy)+ivec2(x,y),ivec2(0),ivec2(flags.xy)-1));
             float z = texelFetch(depthImage,ivec2(p),0).x;
-            if (z >= nearest || depth-z > depthTolerance(depth)) continue;
+            if (z <= nearest || z-depth > depthTolerance(depth)) continue;
             MotionSample candidate = motion[pixelIndex(p)];
             // A leaf edge must not borrow the motion of its background or another LOD type.
             if (candidate.currentTag==center.currentTag && candidate.previousTag==center.previousTag

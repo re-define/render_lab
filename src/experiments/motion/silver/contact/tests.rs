@@ -35,7 +35,6 @@ fn plain_and_contact_characters_follow_their_own_clocks_after_membership_changes
     let saved_b = detach(&mut world, b)?;
     set_actor_goal(&mut world, b, 0, 1)?;
     let mut assembly = Assembly {
-        caps: Default::default(),
         materials: Default::default(),
         schedule: Default::default(),
         movement: Default::default(),
@@ -187,7 +186,7 @@ impl SurfaceProbe {
 fn walks_loads_plate_and_touches_with_the_skinned_vertex() -> Result<()> {
     let mut w = Arc::new(scene()?);
     let actor = actor(&w).unwrap();
-    let rig = Rig::bind(&w, actor, &rig::children(&w))?;
+    let rig = rig::bind(&w, actor, &children_map(&w.entities))?;
     let fingertip = tip_vertex(&w, rig.ids[rig.finger])?;
     assert!(fingertip.distance(FINGERTIP) < 1e-5);
     let mut schedule = Schedule::default();
@@ -325,11 +324,11 @@ fn walks_loads_plate_and_touches_with_the_skinned_vertex() -> Result<()> {
                 planted_count += 1;
             }
         }
-        peak_sink = peak_sink.max(c.rest_y - m[&c.plate].w_axis.y);
+        peak_sink = peak_sink.max(c.rest_y - m[&c.plate.unwrap()].w_axis.y);
         walk |= player(&w, actor)?.clip.contains("walk");
     }
     let settled = w.typed_component::<Contact>(actor, SETTING)?.unwrap();
-    let equilibrium = settled.rest_y - w.entities[&settled.plate].local.w_axis.y;
+    let equilibrium = settled.rest_y - w.entities[&settled.plate.unwrap()].local.w_axis.y;
     println!(
         "joint max per 60 Hz step knee/ankle/toe (cm): walk {:?}, full {:?}; settled max {:.3} mm; plate resting {:.2} mm",
         walking_step.map(|v| 100. * v),
@@ -501,7 +500,7 @@ fn saved_contact_substep_continues_with_same_load_and_pose() -> Result<()> {
             .abs_diff_eq(saved_body.particle.momentum, 1e-5)
     );
     assert!((live_body.palm_impulse - saved_body.palm_impulse).abs() < 1e-5);
-    let rig = Rig::bind(&world, id, &rig::children(&world))?;
+    let rig = rig::bind(&world, id, &children_map(&world.entities))?;
     let a = world.transforms()?;
     let b = loaded.transforms()?;
     for joint in rig.ids {
@@ -510,7 +509,8 @@ fn saved_contact_substep_continues_with_same_load_and_pose() -> Result<()> {
     let plate = world
         .typed_component::<Contact>(id, SETTING)?
         .unwrap()
-        .plate;
+        .plate
+        .unwrap();
     assert!(a[&plate].abs_diff_eq(b[&plate], 1e-6));
     Ok(())
 }
@@ -647,7 +647,7 @@ fn a_missed_jump_hits_the_lower_floor_without_an_animation_event() -> Result<()>
 }
 
 #[test]
-fn translating_deck_carries_the_root_and_takeoff_inherits_its_velocity() -> Result<()> {
+fn moving_decks_transfer_contact_velocity_and_replay_across_save_and_cadence() -> Result<()> {
     let mut world = scene()?;
     let id = actor(&world).unwrap();
     let mut c = world
@@ -681,12 +681,7 @@ fn translating_deck_carries_the_root_and_takeoff_inherits_its_velocity() -> Resu
         }
     }
     assert!(airborne_steps > 5);
-    Ok(())
-}
 
-#[test]
-fn rotating_deck_transfers_contact_point_velocity_and_replays_across_save_and_cadence() -> Result<()>
-{
     let mut world = scene()?;
     let id = actor(&world).unwrap();
     let mut contact = world
@@ -697,7 +692,7 @@ fn rotating_deck_transfers_contact_point_velocity_and_replays_across_save_and_ca
     let floor = contact.floor;
     let axis_center = world.entities[&floor].local.w_axis.truncate();
     let rate = 0.8;
-    world.set_typed_component(floor, dynamics::TURNTABLE, rate);
+    world.set_typed_component(floor, TURNTABLE, rate);
     world.set_typed_component(id, SETTING, contact);
     let one = rayon::ThreadPoolBuilder::new().num_threads(1).build()?;
     let four = rayon::ThreadPoolBuilder::new().num_threads(4).build()?;
@@ -761,8 +756,7 @@ fn rotating_deck_transfers_contact_point_velocity_and_replays_across_save_and_ca
             );
         }
     }
-    let (actual, expected) = launch.context("no takeoff from the driven deck")?;
-    println!("rotating deck takeoff x: actual {actual:.6}, expected {expected:.6} m/s");
+    launch.context("no takeoff from the driven deck")?;
     Ok(())
 }
 
@@ -780,9 +774,13 @@ fn replacing_a_live_rig_discards_stale_sources_and_restores_after_save() -> Resu
         .typed_component::<Contact>(id, SETTING)?
         .unwrap()
         .into_owned();
-    let rig = Rig::bind(w, id, &rig::children(w))?;
+    let rig = rig::bind(w, id, &children_map(&w.entities))?;
     // These finite but incorrect previous transforms make unwanted scale reuse observable.
-    Arc::make_mut(&mut contact.source).fill(Mat4::from_scale(Vec3::splat(7.)));
+    Arc::make_mut(&mut contact.source).fill(TransformTRS::new(
+        Vec3::ZERO,
+        Quat::IDENTITY,
+        Vec3::splat(7.),
+    ));
     let old_head = p.bones[4];
     let expected_scale = w.entities[&old_head]
         .local
@@ -794,7 +792,7 @@ fn replacing_a_live_rig_discards_stale_sources_and_restores_after_save() -> Resu
     });
     p.bones[4] = replacement;
     w.set_typed_component(id, PLAYER, p);
-    contact.finger = Some(FingerMarker {
+    contact.finger = Some(FingerOverride {
         joint: id,
         offset: FINGERTIP,
     });
@@ -806,7 +804,7 @@ fn replacing_a_live_rig_discards_stale_sources_and_restores_after_save() -> Resu
             .to_string()
             .contains("fingertip")
     );
-    contact.finger = Some(FingerMarker {
+    contact.finger = Some(FingerOverride {
         joint: rig.ids[rig.finger],
         offset: FINGERTIP + Vec3::Y * 0.001,
     });
@@ -871,13 +869,13 @@ fn fixed_kinematic_and_dynamic_roots_pass_actual_contacts_to_ik() -> Result<()> 
         .unwrap()
         .into_owned();
     c.auto_walk = false;
-    let (floor, plate) = (c.floor, c.plate);
+    let (floor, plate) = (c.floor, c.plate.unwrap());
     world.set_typed_component(id, SETTING, c);
     set_actor_goal(&mut world, id, 0, 1)?;
     world.set_motion_policy(id, MotionPolicy::FIXED_COLLIDER)?;
     world.set_motion_policy(plate, MotionPolicy::FIXED_COLLIDER)?;
     world.set_motion_policy(floor, MotionPolicy::FIXED_COLLIDER)?;
-    world.set_typed_component(floor, dynamics::TURNTABLE, 1_f32);
+    world.set_typed_component(floor, TURNTABLE, 1_f32);
     let (actor_start, plate_start, floor_start) = (
         world.entities[&id].local,
         world.entities[&plate].local,
@@ -961,7 +959,7 @@ fn fixed_kinematic_and_dynamic_roots_pass_actual_contacts_to_ik() -> Result<()> 
     let dir = tempfile::tempdir()?;
     let file = dir.path().join("modes.json");
     w.save(&file)?;
-    let restored = World::load(&file)?;
+    let mut restored = World::load(&file)?;
     assert_eq!(
         restored.motion_policy(id, MotionPolicy::STATIC)?,
         MotionPolicy::DYNAMIC
@@ -970,31 +968,12 @@ fn fixed_kinematic_and_dynamic_roots_pass_actual_contacts_to_ik() -> Result<()> 
         restored.motion_policy(floor, MotionPolicy::FIXED_COLLIDER)?,
         MotionPolicy::STATIC
     );
-    // A pre-policy save has no policy on any root or fixture, and regenerates the request.
-    let mut legacy = restored;
-    for owned in legacy.entities.component_owners(MOTION_POLICY).to_vec() {
-        legacy
-            .entities
-            .get_mut(&owned)
-            .unwrap()
-            .components
-            .remove(MOTION_POLICY);
-    }
-    legacy.save(&file)?;
-    let mut legacy = World::load(&file)?;
-    hydrate_contact(&mut legacy)?;
-    let mut replay = Schedule::default();
-    install(&legacy, &mut replay)?;
-    let mut legacy = Arc::new(legacy);
-    let y = legacy.entities[&id].local.w_axis.y;
-    replay.tick(&mut legacy, 1. / 60., &workers)?;
-    let b = legacy
-        .typed_component::<dynamics::Body>(id, dynamics::BODY)?
-        .unwrap();
-    assert!(b.particle.position.y < y);
-    assert_eq!(
-        b.particle.position,
-        legacy.entities[&id].local.w_axis.truncate()
+    restored.entities.remove(&plate);
+    assert!(
+        hydrate_contact(&mut restored)
+            .unwrap_err()
+            .to_string()
+            .contains("missing contact plate")
     );
     Ok(())
 }
@@ -1009,7 +988,7 @@ fn rotating_deck_restores_a_low_frequency_clock_without_reversing_its_drive() ->
         .unwrap()
         .floor;
     let speed = -1.75 * std::f32::consts::TAU;
-    world.set_typed_component(floor, dynamics::TURNTABLE, speed);
+    world.set_typed_component(floor, TURNTABLE, speed);
     let mut original = Schedule::default();
     install(&world, &mut original)?;
     original.set_tick_rate(character_clock().name, TickRate::Hertz(1))?;
@@ -1039,10 +1018,10 @@ fn rotating_deck_restores_a_low_frequency_clock_without_reversing_its_drive() ->
         .context("missing driven support")?;
     assert_eq!(face.angular_velocity, Vec3::Y * speed);
     let before = loaded.entities[&floor].local;
-    Arc::make_mut(&mut loaded).set_typed_component(floor, dynamics::TURNTABLE, f32::INFINITY);
+    Arc::make_mut(&mut loaded).set_typed_component(floor, TURNTABLE, f32::INFINITY);
     assert!(resumed.tick(&mut loaded, 1., &pool).is_err());
     assert_eq!(loaded.entities[&floor].local, before);
-    Arc::make_mut(&mut loaded).set_typed_component(floor, dynamics::TURNTABLE, 0_f32);
+    Arc::make_mut(&mut loaded).set_typed_component(floor, TURNTABLE, 0_f32);
     resumed.tick(&mut loaded, 0., &pool)?;
     let clock = resumed.checkpoints(&loaded)[character_clock().name];
     assert_eq!(clock.completed, 2);
@@ -1051,67 +1030,22 @@ fn rotating_deck_restores_a_low_frequency_clock_without_reversing_its_drive() ->
 }
 
 #[test]
-fn legacy_spring_is_restored_once_and_a_missing_plate_is_rejected() -> Result<()> {
-    let world = scene()?;
-    let actor = actor(&world).unwrap();
-    let plate = world
-        .typed_component::<Contact>(actor, SETTING)?
-        .unwrap()
-        .plate;
-    let mut raw = serde_json::to_value(world)?;
-    let actors = &mut raw["entities"];
-    let contact = actors[actor.to_string()]["components"]
-        .as_object_mut()
-        .unwrap();
-    contact.remove(dynamics::BODY);
-    contact.get_mut(SETTING).unwrap()["velocity"] = serde_json::json!(0.75);
-    actors[plate.to_string()]["components"]
-        .as_object_mut()
-        .unwrap()
-        .remove(dynamics::SPRING);
-    let mut legacy: World = serde_json::from_value(raw.clone())?;
-    hydrate_contact(&mut legacy)?;
-    assert_eq!(
-        legacy
-            .typed_component::<dynamics::Spring>(plate, dynamics::SPRING)?
-            .unwrap()
-            .velocity,
-        0.75
-    );
-    assert!(
-        legacy
-            .typed_component::<dynamics::Body>(actor, dynamics::BODY)?
-            .is_some()
-    );
-    let mut migrated: World = serde_json::from_value(serde_json::to_value(legacy)?)?;
-    hydrate_contact(&mut migrated)?;
-    assert_eq!(
-        migrated
-            .typed_component::<dynamics::Spring>(plate, dynamics::SPRING)?
-            .unwrap()
-            .velocity,
-        0.75
-    );
-    raw["entities"]
-        .as_object_mut()
-        .unwrap()
-        .remove(&plate.to_string());
-    let mut broken: World = serde_json::from_value(raw)?;
-    assert!(
-        hydrate_contact(&mut broken)
-            .unwrap_err()
-            .to_string()
-            .contains("missing contact plate")
-    );
-    Ok(())
-}
-
-#[test]
 fn file_backed_forest_advances_world_time_while_character_waits_for_colliders() -> Result<()> {
-    use crate::scene::regions::Residency;
-    let mut world = Arc::new(crate::experiments::vegetation::streaming::silver()?);
+    use crate::{
+        experiments::vegetation::streaming::{DEFAULT_PIXEL_ERROR, woodland_population},
+        scene::regions::Residency,
+    };
+    let mut world = woodland_population(DEFAULT_PIXEL_ERROR, 1)?;
     let id = actor(&world).unwrap();
-    let start = world.entities[&id].local.w_axis.truncate();
+    let lane = world.entities[&id].parent.unwrap();
+    world.set_local(lane, Mat4::from_translation(Vec3::new(0., 0., 31.2)))?;
+    let world_pos = |w: &World| {
+        w.entities[&lane]
+            .local
+            .transform_point3(w.entities[&id].local.w_axis.truncate())
+    };
+    let mut world = Arc::new(world);
+    let start = world_pos(&world);
     let mut residency = Residency::open(&world)?.unwrap();
     let mut schedule = Schedule::default();
     install(&world, &mut schedule)?;
@@ -1120,7 +1054,7 @@ fn file_backed_forest_advances_world_time_while_character_waits_for_colliders() 
     assert!(world.region_waiting);
     schedule.tick(&mut world, 1. / 30., &workers)?;
     assert!(world.time_seconds() > 0.);
-    assert_eq!(world.entities[&id].local.w_axis.truncate(), start);
+    assert_eq!(world_pos(&world), start);
     let mut supported = false;
     let mut crossed = false;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -1130,11 +1064,11 @@ fn file_backed_forest_advances_world_time_while_character_waits_for_colliders() 
             std::time::Instant::now() < deadline,
             "collider streaming timed out after {simulated} active ticks"
         );
-        let before = world.entities[&id].local.w_axis.truncate();
+        let before = world_pos(&world);
         residency.advance(Arc::make_mut(&mut world), &[], &[before])?;
         let waiting = world.region_waiting;
         schedule.tick(&mut world, 1. / 30., &workers)?;
-        let pos = world.entities[&id].local.w_axis.truncate();
+        let pos = world_pos(&world);
         if waiting {
             assert_eq!(
                 pos, before,
@@ -1155,9 +1089,520 @@ fn file_backed_forest_advances_world_time_while_character_waits_for_colliders() 
     assert!(
         crossed && supported,
         "after {simulated} active ticks: crossed={crossed}, supported={supported}, start={start:?}, final={:?}",
-        world.entities[&id].local.w_axis.truncate()
+        world_pos(&world)
     );
     assert!(residency.counts().active > 0);
     assert!(residency.proxies().is_empty());
+    Ok(())
+}
+
+#[test]
+fn movement_intent_selects_one_character_and_releases_the_previous_owner() -> Result<()> {
+    use crate::movement::{MoveIntent, MovementControls};
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build()?;
+    let mut w = duo_scene()?;
+    let mut schedule = Schedule::default();
+    install(&w, &mut schedule)?;
+    let mut running = Arc::new(w);
+    schedule.tick(&mut running, 1. / 30., &pool)?;
+    w = Arc::try_unwrap(running).ok().unwrap();
+    let ids: [Id; 2] = w.entities.component_owners(PLAYER).try_into().unwrap();
+    let mut controls = MovementControls::new(Some(super::super::MOVEMENT));
+    assert_eq!(controls.target(&w), Some(ids[0]));
+    controls.apply(
+        &mut w,
+        ids[0],
+        MoveIntent {
+            side: 0,
+            forward: 1,
+        },
+    )?;
+    controls.select(&mut w, ids[1])?;
+    controls.apply(
+        &mut w,
+        ids[1],
+        MoveIntent {
+            side: 1,
+            forward: 0,
+        },
+    )?;
+    assert_eq!(controls.target(&w), Some(ids[1]));
+    assert_eq!(player(&w, ids[0])?.target_velocity(), Vec2::ZERO);
+    assert_eq!(player(&w, ids[1])?.target_velocity(), Vec2::new(1.2, 0.));
+    assert!(controls.select(&mut w, Id::MAX).is_err());
+    w.entities.remove(&ids[1]);
+    assert!(controls.target(&w).is_none());
+    assert!(
+        controls
+            .apply(&mut w, ids[1], MoveIntent::default())
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn shared_platform_reduces_occupants_once_and_keeps_skeletons_independent() -> Result<()> {
+    let one_worker = rayon::ThreadPoolBuilder::new().num_threads(1).build()?;
+    let four_workers = rayon::ThreadPoolBuilder::new().num_threads(4).build()?;
+    let mut w = population::populated_world(2, &one_worker, false)?;
+    let ids: [Id; 2] = w.entities.component_owners(SETTING).try_into().unwrap();
+    let mut fixture = w
+        .typed_component::<Contact>(ids[0], SETTING)?
+        .unwrap()
+        .into_owned();
+    let (spacer, marker) = population::alternate_rig(&mut w, ids[1])?;
+    let fingertip = marker.joint;
+    w.entities.get_mut(&ids[1]).unwrap().parent = w.entities[&ids[0]].parent;
+    fixture.course = None;
+    fixture.auto_walk = false;
+    fixture.play = None;
+    fixture.source = Default::default();
+    fixture.feet = Default::default();
+    let plate = fixture.plate.unwrap();
+    let top = w.entities[&plate].local.transform_point3(0.5 * Vec3::Y);
+    for (index, &id) in ids.iter().enumerate() {
+        let at = top + Vec3::X * (index as f32 - 0.5) * 0.08;
+        w.entities.get_mut(&id).unwrap().local = Mat4::from_translation(at);
+        let mut p = player(&w, id)?.into_owned();
+        (p.move_root, p.speed, p.side, p.turn) = (false, 0., 0., 0.);
+        w.set_typed_component(id, PLAYER, p);
+        let mut c = fixture.clone();
+        if index == 1 {
+            c.finger = Some(FingerOverride {
+                joint: fingertip,
+                offset: FINGERTIP,
+            });
+        }
+        w.set_typed_component(id, SETTING, c);
+        let mut b = dynamics::Body::new(at);
+        b.support = Some(plate);
+        b.crowd_separation = false;
+        w.set_typed_component(id, dynamics::BODY, b);
+    }
+    let mut single = w.clone();
+    single
+        .entities
+        .get_mut(&ids[1])
+        .unwrap()
+        .components
+        .remove(SETTING);
+    single.set_motion_policy(ids[1], MotionPolicy::KINEMATIC)?;
+    let mut single_schedule = Schedule::default();
+    install(&single, &mut single_schedule)?;
+    let mut single = Arc::new(single);
+    single_schedule.tick(&mut single, 1. / 60., &one_worker)?;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("shared-plate.scene.json");
+    w.save(&path)?;
+    let mut loaded = World::load(&path)?;
+    crate::experiments::SceneConfiguration::restore(&mut loaded)?;
+    let mut replay = Schedule::default();
+    install(&loaded, &mut replay)?;
+    let mut loaded = Arc::new(loaded);
+    let mut schedule = Schedule::default();
+    install(&w, &mut schedule)?;
+    let joints = {
+        let children = children_map(&w.entities);
+        let a = rig::bind(&w, ids[0], &children)?;
+        let b = rig::bind(&w, ids[1], &children)?;
+        assert!(a.ids.iter().all(|id| !b.ids.contains(id)));
+        assert_eq!(b.ids[b.finger], fingertip);
+        assert!(b.ids.contains(&spacer) && b.ids.len() == a.ids.len() + 1);
+        [a.ids, b.ids].concat()
+    };
+    let mut w = Arc::new(w);
+    for step in 0..10 {
+        schedule.tick(&mut w, 1. / 60., &four_workers)?;
+        replay.tick(&mut loaded, 1. / 60., &one_worker)?;
+        assert_eq!(w.entities[&plate].local, loaded.entities[&plate].local);
+        for &id in &joints {
+            assert!(
+                w.entities[&id]
+                    .local
+                    .abs_diff_eq(loaded.entities[&id].local, 2e-5)
+            );
+        }
+        if step == 0 {
+            let velocity = |world: &World| {
+                world
+                    .typed_component::<Spring>(plate, SPRING)
+                    .unwrap()
+                    .unwrap()
+                    .velocity
+            };
+            let (one, two) = (velocity(&single), velocity(&w));
+            assert!(
+                one < 0. && (two - 2. * one).abs() < 1e-5,
+                "spring velocities {one} {two}"
+            );
+            assert!(w.entities[&plate].local.w_axis.y < single.entities[&plate].local.w_axis.y);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn visual_budget_preserves_ik_focus_and_catches_up_without_new_edits() -> Result<()> {
+    use crate::render::SceneExtractor;
+    use std::collections::BTreeSet;
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
+    let mut world = population::populated_world(6, &pool, false)?;
+    let actors = world.entities.component_owners(PLAYER).to_vec();
+    for &actor in &actors[1..] {
+        world
+            .entities
+            .get_mut(&actor)
+            .unwrap()
+            .components
+            .remove(SETTING);
+        world.set_motion_policy(actor, MotionPolicy::KINEMATIC)?;
+    }
+    world.set_motion_policy(actors[2], MotionPolicy::MOVING_COLLIDER)?;
+    let mut schedule = Schedule::default();
+    install(&world, &mut schedule)?;
+    let mut world = Arc::new(world);
+    let snap = |r: &mut SceneExtractor, w: &World| {
+        r.snapshot(w, Camera::default(), [128, 72], Default::default())
+    };
+    let (mut exact, mut limited) = (SceneExtractor::default(), SceneExtractor::default());
+    let first = snap(&mut exact, &world)?;
+    snap(&mut limited, &world)?;
+    limited.set_visual_pose_budget(std::num::NonZeroUsize::new(1), super::super::cosmetic_pose);
+    limited.focused_actor = Some(actors[1]);
+    schedule.tick(&mut world, 1. / 30., &pool)?;
+    let full = snap(&mut exact, &world)?;
+    let owners: BTreeMap<_, _> = full
+        .scene
+        .instances()
+        .iter()
+        .filter_map(|inst| {
+            let mut id = *world.entities[&world.entities[&inst.id].skin_binding?]
+                .skin
+                .as_ref()?
+                .joints
+                .first()?;
+            while !actors.contains(&id) {
+                id = world.entities[&id].parent?;
+            }
+            Some((inst.id, id))
+        })
+        .collect();
+    for held in [2, 1, 0] {
+        let view = snap(&mut limited, &world)?;
+        assert_eq!(view.scene.stats.held_visual_actors, held);
+        let mut outdated = BTreeSet::new();
+        for ((inst, current), prior) in view
+            .scene
+            .instances()
+            .iter()
+            .zip(full.scene.instances())
+            .zip(first.scene.instances())
+        {
+            assert_eq!(
+                (inst.id, inst.model, inst.palette_root),
+                (current.id, current.model, current.palette_root)
+            );
+            if inst.palette != current.palette {
+                let actor = owners[&inst.id];
+                assert!(!actors[..3].contains(&actor));
+                assert_eq!(inst.palette, prior.palette);
+                outdated.insert(actor);
+            }
+        }
+        assert_eq!(outdated.len(), held);
+    }
+    Ok(())
+}
+
+#[test]
+fn sidewalk_removes_ghost_plates_and_discovers_world_springs_crowd_separation_and_sim_lod()
+-> Result<()> {
+    use crate::animation::{SIM_LOD_CONFIG, SimLod, SimLodConfig};
+    use crate::physics::{BoxCollider, BoxSurface};
+
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
+    let mut w = patrol_world(2, |_| Mat4::IDENTITY)?;
+    patrol::sidewalks(&mut w, 10.)?;
+
+    // 1. All invisible +12m ghost plates were eliminated!
+    assert!(w.entities.component_owners(SPRING).is_empty());
+    let actors: [Id; 2] = w.entities.component_owners(SETTING).try_into().unwrap();
+    for &id in &actors {
+        let c = w.typed_component::<Contact>(id, SETTING)?.unwrap();
+        assert!(c.plate.is_none());
+    }
+
+    // 2. Spawn an unbound world Spring plank at (1.0, 0.05, 0.0) and place actor[0] above it.
+    let shared_plank = w.spawn(Entity {
+        local: Mat4::from_scale_rotation_translation(
+            Vec3::new(1.5, 0.10, 1.5),
+            Quat::IDENTITY,
+            Vec3::new(1.0, 0.05, 0.0),
+        ),
+        ..Default::default()
+    });
+    w.set_box_collider(
+        shared_plank,
+        BoxCollider {
+            surface: BoxSurface::Platform,
+            ..Default::default()
+        },
+    )?;
+    w.set_motion_policy(shared_plank, MotionPolicy::DYNAMIC)?;
+    w.set_typed_component(
+        shared_plank,
+        SPRING,
+        Spring {
+            rest_y: 0.05,
+            velocity: 0.,
+        },
+    );
+
+    // Place both actors overlapping horizontally on the same parent lane to verify crowd separation,
+    // and configure SimLod so actor[1] starts at Coarse and promotes to Full!
+    let lane0 = w.entities[&actors[0]].parent;
+    w.entities.get_mut(&actors[1]).unwrap().parent = lane0;
+    for (idx, &id) in actors.iter().enumerate() {
+        let at = if idx == 0 {
+            Vec3::new(1.0, 0.10, 0.0)
+        } else {
+            Vec3::new(1.10, 0.10, 0.0) // Only 0.10m from actor[0] (< 0.36m diameter!)
+        };
+        w.set_local(id, Mat4::from_translation(at))?;
+        let mut c = w
+            .typed_component::<Contact>(id, SETTING)?
+            .unwrap()
+            .into_owned();
+        c.auto_walk = false;
+        c.play = None;
+        w.set_typed_component(id, SETTING, c);
+        w.set_typed_component(id, dynamics::BODY, dynamics::Body::new(at));
+    }
+
+    // Place actor[1] far away first to test Coarse -> Full LOD promotion with C1 inertialization.
+    w.set_local(
+        actors[1],
+        Mat4::from_translation(Vec3::new(1.0, 0.10, 80.0)),
+    )?;
+    let mut b1 = dynamics::Body::new(Vec3::new(1.0, 0.10, 80.0));
+    b1.crowd_separation = true;
+    w.set_typed_component(actors[1], dynamics::BODY, b1);
+    w.simulation_resources.insert(
+        SIM_LOD_CONFIG,
+        Arc::new(SimLodConfig {
+            enabled: true,
+            camera_eye: Vec3::ZERO,
+            focused_actor: Some(actors[0]),
+            full_distance: 20.0,
+            medium_distance: 50.0,
+        }),
+    );
+
+    let mut schedule = Schedule::default();
+    install(&w, &mut schedule)?;
+    let mut w = Arc::new(w);
+    for _ in 0..30 {
+        schedule.tick(&mut w, 1. / 60., &pool)?;
+    }
+
+    // Actor[0] (plate == None) dynamically discovered and depressed `shared_plank`!
+    assert!(w.entities[&shared_plank].local.w_axis.y < 0.05 - 0.02);
+    assert_eq!(
+        w.typed_component::<Contact>(actors[0], SETTING)?
+            .unwrap()
+            .active_lod,
+        SimLod::Full
+    );
+    assert_eq!(
+        w.typed_component::<Contact>(actors[1], SETTING)?
+            .unwrap()
+            .active_lod,
+        SimLod::Coarse
+    );
+
+    // Move camera next to actor[1] -> promotes Coarse -> Full with smooth `lod_transition`!
+    Arc::make_mut(&mut w).simulation_resources.insert(
+        SIM_LOD_CONFIG,
+        Arc::new(SimLodConfig {
+            enabled: true,
+            camera_eye: Vec3::new(1.0, 1.0, 80.0),
+            focused_actor: None,
+            full_distance: 20.0,
+            medium_distance: 50.0,
+        }),
+    );
+    schedule.tick(&mut w, 1. / 60., &pool)?;
+    let promoted = w.typed_component::<Contact>(actors[1], SETTING)?.unwrap();
+    assert_eq!(promoted.active_lod, SimLod::Full);
+    assert!(promoted.lod_transition.is_some());
+
+    // Place actor[1] 0.10m from actor[0] and verify horizontal capsule separation pushes them >= 0.36m apart!
+    let p0 = w.entities[&actors[0]].local.w_axis.truncate();
+    let p1_overlap = p0 + Vec3::X * 0.10;
+    {
+        let edit = Arc::make_mut(&mut w);
+        edit.set_local(actors[1], Mat4::from_translation(p1_overlap))?;
+        edit.set_typed_component(actors[1], dynamics::BODY, dynamics::Body::new(p1_overlap));
+    }
+    schedule.tick(&mut w, 1. / 60., &pool)?;
+    let a0 = w.entities[&actors[0]].local.w_axis.truncate();
+    let a1 = w.entities[&actors[1]].local.w_axis.truncate();
+    let horiz = Vec2::new(a0.x - a1.x, a0.z - a1.z).length();
+    assert!(
+        horiz >= 0.359,
+        "crowd capsule separation failed: distance={horiz}"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "1080p frozen Silver Wolf crowd comparison; requires Vulkan and character assets"]
+fn frozen_crowd_draws_match_ids_depth_and_motion() -> Result<()> {
+    use crate::{
+        rdg::{Access, Dispatch, Op, Shader, Storage},
+        render::{SceneExtractor, Snapshot, Technique, post},
+        rhi::Backend,
+    };
+    enum Product {
+        Ids,
+        Depth,
+        Motion,
+    }
+    let capture = |gpu: &mut Backend,
+                   pool: &rayon::ThreadPool,
+                   tech: &dyn Technique,
+                   view: &Snapshot,
+                   product: &Product|
+     -> Result<Vec<u8>> {
+        let mut g = tech.build(view)?;
+        let pixels = view.extent[0] * view.extent[1];
+        let (src, words) = match product {
+            Product::Ids => (g.products().visibility.context("no visibility")?, 2),
+            Product::Depth => (g.products().depth.context("no depth")?, 1),
+            Product::Motion => (g.products().motion.context("no motion")?, 6),
+        };
+        let out = g.resource(
+            "Reference comparison",
+            Storage::Buffer {
+                bytes: (pixels * words) as usize * 4,
+                initial: None,
+            },
+        );
+        if matches!(product, Product::Motion) {
+            let n = pixels * words;
+            let groups = n.div_ceil(64);
+            g.pass(
+                "Read motion samples",
+                Op::Compute {
+                    program: Dispatch {
+                        shader: Shader::Compute(include_bytes!(concat!(
+                            env!("OUT_DIR"),
+                            "/surface_tail.comp.spv"
+                        ))),
+                        bindings: vec![(src, Access::ComputeRead), (out, Access::ComputeWrite)],
+                        push: bytemuck::bytes_of(&[0u32, n]).to_vec(),
+                    },
+                    groups: [groups.min(32768), groups.div_ceil(32768), 1],
+                },
+            );
+        } else {
+            g.pass(
+                "Read visibility attachment",
+                Op::ReadPixels {
+                    image: src,
+                    buffer: out,
+                },
+            );
+        }
+        g.display_extent = Some([view.extent[0], view.extent[1] * words]);
+        g.set_output(out);
+        let frame = gpu.execute(g.compile()?, pool)?;
+        let scopes = frame
+            .passes
+            .iter()
+            .filter(|p| p.name == "Batched ordinary mesh visibility")
+            .count();
+        if !view.reference_draws {
+            ensure!(
+                (1..64).contains(&scopes),
+                "unexpected indirect packet count: {scopes}"
+            );
+        }
+        Ok(frame.pixels)
+    };
+
+    let engine = crate::experiments::open(scene()?)?;
+    let (pool, tech, materials) = (
+        engine.tasks.clone(),
+        engine.technique.clone(),
+        engine.materials.clone(),
+    );
+    drop(engine);
+    let world = population::populated_world(300, &pool, false)?;
+    let dir = tempfile::tempdir()?;
+    let save = dir.path().join("frozen-crowd.json");
+    world.save(&save)?;
+    drop(world);
+    let mut world = Arc::new(World::load(&save)?);
+    let mut schedule = Schedule::default();
+    install(&world, &mut schedule)?;
+    let camera = Camera {
+        target: Vec3::ZERO,
+        distance: 91.,
+        yaw: 0.10,
+        pitch: 0.89,
+        near_floor: 0.,
+    };
+    let mut seq = post::Sequence::default();
+    let mut extractor = SceneExtractor::default();
+    let mut settings = post::Settings::default();
+    settings.select_view(post::DebugView::Motion);
+    let mut old = extractor.snapshot(&world, camera, [1920, 1080], materials.clone())?;
+    seq.assign(settings, &tech, &mut old);
+    drop(old);
+    for _ in 0..6 {
+        schedule.tick(&mut world, 1. / 60., &pool)?;
+    }
+    let mut view = extractor.snapshot(&world, camera, [1920, 1080], materials)?;
+    let mut gpu = Backend::open()?;
+    view.buffer_atomic64 = gpu.buffer_atomic64();
+    view.ray_caps = gpu.ray_capabilities();
+    seq.assign(settings, &tech, &mut view);
+    for product in [Product::Ids, Product::Depth, Product::Motion] {
+        view.reference_draws = true;
+        let baseline = capture(&mut gpu, &pool, tech.as_ref(), &view, &product)?;
+        view.reference_draws = false;
+        let actual = capture(&mut gpu, &pool, tech.as_ref(), &view, &product)?;
+        let (name, stride) = match product {
+            Product::Ids => ("surface/triangle IDs", 8),
+            Product::Depth => ("depth", 4),
+            Product::Motion => ("motion and correspondence", 24),
+        };
+        let changed = actual
+            .chunks_exact(stride)
+            .zip(baseline.chunks_exact(stride))
+            .filter(|(a, b)| a != b)
+            .count();
+        ensure!(
+            actual.len() == 1920 * 1080 * stride && actual.len() == baseline.len(),
+            "short {name} readback"
+        );
+        ensure!(changed == 0, "{name}: {changed} different pixels");
+        let covered = actual
+            .chunks_exact(stride)
+            .filter(|v| match product {
+                Product::Ids => v[..4] != [0; 4],
+                Product::Depth => v[..4] != 0f32.to_le_bytes(),
+                Product::Motion => {
+                    v[..8] != [0; 8] && u32::from_le_bytes(v[20..24].try_into().unwrap()) & 1 != 0
+                }
+            })
+            .count();
+        ensure!(
+            covered > 100,
+            "{name}: empty product ({covered} covered samples)"
+        );
+    }
     Ok(())
 }

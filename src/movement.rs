@@ -1,9 +1,9 @@
-//! Per-entity control input and the handoff from proposed to resolved root motion.
+//! Per-entity control input, reference-frame projection, and the handoff from proposed to resolved root motion.
 pub mod character;
 pub mod linear;
 use crate::scene::{Id, Mobility, MotionPolicy, PhysicsParticipation, World};
 use anyhow::{Context, Result, ensure};
-use glam::{Mat4, Quat, Vec3};
+use glam::{Mat4, Quat, Vec2, Vec3};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MoveIntent {
@@ -11,7 +11,7 @@ pub struct MoveIntent {
     pub forward: i8,
 }
 
-/// Normalized local input axes supplied by replay, gamepad, AI, or the keyboard adapter.
+/// Normalized input axes supplied by replay, gamepad, AI, or the keyboard adapter.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct AnalogMove {
     pub side: f32,
@@ -26,23 +26,106 @@ impl From<MoveIntent> for AnalogMove {
     }
 }
 
+/// Reference frame in which planar `(side, forward)` movement axes are expressed.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum InputSpace {
+    /// Interpret `(side, forward)` directly in the controlled entity's parent frame.
+    #[default]
+    ParentLocal,
+    /// Interpret `(side, forward)` relative to the horizontal camera azimuth `yaw` (radians).
+    CameraRelative { yaw: f32 },
+}
+
+/// Character heading policy when responding to planar movement commands.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FacingMode {
+    /// Turn the character root toward the desired movement direction.
+    #[default]
+    OrientToMovement,
+    /// Lock character facing (to camera forward in `CameraRelative`, or current heading in `ParentLocal`) and strafe/backpedal.
+    Strafe,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MoveContext {
+    pub space: InputSpace,
+    pub facing: FacingMode,
+}
+
+impl InputSpace {
+    /// Resolve `(side, forward)` into a parent-space planar vector `(x, z)` and optional
+    /// parent-space camera forward vector `(fx, fz)` for `FacingMode::Strafe`.
+    pub fn resolve_in_parent(
+        self,
+        world: &World,
+        entity: Id,
+        intent: AnalogMove,
+    ) -> Result<(Vec2, Option<Vec2>)> {
+        let clamped = Vec2::new(intent.side, intent.forward).clamp_length_max(1.0);
+        match self {
+            Self::ParentLocal => Ok((clamped, None)),
+            Self::CameraRelative { yaw } => {
+                ensure!(yaw.is_finite(), "non-finite camera yaw");
+                // Camera::eye sits at +distance * (sin(yaw), .., cos(yaw)), so view forward is (-sin(yaw), 0, -cos(yaw)).
+                let cam_fwd = Vec3::new(-yaw.sin(), 0., -yaw.cos());
+                let cam_right = Vec3::new(yaw.cos(), 0., -yaw.sin());
+                let world_vec = cam_right * clamped.x + cam_fwd * clamped.y;
+                let mut parent_world = Mat4::IDENTITY;
+                let mut cursor = world.entities.get(&entity).and_then(|e| e.parent);
+                while let Some(p) = cursor {
+                    let row = world
+                        .entities
+                        .get(&p)
+                        .context("missing movement ancestor")?;
+                    parent_world = row.local * parent_world;
+                    cursor = row.parent;
+                }
+                ensure!(
+                    parent_world.determinant().abs() > 1e-12,
+                    "singular movement parent frame"
+                );
+                let inv = parent_world.inverse();
+                let local_vec = inv.transform_vector3(world_vec);
+                let local_fwd = inv.transform_vector3(cam_fwd);
+                let planar = Vec2::new(local_vec.x, local_vec.z);
+                let planar = if planar.length_squared() > 1e-8 {
+                    planar.normalize() * clamped.length()
+                } else {
+                    Vec2::ZERO
+                };
+                let fwd_2d = Vec2::new(local_fwd.x, local_fwd.z).try_normalize();
+                Ok((planar, fwd_2d))
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct MovementDriver {
     pub component: &'static str,
     pub camera_follows: fn(&World, Id) -> bool,
     pub active: fn(&World, Id) -> Result<bool>,
-    pub apply: fn(&mut World, Id, AnalogMove) -> Result<()>,
+    pub apply: fn(&mut World, Id, AnalogMove, MoveContext) -> Result<()>,
 }
 
 #[derive(Default)]
 pub struct MovementControls {
     drivers: Vec<MovementDriver>,
+    facing_mode: FacingMode,
 }
 impl MovementControls {
     pub fn new(driver: Option<MovementDriver>) -> Self {
         Self {
             drivers: driver.into_iter().collect(),
+            facing_mode: FacingMode::OrientToMovement,
         }
+    }
+    pub fn facing_mode(&self) -> FacingMode {
+        self.facing_mode
+    }
+    pub fn set_facing_mode(&mut self, mode: FacingMode) {
+        self.facing_mode = mode;
     }
     pub fn register(&mut self, driver: MovementDriver) -> Result<()> {
         ensure!(
@@ -90,14 +173,14 @@ impl MovementControls {
         Ok(())
     }
     fn driver(&self, world: &World, id: Id) -> Result<&MovementDriver> {
-        let e = world
-            .entities
-            .get(&id)
-            .context("missing controlled entity")?;
+        ensure!(
+            world.entities.contains_key(&id),
+            "missing controlled entity"
+        );
         let mut matching = self
             .drivers
             .iter()
-            .filter(|d| e.components.contains_key(d.component));
+            .filter(|d| world.entities.has_component(id, d.component));
         let driver = matching
             .next()
             .with_context(|| format!("entity {id} has no registered movement driver"))?;
@@ -128,12 +211,46 @@ impl MovementControls {
     pub fn apply(&self, world: &mut World, id: Id, keys: MoveIntent) -> Result<()> {
         self.apply_analog(world, id, keys.into())
     }
+    pub fn apply_in_camera(
+        &self,
+        world: &mut World,
+        id: Id,
+        keys: MoveIntent,
+        camera_yaw: f32,
+    ) -> Result<()> {
+        self.apply_analog_with_context(
+            world,
+            id,
+            keys.into(),
+            MoveContext {
+                space: InputSpace::CameraRelative { yaw: camera_yaw },
+                facing: self.facing_mode,
+            },
+        )
+    }
     pub fn apply_analog(&self, world: &mut World, id: Id, intent: AnalogMove) -> Result<()> {
+        self.apply_analog_with_context(
+            world,
+            id,
+            intent,
+            MoveContext {
+                space: InputSpace::ParentLocal,
+                facing: self.facing_mode,
+            },
+        )
+    }
+    pub fn apply_analog_with_context(
+        &self,
+        world: &mut World,
+        id: Id,
+        intent: AnalogMove,
+        context: MoveContext,
+    ) -> Result<()> {
         ensure!(
             (-1.0..=1.0).contains(&intent.side) && (-1.0..=1.0).contains(&intent.forward),
             "movement axes must be finite and in -1..=1"
         );
-        (self.driver(world, id)?.apply)(world, id, intent)
+        (self.driver(world, id)?.apply)(world, id, intent, context)
     }
 }
 

@@ -1,8 +1,4 @@
 //! Record the same authored route as the interactive city. Preview samples the route once without encoding.
-#[path = "support/city_gi.rs"]
-mod gi;
-#[path = "support/city_lod.rs"]
-mod lod;
 #[path = "support/mod.rs"]
 mod support;
 use anyhow::{Context, Result, ensure};
@@ -33,25 +29,17 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let output = PathBuf::from(
         args.next()
-            .context("usage: city_tour OUTPUT_DIR [--gi] [--preview|--compare-lod|--compare-gi]")?,
+            .context("usage: city_tour OUTPUT_DIR [--gi] [--preview]")?,
     );
     let flags: Vec<_> = args.collect();
-    let has = |s: &str| flags.iter().any(|f| f == s);
-    let preview = has("--preview");
-    let compare = has("--compare-lod");
-    let compare_gi = has("--compare-gi");
-    let gi = compare_gi || has("--gi");
     ensure!(
-        flags.iter().all(|f| matches!(
-            f.as_str(),
-            "--gi" | "--preview" | "--compare-lod" | "--compare-gi"
-        )) && [preview, compare, compare_gi]
-            .into_iter()
-            .filter(|x| *x)
-            .count()
-            <= 1,
-        "unknown or conflicting city capture options"
+        flags
+            .iter()
+            .all(|f| matches!(f.as_str(), "--gi" | "--preview")),
+        "unknown city capture option; expected --gi and/or --preview"
     );
+    let preview = flags.iter().any(|f| f == "--preview");
+    let gi = flags.iter().any(|f| f == "--gi");
     std::fs::create_dir_all(&output)?;
     let world = if gi {
         city::gi_scene()?
@@ -66,12 +54,6 @@ fn main() -> Result<()> {
         output.join("geometry.json"),
         serde_json::to_vec_pretty(inventory)?,
     )?;
-    if compare_gi {
-        return gi::compare(&world, &output);
-    }
-    if compare {
-        return lod::compare(&world, &output);
-    }
     let mut engine = experiments::open(world)?;
     engine.set_ordered_completions(true);
     let route = engine.camera_route.context("city camera route missing")?;
@@ -179,6 +161,6 @@ fn frame(
     support::wait_frame(
         engine,
         Instant::now() + Duration::from_secs(60),
-        Duration::from_micros(150),
+        Duration::from_micros(200),
     )
 }

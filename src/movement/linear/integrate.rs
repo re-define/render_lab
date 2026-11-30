@@ -1,91 +1,237 @@
-//! Resolve kinematic or simulated roots on the fixed movement tick.
-use super::{CLOCK, LINEAR_BODY, LinearBody};
+//! Resolve kinematic or simulated roots on the fixed movement tick, including collision
+//! against shared world `BoxCollider`s and reactive `Spring` platforms.
+use super::{
+    CLOCK, CONTROL, LINEAR_BODY, LinearBody, LinearControl,
+    collide::{LinearCollisionEnv, body_proxy, collide_linear_body},
+};
 use crate::{
     engine::{
         FixedDomain, Schedule,
-        SimulationData::{Component, LocalTransformsById},
-        SimulationSystem, SystemAccess, SystemContext, TransformBindings, TransformTargets,
+        SimulationData::{Component, LocalTransformsById, Resource as SimResource},
+        SimulationSystem, SystemAccess, SystemContext, SystemOrder, TransformBindings,
+        TransformTargets,
     },
     movement::{RootMotionRequest, SolvedRoot},
-    physics::{ANGULAR_BODY, AngularBody, Particle},
-    scene::{MOTION_POLICY, Mobility, MotionPolicy, PhysicsParticipation},
+    physics::{
+        ANGULAR_BODY, AngularBody, CAPSULE, CHARACTER_COLLISION, COLLIDER, CollisionPublisherSpec,
+        CollisionWorld, LINEAR_COLLISION, Particle, SPRING, SpringSet, TURNTABLE,
+        world::register_dynamic,
+    },
+    scene::{Id, MOTION_POLICY, Mobility, MotionPolicy, PhysicsParticipation},
 };
 use anyhow::{Context, Result, ensure};
+use glam::{Mat4, Vec3};
 use std::{sync::Arc, time::Duration};
 
+#[derive(Clone, Copy)]
+struct BodyOutcome {
+    id: Id,
+    local_before: Mat4,
+    policy: MotionPolicy,
+    desired: Mat4,
+    body_before: LinearBody,
+    body_after: LinearBody,
+    angular_after: Option<AngularBody>,
+    simulated: Option<SolvedRoot>,
+    support: Option<Id>,
+    spring_impulse: Option<(Id, f32, f32)>,
+}
+
+fn apply_control_traction(
+    id: Id,
+    body: &LinearBody,
+    particle: &mut Particle,
+    cx: &SystemContext<'_>,
+    dt: f32,
+) -> Result<()> {
+    let Some(control) = cx.component::<LinearControl>(id, CONTROL)? else {
+        return Ok(());
+    };
+    let current = particle.velocity();
+    let dv = glam::Vec2::new(
+        body.target_velocity.x - current.x,
+        body.target_velocity.z - current.z,
+    );
+    if dv.length_squared() <= 1e-12 {
+        return Ok(());
+    }
+    let clamped = dv.clamp_length_max(control.max_acceleration * dt);
+    particle.impulse(Vec3::new(clamped.x, 0., clamped.y) * particle.mass);
+    Ok(())
+}
+
+fn step_angular(
+    id: Id,
+    local: Mat4,
+    cx: &SystemContext<'_>,
+    dt: f32,
+) -> Result<(Option<glam::Quat>, Option<AngularBody>)> {
+    let Some(angular) = cx.component::<AngularBody>(id, ANGULAR_BODY)? else {
+        return Ok((None, None));
+    };
+    let mut angular = angular.into_owned();
+    let previous = angular.momentum;
+    ensure!(
+        local.determinant().is_finite() && local.determinant() != 0.,
+        "singular angular body transform {id}"
+    );
+    let current = local.to_scale_rotation_translation().1;
+    let next = angular.advance(current, dt)?;
+    let dirty = (angular.momentum != previous).then_some(angular);
+    Ok((Some(next), dirty))
+}
+
 struct Integrate;
+
 impl SimulationSystem for Integrate {
+    fn order(&self) -> SystemOrder {
+        SystemOrder {
+            key: Some(LINEAR_BODY),
+            after: &[LINEAR_COLLISION],
+        }
+    }
+
     fn access(&self) -> SystemAccess {
         SystemAccess {
             name: "Linear motion",
             reads: &[
                 Component(LINEAR_BODY),
+                Component(CONTROL),
                 Component(ANGULAR_BODY),
+                Component(COLLIDER),
+                Component(CAPSULE),
+                Component(SPRING),
                 Component(MOTION_POLICY),
+                SimResource(LINEAR_COLLISION),
+                SimResource(CHARACTER_COLLISION),
                 LocalTransformsById,
             ],
             writes: &[
                 Component(LINEAR_BODY),
                 Component(ANGULAR_BODY),
+                Component(SPRING),
                 LocalTransformsById,
             ],
         }
     }
+
     fn transform_targets(&self, bindings: &TransformBindings<'_>) -> Result<TransformTargets> {
-        let ids = bindings.component_owners(LINEAR_BODY)?;
+        let mut ids = bindings.component_owners(LINEAR_BODY)?.to_vec();
+        if !bindings.component_owners(COLLIDER)?.is_empty() {
+            ids.extend_from_slice(bindings.component_owners(SPRING)?);
+        }
         Ok(TransformTargets {
-            reads: ids.to_vec(),
-            writes: ids.to_vec(),
+            reads: ids.clone(),
+            writes: ids,
         })
     }
+
     fn run(&self, cx: &mut SystemContext<'_>, dt: f32) -> Result<()> {
         if dt == 0. {
             return Ok(());
         }
         let ids = cx.component_owners(LINEAR_BODY)?;
+        let query = cx
+            .resource::<CollisionWorld>(LINEAR_COLLISION)?
+            .filter(|q| !q.is_empty());
+
+        // Fast vacuum path when no world colliders exist.
+        let Some(query) = query else {
+            return cx.for_each_parallel(ids, |&id, cx| {
+                let policy = cx.motion_policy(id, MotionPolicy::KINEMATIC)?;
+                if policy.mobility == Mobility::Static {
+                    return Ok(());
+                }
+                let local = cx.local(id)?.context("missing linear transform")?;
+                let mut body = *cx
+                    .component::<LinearBody>(id, LINEAR_BODY)?
+                    .context("missing body")?;
+                let mut desired = local;
+                desired.w_axis += (body.target_velocity * dt).extend(0.);
+                let simulated = if policy.physics == PhysicsParticipation::Simulated {
+                    let mut particle = Particle {
+                        position: local.w_axis.truncate(),
+                        momentum: body.momentum,
+                        mass: body.mass,
+                    };
+                    apply_control_traction(id, &body, &mut particle, cx, dt)?;
+                    particle.advance(body.acceleration, dt);
+                    ensure!(
+                        particle.position.is_finite() && particle.momentum.is_finite(),
+                        "non-finite linear motion on entity {id}"
+                    );
+                    if body.momentum != particle.momentum {
+                        body.momentum = particle.momentum;
+                        cx.set_bound_state(id, LINEAR_BODY, body)?;
+                    }
+                    let (rotation, dirty_ang) = step_angular(id, local, cx, dt)?;
+                    if let Some(angular) = dirty_ang {
+                        cx.set_bound_state(id, ANGULAR_BODY, angular)?;
+                    }
+                    Some(SolvedRoot {
+                        position: particle.position,
+                        rotation,
+                    })
+                } else {
+                    None
+                };
+                let resolved =
+                    RootMotionRequest::new(desired)?.resolve_body(policy, local, simulated)?;
+                if local != resolved {
+                    cx.set_pose([(id, resolved)])?;
+                }
+                Ok(())
+            });
+        };
+
+        let character_owns_springs = cx
+            .resource::<CollisionWorld>(CHARACTER_COLLISION)?
+            .is_some_and(CollisionWorld::has_actors);
+        let mut springs = SpringSet::predict(cx, dt, !character_owns_springs)?;
+        let env = LinearCollisionEnv {
+            query,
+            springs: &springs,
+            dt,
+        };
+
+        let outcomes = std::sync::Mutex::new(Vec::with_capacity(ids.len()));
         cx.for_each_parallel(ids, |&id, cx| {
             let policy = cx.motion_policy(id, MotionPolicy::KINEMATIC)?;
             if policy.mobility == Mobility::Static {
                 return Ok(());
             }
             let local = cx.local(id)?.context("missing linear transform")?;
-            let mut body = *cx
+            let body_before = *cx
                 .component::<LinearBody>(id, LINEAR_BODY)?
                 .context("missing body")?;
+            let mut body = body_before;
             let mut desired = local;
             desired.w_axis += (body.target_velocity * dt).extend(0.);
+            let mut support = None;
+            let mut spring_impulse = None;
+            let mut angular_after = None;
             let simulated = if policy.physics == PhysicsParticipation::Simulated {
+                let before_pos = local.w_axis.truncate();
                 let mut particle = Particle {
-                    position: local.w_axis.truncate(),
+                    position: before_pos,
                     momentum: body.momentum,
                     mass: body.mass,
                 };
+                apply_control_traction(id, &body, &mut particle, cx, dt)?;
                 particle.advance(body.acceleration, dt);
+                if let Some(proxy) = body_proxy(id, cx)? {
+                    let (sup, imp) =
+                        collide_linear_body(id, proxy, before_pos, &mut particle, &env);
+                    support = sup;
+                    spring_impulse = imp;
+                }
                 ensure!(
                     particle.position.is_finite() && particle.momentum.is_finite(),
                     "non-finite linear motion on entity {id}"
                 );
-                if body.momentum != particle.momentum {
-                    body.momentum = particle.momentum;
-                    cx.set_bound_state(id, LINEAR_BODY, body)?;
-                }
-                let rotation =
-                    if let Some(angular) = cx.component::<AngularBody>(id, ANGULAR_BODY)? {
-                        let mut angular = angular.into_owned();
-                        let previous = angular.momentum;
-                        ensure!(
-                            local.determinant().is_finite() && local.determinant() != 0.,
-                            "singular angular body transform {id}"
-                        );
-                        let current = local.to_scale_rotation_translation().1;
-                        let next = angular.advance(current, dt)?;
-                        if angular.momentum != previous {
-                            cx.set_bound_state(id, ANGULAR_BODY, angular)?;
-                        }
-                        Some(next)
-                    } else {
-                        None
-                    };
+                body.momentum = particle.momentum;
+                let (rotation, dirty_ang) = step_angular(id, local, cx, dt)?;
+                angular_after = dirty_ang;
                 Some(SolvedRoot {
                     position: particle.position,
                     rotation,
@@ -93,23 +239,79 @@ impl SimulationSystem for Integrate {
             } else {
                 None
             };
-            let resolved =
-                RootMotionRequest::new(desired)?.resolve_body(policy, local, simulated)?;
-            if local != resolved {
-                cx.set_pose([(id, resolved)])?;
-            }
+            outcomes.lock().expect("linear outcomes").push(BodyOutcome {
+                id,
+                local_before: local,
+                policy,
+                desired,
+                body_before,
+                body_after: body,
+                angular_after,
+                simulated,
+                support,
+                spring_impulse,
+            });
             Ok(())
-        })
+        })?;
+
+        let mut outcomes = outcomes.into_inner().expect("linear outcomes");
+        outcomes.sort_unstable_by_key(|o| o.id);
+
+        for outcome in &outcomes {
+            if let Some((plate_id, dv, dy)) = outcome.spring_impulse {
+                springs.apply_impulse(plate_id, dv, dy);
+            }
+        }
+
+        for mut outcome in outcomes {
+            if let (Some(sim), Some((_, dy))) =
+                (&mut outcome.simulated, springs.snap_delta(outcome.support))
+            {
+                sim.position.y += dy;
+            }
+            if outcome.body_after != outcome.body_before {
+                cx.set_bound_state(outcome.id, LINEAR_BODY, outcome.body_after)?;
+            }
+            if let Some(ang) = outcome.angular_after {
+                cx.set_bound_state(outcome.id, ANGULAR_BODY, ang)?;
+            }
+            let resolved = RootMotionRequest::new(outcome.desired)?.resolve_body(
+                outcome.policy,
+                outcome.local_before,
+                outcome.simulated,
+            )?;
+            if outcome.local_before != resolved {
+                cx.set_pose([(outcome.id, resolved)])?;
+            }
+        }
+
+        springs.commit(cx)
     }
 }
 
 pub fn register(schedule: &mut Schedule) -> Result<()> {
-    schedule.add_fixed_system(
-        FixedDomain {
-            name: CLOCK,
-            step: Duration::from_secs_f64(1. / 60.),
-            max_steps: 8,
+    let domain = FixedDomain {
+        name: CLOCK,
+        step: Duration::from_secs_f64(1. / 60.),
+        max_steps: 8,
+    };
+    register_dynamic(
+        schedule,
+        CollisionPublisherSpec {
+            domain,
+            resource_key: LINEAR_COLLISION,
+            actor_component: LINEAR_BODY,
+            after: &[],
+            reads: &[
+                LocalTransformsById,
+                Component(COLLIDER),
+                Component(LINEAR_BODY),
+                Component(MOTION_POLICY),
+                Component(TURNTABLE),
+                SimResource(LINEAR_COLLISION),
+            ],
+            writes: &[SimResource(LINEAR_COLLISION)],
         },
-        Arc::new(Integrate),
-    )
+    )?;
+    schedule.add_fixed_system(domain, Arc::new(Integrate))
 }

@@ -109,6 +109,7 @@ enum ResourceShape {
     Color,
     Depth,
     Image(ImageDesc),
+    ImageView(Resource, ImageRange),
     Acceleration(AccelerationShape),
 }
 impl From<&Storage> for ResourceShape {
@@ -118,6 +119,7 @@ impl From<&Storage> for ResourceShape {
             Storage::Color => Self::Color,
             Storage::Depth => Self::Depth,
             Storage::Image(desc) => Self::Image(*desc),
+            Storage::ImageView { parent, range } => Self::ImageView(*parent, *range),
             Storage::Acceleration(shape) => Self::Acceleration(*shape),
         }
     }
@@ -132,7 +134,7 @@ struct Entry {
     address_overrides: BTreeMap<Resource, Option<Access>>,
     children: BTreeMap<Resource, Resource>,
     ranges: ranges::Declarations,
-    range_sizes: Vec<usize>,
+    range_sizes: Vec<[usize; 2]>,
     histories: Vec<Resource>,
     versions: Vec<(Resource, Resource)>,
     tables: Vec<Resource>,

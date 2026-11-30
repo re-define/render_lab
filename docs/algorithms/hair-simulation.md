@@ -7,7 +7,7 @@
 | AMD TressFX | 模拟着色器把积分、形状保持、长度投影、碰撞和跟随发丝更新分成阶段。快速运动时可向发梢传递部分根运动，减轻瞬间拉长。 | 保留独立的静止造型、发丝历史位置和显示插值。用侧风、启停和头部摆动作可分离的输入。 [TressFX 开发指南](https://gpuopen.com/download/TressFX5.0_DeveloperGuide.pdf) · [模拟源码](https://github.com/GPUOpen-Effects/TressFX/blob/master/src/Shaders/TressFXSimulation.hlsl) |
 | Dynamic Follow The Leader | 从固定根向梢单向逐段恢复长度，在速度更新中补偿位置投影引入的偏差。它以较低迭代成本满足不可伸长性，方向性和阻尼会影响动态响应。 | 将它保留为后续对照。当前先采用双向分配位置修正的粒子链，方便同时观测长度和接触误差。 [Müller 等，Fast Simulation of Inextensible Hair and Fur](https://matthias-research.github.io/pages/publications/FTLHairFur.pdf) |
 
-第一版使用程序生成的假发和头模。头球、肩部胶囊及静止造型均由场景函数提供，长度单位为米。在同一机位比较无风、侧风和头部摆动，优先验证固定发根、发梢惯性、段长误差、碰撞余量和存档续算。显示阶段复用已有 GPU 蒙皮、可见性缓冲和材质着色。
+实验使用程序生成的假发和头模。头球、肩部胶囊及静止造型均由场景函数提供，长度单位为米。在同一机位比较无风、侧风和头部摆动，优先验证固定发根、发梢惯性、段长误差、碰撞余量和存档续算。显示阶段复用已有 GPU 蒙皮、可见性缓冲和材质着色。
 
 ## 从发根到屏幕
 
@@ -31,7 +31,7 @@ cargo run --release --locked -- --experiment hair
 | `hair stiffness 0.2` / `hair stiffness 0.9` | 调节弯曲与造型保持，观察发梢偏移。 |
 | `hair reset` / `hair status` | 保留参数并回到初始造型，或查看当前模拟时间及最近完成的主视口帧中的发段最大伸长百分比。 |
 
-[同机位并排录像](../../captures/hair-guide-study.mp4) 在 0.8 秒开启正向风，2.8 秒反转，4.4 秒停风并开始转头。左右两次固定步长回放只切换显示方式。用下列命令复测数值与耗时。[测试与测量边界](../../src/experiments/hair/tests.rs)
+固定步长对照测试在 0.8 秒开启正向风，2.8 秒反转，4.4 秒停风并开始转头，在相同轨迹下切换引导束或最终发丝显示方式。用下列命令复测数值与耗时：[测试与测量边界](../../src/experiments/hair/tests.rs)
 
 ```powershell
 cargo test --release --locked --lib experiments::hair:: -- --include-ignored --nocapture --test-threads=1

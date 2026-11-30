@@ -77,8 +77,8 @@ pub(in crate::experiments) const MODULE: Registration = Registration {
 };
 mod world;
 pub use world::{
-    DEFAULT_NPCS, DEFAULT_PIXEL_ERROR, MAX_NPCS, large, scene, silver, woodland, woodland_camera,
-    woodland_population, woodland_with_error,
+    DEFAULT_NPCS, DEFAULT_PIXEL_ERROR, MAX_NPCS, woodland, woodland_camera, woodland_population,
+    woodland_with_error,
 };
 #[derive(Clone, Copy)]
 struct OakView {
@@ -89,7 +89,7 @@ struct OakView {
 }
 struct Active {
     atlas: atlas::TilePool,
-    shadows: shadows::ShadowCasters,
+    shadows: crate::render::vsm::ProxyCasters,
     stream: Streamer,
     brick_units: Vec<usize>,
     groups: Arc<[u8]>,
@@ -177,7 +177,6 @@ impl Forest {
 }
 use crate::render::spirv as spv;
 mod raster;
-mod shadows;
 mod visibility;
 fn compute(
     g: &mut FrameGraph,
@@ -378,7 +377,7 @@ impl Technique for Forest {
                     self.mesh,
                     view.generation,
                     (depth, actor_depth),
-                    stats,
+                    Some(stats),
                 )?;
                 cut.feedback(&mut g, &a.dependencies, depth, actor_depth, bits);
                 let textures = g.input(

@@ -5,7 +5,7 @@ mat3 brickRayBasis(mat3 toLocal,float size) {
     vec3 eye=view.eyeFocal.xyz;
     vec3 x=toLocal*(inv[0].xyz-eye*inv[0].w)/size;
     vec3 y=toLocal*(inv[1].xyz-eye*inv[1].w)/size;
-    vec4 center=inv[2]+inv[3];
+    vec4 center=inv[3];
     vec3 z=toLocal*(center.xyz-eye*center.w)/size;
     vec2 stepSize=2./vec2(view.screen.xy);
     return mat3(x*stepSize.x,y*stepSize.y,z+x*(.5*stepSize.x-1.)+y*(.5*stepSize.y-1.));

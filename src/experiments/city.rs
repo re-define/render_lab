@@ -22,8 +22,6 @@ mod tour;
 pub use tour::{DURATION, camera};
 
 pub const SETTING: &str = "lab.city";
-pub const SHADOW_MASK: &str = "City road shadow mask";
-pub const RECEIVERS: &str = "City shadow receivers";
 const PROGRAM: &str = "City surfaces";
 pub const BLOCK: f32 = 48.;
 pub const BLOCKS_PER_SIDE: i32 = 14;
@@ -49,17 +47,59 @@ pub(super) const MODULE: Registration = Registration {
         } else {
             a.materials.register(PROGRAM, material_code!("city.comp"))?;
         }
-        for (name, shader) in [
-            (SHADOW_MASK, material_code!("city_shadow_mask.comp")),
-            (RECEIVERS, material_code!("city_receivers.comp")),
-        ] {
-            if world.entities.values().any(|e| {
-                e.material
-                    .as_ref()
-                    .is_some_and(|m| matches!(&m.shading, Shading::Custom(s) if s == name))
-            }) {
-                a.materials.register(name, shader)?;
-            }
+        {
+            use crate::rdg::{Access, Dispatch, Op, PassPhase, Shader};
+            use crate::render::{post::ColorEncoding, spirv, vsm};
+            static NEXT_CITY_VSM: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(1);
+            let generation = NEXT_CITY_VSM.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let casters = std::sync::Mutex::new(vsm::TriangleCasters::new(vsm::VsmConfig {
+                sun_direction: Vec3::new(-0.68, 1.0, 0.41).normalize(),
+                base_metres: 1.5,
+                history_seed: 0x5653_4d43_4954_5900,
+            }));
+            a.visibility.layers.scene.push((
+                super::composition::SceneStage::Shadows,
+                Box::new(move |g, s, layers, _| {
+                    if !s.scene.instances.iter().any(|inst| inst.is_skinned()) {
+                        return Ok(());
+                    }
+                    let map = casters.lock().unwrap().install(
+                        g,
+                        s,
+                        generation,
+                        |inst| inst.is_skinned(),
+                        (layers.depth, None),
+                        None,
+                    )?;
+                    let shader: &'static [u8] =
+                        if layers.color.encoding == ColorEncoding::LinearRgba32 {
+                            spirv!("city_vsm_resolve_hdr.comp")
+                        } else {
+                            spirv!("city_vsm_resolve.comp")
+                        };
+                    g.pass_in(
+                        PassPhase::Shade,
+                        "Apply dynamic VSM sun shadows",
+                        Op::Compute {
+                            program: Dispatch {
+                                shader: Shader::Compute(shader),
+                                bindings: vec![
+                                    (layers.ids, Access::ComputeSample),
+                                    (layers.depth, Access::ComputeSample),
+                                    (layers.color.resource, Access::ComputeReadWrite),
+                                    (map.frame, Access::ComputeRead),
+                                    (map.table, Access::ComputeRead),
+                                    (map.pool, Access::ComputeRead),
+                                ],
+                                push: vec![],
+                            },
+                            groups: [s.extent[0].div_ceil(8), s.extent[1].div_ceil(8), 1],
+                        },
+                    );
+                    Ok(())
+                }),
+            ));
         }
         a.camera = Some(camera(0.));
         a.camera_route = Some(CameraRoute {
@@ -172,7 +212,7 @@ pub fn scene() -> Result<World> {
         .get_mut(&sky_id)
         .unwrap()
         .components
-        .insert(super::lighting::EMITTER.into(), true.into());
+        .insert(crate::scene::EMITTER.into(), true.into());
     let mut terrain = std::collections::BTreeSet::new();
     for row in -4..4 {
         for col in -4..4 {

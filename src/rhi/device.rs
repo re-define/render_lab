@@ -29,6 +29,13 @@ impl Drop for DeviceOwner {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ImageAliasReq {
+    pub size: u64,
+    pub alignment: u64,
+    pub memory_type: u32,
+}
+
 pub(super) struct Gpu {
     pub dev: vulkanalia::Device,
     pub queues: Vec<vk::Queue>,
@@ -40,17 +47,25 @@ pub(super) struct Gpu {
     pub explicit_queue_count: bool,
     pub memory: vk::PhysicalDeviceMemoryProperties,
     pub allocator: std::sync::Mutex<Allocator>,
+    pub image_req_cache:
+        std::sync::Mutex<HashMap<(ImageDesc, vk::ImageUsageFlags), Option<ImageAliasReq>>>,
     pub limits: vk::PhysicalDeviceLimits,
     pub heap: vk::PhysicalDeviceDescriptorHeapPropertiesEXT,
     pub timestamp_bits: u32,
     pub common_clock: bool,
-    pub raster_queries: bool,
     pub ray: Option<RayProperties>,
     pub ray_caps: RayCapabilities,
     pub ngx: Option<ngx::Context>,
     pub dlss_unavailable: Option<String>,
     pub buffer_atomic64: bool,
+    pub pipeline_cache: super::pipeline_cache::PipelineCache,
     owner: Arc<DeviceOwner>,
+}
+
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        self.pipeline_cache.flush_and_destroy(&self.dev);
+    }
 }
 
 pub(super) struct RayProperties {
@@ -62,7 +77,57 @@ impl Gpu {
     pub fn instance(&self) -> &vulkanalia::Instance {
         self.owner.instance()
     }
-    pub fn open(raster_queries: bool) -> Result<Arc<Self>> {
+
+    pub(super) fn transient_image_req(
+        &self,
+        desc: ImageDesc,
+        usage: vk::ImageUsageFlags,
+    ) -> Option<ImageAliasReq> {
+        if desc
+            .extent
+            .iter()
+            .any(|&d| d == 0 || d > self.limits.max_image_dimension_2d)
+            || desc.array_layers == 0
+            || desc.array_layers > self.limits.max_image_array_layers
+            || desc.mip_levels == 0
+            || desc.mip_levels > desc.max_mips()
+        {
+            return None;
+        }
+        let key = (desc, usage);
+        if let Some(&cached) = self.image_req_cache.lock().unwrap().get(&key) {
+            return cached;
+        }
+        let create = Image::create_info(desc, usage);
+        let mut dedicated = vk::MemoryDedicatedRequirements::default();
+        let mut out = vk::MemoryRequirements2::builder().push_next(&mut dedicated);
+        unsafe {
+            self.dev.get_device_image_memory_requirements(
+                &vk::DeviceImageMemoryRequirements::builder().create_info(&create),
+                &mut out,
+            );
+        }
+        let req = out.memory_requirements;
+        let resolved = if dedicated.requires_dedicated_allocation != 0 || req.size == 0 {
+            None
+        } else {
+            (0..self.memory.memory_type_count)
+                .find(|&ty| {
+                    req.memory_type_bits & (1 << ty) != 0
+                        && self.memory.memory_types[ty as usize]
+                            .property_flags
+                            .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                })
+                .map(|memory_type| ImageAliasReq {
+                    size: req.size,
+                    alignment: req.alignment.max(1),
+                    memory_type,
+                })
+        };
+        self.image_req_cache.lock().unwrap().insert(key, resolved);
+        resolved
+    }
+    pub fn open() -> Result<Arc<Self>> {
         let direct_storage = match std::env::var("RENDER_LAB_STREAM_IO").as_deref() {
             Err(std::env::VarError::NotPresent) | Ok("portable") => false,
             Ok("directstorage") => true,
@@ -170,13 +235,8 @@ impl Gpu {
                     }
                 }
                 ins.get_physical_device_features2(pd, &mut query);
-                let precise_stats = query.features.pipeline_statistics_query != 0
-                    && query.features.occlusion_query_precise != 0;
                 let int64 = query.features.shader_int64 != 0;
                 let buffer_atomic64 = int64 && v12.shader_buffer_int64_atomics != 0;
-                if raster_queries && !precise_stats {
-                    continue;
-                }
                 let has_as = has_as && acceleration.acceleration_structure != 0;
                 let ray_caps = RayCapabilities {
                     pipeline: has_as && ray.ray_tracing_pipeline != 0,
@@ -367,10 +427,7 @@ impl Gpu {
                         .acceleration_structure(true);
                 let mut ray = vk::PhysicalDeviceRayTracingPipelineFeaturesKHR::builder()
                     .ray_tracing_pipeline(true);
-                let features = vk::PhysicalDeviceFeatures::builder()
-                    .shader_int64(buffer_atomic64)
-                    .pipeline_statistics_query(raster_queries)
-                    .occlusion_query_precise(raster_queries);
+                let features = vk::PhysicalDeviceFeatures::builder().shader_int64(buffer_atomic64);
                 let mut create = vk::DeviceCreateInfo::builder()
                     .enabled_features(&features)
                     .queue_create_infos(&queues)
@@ -408,10 +465,12 @@ impl Gpu {
                 let queues = (0..priorities.len())
                     .map(|i| dev.get_device_queue(family as u32, i as u32))
                     .collect();
+                let pipeline_cache = super::pipeline_cache::PipelineCache::open(&dev, &props)?;
                 return Ok(Arc::new(Self {
                     dev,
                     queues,
                     allocator: Default::default(),
+                    image_req_cache: Default::default(),
                     physical: pd,
                     family: family as u32,
                     stream_adapter,
@@ -423,12 +482,12 @@ impl Gpu {
                     heap,
                     timestamp_bits: q.timestamp_valid_bits,
                     common_clock: clock.is_some(),
-                    raster_queries,
                     ray: ray_properties,
                     ray_caps,
                     ngx,
                     dlss_unavailable,
                     buffer_atomic64,
+                    pipeline_cache,
                     owner,
                 }));
             }
@@ -586,18 +645,82 @@ impl Drop for Buffer {
 }
 pub(super) const COLOR: vk::Format = vk::Format::R32G32_UINT;
 pub(super) const DEPTH: vk::Format = vk::Format::D32_SFLOAT;
+
+pub(super) struct ImageArena {
+    gpu: Arc<Gpu>,
+    pub backing: Backing,
+    pub allocation: AllocationInfo,
+}
+
+impl ImageArena {
+    pub fn new(gpu: &Arc<Gpu>, memory_type: u32, bytes: u64, tag: Purpose<'_>) -> Result<Self> {
+        let (backing, allocation) =
+            gpu.allocator
+                .lock()
+                .unwrap()
+                .allocate_arena(gpu, memory_type, bytes, tag)?;
+        Ok(Self {
+            gpu: gpu.clone(),
+            backing,
+            allocation,
+        })
+    }
+}
+
+impl Drop for ImageArena {
+    fn drop(&mut self) {
+        self.gpu
+            .allocator
+            .lock()
+            .unwrap()
+            .release(&self.gpu, self.backing, &self.allocation);
+    }
+}
+
 pub(super) struct Image {
     pub atlas_version: Option<crate::rdg::AtlasMapping>,
     gpu: Arc<Gpu>,
     pub raw: vk::Image,
     backing: Backing,
+    pub arena: Option<Arc<ImageArena>>,
+    pub alias_offset: u64,
     pub view: vk::ImageView,
+    pub view_type: vk::ImageViewType,
     pub range: vk::ImageSubresourceRange,
     pub format: vk::Format,
     pub usage: vk::ImageUsageFlags,
     pub allocation: AllocationInfo,
 }
 impl Image {
+    pub fn format_aspect(format: ImageFormat) -> (vk::Format, vk::ImageAspectFlags) {
+        match format {
+            ImageFormat::Depth => (DEPTH, vk::ImageAspectFlags::DEPTH),
+            ImageFormat::Visibility => (COLOR, vk::ImageAspectFlags::COLOR),
+            ImageFormat::Rgba8 => (vk::Format::R8G8B8A8_UNORM, vk::ImageAspectFlags::COLOR),
+            ImageFormat::Rgba32Float => {
+                (vk::Format::R32G32B32A32_SFLOAT, vk::ImageAspectFlags::COLOR)
+            }
+            ImageFormat::Rg16Float => (vk::Format::R16G16_SFLOAT, vk::ImageAspectFlags::COLOR),
+        }
+    }
+
+    pub fn create_info(desc: ImageDesc, usage: vk::ImageUsageFlags) -> vk::ImageCreateInfo {
+        let (format, _) = Self::format_aspect(desc.format);
+        vk::ImageCreateInfo::builder()
+            .image_type(vk::ImageType::_2D)
+            .format(format)
+            .extent(vk::Extent3D {
+                width: desc.extent[0],
+                height: desc.extent[1],
+                depth: 1,
+            })
+            .mip_levels(desc.mip_levels)
+            .array_layers(desc.array_layers)
+            .samples(vk::SampleCountFlags::_1)
+            .usage(usage)
+            .build()
+    }
+
     pub fn usage_for(format: ImageFormat, declared: ImageUsage) -> vk::ImageUsageFlags {
         let mut flags = match format {
             ImageFormat::Depth => vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
@@ -613,53 +736,58 @@ impl Image {
         flags
     }
 
+    fn create_default_view(&mut self) -> Result<()> {
+        if self.usage.intersects(
+            vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                | vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::STORAGE,
+        ) {
+            unsafe {
+                self.view = self.gpu.dev.create_image_view(
+                    &vk::ImageViewCreateInfo::builder()
+                        .image(self.raw)
+                        .view_type(self.view_type)
+                        .format(self.format)
+                        .subresource_range(self.range),
+                    None,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn new(
         gpu: &Arc<Gpu>,
-        ImageDesc {
-            extent: [width, height],
-            format,
-        }: ImageDesc,
+        desc: ImageDesc,
         usage: vk::ImageUsageFlags,
         tag: Purpose<'_>,
     ) -> Result<Self> {
         unsafe {
             let d = &gpu.dev;
-            let (format, aspect) = match format {
-                ImageFormat::Depth => (DEPTH, vk::ImageAspectFlags::DEPTH),
-                ImageFormat::Visibility => (COLOR, vk::ImageAspectFlags::COLOR),
-                ImageFormat::Rgba8 => (vk::Format::R8G8B8A8_UNORM, vk::ImageAspectFlags::COLOR),
-                ImageFormat::Rgba32Float => {
-                    (vk::Format::R32G32B32A32_SFLOAT, vk::ImageAspectFlags::COLOR)
-                }
-                ImageFormat::Rg16Float => (vk::Format::R16G16_SFLOAT, vk::ImageAspectFlags::COLOR),
-            };
-            let raw = d.create_image(
-                &vk::ImageCreateInfo::builder()
-                    .image_type(vk::ImageType::_2D)
-                    .format(format)
-                    .extent(vk::Extent3D {
-                        width,
-                        height,
-                        depth: 1,
-                    })
-                    .mip_levels(1)
-                    .array_layers(1)
-                    .samples(vk::SampleCountFlags::_1)
-                    .usage(usage),
-                None,
-            )?;
+            let (format, aspect) = Self::format_aspect(desc.format);
+            let create = Self::create_info(desc, usage);
+            let raw = d.create_image(&create, None)?;
             let range = vk::ImageSubresourceRange::builder()
                 .aspect_mask(aspect)
-                .level_count(1)
-                .layer_count(1)
+                .level_count(desc.mip_levels)
+                .layer_count(desc.array_layers)
                 .build();
+            let view_type = if desc.array_layers > 1 {
+                vk::ImageViewType::_2D_ARRAY
+            } else {
+                vk::ImageViewType::_2D
+            };
             let mut img = Self {
                 atlas_version: None,
                 gpu: gpu.clone(),
                 raw,
                 format,
                 usage,
+                arena: None,
+                alias_offset: 0,
                 view: vk::ImageView::null(),
+                view_type,
                 backing: Default::default(),
                 range,
                 allocation: Default::default(),
@@ -672,21 +800,57 @@ impl Image {
                 tag,
             )?;
             d.bind_image_memory(raw, img.backing.memory, img.allocation.offset)?;
-            if usage.intersects(
-                vk::ImageUsageFlags::COLOR_ATTACHMENT
-                    | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
-                    | vk::ImageUsageFlags::SAMPLED
-                    | vk::ImageUsageFlags::STORAGE,
-            ) {
-                img.view = d.create_image_view(
-                    &vk::ImageViewCreateInfo::builder()
-                        .image(raw)
-                        .view_type(vk::ImageViewType::_2D)
-                        .format(format)
-                        .subresource_range(range),
-                    None,
-                )?;
-            }
+            img.create_default_view()?;
+            Ok(img)
+        }
+    }
+
+    pub fn new_aliased(
+        gpu: &Arc<Gpu>,
+        desc: ImageDesc,
+        usage: vk::ImageUsageFlags,
+        arena: Arc<ImageArena>,
+        offset: u64,
+    ) -> Result<Self> {
+        unsafe {
+            let d = &gpu.dev;
+            let (format, aspect) = Self::format_aspect(desc.format);
+            let create = Self::create_info(desc, usage);
+            let raw = d.create_image(&create, None)?;
+            let range = vk::ImageSubresourceRange::builder()
+                .aspect_mask(aspect)
+                .level_count(desc.mip_levels)
+                .layer_count(desc.array_layers)
+                .build();
+            let view_type = if desc.array_layers > 1 {
+                vk::ImageViewType::_2D_ARRAY
+            } else {
+                vk::ImageViewType::_2D
+            };
+            let allocation = AllocationInfo {
+                allocated_bytes: arena.allocation.allocated_bytes,
+                offset,
+                memory_type: arena.allocation.memory_type,
+                heap_index: arena.allocation.heap_index,
+                device_local: arena.allocation.device_local,
+                pooled: false,
+            };
+            let mut img = Self {
+                atlas_version: None,
+                gpu: gpu.clone(),
+                raw,
+                format,
+                usage,
+                arena: Some(arena.clone()),
+                alias_offset: offset,
+                view: vk::ImageView::null(),
+                view_type,
+                backing: arena.backing,
+                range,
+                allocation,
+            };
+            d.bind_image_memory(raw, arena.backing.memory, offset)?;
+            img.create_default_view()?;
             Ok(img)
         }
     }
@@ -695,13 +859,80 @@ impl Drop for Image {
     fn drop(&mut self) {
         unsafe {
             let d = &self.gpu.dev;
-            d.destroy_image_view(self.view, None);
+            if !self.view.is_null() {
+                d.destroy_image_view(self.view, None);
+            }
             d.destroy_image(self.raw, None);
-            self.gpu
-                .allocator
-                .lock()
-                .unwrap()
-                .release(&self.gpu, self.backing, &self.allocation);
+            if self.arena.is_none() {
+                self.gpu.allocator.lock().unwrap().release(
+                    &self.gpu,
+                    self.backing,
+                    &self.allocation,
+                );
+            }
+        }
+    }
+}
+
+pub(super) struct ImageSubView {
+    gpu: Arc<Gpu>,
+    pub parent_raw: vk::Image,
+    pub view: vk::ImageView,
+    pub view_type: vk::ImageViewType,
+    pub range: vk::ImageSubresourceRange,
+    pub format: vk::Format,
+}
+
+impl ImageSubView {
+    pub fn new(gpu: &Arc<Gpu>, parent: &Image, sub: ImageRange) -> Result<Self> {
+        let range = vk::ImageSubresourceRange::builder()
+            .aspect_mask(parent.range.aspect_mask)
+            .base_mip_level(sub.base_mip)
+            .level_count(sub.mip_count)
+            .base_array_layer(sub.base_layer)
+            .layer_count(sub.layer_count)
+            .build();
+        let view_type = if sub.layer_count > 1 {
+            vk::ImageViewType::_2D_ARRAY
+        } else {
+            vk::ImageViewType::_2D
+        };
+        let view = if parent.usage.intersects(
+            vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                | vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::STORAGE,
+        ) {
+            unsafe {
+                gpu.dev.create_image_view(
+                    &vk::ImageViewCreateInfo::builder()
+                        .image(parent.raw)
+                        .view_type(view_type)
+                        .format(parent.format)
+                        .subresource_range(range),
+                    None,
+                )?
+            }
+        } else {
+            vk::ImageView::null()
+        };
+        Ok(Self {
+            gpu: gpu.clone(),
+            parent_raw: parent.raw,
+            view,
+            view_type,
+            range,
+            format: parent.format,
+        })
+    }
+}
+
+impl Drop for ImageSubView {
+    fn drop(&mut self) {
+        if !self.view.is_null() {
+            unsafe {
+                self.gpu.dev.destroy_image_view(self.view, None);
+            }
         }
     }
 }
