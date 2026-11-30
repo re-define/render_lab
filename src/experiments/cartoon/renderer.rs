@@ -1,22 +1,13 @@
 use super::*;
-use crate::rdg::PassPhase;
-use crate::render::FrameGraph;
-use crate::render::material_code;
 use crate::{
     rdg::*,
     render::{
-        Atlas, Forward, MaterialId, MeshId, Snapshot, SurfaceBuffers, Targets, Technique,
-        build_frame_with_post,
+        Atlas, Forward, FrameGraph, MaterialId, MeshId, Snapshot, SurfaceBuffers, Targets,
+        Technique, build_frame_with_post, material_code, spirv,
     },
 };
 use glam::Mat4;
 use std::sync::Mutex;
-
-macro_rules! spirv {
-    ($s:literal) => {
-        include_bytes!(concat!(env!("OUT_DIR"), "/", $s, ".spv"))
-    };
-}
 
 struct UploadedEdges {
     source: Arc<Vec<Edge>>,

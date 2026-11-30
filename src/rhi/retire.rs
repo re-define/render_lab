@@ -1,0 +1,416 @@
+//! Frame retirement, timestamp/counter collection, memory accounting, and readback.
+use super::*;
+use std::collections::{BTreeMap, BTreeSet};
+
+impl Backend {
+    pub(crate) fn retire_next(&mut self) -> Option<Result<Frame>> {
+        self.completed
+            .pop_front()
+            .map(Ok)
+            .or_else(|| self.retire_submitted())
+    }
+
+    /// Poll during an idle receive timeout so a new plan can still use the other frame slot.
+    pub(crate) fn retire_ready(&mut self) -> Option<Result<Frame>> {
+        if let Some(frame) = self.completed.pop_front() {
+            return Some(Ok(frame));
+        }
+        if let Err(error) = self.timelines.publish_stream_copies(&self.pending) {
+            return Some(if device_lost(&error) {
+                Err(error)
+            } else {
+                self.recover().and(Err(error))
+            });
+        }
+        self.prune_stream_pages();
+
+        let front = self.pending.front()?;
+        match self.timelines.ready(&self.gpu, &front.retire) {
+            Ok(false) => None,
+            Ok(true) => self.retire_submitted(),
+            Err(error) if device_lost(&error) => Some(Err(error)),
+            Err(error) => Some(self.recover().and(Err(error))),
+        }
+    }
+
+    pub(super) fn prune_stream_pages(&mut self) {
+        self.stream_roots.retain(|key| {
+            if self
+                .resident
+                .get(key)
+                .is_some_and(|r| r.source.strong_count() != 0)
+            {
+                true
+            } else {
+                self.resident.remove(key);
+                false
+            }
+        });
+        // GPU frees run only on the RHI thread. A stale notification can follow slot reuse.
+        for key in self.retired_pages.try_iter().take(8) {
+            if self
+                .stream_pages
+                .get(&key)
+                .is_some_and(|(lease, _)| lease.strong_count() == 0)
+            {
+                self.stream_pages.remove(&key);
+            }
+        }
+    }
+
+    pub(super) fn retire_submitted(&mut self) -> Option<Result<Frame>> {
+        self.pending.pop_front().map(|frame| {
+            let result = self.finish_frame(frame);
+            self.prune_stream_pages();
+            if result.as_ref().is_err_and(|e| !device_lost(e))
+                && let Err(error) = self.recover()
+            {
+                return Err(error);
+            }
+            result
+        })
+    }
+
+    pub(super) fn finish_frame(&mut self, work: Submitted) -> Result<Frame> {
+        let Submitted {
+            plan,
+            slot,
+            output,
+            retire,
+            batches,
+            layout,
+            start,
+            mut profile,
+            managed,
+            recordings,
+            presentation,
+        } = work;
+        let retire_start = Instant::now();
+        if let Err(error) = self.timelines.retire(&self.gpu, &retire) {
+            if device_lost(&error) && self.gpu.checkpoints {
+                // Markers are opaque. Match against this live plan without dereferencing driver data.
+                for (index, &q) in self.gpu.queues.iter().enumerate() {
+                    unsafe {
+                        let get = self.gpu.dev.commands().get_queue_checkpoint_data_nv;
+                        let mut count = 0;
+                        get(q, &mut count, std::ptr::null_mut());
+                        let mut rows = vec![vk::CheckpointDataNV::default(); count as usize];
+                        get(q, &mut count, rows.as_mut_ptr());
+                        for row in rows.into_iter().take(count as usize) {
+                            let name = plan
+                                .graph
+                                .passes
+                                .iter()
+                                .find(|p| {
+                                    std::ptr::eq(
+                                        p.name.as_ptr().cast::<std::ffi::c_void>(),
+                                        row.checkpoint_marker.cast_const(),
+                                    )
+                                })
+                                .map_or("earlier submission", |p| p.name.as_str());
+                            eprintln!("GPU checkpoint queue {index} stage {:?}: {name}", row.stage);
+                        }
+                    }
+                }
+            }
+            return Err(error);
+        }
+        profile.retire_ms = retire_start.elapsed().as_secs_f64() * 1000.;
+        let slot = &mut self.slots[slot];
+        let recorders = &slot.recorders[..layout.chunks.len()];
+        let d = &self.gpu.dev;
+        let pixels =
+            plan.graph.output_extent()[0] as usize * plan.graph.output_extent()[1] as usize * 4;
+        let mut rows = vec![0; plan.steps.len()];
+        for (row, step) in plan.steps.iter().enumerate() {
+            rows[step.index] = row;
+        }
+        let mut passes = vec![];
+        let mut clock_origin = None;
+        let mut span = [0i64; 2];
+        let period_ms = f64::from(self.gpu.limits.timestamp_period) * 1e-6;
+        let aligned = self.gpu.common_clock || profile.physical_queues == 1;
+        let mut timestamps = [[0_u64; 2]; queues::MAX_STEPS_PER_COMMAND];
+        for (r, range) in recorders.iter().zip(&layout.chunks) {
+            let times = &mut timestamps[..range.len()];
+            unsafe {
+                d.get_query_pool_results(
+                    r.query,
+                    0,
+                    (2 * times.len()) as u32,
+                    bytemuck::cast_slice_mut(times),
+                    8,
+                    vk::QueryResultFlags::_64 | vk::QueryResultFlags::WAIT,
+                )?;
+            }
+            for (offset, rank) in range.clone().enumerate() {
+                let pair = times[offset];
+                let step = &plan.steps[rank];
+                let batch = &batches[rank];
+                let interval = if aligned {
+                    let origin = *clock_origin.get_or_insert(pair[0]);
+                    let shift = 64 - self.gpu.timestamp_bits;
+                    let relative = |v: u64| ((v.wrapping_sub(origin) << shift) as i64) >> shift;
+                    span[0] = span[0].min(relative(pair[0]));
+                    span[1] = span[1].max(relative(pair[1]));
+                    Some([
+                        relative(pair[0]) as f64 * period_ms,
+                        relative(pair[1]) as f64 * period_ms,
+                    ])
+                } else {
+                    None
+                };
+                let ticks =
+                    pair[1].wrapping_sub(pair[0]) & (u64::MAX >> (64 - self.gpu.timestamp_bits));
+                passes.push(PassReport {
+                    batch: batch.clone(),
+                    interval,
+                    raster: if matches!(plan.graph.passes[step.index].op, Op::Draw { .. }) {
+                        r.raster
+                            .get(offset)
+                            .and_then(Option::as_ref)
+                            .map(|q| q.counts())
+                            .transpose()?
+                    } else {
+                        None
+                    },
+                    phase: plan.graph.passes[step.index].phase,
+                    queue: plan.graph.passes[step.index].queue,
+                    name: plan.graph.passes[step.index].name.clone(),
+                    parents: step.parents.iter().map(|&i| rows[i]).collect(),
+                    barriers: step
+                        .barriers
+                        .iter()
+                        .map(|b| format!("{} → {:?}", plan.graph.resources[b.resource.0].0, b.to))
+                        .collect(),
+                    ms: ticks as f64 * self.gpu.limits.timestamp_period as f64 * 1e-6,
+                });
+            }
+        }
+        let mut counters = BTreeMap::new();
+        if !plan.graph.upload_sources.is_empty() {
+            let mut counts = [0u64; 3];
+            #[cfg(lab_directstorage)]
+            let mut source_batches = BTreeSet::new();
+            for (upload, lease) in plan.graph.upload_sources.values() {
+                let index = if lease.failure.get().is_some() {
+                    2
+                } else if matches!(upload, crate::streaming::Upload::Host(_)) {
+                    0
+                } else {
+                    1
+                };
+                counts[index] += 1;
+                #[cfg(lab_directstorage)]
+                if index == 1
+                    && let crate::streaming::Upload::Direct(page) = upload
+                {
+                    source_batches.insert(Arc::as_ptr(&page.batch));
+                }
+            }
+            #[cfg(lab_directstorage)]
+            counters.insert(
+                "stream DirectStorage source batches",
+                source_batches.len() as u64,
+            );
+            for (label, n) in [
+                "stream host uploads",
+                "stream DirectStorage uploads",
+                "stream deferred uploads",
+            ]
+            .into_iter()
+            .zip(counts)
+            {
+                counters.insert(label, n);
+            }
+        }
+        for pass in &plan.graph.passes {
+            if let Op::Counters {
+                buffer,
+                first,
+                ref labels,
+            } = pass.op
+            {
+                let Physical::Buffer(b) = &mut slot.resources[buffer.0] else {
+                    unreachable!()
+                };
+                b.mapped(|data| {
+                    if first == 0
+                        && let Some(feedback) = plan.graph.stream_feedback.get(&buffer)
+                    {
+                        feedback.publish(data);
+                    }
+                    for (&name, word) in labels.iter().zip(data[first * 4..].chunks_exact(4)) {
+                        *counters.entry(name).or_insert(0) +=
+                            u64::from(u32::from_ne_bytes(word.try_into()?));
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        let mut memory = FrameMemory {
+            managed,
+            ..Default::default()
+        };
+        let mut account = |allocation: &AllocationInfo| {
+            if allocation.device_local {
+                memory.device_local_bytes += allocation.allocated_bytes;
+            } else {
+                memory.nonlocal_bytes += allocation.allocated_bytes;
+            }
+        };
+        account(&slot.heap._buffer.allocation);
+        let mut shared = BTreeSet::new();
+        #[cfg(lab_directstorage)]
+        let mut external = BTreeSet::new();
+        for r in &slot.resources {
+            match r {
+                #[cfg(lab_directstorage)]
+                Physical::External(import) => {
+                    if external.insert(import.buffer.as_raw()) {
+                        account(&AllocationInfo {
+                            allocated_bytes: import.capacity,
+                            device_local: true,
+                            ..Default::default()
+                        });
+                    }
+                }
+                Physical::Vacant => continue,
+                Physical::Buffer(b) => account(&b.allocation),
+                Physical::SharedBuffer(b) => {
+                    if shared.insert(b.address) {
+                        account(&b.allocation);
+                    }
+                }
+                Physical::Image(i, ..) => account(&i.allocation),
+                Physical::Clusters(a) => a.allocations().for_each(&mut account),
+                Physical::StaticBlas { blas, scratch } => {
+                    if shared.insert(blas.acceleration.address) {
+                        blas.acceleration.allocations().for_each(&mut account);
+                    }
+                    if let Some(scratch) = scratch {
+                        account(&scratch.allocation);
+                    }
+                }
+                Physical::Acceleration(a) => a.allocations().for_each(&mut account),
+            }
+        }
+        for resource in &mut slot.resources {
+            if let Physical::StaticBlas { scratch, .. } = resource {
+                scratch.take();
+            }
+        }
+        if let Some(r) = plan.material_atlas.filter(|r| !plan.unused.contains(r)) {
+            let atlas = slot.resources[r.0].buffer();
+            memory.atlas_buffer_bytes = plan
+                .graph
+                .tables
+                .get(&r)
+                .map_or(atlas.size, |t| t.bytes() as u64);
+            memory.atlas = Some(atlas.allocation.clone());
+        }
+        let Physical::Buffer(buffer) = &mut slot.resources[output.0] else {
+            unreachable!()
+        };
+        let mut events = vec![];
+        let mut workers = BTreeSet::new();
+        for (worker, start, end) in recordings {
+            workers.insert(worker);
+            events.extend([(start, 1i32), (end, -1)]);
+        }
+        events.sort_unstable();
+        let mut active = 0;
+        let mut peak = 0;
+        for (_, delta) in events {
+            active += delta;
+            peak = peak.max(active);
+        }
+        let mut barriers = [0; 3];
+        for r in recorders {
+            for (total, n) in barriers.iter_mut().zip(r.barriers_count) {
+                *total += n;
+            }
+        }
+        let view = usize::from(profile.secondary_view);
+        self.frame_numbers[view] +=
+            u64::from(presentation.is_none() || profile.wsi_binary_pairs != 0);
+        profile.rhi_ms = start.elapsed().as_secs_f64() * 1000.;
+        profile.gpu_span_ms = aligned.then(|| (span[1] - span[0]) as f64 * period_ms);
+        if let Some(ms) = profile.gpu_span_ms {
+            for sink in plan.graph.stream_feedback.values() {
+                sink.report_gpu_ms(ms);
+            }
+        }
+        for p in &mut passes {
+            if let Some(interval) = &mut p.interval {
+                for t in interval {
+                    *t -= span[0] as f64 * period_ms;
+                }
+            }
+        }
+        profile.recording_workers = workers.len();
+        profile.recording_chunks = recorders.len();
+        profile.overlapping_recordings = peak as usize;
+        profile.dependency_edges = plan.steps.iter().map(|s| s.parents.len()).sum();
+        profile.resource_barriers = plan.steps.iter().map(|s| s.barriers.len()).sum();
+        profile.barrier_calls = barriers[0];
+        profile.memory_barriers = barriers[1];
+        profile.image_barriers = barriers[2];
+        let submits = profile.timeline_signals;
+        let pixels = if presentation.is_none()
+            || plan
+                .graph
+                .passes
+                .iter()
+                .any(|p| matches!(p.op, Op::HostRead(r) if r == output))
+        {
+            buffer.mapped(|p| Ok(p[..pixels].to_vec()))?
+        } else {
+            vec![]
+        };
+        for (_, ticket) in &plan.graph.page_copies {
+            if ticket.lease.failure.get().is_some() {
+                continue;
+            }
+            ticket
+                .lease
+                .complete
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        for r in plan
+            .graph
+            .physical_pages
+            .keys()
+            .chain(plan.graph.upload_sources.keys())
+            .chain(&plan.graph.stream_roots)
+        {
+            slot.resources[r.0] = Physical::Vacant;
+            slot.heap.slots[r.0] = None;
+        }
+        let completed = Instant::now();
+        if let (Some(origin), Some(times)) = (plan.stamp.origin, profile.cpu_times_us.as_mut()) {
+            times.retired = (completed - origin).as_micros() as u64;
+        }
+        profile.tick_to_completion_ms = plan
+            .stamp
+            .tick_started
+            .map(|s| (completed - s).as_secs_f64() * 1000.);
+        let first_profile = self.first_profile[view]
+            .get_or_insert_with(|| Arc::new(profile.clone()))
+            .clone();
+        Ok(Frame {
+            first_profile,
+            profile,
+            sequence: self.frame_numbers[view],
+            completed,
+            counters: Arc::new(counters),
+            submissions: submits,
+            presentation,
+            pixels,
+            extent: plan.graph.output_extent(),
+            passes,
+            gpu: self.gpu.name.clone(),
+            memory,
+        })
+    }
+}

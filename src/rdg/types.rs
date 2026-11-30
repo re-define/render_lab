@@ -1,0 +1,513 @@
+//! Render graph resource, access, operation, and scheduled step representations.
+use std::{collections::BTreeSet, sync::Arc};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Resource(pub usize);
+
+#[derive(Clone, Debug)]
+pub enum Storage {
+    Buffer {
+        bytes: usize,
+        initial: Option<Arc<[u8]>>,
+    },
+    Color,
+    Depth,
+    Image(ImageDesc),
+    Acceleration(AccelerationShape),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AccelerationShape {
+    Triangles {
+        count: u32,
+        vertices: u32,
+    },
+    Instances {
+        count: u32,
+    },
+    TriangleClusters {
+        count: u32,
+        vertices: u32,
+        triangles: u32,
+    },
+    ClusterBottom {
+        count: u32,
+    },
+}
+
+impl AccelerationShape {
+    pub(crate) fn count(self) -> u32 {
+        match self {
+            Self::TriangleClusters { count, .. }
+            | Self::ClusterBottom { count }
+            | Self::Triangles { count, .. }
+            | Self::Instances { count } => count,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RayInstance {
+    pub blas: Resource,
+    pub transform: [f32; 12],
+    pub first_triangle: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageFormat {
+    Visibility,
+    Depth,
+    Rgba8,
+    Rgba32Float,
+    Rg16Float,
+}
+
+impl ImageFormat {
+    pub(super) fn bytes_per_pixel(self) -> u64 {
+        match self {
+            Self::Depth | Self::Rg16Float | Self::Rgba8 => 4,
+            Self::Visibility => 8,
+            Self::Rgba32Float => 16,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImageDesc {
+    pub extent: [u32; 2],
+    pub format: ImageFormat,
+}
+
+impl Storage {
+    pub(crate) fn image(&self, extent: [u32; 2]) -> Option<ImageDesc> {
+        match self {
+            Self::Color => Some(ImageDesc {
+                extent,
+                format: ImageFormat::Visibility,
+            }),
+            Self::Depth => Some(ImageDesc {
+                extent,
+                format: ImageFormat::Depth,
+            }),
+            Self::Image(image) => Some(*image),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Access {
+    Vertex,
+    Mesh,
+    MeshFragment,
+    Fragment,
+    ComputeRead,
+    ComputeSample,
+    ComputeWrite,
+    ComputeReadWrite,
+    SdkImageRead,
+    SdkImageWrite,
+    Indirect,
+    ColorClear,
+    ColorLoad,
+    DepthClear,
+    DepthLoad,
+    CopySrc,
+    CopyDst,
+    HostRead,
+    AccelerationInput,
+    ClusterBuildInput,
+    AccelerationRead,
+    AccelerationWrite,
+    RayAcceleration,
+    ComputeAcceleration,
+    RayRead,
+    RayWrite,
+    RayReadWrite,
+}
+
+impl Access {
+    pub fn writes(self) -> bool {
+        matches!(
+            self,
+            Self::ComputeWrite
+                | Self::ComputeReadWrite
+                | Self::SdkImageWrite
+                | Self::ColorClear
+                | Self::ColorLoad
+                | Self::DepthClear
+                | Self::DepthLoad
+                | Self::CopyDst
+                | Self::AccelerationWrite
+                | Self::RayWrite
+                | Self::RayReadWrite
+        )
+    }
+
+    pub(super) fn reads(self) -> bool {
+        !matches!(
+            self,
+            Self::ComputeWrite
+                | Self::SdkImageWrite
+                | Self::ColorClear
+                | Self::DepthClear
+                | Self::CopyDst
+                | Self::AccelerationWrite
+                | Self::RayWrite
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Shader {
+    Graphics(&'static [u8], &'static [u8]),
+    Compute(&'static [u8]),
+    Mesh(&'static [u8], &'static [u8]),
+    ClusterShadows(&'static [u8], &'static [u8], &'static [u8]),
+    /// Generation, miss, cluster coverage any-hit, and material closest-hit.
+    ClusterRays(&'static [u8], &'static [u8], &'static [u8], &'static [u8]),
+    RayTracing(&'static [u8], &'static [u8], &'static [u8]),
+}
+
+impl Shader {
+    pub(crate) fn supports_clusters(self) -> bool {
+        matches!(self, Self::ClusterShadows(..) | Self::ClusterRays(..))
+    }
+}
+
+/// Binding n maps to the heap slot in word n of push data. User bytes follow the slots.
+#[derive(Clone, Debug)]
+pub struct Dispatch {
+    pub shader: Shader,
+    pub bindings: Vec<(Resource, Access)>,
+    pub push: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum DrawCount {
+    Vertices(u32),
+    Mesh([u32; 3]),
+    Indirect(Resource),
+    MeshIndirect { args: Resource, offset: u64 },
+}
+
+/// Each entry identifies the immutable virtual tile occupying one physical rectangle.
+#[derive(Clone, Debug)]
+pub struct AtlasMapping {
+    /// A retired image may release its storage as soon as the streaming owner leaves the scene.
+    pub owner: std::sync::Weak<()>,
+    pub generation: u64,
+    pub tiles: Vec<Option<u32>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TileCopy {
+    pub slot: usize,
+    pub source: Resource,
+    pub byte_offset: u64,
+    pub origin: [u32; 2],
+    pub extent: [u32; 2],
+}
+
+#[derive(Clone, Debug)]
+pub enum Op {
+    Draw {
+        program: Dispatch,
+        color: Resource,
+        depth: Resource,
+        clear: bool,
+        count: DrawCount,
+    },
+    Compute {
+        program: Dispatch,
+        groups: [u32; 3],
+    },
+    ComputeIndirect {
+        program: Dispatch,
+        args: Resource,
+        offset: u64,
+    },
+    UploadAtlas {
+        mapping: AtlasMapping,
+        /// Filled by the backend only after checking the last use of this physical image.
+        preserve: bool,
+        image: Resource,
+        spans: Vec<TileCopy>,
+    },
+    CopyStreamPage {
+        src: Resource,
+        dst: Resource,
+        bytes: usize,
+    },
+    ReadPixels {
+        image: Resource,
+        buffer: Resource,
+    },
+    WritePixels {
+        buffer: Resource,
+        image: Resource,
+    },
+    Dlss(Dlss),
+    BuildClusters {
+        records: Resource,
+        count: Resource,
+        vertices: Resource,
+        indices: Resource,
+        addresses: Resource,
+        output: Resource,
+    },
+    BuildClusterBottom {
+        record: Resource,
+        addresses: Resource,
+        clusters: Resource,
+        output: Resource,
+    },
+    BuildBlas {
+        vertices: Resource,
+        indices: Resource,
+        topology: Resource,
+        output: Resource,
+    },
+    BuildTlas {
+        instances: Vec<RayInstance>,
+        output: Resource,
+    },
+    RayQuery {
+        groups: [u32; 3],
+        program: Dispatch,
+        tlas: Resource,
+        blases: Vec<Resource>,
+    },
+    TraceRays {
+        extent: [u32; 2],
+        program: Dispatch,
+        tlas: Resource,
+        blases: Vec<Resource>,
+    },
+    HostRead(Resource),
+    Present(Resource),
+    Counters {
+        buffer: Resource,
+        first: usize,
+        labels: Vec<&'static str>,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Dlss {
+    pub color: Resource,
+    pub depth: Resource,
+    pub motion: Resource,
+    pub output: Resource,
+    pub jitter: [f32; 2],
+    pub hdr: bool,
+    pub reset: bool,
+}
+
+impl Op {
+    pub fn program(&self) -> Option<&Dispatch> {
+        match self {
+            Self::Draw { program, .. }
+            | Self::Compute { program, .. }
+            | Self::ComputeIndirect { program, .. }
+            | Self::RayQuery { program, .. }
+            | Self::TraceRays { program, .. } => Some(program),
+            _ => None,
+        }
+    }
+
+    pub(super) fn uses(&self) -> Vec<(Resource, Access)> {
+        let mut out = self.program().map_or_else(Vec::new, |p| p.bindings.clone());
+        match *self {
+            Self::Draw {
+                color,
+                depth,
+                clear,
+                count,
+                ..
+            } => {
+                out.push((
+                    color,
+                    if clear {
+                        Access::ColorClear
+                    } else {
+                        Access::ColorLoad
+                    },
+                ));
+                out.push((
+                    depth,
+                    if clear {
+                        Access::DepthClear
+                    } else {
+                        Access::DepthLoad
+                    },
+                ));
+                if let DrawCount::Indirect(r) | DrawCount::MeshIndirect { args: r, .. } = count {
+                    out.push((r, Access::Indirect));
+                }
+            }
+            Self::ComputeIndirect { args, .. } => out.push((args, Access::Indirect)),
+            Self::UploadAtlas {
+                image, ref spans, ..
+            } => {
+                out.push((image, Access::CopyDst));
+                let sources: BTreeSet<_> = spans.iter().map(|s| s.source).collect();
+                out.extend(sources.into_iter().map(|r| (r, Access::CopySrc)));
+            }
+            Self::CopyStreamPage { src, dst, .. } => {
+                out.extend([(src, Access::CopySrc), (dst, Access::CopyDst)])
+            }
+            Self::ReadPixels { image, buffer } => {
+                out.extend([(image, Access::CopySrc), (buffer, Access::CopyDst)])
+            }
+            Self::WritePixels { buffer, image } => {
+                out.extend([(buffer, Access::CopySrc), (image, Access::CopyDst)])
+            }
+            Self::Dlss(dlss) => out.extend([
+                (dlss.color, Access::SdkImageRead),
+                (dlss.depth, Access::SdkImageRead),
+                (dlss.motion, Access::SdkImageRead),
+                (dlss.output, Access::SdkImageWrite),
+            ]),
+            Self::BuildClusters {
+                records,
+                count,
+                vertices,
+                indices,
+                addresses,
+                output,
+            } => out.extend([
+                (records, Access::ClusterBuildInput),
+                (count, Access::ClusterBuildInput),
+                (vertices, Access::AccelerationInput),
+                (indices, Access::AccelerationInput),
+                (addresses, Access::ClusterBuildInput),
+                (output, Access::AccelerationWrite),
+            ]),
+            Self::BuildClusterBottom {
+                record,
+                addresses,
+                clusters,
+                output,
+            } => out.extend([
+                (record, Access::ClusterBuildInput),
+                (addresses, Access::ClusterBuildInput),
+                (clusters, Access::AccelerationRead),
+                (output, Access::AccelerationWrite),
+            ]),
+            Self::BuildBlas {
+                vertices,
+                indices,
+                output,
+                ..
+            } => out.extend([
+                (vertices, Access::AccelerationInput),
+                (indices, Access::AccelerationInput),
+                (output, Access::AccelerationWrite),
+            ]),
+            Self::BuildTlas {
+                ref instances,
+                output,
+            } => {
+                out.extend(
+                    instances
+                        .iter()
+                        .map(|i| i.blas)
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .map(|r| (r, Access::AccelerationRead)),
+                );
+                out.push((output, Access::AccelerationWrite));
+            }
+            Self::TraceRays {
+                tlas, ref blases, ..
+            } => {
+                out.push((tlas, Access::RayAcceleration));
+                out.extend(blases.iter().map(|r| (*r, Access::RayAcceleration)));
+            }
+            Self::RayQuery {
+                tlas, ref blases, ..
+            } => {
+                out.push((tlas, Access::ComputeAcceleration));
+                out.extend(blases.iter().map(|r| (*r, Access::ComputeAcceleration)));
+            }
+            Self::Present(r) => out.push((r, Access::CopySrc)),
+            Self::HostRead(r) | Self::Counters { buffer: r, .. } => out.push((r, Access::HostRead)),
+            _ => (),
+        }
+        out
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Queue {
+    Graphics,
+    Compute,
+    Transfer,
+}
+
+/// Stable profiling category, independent of queue, command type and display name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PassPhase {
+    Culling,
+    Pyramids,
+    Raster,
+    Bins,
+    Shade,
+    Lighting,
+    Denoise,
+    Motion,
+    Animation,
+    Post,
+    Overlay,
+    RayTracing,
+    Transfer,
+    Counters,
+    Present,
+    Compute,
+}
+
+impl PassPhase {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Culling => "culling",
+            Self::Pyramids => "pyramids",
+            Self::Raster => "raster",
+            Self::Bins => "bins",
+            Self::Shade => "shade",
+            Self::Lighting => "lighting",
+            Self::Denoise => "denoise",
+            Self::Motion => "motion",
+            Self::Animation => "animation",
+            Self::Post => "post",
+            Self::Overlay => "overlay",
+            Self::RayTracing => "ray_tracing",
+            Self::Transfer => "transfer",
+            Self::Counters => "counters",
+            Self::Present => "present",
+            Self::Compute => "compute",
+        }
+    }
+}
+
+pub struct Pass {
+    pub phase: PassPhase,
+    pub queue: Queue,
+    pub name: String,
+    pub op: Op,
+    pub after: Vec<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Barrier {
+    pub resource: Resource,
+    pub from: Vec<Access>,
+    pub to: Access,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Step {
+    pub index: usize,
+    pub parents: Vec<usize>,
+    pub barriers: Vec<Barrier>,
+}

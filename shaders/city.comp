@@ -51,39 +51,50 @@ float streetLevel(uvec3 tex,vec2 xy,uint lod,uint channel){
 }
 float streetCoverage(uvec3 tex,vec2 xy,vec2 u,vec2 v,uint channel){
     vec2 major=dot(u,u)>dot(v,v)?u:v;
-    float span=length(major);
-    float minor=abs(u.x*v.y-u.y*v.x)/max(span,.001);
+    float rawSpan=length(major);
+    float span=min(rawSpan,16.);
+    if(rawSpan>.001) major*=span/rawSpan;
+    float minor=min(abs(u.x*v.y-u.y*v.x)/max(rawSpan,.001),16.);
     uint last=texels[tex.x+3u];
-    float lod=clamp(log2(max(1.,max(minor,span*.25)*1.5)),0.,float(last));
+    float spread=smoothstep(.15,.75,span);
+    float lod=clamp(log2(max(1.,max(minor,span*.25)*mix(1.,1.5,spread))),0.,float(last));
     uint lo=uint(lod),hi=min(last,lo+1u);
+    vec2 stepVec=major*spread;
     float sum=0.;
     for(int i=0;i<4;i++){
-        vec2 q=xy+major*((float(i)-1.5)*.25);
+        vec2 q=xy+stepVec*((float(i)-1.5)*.25);
         float a=streetLevel(tex,q,lo,channel);
         sum+=mix(a,streetLevel(tex,q,hi,channel),fract(lod));
     }
     return sum*.25;
 }
-float sunVisibility(vec3 p,vec3 n,uvec3 tex,vec2 slope,float scale,vec3 dx,vec3 dy,int kind) {
+float sunVisibility(vec3 p,vec3 n,uvec3 tex,vec2 slope,float scale,vec3 dx,vec3 dy,int kind,float distanceToEye) {
     vec2 xy=(p.xz-slope*p.y)*scale+vec2(tex.y)*.5-.5;
     if(any(lessThan(xy,vec2(10))) || any(greaterThan(xy,vec2(tex.y)-11.))) return 1.;
     vec3 ray=vec3(slope.x,1.,slope.y);
     float incidence=dot(n,ray);
     vec2 gradient=clamp(-n.xz/(scale*max(incidence,.12)),vec2(-2.5),vec2(2.5));
     float receiver=p.y+.24;
-    // Project one screen pixel onto the sun map. Oblique streets can span many texels along one axis.
-    vec2 u=(dx.xz-slope*dx.y)*scale, v=(dy.xz-slope*dy.y)*scale;
-    float span=max(length(u),length(v));
-    bool levelRoad=kind==0 && abs(p.y+.02)<.015;
-    bool levelWalk=kind==1 && abs(p.y-.20)<.015;
-    if(tex.z>tex.y && n.y>.999 && (levelRoad || levelWalk)){
+    bool levelRoad=kind==0 && abs(p.y+.02)<.08;
+    bool levelWalk=kind==1 && abs(p.y-.20)<.08;
+    if(tex.z>tex.y && n.y>.96 && (levelRoad || levelWalk)){
+        vec2 u=(dx.xz-slope*dx.y)*scale, v=(dy.xz-slope*dy.y)*scale;
+        float span=max(length(u),length(v));
         uint channel=levelWalk?8u:0u;
-        if(span<.45) return streetLevel(tex,xy,0u,channel);
+        if(span<=.15) return streetLevel(tex,xy,0u,channel);
         return streetCoverage(tex,xy,u,v,channel);
     }
-    if(span<.5) return shadowTap(xy,receiver,gradient,tex);
-    float width=smoothstep(.5,2.,span);
-    u*=width*min(1.,10./max(length(u),.01)); v*=width*min(1.,10./max(length(v),.01));
+    // Bound sliver-triangle derivative spikes on vertical walls and trim before PCF filtering.
+    float maxWallStep=max(.35,distanceToEye*6./float(screen.y));
+    float dxLen=length(dx), dyLen=length(dy);
+    if(dxLen>maxWallStep) dx*=maxWallStep/dxLen;
+    if(dyLen>maxWallStep) dy*=maxWallStep/dyLen;
+    // Project one screen pixel onto the sun map. Oblique surfaces can span several texels.
+    vec2 u=(dx.xz-slope*dx.y)*scale, v=(dy.xz-slope*dy.y)*scale;
+    float span=max(length(u),length(v));
+    if(span<.35) return shadowTap(xy,receiver,gradient,tex);
+    float width=smoothstep(.35,1.8,span);
+    u*=width*min(1.,8./max(length(u),.01)); v*=width*min(1.,8./max(length(v),.01));
     float sum=0.;
     for(int j=0;j<3;j++) for(int i=0;i<3;i++){
         vec2 offset=(float(i-1)*u+float(j-1)*v)/3.;
@@ -106,39 +117,51 @@ float cafeSign(vec2 p,float seed) {
     uint g=glyph[letters[shop*5+q.x/4]];
     return float((g>>uint(q.y*3+2-q.x%4))&1u);
 }
+vec3 windowGlass(vec3 p,vec3 n,vec3 view,vec2 cell) {
+    vec3 reflected=reflect(-view,n);
+    float wallId=floor((abs(n.x)>.5?p.x:p.z)/3.);
+    float room=hash21(cell+vec2(wallId*17.3,wallId*5.7));
+    vec3 interior=mix(vec3(.042,.082,.094),vec3(.42,.26,.11),smoothstep(.72,.95,room));
+    float shade=step(.48,room)*.18;
+    interior=mix(interior,vec3(.28,.29,.26),shade);
+    float fresnel=.18+.54*pow(1.-clamp(abs(dot(n,view)),0.,1.),3.);
+    return mix(interior,sky(reflected)*(.52+.22*max(reflected.y,0.)),fresnel);
+}
 vec3 facade(int kind, float s, vec3 p, vec3 n, vec3 view, float footprint) {
     vec3 masonry=kind==2 ? mix(vec3(.16,.28,.32),vec3(.26,.36,.4),s) :
         kind==3 ? mix(vec3(.30,.112,.068),vec3(.58,.34,.225),s) : mix(vec3(.47,.44,.35),vec3(.67,.64,.55),s);
     if(n.y>.6) return masonry*.79;
     float u=abs(n.x)>.5?-sign(n.x)*p.z:sign(n.z)*p.x;
-    float pitch=kind==2?2.22:2.97, floorH=kind==2?3.18:2.95;
-    vec2 g=vec2(u/pitch+s*4.,(p.y-3.65)/floorH);
+    float pitch=3.0, floorH=kind==2?3.18:2.95;
+    vec2 g=vec2((u+1.5)/pitch,(p.y-3.58)/floorH);
     vec2 edge=abs(fract(g)-.5);
-    vec2 width=kind==2?vec2(.467,.426):vec2(.291,.319);
+    vec2 width=kind==2?vec2(.455,.347):vec2(.365,.345);
     float aa=clamp(footprint/min(pitch,floorH),.008,.19);
     float win=band(edge.x,width.x,aa)*band(edge.y,width.y,aa);
-    float room=hash21(floor(g)+floor(s*130.));
-    vec3 reflectCol=mix(vec3(.050,.102,.13),vec3(.27,.44,.52),clamp(.37+.56*view.y+.24*sin(u*.09+s*9.)+.16*sin(p.y*.102),0.,1.));
-    vec3 glass=mix(reflectCol*(.70+.38*room),vec3(.67,.42,.19),smoothstep(.89,.98,room)*.72);
-    float shade=step(fract(g.y),.68+room*.32)*step(.46,room);
-    glass=mix(glass,vec3(.32,.33,.29),shade*.24);
-    glass*=1.-.32*band(fract(g.x)-.51,.018,aa);
+    vec3 glass=windowGlass(p,n,view,floor(g));
+    glass*=1.-.28*band(fract(g.x)-.5,.012,aa);
     if(kind==3 && footprint<.11) {
         vec2 brick=vec2(u*2.7+mod(floor(p.y*5.6),2.)*.5,p.y*5.6);
         masonry*=.91+.13*hash21(floor(brick))+.13*(1.-smoothstep(.015,.075,min(fract(brick.x),fract(brick.y))));
     }
-    float sill=band(fract(g.y)-.128,.025,aa);
-    vec3 upper=mix(masonry*(.90+.18*sill),glass,win);
-    if(p.y<3.55) {
-        vec3 paint=shopPaint(s);
-        if(p.y>2.62) {
-            vec2 sign=vec2(mod(u+s*3.,8.)-2.7,p.y-2.71)/.105;
+    float frame=max(
+        band(edge.x-width.x,.022,aa)*step(edge.y,width.y+.03),
+        band(edge.y-width.y,.020,aa)*step(edge.x,width.x+.03)
+    );
+    vec3 trimCol=vec3(.53,.51,.44);
+    vec3 wallCol=mix(masonry,trimCol,frame*.65);
+    vec3 upper=mix(wallCol,glass,win);
+    if(p.y<3.42) {
+        if(p.y>3.02) {
+            vec3 paint=shopPaint(s);
+            vec2 sign=vec2(mod(u+1.5,9.)-2.7,p.y-3.06)/.075;
             return mix(paint,vec3(.92,.85,.63),cafeSign(sign,s)*(1.-smoothstep(.025,.10,footprint)));
         }
-        vec2 shop=vec2(u*.52,p.y/2.60);
-        float pane=band(fract(shop.x)-.5,.468,aa)*band(fract(shop.y)-.55,.385,aa);
-        vec3 interior=mix(vec3(.052,.091,.088),vec3(.37,.255,.125),smoothstep(.54,.78,noise2(vec2(u*.72,p.y*1.7))));
-        return mix(masonry*.78,mix(interior,reflectCol,.33),pane);
+        vec2 shop=vec2((u+1.5)/pitch,(p.y-.24)/2.80);
+        vec2 sEdge=abs(fract(shop)-.5);
+        float pane=band(sEdge.x,.455,aa)*band(sEdge.y,.42,aa);
+        vec3 shopGlass=windowGlass(p,n,view,vec2(floor(shop.x),-1.));
+        return mix(masonry*.78,shopGlass,pane);
     }
     return upper;
 }
@@ -169,7 +192,7 @@ vec3 shadeFootprint(uint pixel,vec3 pos,vec3 normal,vec3 view,vec2 uv,Instance o
     vec2 slope=vec2(uintBitsToFloat(texels[obj.tex.x]),uintBitsToFloat(texels[obj.tex.x+1u]));
     vec3 L=normalize(vec3(slope.x,1.,slope.y));
     float direct=max(dot(L,normal),0.);
-    float shadow=direct>0.?sunVisibility(pos,normal,obj.tex.xyz,slope,uintBitsToFloat(texels[obj.tex.x+2u]),dx,dy,kind):0.;
+    float shadow=direct>0.?sunVisibility(pos,normal,obj.tex.xyz,slope,uintBitsToFloat(texels[obj.tex.x+2u]),dx,dy,kind,distanceToEye):0.;
 #ifdef CITY_RECEIVERS
     // Encode receiver kind and sun visibility independently of the procedural albedo.
     return vec3(shadow, pow(float(kind+1)/32.,2.2), 1.);
@@ -198,11 +221,10 @@ vec3 shadeFootprint(uint pixel,vec3 pos,vec3 normal,vec3 view,vec2 uv,Instance o
     else if(kind==16) color=vec3(.31,.29,.26);
     else if(kind==17) color=vec3(.40,.26,.10)+vec3(.54,.40,.22)*pow(max(dot(normal,normalize(L+view)),0.),36.);
     else if(kind==18) {
-        vec3 reflected=reflect(-view,normal);
-        float room=hash21(floor(pos.xz*.37)+floor(pos.y*.34));
-        vec3 interior=mix(vec3(.036,.069,.076),vec3(.31,.19,.085),smoothstep(.71,.94,room));
-        float fresnel=.18+.58*pow(1.-abs(dot(normal,view)),3.);
-        color=mix(interior,sky(reflected)*(.55+.21*max(reflected.y,0.)),fresnel);
+        float u=abs(normal.x)>.5?-sign(normal.x)*pos.z:sign(normal.z)*pos.x;
+        float floorStep=s<.5?3.18:2.95;
+        vec2 cell=pos.y<3.42?vec2(floor((u+1.5)/3.),-1.):vec2(floor((u+1.5)/3.),floor((pos.y-3.58)/floorStep));
+        color=windowGlass(pos,normal,view,cell);
     }
     else if(kind==19) color=shopPaint(hash21(floor(pos.xz*.34)));
     else color=vec3(.53,.51,.44);

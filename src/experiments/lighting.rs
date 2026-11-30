@@ -16,12 +16,10 @@ pub(super) const MODULE: SceneModule = SceneModule {
         Ok(())
     },
 };
-use crate::render::FrameGraph;
-
 use crate::{
     engine::Engine,
     rdg::Shader,
-    render::{Camera, Forward, MaterialPrograms, Snapshot, Technique},
+    render::{Camera, Forward, FrameGraph, MaterialPrograms, Snapshot, Technique, spirv},
     scene::*,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -34,12 +32,6 @@ pub const SETTING: &str = "lab.lighting";
 const PROGRAM: &str = "Lighting experiment";
 pub(crate) const EMITTER: &str = "lab.lighting.emitter";
 pub(crate) const GRID: &str = "lab.lighting.grid";
-
-macro_rules! spirv {
-    ($shader:literal) => {
-        include_bytes!(concat!(env!("OUT_DIR"), "/", $shader, ".spv"))
-    };
-}
 
 pub(super) mod geometry;
 mod pipeline;

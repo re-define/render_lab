@@ -58,10 +58,17 @@ impl<const N: usize> From<&'static [u8; N]> for MaterialCode {
         bytes.as_slice().into()
     }
 }
+macro_rules! spirv {
+    ($name:literal) => {
+        include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv"))
+    };
+}
+pub(crate) use spirv;
+
 macro_rules! material_code {
     ($name:literal) => {
         $crate::render::MaterialCode {
-            display: include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv")),
+            display: $crate::render::spirv!($name),
             linear: Some(include_bytes!(concat!(
                 env!("OUT_DIR"),
                 "/",

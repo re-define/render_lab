@@ -65,12 +65,7 @@ use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-macro_rules! spv {
-    ($name:literal) => {
-        include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv"))
-    };
-}
-use spv;
+use crate::render::spirv as spv;
 
 pub const SETTING: &str = "lab.surface-effects";
 const WATER: &str = "Cascade water";

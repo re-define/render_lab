@@ -75,27 +75,35 @@ void main(){
     surfaceTriangle(item,vis.y,clip,pos,norms,uv,mask);
     vec2 xy=vec2(pixelCoord)+.5,stepNdc=2./vec2(screen);
     vec2 ndc=xy*stepNdc-1.;vec3 b=barycentric(clip,ndc);
-    vec3 n=norms*b;if(dot(n,n)<1e-12)n=cross(pos[1]-pos[0],pos[2]-pos[0]);
+    vec2 surfaceUv=uv*b;
+    vec3 n=norms*b;
+    if(pbrPalette(obj.mr.xyz)){
+        int dom=(b.x>=b.y && b.x>=b.z)?0:(b.y>=b.z?1:2);
+        surfaceUv=uv[dom];
+        int t0=int(round(uv[0].x)),t1=int(round(uv[1].x)),t2=int(round(uv[2].x));
+        if(t0!=t1 || t1!=t2) n=norms[dom];
+    }
+    if(dot(n,n)<1e-12)n=cross(pos[1]-pos[0],pos[2]-pos[0]);
     vec3 N=normalize(n),V=normalize(eye.xyz-pos*b),L=normalize(vec3(-.45,.8,.65));
     if(dot(N,V)<0.)N=-N;
-    uvec2 tex=min(uvec2(fract(uv*b)*vec2(obj.tex.yz)),obj.tex.yz-1u);
+    uvec2 tex=min(uvec2(fract(surfaceUv)*vec2(obj.tex.yz)),obj.tex.yz-1u);
 #ifdef NEURAL_BASE_COLOR
     vec3 encodedColor=decodeTextureGrid(obj.tex.x,tex);
 #elif defined(GAUSSIAN_BASE_COLOR)
-    vec3 encodedColor=gaussianColor(obj.tex.x,uv*b);
+    vec3 encodedColor=gaussianColor(obj.tex.x,surfaceUv);
 #else
     vec3 encodedColor=unpackUnorm4x8(texels[obj.tex.x+tex.y*obj.tex.y+tex.x]).rgb;
 #endif
 #ifdef FILTERED_BASE_COLOR
-    vec2 coord=clamp((uv*b)*vec2(obj.tex.yz)-.5,vec2(0),vec2(obj.tex.yz-1u));
+    vec2 coord=clamp(surfaceUv*vec2(obj.tex.yz)-.5,vec2(0),vec2(obj.tex.yz-1u));
     uvec2 lo=uvec2(coord),hi=min(lo+1,obj.tex.yz-1u);
     vec2 f=fract(coord);
     vec3 x0=mix(unpackUnorm4x8(texels[obj.tex.x+lo.y*obj.tex.y+lo.x]).rgb,unpackUnorm4x8(texels[obj.tex.x+lo.y*obj.tex.y+hi.x]).rgb,f.x);
     vec3 x1=mix(unpackUnorm4x8(texels[obj.tex.x+hi.y*obj.tex.y+lo.x]).rgb,unpackUnorm4x8(texels[obj.tex.x+hi.y*obj.tex.y+hi.x]).rgb,f.x);
     encodedColor=mix(x0,x1,f.y);
 #endif
-    obj.params.xy=pbrFactors(obj.params.xy,obj.mr.xyz,uv*b);
-    vec3 albedo=obj.color.rgb*(pbrPalette(obj.mr.xyz)?pbrPaletteColor(obj.mr.xyz,uv*b):pow(encodedColor,vec3(2.2)));
+    obj.params.xy=pbrFactors(obj.params.xy,obj.mr.xyz,surfaceUv);
+    vec3 albedo=obj.color.rgb*(pbrPalette(obj.mr.xyz)?pbrPaletteColor(obj.mr.xyz,surfaceUv):pow(encodedColor,vec3(2.2)));
 #ifdef POSITION_FOOTPRINT_MATERIAL
     // Differentiate homogeneous barycentrics at the pixel centre. A neighbour
     // across the triangle edge or the horizon need not lie on this receiver.
@@ -105,13 +113,13 @@ void main(){
     float det=dot(cross(x,y),vec3(1));
     vec3 dbx=cross(-cw*stepNdc.x,y),dby=cross(x,-cw*stepNdc.y);
     vec3 dx=pos*((dbx-b*dot(dbx,vec3(1)))/det),dy=pos*((dby-b*dot(dby,vec3(1)))/det);
-    vec3 light=shadeFootprint(pixel,pos*b,N,V,uv*b,obj,dx,dy);
+    vec3 light=shadeFootprint(pixel,pos*b,N,V,surfaceUv,obj,dx,dy);
 #elif defined(PIXEL_POSITION_MATERIAL)
-    vec3 light=shadePosition(pixel,albedo,pos*b,N,V,uv*b,obj);
+    vec3 light=shadePosition(pixel,albedo,pos*b,N,V,surfaceUv,obj);
 #elif defined(POSITION_MATERIAL)
-    vec3 light=shadePosition(albedo,pos*b,N,V,uv*b,obj);
+    vec3 light=shadePosition(albedo,pos*b,N,V,surfaceUv,obj);
 #elif defined(SURFACE_MATERIAL)
-    vec3 light=shadeSurface(albedo,N,uv*b,obj);
+    vec3 light=shadeSurface(albedo,N,surfaceUv,obj);
 #elif defined(LIGHTING_MATERIAL)
     vec3 light=shadeLighting(pixel,albedo,pos*b,N,V,obj);
 #else

@@ -50,10 +50,7 @@ pub(super) fn surface_table<T: bytemuck::Pod>(
             "Append ordinary surface records",
             Op::Compute {
                 program: Dispatch {
-                    shader: Shader::Compute(include_bytes!(concat!(
-                        env!("OUT_DIR"),
-                        "/surface_tail.comp.spv"
-                    ))),
+                    shader: Shader::Compute(spirv!("surface_tail.comp")),
                     bindings: vec![(data, R), (buffer, RW)],
                     push: bytemuck::bytes_of(&[count * words, n]).to_vec(),
                 },
@@ -134,9 +131,9 @@ pub(crate) fn resolve(
         "Classify visible pixels",
         classify(
             if lighting.linear_hdr {
-                include_bytes!(concat!(env!("OUT_DIR"), "/classify_hdr.comp.spv"))
+                spirv!("classify_hdr.comp")
             } else {
-                include_bytes!(concat!(env!("OUT_DIR"), "/classify.comp.spv"))
+                spirv!("classify.comp")
             },
             output,
         ),
@@ -146,10 +143,7 @@ pub(crate) fn resolve(
         "Allocate material bins",
         Op::Compute {
             program: Dispatch {
-                shader: Shader::Compute(include_bytes!(concat!(
-                    env!("OUT_DIR"),
-                    "/allocate.comp.spv"
-                ))),
+                shader: Shader::Compute(spirv!("allocate.comp")),
                 bindings: vec![(bins, RW), (args, W)],
                 push: (models.len() as u32).to_ne_bytes().to_vec(),
             },
@@ -159,10 +153,7 @@ pub(crate) fn resolve(
     g.pass_in(
         PassPhase::Bins,
         "Scatter visible pixels",
-        classify(
-            include_bytes!(concat!(env!("OUT_DIR"), "/scatter.comp.spv")),
-            list,
-        ),
+        classify(spirv!("scatter.comp"), list),
     );
     let scene_lights = (s.scene.lights.present && models.iter().any(|k| k.scene_lit.is_some()))
         .then(|| g.resident_input("Scene light instances", s.scene.lights.bytes.clone()));
@@ -226,10 +217,7 @@ pub(super) fn tone_map(g: &mut FrameGraph, output: Resource) -> Resource {
         "Tone map linear scene color",
         Op::Compute {
             program: Dispatch {
-                shader: Shader::Compute(include_bytes!(concat!(
-                    env!("OUT_DIR"),
-                    "/tone_map.comp.spv"
-                ))),
+                shader: Shader::Compute(spirv!("tone_map.comp")),
                 bindings: vec![(output, R), (ldr, W)],
                 push: bytemuck::bytes_of(&[w, h]).to_vec(),
             },

@@ -1,6 +1,58 @@
 use super::*;
 use vk::{AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as S};
-use vulkanalia::vk::ExtMeshShaderExtensionDeviceCommands;
+use vulkanalia::vk::{
+    ExtDescriptorHeapExtensionDeviceCommands, ExtMeshShaderExtensionDeviceCommands,
+};
+
+pub(super) struct Recorder {
+    pub(super) barriers_count: [usize; 3],
+    pub(super) gpu: Arc<Gpu>,
+    pub(super) pool: vk::CommandPool,
+    pub(super) cmd: vk::CommandBuffer,
+    pub(super) query: vk::QueryPool,
+    pub(super) raster: Vec<Option<raster_queries::Pools>>,
+}
+
+impl Recorder {
+    pub(super) fn new(g: &Arc<Gpu>) -> Result<Self> {
+        unsafe {
+            let pool = g.dev.create_command_pool(
+                &vk::CommandPoolCreateInfo::builder().queue_family_index(g.family),
+                None,
+            )?;
+            let mut r = Self {
+                barriers_count: [0; 3],
+                gpu: g.clone(),
+                pool,
+                cmd: vk::CommandBuffer::null(),
+                query: vk::QueryPool::null(),
+                raster: Vec::new(),
+            };
+            r.cmd = g.dev.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::builder()
+                    .command_pool(pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )?[0];
+            r.query = g.dev.create_query_pool(
+                &vk::QueryPoolCreateInfo::builder()
+                    .query_type(vk::QueryType::TIMESTAMP)
+                    .query_count((2 * queues::MAX_STEPS_PER_COMMAND) as u32),
+                None,
+            )?;
+            Ok(r)
+        }
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        unsafe {
+            self.gpu.dev.destroy_query_pool(self.query, None);
+            self.gpu.dev.destroy_command_pool(self.pool, None)
+        }
+    }
+}
 pub(super) fn scope(a: Access) -> (S, A, L) {
     use Access::*;
     match a {

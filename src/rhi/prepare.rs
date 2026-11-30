@@ -1,0 +1,677 @@
+//! Materialize physical resources, uploads, acceleration structures, and pipelines for a frame slot.
+use super::*;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Default)]
+pub(super) struct UploadBytes {
+    pub(super) pipelines: usize,
+    pub(super) pipeline_ms: f64,
+    pub(super) resident: u64,
+    pub(super) dynamic: u64,
+    pub(super) tables: u64,
+    pub(super) skin_poses: u64,
+    pub(super) atlas: u64,
+}
+
+pub(super) struct ResidentBuffer {
+    pub(super) source: Weak<[u8]>,
+    pub(super) buffer: Arc<Buffer>,
+}
+
+impl Backend {
+    pub(super) fn prepare(
+        &mut self,
+        plan: &FramePlan,
+        index: usize,
+        reuse: &transient::Reuse,
+    ) -> Result<UploadBytes> {
+        self.timelines.publish_stream_copies(&self.pending)?;
+        self.prune_stream_pages();
+        self.release_expired_atlases();
+        self.update_stream_pressure(&plan.graph);
+        let g = &self.gpu;
+        let graph = &plan.graph;
+        let slot = &mut self.slots[index];
+        ensure!(
+            graph
+                .extent
+                .iter()
+                .chain(&graph.output_extent())
+                .all(|&d| d <= g.limits.max_image_dimension_2d),
+            "viewport exceeds device limits"
+        );
+        let ray_vertices: BTreeSet<_> = graph
+            .passes
+            .iter()
+            .flat_map(|p| match p.op {
+                Op::BuildBlas {
+                    vertices, indices, ..
+                } => vec![vertices, indices],
+                Op::BuildClusters {
+                    records,
+                    count,
+                    vertices,
+                    indices,
+                    addresses,
+                    ..
+                } => vec![records, count, vertices, indices, addresses],
+                Op::BuildClusterBottom {
+                    record, addresses, ..
+                } => vec![record, addresses],
+                _ => vec![],
+            })
+            .collect();
+        for pass in &graph.passes {
+            match &pass.op {
+                Op::TraceRays {
+                    extent, program, ..
+                } => {
+                    ensure!(
+                        g.ray_caps.pipeline,
+                        "RT pass requires VK_KHR_ray_tracing_pipeline"
+                    );
+                    g.ray
+                        .as_ref()
+                        .context("RT experiment requires VK_KHR_ray_tracing_pipeline")?
+                        .validate_dispatch(*extent, program.shader, &g.limits)
+                        .with_context(|| format!("ray pass {}", pass.name))?;
+                }
+                Op::RayQuery { .. } => ensure!(
+                    g.ray_caps.inline,
+                    "compute ray queries require VK_KHR_ray_query"
+                ),
+                Op::Dlss(_) => ensure!(
+                    g.ngx.is_some(),
+                    "{}",
+                    g.dlss_unavailable.as_deref().unwrap_or("DLSS unavailable")
+                ),
+                _ => {}
+            }
+        }
+        ensure!(
+            ray_vertices.is_empty() || g.ray.is_some(),
+            "acceleration structure builds require VK_KHR_acceleration_structure"
+        );
+        if slot.heap.slots.len() < graph.resources.len() {
+            // A descriptor heap reservation stays bound even after timeline retirement.
+            // Release every recording, including passes absent from the new graph,
+            // before the allocator can reuse the old heap's address for either slot.
+            for recorder in &slot.recorders {
+                unsafe {
+                    g.dev
+                        .reset_command_pool(recorder.pool, vk::CommandPoolResetFlags::empty())?;
+                }
+            }
+            // Streaming changes the resource count near every upload. Grow in tiers so
+            // adding one page does not replace the slot's hardware heap each time.
+            let needed = graph.resources.len();
+            let capacity = needed.checked_next_power_of_two().unwrap_or(needed);
+            slot.heap = Heap::new(g, capacity, index).or_else(|err| {
+                if capacity == needed {
+                    Err(err)
+                } else {
+                    Heap::new(g, needed, index)
+                }
+            })?;
+        }
+        slot.bind_layout(graph);
+        self.paged_assets
+            .retain(|_, entry| entry.strong_count() > 0);
+        self.resident
+            .retain(|_, resource| resource.source.strong_count() != 0);
+        self.histories.retain(|(key, _, extent), _| {
+            graph
+                .histories
+                .iter()
+                .any(|(&r, &current)| current == *key && *extent == graph.history_extent(r))
+        });
+        let mut resident_upload_bytes = 0;
+        let mut atlas_bytes = 0;
+        let mut pipelines = 0;
+        let mut pipeline_ms = 0.;
+        let mut dynamic_bytes = 0;
+        let mut skin_pose_bytes = 0;
+        let mut table_bytes = 0;
+        let mut pooled = HashMap::<usize, Arc<Buffer>>::new();
+
+        self.static_blas.prune();
+        let resident_source = |r: Resource| match &graph.resources[r.0].1 {
+            Storage::Buffer { initial, .. }
+                if graph.resident_inputs.contains(&r) && !plan.written[r.0] =>
+            {
+                initial.as_ref()
+            }
+            _ => None,
+        };
+        let static_inputs = graph
+            .passes
+            .iter()
+            .filter_map(|p| {
+                let Op::BuildBlas {
+                    vertices,
+                    topology,
+                    output,
+                    ..
+                } = p.op
+                else {
+                    return None;
+                };
+                Some((
+                    output,
+                    [resident_source(vertices)?, resident_source(topology)?],
+                ))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let tile_images: BTreeSet<_> = graph
+            .passes
+            .iter()
+            .filter_map(|p| match p.op {
+                Op::UploadAtlas { image, .. } => Some(image),
+                _ => None,
+            })
+            .collect();
+        let mut claimed = BTreeSet::new();
+        for (i, (name, s)) in graph.resources.iter().enumerate() {
+            let resource = Resource(i);
+            if plan.unused.contains(&resource) {
+                slot.resources[i] = Physical::Vacant;
+                slot.heap.slots[i] = None;
+                continue;
+            }
+            let tag = Purpose {
+                name,
+                class: if tile_images.contains(&resource) {
+                    Class::StreamTexture
+                } else {
+                    Class::Transient
+                },
+                owner: graph.scratch_owners.get(&resource).copied(),
+                slot: Some(index),
+            };
+            let prefer_local = graph.local_buffers.contains(&resource);
+            let mut usage = vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::TRANSFER_DST
+                | vk::BufferUsageFlags::TRANSFER_SRC
+                | vk::BufferUsageFlags::INDIRECT_BUFFER;
+            if ray_vertices.contains(&Resource(i)) {
+                usage |= vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
+            }
+            let shared = if let Some(page) = graph.physical_pages.get(&resource) {
+                page.retirement.get_or_init(|| self.page_retirement.clone());
+                let entry = self.stream_pages.entry((page.pool, page.slot));
+                let pair = match entry {
+                    std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        ensure!(
+                            !page.complete.load(std::sync::atomic::Ordering::Acquire),
+                            "resident stream page belongs to another Vulkan device"
+                        );
+                        match Buffer::device(
+                            g,
+                            crate::streaming::PAGE_BYTES as u64,
+                            usage,
+                            Class::StreamPage.named(name),
+                        ) {
+                            Ok(buffer) => e.insert((Arc::downgrade(page), Arc::new(buffer))),
+                            Err(err)
+                                if err.is::<memory::BudgetExceeded>()
+                                    || err.downcast_ref::<vk::ErrorCode>()
+                                        == Some(&vk::ErrorCode::OUT_OF_DEVICE_MEMORY) =>
+                            {
+                                let _ = page.failure.set(
+                                    crate::streaming::UploadFailure::Capacity(err.to_string()),
+                                );
+                                slot.resources[i] = Physical::Vacant;
+                                slot.heap.slots[i] = None;
+                                continue;
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                };
+                pair.0 = Arc::downgrade(page);
+                Some(pair.1.clone())
+            } else if let Some((source, lease)) = graph.upload_sources.get(&resource) {
+                if lease.failure.get().is_some() {
+                    slot.resources[i] = Physical::Vacant;
+                    slot.heap.slots[i] = None;
+                    continue;
+                }
+                match source {
+                    #[cfg(lab_directstorage)]
+                    crate::streaming::Upload::Direct(page) => {
+                        slot.resources[i] = match page.import(g.dev.handle()) {
+                            Ok(import) => Physical::External(import),
+                            Err(e) => {
+                                let _ = lease
+                                    .failure
+                                    .set(crate::streaming::UploadFailure::Import(e.to_string()));
+                                Physical::Vacant
+                            }
+                        };
+                        slot.heap.slots[i] = None;
+                        continue;
+                    }
+                    crate::streaming::Upload::Host(data) => {
+                        let mut b = Buffer::new(
+                            g,
+                            source.bytes() as u64,
+                            usage,
+                            false,
+                            Class::Transient.named("Stream staging"),
+                        )?;
+                        b.mapped(|v| {
+                            v[..source.bytes()].copy_from_slice(data);
+                            Ok(())
+                        })?;
+                        Some(Arc::new(b))
+                    }
+                }
+            } else if let Some(cache) = graph.cluster_caches.get(&resource) {
+                let Physical::Clusters(owner) = &slot.resources[cache.output.0] else {
+                    anyhow::bail!("CLAS version table requires its preceding triangle allocation")
+                };
+                Some(
+                    owner
+                        .versions
+                        .clone()
+                        .context("missing CLAS version table")?,
+                )
+            } else if let Some(&key) = graph.histories.get(&resource) {
+                let Storage::Buffer { bytes, .. } = *s else {
+                    unreachable!()
+                };
+                let key = (key, bytes, graph.history_extent(resource));
+                let entry = match self.histories.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let mut buffer = Buffer::new(
+                            g,
+                            bytes as u64,
+                            usage,
+                            prefer_local,
+                            Class::History.named(name),
+                        )?;
+                        buffer.mapped(|data| {
+                            data.fill(0);
+                            Ok(())
+                        })?;
+                        entry.insert(Arc::new(buffer))
+                    }
+                };
+                Some(entry.clone())
+            } else if let Some(&leader) = reuse.groups.get(&resource) {
+                let Storage::Buffer { bytes, .. } = graph.resources[leader.0].1 else {
+                    unreachable!()
+                };
+                let buffer = match pooled.entry(leader.0) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let old = slot.resources.get(leader.0).and_then(|item| match item {
+                            Physical::SharedBuffer(b)
+                                if b.class == Class::Transient
+                                    && b.size == bytes as u64
+                                    && b.usage == usage
+                                    && b.prefer_local == prefer_local
+                                    && claimed.insert(b.address) =>
+                            {
+                                Some(b.clone())
+                            }
+                            _ => None,
+                        });
+                        let b = match old {
+                            Some(b) => b,
+                            None => Arc::new(Buffer::new(
+                                g,
+                                bytes as u64,
+                                usage,
+                                prefer_local,
+                                Purpose {
+                                    name: &graph.resources[leader.0].0,
+                                    ..tag
+                                },
+                            )?),
+                        };
+                        entry.insert(b)
+                    }
+                };
+                Some(buffer.clone())
+            } else if let Some(&allow_growth) = graph.asset_tables.get(&resource) {
+                let table = &graph.tables[&resource];
+                let key = (table.version(), usage.bits());
+                if let Some(buffer) = self.paged_assets.get(&key).and_then(Weak::upgrade) {
+                    Some(buffer)
+                } else {
+                    let bytes = table.bytes().max(4) as u64;
+                    // Editable raw atlases may grow into the remainder of one 64 KiB extent.
+                    // Immutable compressed payloads and small tables keep exact sizes.
+                    let capacity = if allow_growth && bytes >= 65536 {
+                        bytes
+                            .next_multiple_of(65536)
+                            .min(u64::from(g.limits.max_storage_buffer_range))
+                    } else {
+                        bytes
+                    };
+                    // Only this retired slot may surrender its reference. A live reader
+                    // retains the old immutable buffer and forces copy-on-write.
+                    let old = std::mem::replace(&mut slot.resources[i], Physical::Vacant);
+                    let owned = match old {
+                        Physical::SharedBuffer(b)
+                            if b.table.is_some() && b.size == capacity && b.usage == usage =>
+                        {
+                            Arc::try_unwrap(b).ok()
+                        }
+                        _ => None,
+                    };
+                    let mut b = match owned {
+                        Some(buffer) => buffer,
+                        None => Buffer::new(g, capacity, usage, true, Class::Asset.named(name))?,
+                    };
+                    b.use_bytes(bytes);
+                    let prior = b.table.take();
+                    let n = b.mapped(|p| Ok(table.upload(prior.as_ref(), p)))? as u64;
+                    resident_upload_bytes += n;
+                    if Some(resource) == plan.material_atlas {
+                        atlas_bytes += n;
+                    }
+                    b.table = Some(table.clone());
+                    let b = Arc::new(b);
+                    self.paged_assets.insert(key, Arc::downgrade(&b));
+                    Some(b)
+                }
+            } else if graph.resident_inputs.contains(&resource) {
+                let Storage::Buffer {
+                    bytes,
+                    initial: Some(source),
+                } = s
+                else {
+                    unreachable!()
+                };
+                let key = (source.as_ptr() as usize, usage.bits());
+                if graph.stream_roots.contains(&resource) {
+                    self.stream_roots.insert(key);
+                }
+                let entry = match self.resident.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let mut buffer =
+                            Buffer::new(g, *bytes as u64, usage, true, Class::Asset.named(name))?;
+                        buffer.mapped(|data| {
+                            data[..source.len()].copy_from_slice(source);
+                            data[source.len()..].fill(0);
+                            Ok(())
+                        })?;
+                        resident_upload_bytes += source.len() as u64;
+                        entry.insert(ResidentBuffer {
+                            source: Arc::downgrade(source),
+                            buffer: Arc::new(buffer),
+                        })
+                    }
+                };
+                Some(entry.buffer.clone())
+            } else {
+                None
+            };
+            if let Some(buffer) = shared {
+                let bound = match s {
+                    Storage::Buffer { bytes, .. } => *bytes as u64,
+                    _ => buffer.size,
+                };
+                slot.heap.write(g, i, &buffer, bound)?;
+                slot.resources[i] = Physical::SharedBuffer(buffer);
+                continue;
+            }
+            if let Storage::Acceleration(shape) = s
+                && let Some(&sources) = static_inputs.get(&resource)
+            {
+                slot.resources[i] = self.static_blas.bind(g, *shape, sources, tag)?;
+                slot.heap.slots[i] = None;
+                continue;
+            }
+            let growable = graph.scratch_owners.contains_key(&resource);
+            let matches = match (&slot.resources[i], s) {
+                (Physical::Buffer(b), Storage::Buffer { bytes, .. }) => {
+                    let fits = if growable {
+                        b.size >= *bytes as u64
+                    } else {
+                        b.size == *bytes as u64
+                    };
+                    fits && b.prefer_local == prefer_local && b.usage == usage
+                }
+                (Physical::Clusters(c), Storage::Acceleration(shape)) => c.shape == *shape,
+                (Physical::Acceleration(a), Storage::Acceleration(shape)) => a.shape == *shape,
+                (Physical::Image(image, desc), _) => {
+                    s.image(graph.extent) == Some(*desc)
+                        && image.usage == Image::usage_for(desc.format, plan.image_usage[i])
+                }
+                _ => false,
+            };
+            if !matches {
+                slot.heap.slots[i] = None;
+                let item = match s {
+                    Storage::Buffer { bytes, .. } if growable => {
+                        Physical::Buffer(slot::allocate_scratch(g, *bytes as u64, usage, tag)?)
+                    }
+                    Storage::Buffer { bytes, .. } => {
+                        Physical::Buffer(Buffer::new(g, *bytes as u64, usage, prefer_local, tag)?)
+                    }
+                    Storage::Color | Storage::Depth | Storage::Image(_) => {
+                        let desc = s.image(graph.extent).unwrap();
+                        ensure!(
+                            desc.extent
+                                .iter()
+                                .all(|&dim| dim != 0 && dim <= g.limits.max_image_dimension_2d),
+                            "image extent exceeds device limits"
+                        );
+                        Physical::Image(
+                            Image::new(
+                                g,
+                                desc,
+                                Image::usage_for(desc.format, plan.image_usage[i]),
+                                tag,
+                            )?,
+                            desc,
+                        )
+                    }
+                    Storage::Acceleration(
+                        shape @ (AccelerationShape::TriangleClusters { .. }
+                        | AccelerationShape::ClusterBottom { .. }),
+                    ) => Physical::Clusters(Box::new(clusters::Allocation::new(g, *shape, tag)?)),
+                    Storage::Acceleration(shape) => {
+                        Physical::Acceleration(Box::new(ray::Acceleration::new(g, *shape, tag)?))
+                    }
+                };
+                slot.resources[i] = item;
+            }
+            if let Physical::Buffer(b) = &mut slot.resources[i] {
+                if let Some(table) = graph.tables.get(&resource) {
+                    ensure!(!plan.written[i], "snapshot table is immutable");
+                    if !b.table.as_ref().is_some_and(|t| t.identical(table)) {
+                        let old = b.table.take();
+                        let n = b.mapped(|p| Ok(table.upload(old.as_ref(), p)))? as u64;
+                        if plan.skin_pages.contains(&resource) {
+                            skin_pose_bytes += n;
+                        } else {
+                            table_bytes += n;
+                        }
+                        dynamic_bytes += n;
+                        b.table = Some(table.clone());
+                    }
+                    b.uploaded = None;
+                } else if let Storage::Buffer {
+                    initial: Some(data),
+                    ..
+                } = s
+                {
+                    b.table = None;
+                    let source = Arc::downgrade(data);
+                    if !b.uploaded.as_ref().is_some_and(|last| last.ptr_eq(&source)) {
+                        b.mapped(|p| {
+                            dynamic_bytes += data.len() as u64;
+                            p[..data.len()].copy_from_slice(data);
+                            if !graph.append_lists.contains(&Resource(i)) {
+                                p[data.len()..].fill(0);
+                            }
+                            Ok(())
+                        })?;
+                    }
+                    b.uploaded = (!plan.written[i]).then_some(source);
+                } else {
+                    b.table = None;
+                    b.uploaded = None;
+                }
+                let Storage::Buffer { bytes, .. } = s else {
+                    unreachable!()
+                };
+                b.use_bytes(*bytes as u64);
+                slot.heap.write(g, i, b, *bytes as u64)?;
+            }
+            if let Physical::Image(image, ..) = &slot.resources[i]
+                && image.usage.contains(vk::ImageUsageFlags::SAMPLED)
+            {
+                slot.heap.write_image(g, i, image)?;
+            }
+        }
+        for cache in graph.cluster_caches.values() {
+            let Physical::Clusters(owner) = &mut slot.resources[cache.output.0] else {
+                unreachable!()
+            };
+            let words = owner.cache_parameters(&cache.sources, cache.force_rebuild)?;
+            let Physical::Buffer(params) = &mut slot.resources[cache.parameters.0] else {
+                unreachable!()
+            };
+            params.mapped(|data| {
+                data[..16].copy_from_slice(bytemuck::bytes_of(&words));
+                Ok(())
+            })?;
+            dynamic_bytes += 16;
+        }
+        for (table, refs) in &graph.addresses {
+            let addresses = refs
+                .iter()
+                .map(|r| slot.resources[r.0].buffer().address)
+                .collect::<Vec<_>>();
+            let Physical::Buffer(table) = &mut slot.resources[table.0] else {
+                unreachable!()
+            };
+            table.mapped(|data| {
+                let src = bytemuck::cast_slice(&addresses);
+                dynamic_bytes += src.len() as u64;
+                data[..src.len()].copy_from_slice(src);
+                Ok(())
+            })?;
+        }
+        for step in &plan.steps {
+            let p = &graph.passes[step.index];
+            match p.op {
+                Op::BuildBlas {
+                    vertices,
+                    topology,
+                    output,
+                    ..
+                } => {
+                    if let Physical::Acceleration(blas) = &mut slot.resources[output.0] {
+                        blas.prepare_blas(resident_source(vertices), resident_source(topology));
+                    }
+                }
+                Op::BuildTlas {
+                    ref instances,
+                    output,
+                } => {
+                    let mut rebuild = false;
+                    let mut records = Vec::with_capacity(instances.len());
+                    for instance in instances {
+                        let (address, changed) = match &slot.resources[instance.blas.0] {
+                            Physical::Acceleration(blas) => (blas.address, blas.needs_build),
+                            Physical::StaticBlas { blas, scratch } => {
+                                (blas.acceleration.address, scratch.is_some())
+                            }
+                            Physical::Clusters(blas) => (blas.address, true),
+                            _ => unreachable!(),
+                        };
+                        let mut record = [0u32; 16];
+                        record[..12].copy_from_slice(&instance.transform.map(f32::to_bits));
+                        record[12] = 0xff00_0000 | instance.first_triangle;
+                        record[14] = address as u32;
+                        record[15] = (address >> 32) as u32;
+                        records.push(record);
+                        rebuild |= changed;
+                    }
+                    let Physical::Acceleration(tlas) = &mut slot.resources[output.0] else {
+                        unreachable!()
+                    };
+                    tlas.prepare_tlas(records, rebuild)?;
+                }
+                _ => (),
+            }
+            if let Some(d) = p.op.program() {
+                let ray_bytes = if matches!(p.op, Op::TraceRays { .. } | Op::RayQuery { .. }) {
+                    8
+                } else {
+                    0
+                };
+                ensure!(
+                    d.bindings.len() * 4 + d.push.len() + ray_bytes
+                        <= g.heap.max_push_data_size as usize
+                        && d.push.len() % 4 == 0,
+                    "invalid push data size"
+                );
+                let key = (d.shader, d.bindings.len());
+                if let std::collections::hash_map::Entry::Vacant(e) = self.pipes.entry(key) {
+                    let start = Instant::now();
+                    e.insert(Pipeline::new(g, d, slot.heap.stride)?);
+                    pipeline_ms += start.elapsed().as_secs_f64() * 1000.;
+                    pipelines += 1;
+                }
+            }
+            if let Op::Compute { groups, .. } | Op::RayQuery { groups, .. } = p.op {
+                ensure!(
+                    groups
+                        .iter()
+                        .zip(g.limits.max_compute_work_group_count)
+                        .all(|(&n, limit)| n <= limit),
+                    "dispatch exceeds device limits"
+                );
+            }
+        }
+        Ok(UploadBytes {
+            pipelines,
+            pipeline_ms,
+            resident: resident_upload_bytes,
+            dynamic: dynamic_bytes,
+            tables: table_bytes,
+            skin_poses: skin_pose_bytes,
+            atlas: atlas_bytes,
+        })
+    }
+
+    /// Called before acquisition or any GPU submission for the failing frame.
+    pub(super) fn release_idle_resources(&mut self) {
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            if self.pending.iter().all(|pending| pending.slot != index) {
+                slot.clear();
+            }
+        }
+        self.resident
+            .retain(|_, asset| Arc::strong_count(&asset.buffer) > 1);
+    }
+
+    pub(super) fn prepare_with_budget(
+        &mut self,
+        plan: &FramePlan,
+        index: usize,
+        reuse: &transient::Reuse,
+    ) -> Result<UploadBytes> {
+        match self.prepare(plan, index, reuse) {
+            Err(error) if error.is::<memory::BudgetExceeded>() => {
+                self.release_idle_resources();
+                let retry = self.prepare(plan, index, reuse);
+                if retry.is_err() {
+                    self.release_idle_resources();
+                }
+                retry
+            }
+            result => result,
+        }
+    }
+}

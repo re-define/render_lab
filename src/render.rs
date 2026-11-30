@@ -151,8 +151,8 @@ fn vertex_matrix(mesh: &Mesh, k: usize, model: Mat4, palette: Option<&[Mat4]>) -
     Ok(model)
 }
 mod materials;
-pub(crate) use materials::material_code;
 pub use materials::{LightingInput, MaterialCode, MaterialPrograms};
+pub(crate) use materials::{material_code, spirv};
 pub mod post;
 pub struct Snapshot {
     pub(crate) secondary_view: bool,

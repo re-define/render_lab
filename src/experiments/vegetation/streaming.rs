@@ -175,11 +175,7 @@ impl Forest {
         })
     }
 }
-macro_rules! spv {
-    ($name:literal) => {
-        include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv"))
-    };
-}
+use crate::render::spirv as spv;
 mod raster;
 mod shadows;
 mod visibility;

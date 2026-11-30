@@ -32,11 +32,7 @@ impl RayScene {
     }
 }
 
-macro_rules! shader {
-    ($name:literal) => {
-        include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv"))
-    };
-}
+use crate::render::spirv as shader;
 
 impl NativeScene {
     pub(super) fn shadows(&self, g: &mut FrameGraph, mut bindings: Vec<(Resource, Access)>) {

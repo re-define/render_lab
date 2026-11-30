@@ -140,10 +140,7 @@ impl OrdinaryDrawList {
             "Cull ordinary surfaces",
             Op::Compute {
                 program: Dispatch {
-                    shader: Shader::Compute(include_bytes!(concat!(
-                        env!("OUT_DIR"),
-                        "/ordinary_cull.comp.spv"
-                    ))),
+                    shader: Shader::Compute(spirv!("ordinary_cull.comp")),
                     bindings: vec![(records, R), (vertices, R), (counts, W)],
                     push: vec![],
                 },
@@ -155,10 +152,7 @@ impl OrdinaryDrawList {
             "Build ordered ordinary mesh work",
             Op::Compute {
                 program: Dispatch {
-                    shader: Shader::Compute(include_bytes!(concat!(
-                        env!("OUT_DIR"),
-                        "/ordinary_work.comp.spv"
-                    ))),
+                    shader: Shader::Compute(spirv!("ordinary_work.comp")),
                     bindings: vec![(counts, R), (ends, W), (args, W)],
                     push: count.to_ne_bytes().to_vec(),
                 },
@@ -169,10 +163,7 @@ impl OrdinaryDrawList {
             "Batched ordinary mesh visibility",
             Op::Draw {
                 program: Dispatch {
-                    shader: Shader::Mesh(
-                        include_bytes!(concat!(env!("OUT_DIR"), "/ordinary.mesh.spv")),
-                        include_bytes!(concat!(env!("OUT_DIR"), "/visibility.frag.spv")),
-                    ),
+                    shader: Shader::Mesh(spirv!("ordinary.mesh"), spirv!("visibility.frag")),
                     bindings: vec![(records, M), (vertices, M), (faces, M), (ends, M)],
                     push: count.to_ne_bytes().to_vec(),
                 },

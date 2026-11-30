@@ -59,76 +59,76 @@ impl Builder<'_> {
         } else {
             2.95
         };
+        let col_w = if matches!(kind, Surface::Glass) {
+            0.16
+        } else {
+            0.29
+        };
+        let col_lo = 0.55;
+        let col_hi = (h - 0.44).max(col_lo + 0.2);
+        let col_h = col_hi - col_lo;
+        let col_y = col_lo + col_h * 0.5;
         for side in 0..4 {
             let (n, across, span, reach) = wall(side, w, d);
             let center = p + n * reach;
-            let slab = |mesh: &mut Self, at: Vec3, width: f32, height: f32, depth: f32, mat| {
-                mesh.slab(
-                    at,
-                    if side.is_multiple_of(2) {
-                        [width, height, depth]
-                    } else {
-                        [depth, height, width]
-                    },
-                    mat,
-                    seed,
-                )
-            };
             let bays = (span / 3.).round().max(2.) as usize;
             let pitch = span / bays as f32;
             // Columns and recessed glazing are separated by a real reveal even on the resident mesh.
+            // Emit corner columns once on Z-facing walls so orthogonal sides never Z-fight at corners.
             for i in 0..=bays {
+                let corner = i == 0 || i == bays;
+                if !side.is_multiple_of(2) && corner {
+                    continue;
+                }
                 let base = center + across * (i as f32 * pitch - span * 0.5);
-                slab(
-                    self,
-                    base + n * 0.12 + Vec3::Y * (h * 0.5),
-                    if matches!(kind, Surface::Glass) {
-                        0.16
+                let width = if corner { 0.34 } else { col_w };
+                self.slab(
+                    base + n * 0.12 + Vec3::Y * col_y,
+                    if side.is_multiple_of(2) {
+                        [width, col_h, 0.34]
                     } else {
-                        0.29
+                        [0.34, col_h, width]
                     },
-                    h,
-                    0.34,
                     Surface::Trim,
-                );
-            }
-            let mut y = 3.62;
-            while y < h - 0.25 {
-                slab(
-                    self,
-                    center + Vec3::Y * y + n * 0.19,
-                    span + 0.27,
-                    if matches!(kind, Surface::Glass) {
-                        0.19
-                    } else {
-                        0.32
-                    },
-                    0.50,
-                    Surface::Trim,
-                );
-                y += floor_h;
-            }
-            // Paired pilasters, a recessed shopfront sill and a bevelled cornice.
-            slab(
-                self,
-                center + Vec3::Y * 0.29 + n * 0.18,
-                span,
-                0.45,
-                0.50,
-                Surface::Reveal,
-            );
-            for (y, ext) in [(h - 0.34, 0.18), (h - 0.14, 0.33), (h + 0.17, 0.44)] {
-                slab(
-                    self,
-                    center + Vec3::Y * y + n * 0.10,
-                    span + ext,
-                    0.14,
-                    ext + 0.24,
-                    Surface::Trim,
+                    seed,
                 );
             }
         }
-        let roof = h + if h > 34. { 0.19 * h + 2. } else { 0. };
+        // Single full-footprint horizontal bands, shopfront sill and stepped cornices avoid corner overlaps.
+        let band_h = if matches!(kind, Surface::Glass) {
+            0.19
+        } else {
+            0.32
+        };
+        let mut y = 3.62;
+        while y < h - 0.55 {
+            self.slab(
+                p + Vec3::Y * y,
+                [w + 0.88, band_h, d + 0.88],
+                Surface::Trim,
+                seed,
+            );
+            y += floor_h;
+        }
+        self.slab(
+            p + Vec3::Y * 0.37,
+            [w + 0.86, 0.34, d + 0.86],
+            Surface::Reveal,
+            seed,
+        );
+        for (cy, ch, ext) in [
+            (h - 0.35, 0.16, 0.42),
+            (h - 0.17, 0.18, 0.66),
+            (h + 0.06, 0.24, 0.88),
+        ] {
+            self.slab(
+                p + Vec3::Y * cy,
+                [w + ext, ch, d + ext],
+                Surface::Trim,
+                seed,
+            );
+        }
+        let roof = h + if h > 34. { 0.19 * h + 2. } else { 0.18 };
         let vent = p + Vec3::new(-w * 0.21, roof, d * 0.17);
         self.tube(vent, vent + Vec3::Y * 0.98, 0.36, 0.28, 12, Surface::Metal);
         self.tube(

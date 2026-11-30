@@ -160,49 +160,57 @@ impl<'a> Builder<'a> {
             kind: kind as u8,
         });
         self.envelope(p, width, depth, h, kind, seed);
-        self.slab(p + Vec3::Y * (h * 0.5), [width, h, depth], kind, seed);
+        let body_lo = 0.21;
+        let body_hi = (h - 0.08).max(body_lo + 0.2);
         self.slab(
-            p + Vec3::Y * h,
-            [width + 0.45, 0.44, depth + 0.45],
-            Surface::Trim,
+            p + Vec3::Y * ((body_lo + body_hi) * 0.5),
+            [width, body_hi - body_lo, depth],
+            kind,
             seed,
         );
         if h > 34. {
-            let crown = 0.19 * h + 2.;
+            let crown_lo = h + 0.19;
+            let crown = 0.19 * h + 1.81;
             self.slab(
-                p + Vec3::Y * (h + crown * 0.5),
+                p + Vec3::Y * (crown_lo + crown * 0.5),
                 [width * 0.76, crown, depth * 0.78],
                 kind,
                 seed,
             );
             self.slab(
-                p + Vec3::Y * (h + crown),
+                p + Vec3::Y * (crown_lo + crown + 0.17),
                 [width * 0.79, 0.34, depth * 0.81],
                 Surface::Trim,
                 seed,
             );
         } else {
             self.slab(
-                p + Vec3::new(width * 0.22, h + 0.81, -depth * 0.12),
+                p + Vec3::new(width * 0.22, h + 0.94, -depth * 0.12),
                 [width * 0.24, 1.5, depth * 0.22],
                 Surface::Roof,
                 seed,
             );
             if matches!(kind, Surface::Brick) {
                 for storey in 1..(h as i32 / 6) {
-                    self.slab(
-                        p + Vec3::new(0., storey as f32 * 5.8, depth * 0.5),
-                        [width * 0.62, 0.26, 1.32],
-                        Surface::Trim,
-                        seed,
-                    );
+                    let ledge_y = 3.62 + (storey * 2) as f32 * 2.95 + 1.35;
+                    if ledge_y < h - 0.8 {
+                        self.slab(
+                            p + Vec3::new(0., ledge_y, depth * 0.5),
+                            [width * 0.62, 0.24, 1.32],
+                            Surface::Trim,
+                            seed,
+                        );
+                    }
                 }
             }
         }
-        // Projecting shop canopies along two sides, with a narrow fascia visible from the pavement.
+        // Projecting shop canopies along two sides, kept clear of corners and stringcourses.
         for (offset, size) in [
-            (Vec3::new(0., 3.45, depth * 0.5), [width * 0.84, 0.26, 1.85]),
-            (Vec3::new(-width * 0.5, 3.45, 0.), [1.6, 0.26, depth * 0.86]),
+            (Vec3::new(0., 3.24, depth * 0.5), [width * 0.76, 0.24, 1.75]),
+            (
+                Vec3::new(-width * 0.5, 3.24, 0.),
+                [1.55, 0.24, depth * 0.76],
+            ),
         ] {
             self.slab(p + offset, size, Surface::Awning, seed);
         }
@@ -257,7 +265,7 @@ pub(super) fn build(
     .into_iter()
     .enumerate()
     {
-        let bed = c + Vec3::new(x, 0.25, z);
+        let bed = c + Vec3::new(x, 0.265, z);
         b.slab(
             bed,
             if long {
@@ -297,17 +305,12 @@ pub(super) fn build(
             ((c.x + 67.).powi(2) / 125f32.powi(2) + (c.z + 47.).powi(2) / 110f32.powi(2)).min(16.);
         let height_factor = (-core * 0.95).exp();
         if (col, row) == (-2, -2) {
-            b.building(c, 24., 23., 48., Surface::Stone, 0.87);
+            b.building(c, 21., 21., 48., Surface::Stone, 0.87);
         } else if height_factor > 0.26 && rand(92) > 0.41 {
             let h = 24. + height_factor * (48. + 64. * rand(110));
-            b.building(
-                c,
-                21. + 4. * rand(58),
-                20. + 5. * rand(59),
-                h,
-                Surface::Glass,
-                rand(66),
-            );
+            let w = if rand(58) > 0.65 { 27. } else { 21. };
+            let d = if rand(59) > 0.65 { 27. } else { 21. };
+            b.building(c, w, d, h, Surface::Glass, rand(66));
         } else {
             for n in 0..4 {
                 let seed = rand(140 + n);
@@ -319,20 +322,13 @@ pub(super) fn build(
                     Surface::Stone
                 };
                 let at = c + Vec3::new(
-                    if n % 2 == 0 { -7. } else { 7. },
+                    if n % 2 == 0 { -7.5 } else { 7.5 },
                     0.,
-                    if n < 2 { -7. } else { 7. },
+                    if n < 2 { -7.5 } else { 7.5 },
                 );
                 let h =
                     6.8 + (seed * 5.).floor() * 2.95 + height_factor * (9. + 38. * rand(n + 10));
-                b.building(
-                    at,
-                    11. + 1.6 * rand(n + 163),
-                    10.6 + 2.0 * rand(n + 183),
-                    h,
-                    kind,
-                    seed,
-                );
+                b.building(at, 12., 12., h, kind, seed);
             }
         }
     }
@@ -504,5 +500,35 @@ mod tests {
             planting.trees.len(),
             (half * 2).pow(2) as usize * 8 + 4 * parks
         );
+    }
+
+    #[test]
+    fn building_bays_align_with_three_metre_procedural_facade_grid() {
+        let parts = Primitives::new();
+        let half = super::super::BLOCKS_PER_SIDE / 2;
+        let mut planting = Planting::default();
+        let mut bays = Vec::new();
+        for row in -half..half {
+            for col in -half..half {
+                let (_, buildings) = build(&parts, col, row, &mut planting);
+                for building in &buildings {
+                    bays.clear();
+                    building.bays(&mut bays);
+                    for bay in &bays {
+                        let pitch = bay.model.x_axis.truncate().length();
+                        assert!((pitch - 3.).abs() < 1e-4);
+                        let n = bay.model.z_axis.truncate();
+                        let p = bay.model.w_axis.truncate();
+                        let u = if n.x.abs() > 0.5 {
+                            -n.x.signum() * p.z
+                        } else {
+                            n.z.signum() * p.x
+                        };
+                        let phase = ((u + 1.5) / 3.).rem_euclid(1.);
+                        assert!((phase - 0.5).abs() < 1e-4);
+                    }
+                }
+            }
+        }
     }
 }

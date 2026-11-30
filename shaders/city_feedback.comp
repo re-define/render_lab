@@ -10,5 +10,5 @@ void main() {
     if(i>=p.count) return;
     vec4 b=bays[i];
     float pixels=p.focal/max(1.,distance(vec3(p.ex,p.ey,p.ez),b.xyz));
-    if(pixels>=0.80) requestStreamUnit(uint(b.w),1u,uint(min(16777215.,pixels*8192.)));
+    if(pixels>=0.55) requestStreamUnit(uint(b.w),1u,uint(min(16777215.,pixels*8192.)));
 }

@@ -7,7 +7,7 @@ use crate::{
     rdg::{Access, Dispatch, Op, Shader},
     render::{
         FrameGraph, Geometry, MeshTemplate, MotionSource, OrdinaryDrawList, Snapshot,
-        SurfaceBuffers, Targets,
+        SurfaceBuffers, Targets, spirv,
     },
     scene::{Id, World},
     streaming::{Budget, PAGE_BYTES, Package, Streamer},
@@ -34,7 +34,17 @@ pub(super) struct FacadePages {
 }
 // World-space deviation of the fine silhouette evaluated in pixels. Prefetch starts ahead of drawing.
 const DETAIL_ERROR: f32 = 0.085;
-const DRAW_PIXELS: f32 = 1.35;
+const PREFETCH_PIXELS: f32 = 0.55;
+const DRAW_PIXELS: f32 = 1.15;
+const FULL_RELIEF_PIXELS: f32 = 1.75;
+
+fn relief_matrix(base: glam::Mat4, eye: Vec3, focal: f32) -> glam::Mat4 {
+    let p = base.w_axis.truncate() + base.y_axis.truncate() * 0.5;
+    let pixels = focal / eye.distance(p).max(1.);
+    let t = ((pixels - DRAW_PIXELS) / (FULL_RELIEF_PIXELS - DRAW_PIXELS)).clamp(0., 1.);
+    let z_scale = 0.25 + 0.75 * t * t * (3. - 2. * t);
+    base * glam::Mat4::from_scale(Vec3::new(1., 1., z_scale))
+}
 impl FacadePages {
     pub fn open(world: &World) -> Result<Self> {
         let mut blocks = Vec::new();
@@ -142,12 +152,13 @@ impl FacadePages {
                 .length()
                 .max(owner.model.y_axis.truncate().length())
                 .max(owner.model.z_axis.truncate().length());
-            if center.distance(eye) > block.radius * scale + focal / 0.80 {
+            if center.distance(eye) > block.radius * scale + focal / PREFETCH_PIXELS {
                 continue;
             }
+            let prev_eye = s.temporal.as_ref().map(|f| f.previous_camera.eye());
             for bay in &block.bays {
-                let model = owner.model * bay.model;
-                let p = model.w_axis.truncate() + model.y_axis.truncate() * 0.5;
+                let raw_model = owner.model * bay.model;
+                let p = raw_model.w_axis.truncate() + raw_model.y_axis.truncate() * 0.5;
                 let delta = eye - p;
                 let clip = vp * p.extend(1.);
                 // Keep intersecting bays at screen edges, including any part crossing the near plane.
@@ -155,12 +166,12 @@ impl FacadePages {
                 if clip.w < -margin
                     || clip.x.abs() > clip.w + margin * 2.2
                     || clip.y.abs() > clip.w + margin * 2.2
-                    || delta.dot(model.z_axis.truncate()) < -margin
+                    || delta.dot(raw_model.z_axis.truncate()) < -margin
                 {
                     continue;
                 }
                 let d = delta.length().max(1.);
-                if d > focal / 0.80 + margin {
+                if d > focal / PREFETCH_PIXELS + margin {
                     continue;
                 }
                 requests.push(p.extend(bay.style as f32).to_array());
@@ -170,11 +181,14 @@ impl FacadePages {
                 if focal / d < DRAW_PIXELS {
                     continue;
                 }
+                let model = relief_matrix(raw_model, eye, focal);
                 let meta = &self.templates[bay.style];
                 let mat = t.material(s, owner, model)?;
                 let history = s.surface_history(owner)?.map(|h| {
                     let src = h.previous.map_or(MotionSource::Unavailable, |i| {
-                        MotionSource::rigid(model, i.model * bay.model)
+                        let old_base = i.model * bay.model;
+                        let old_model = relief_matrix(old_base, prev_eye.unwrap_or(eye), focal);
+                        MotionSource::rigid(model, old_model)
                     });
                     (h, src)
                 });
@@ -220,10 +234,7 @@ impl FacadePages {
                 "Request facade detail pages",
                 Op::Compute {
                     program: Dispatch {
-                        shader: Shader::Compute(include_bytes!(concat!(
-                            env!("OUT_DIR"),
-                            "/city_feedback.comp.spv"
-                        ))),
+                        shader: Shader::Compute(spirv!("city_feedback.comp")),
                         bindings: vec![
                             (data, Access::ComputeRead),
                             (feedback, Access::ComputeReadWrite),

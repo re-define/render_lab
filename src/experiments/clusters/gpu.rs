@@ -6,11 +6,6 @@ use Access::{ComputeRead as R, ComputeReadWrite as RW, ComputeWrite as W, Mesh a
 use anyhow::Context;
 use bytemuck::{Pod, Zeroable};
 use std::collections::BTreeMap;
-macro_rules! spirv {
-    ($s:literal) => {
-        include_bytes!(concat!(env!("OUT_DIR"), "/", $s, ".spv"))
-    };
-}
 mod bricks;
 mod mega;
 pub(super) mod proxy;

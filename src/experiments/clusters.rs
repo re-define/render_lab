@@ -51,7 +51,19 @@ pub(super) fn prepare_selected(
     select: impl Fn(Id, &Entity) -> bool,
 ) -> Result<()> {
     let mut staged = world.clone();
-    for (_, e) in staged.entities.iter_mut().filter(|(id, e)| {
+    let palette_meshes: std::collections::BTreeSet<Id> = staged
+        .entities
+        .values()
+        .filter_map(|e| e.instance.as_ref())
+        .filter(|inst| {
+            inst.material
+                .and_then(|m| staged.entities.get(&m))
+                .and_then(|m| m.material.as_ref())
+                .is_some_and(|m| matches!(m.pbr_map, Some(PbrMap::SurfacePalette(_))))
+        })
+        .map(|inst| inst.mesh)
+        .collect();
+    for (id, e) in staged.entities.iter_mut().filter(|(id, e)| {
         e.mesh.is_some()
             && select(**id, e)
             && e.hierarchy.is_none()
@@ -67,15 +79,44 @@ pub(super) fn prepare_selected(
         }
         let source_faces = mesh.indices.len() / 3;
         let config = cl::default_config(64)?;
+        let use_palette_attrs = palette_meshes.contains(id)
+            && e.plant.is_none()
+            && mesh.normals.len() == mesh.positions.len()
+            && mesh.uv.len() == mesh.positions.len();
+        let interleaved = if use_palette_attrs {
+            let mut buf = Vec::with_capacity(mesh.positions.len() * 5);
+            for (n, uv) in mesh.normals.iter().zip(&mesh.uv) {
+                buf.extend_from_slice(&[n[0], n[1], n[2], uv[0], uv[1]]);
+            }
+            buf
+        } else {
+            Vec::new()
+        };
+        let attributes = use_palette_attrs
+            .then(|| {
+                meshoptimizer_rs::Attributes::from_interleaved(
+                    &interleaved,
+                    mesh.positions.len(),
+                    5,
+                    5,
+                    0,
+                )
+            })
+            .transpose()?;
+        let weights: &[f32] = if use_palette_attrs {
+            &[0.5, 0.5, 0.5, 1.5, 0.6]
+        } else {
+            &[]
+        };
         let groups = cl::build(
             config,
             cl::Mesh {
                 indices: &mesh.indices,
                 positions: &mut mesh.positions,
-                attributes: None,
+                attributes,
                 vertex_lock: None,
-                attribute_weights: &[],
-                attribute_protect_mask: 0,
+                attribute_weights: weights,
+                attribute_protect_mask: if use_palette_attrs { 1 << 3 } else { 0 },
             },
             &mut Workspace::default(),
         )?;

@@ -172,7 +172,11 @@ impl Console {
                 ));
             }
             "fit" => {
-                engine.camera = Camera::fit(&engine.world)?;
+                let near_floor = engine.camera.near_floor;
+                engine.camera = Camera {
+                    near_floor,
+                    ..Camera::fit(&engine.world)?
+                };
                 engine.post.reset();
             }
             "pause" => self.toggle_pause(engine),
