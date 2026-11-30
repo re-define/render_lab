@@ -1,0 +1,36 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=0) uniform texture2D forestDepth;
+#ifdef ACTOR_DEPTH
+layout(binding=2) uniform texture2D actorDepth;
+#endif
+layout(binding=1,std430) writeonly buffer Pyramid {float depth[];};
+shared float localDepth[64];
+void main() {
+    uvec2 size=uvec2(textureSize(forestDepth,0)), base=gl_GlobalInvocationID.xy*2u;
+    float z=0.;
+    for(uint y=0;y<2;y++)for(uint x=0;x<2;x++){
+        ivec2 p=ivec2(min(base+uvec2(x,y),size-1u));
+        float d=texelFetch(forestDepth,p,0).r;
+#ifdef ACTOR_DEPTH
+        d=min(d,texelFetch(actorDepth,p,0).r);
+#endif
+        z=max(z,d);
+    }
+    uint i=gl_LocalInvocationIndex;
+    localDepth[i]=z;
+    barrier();
+    uvec2 cell=gl_LocalInvocationID.xy;
+    if(all(equal(cell%2u,uvec2(0)))){
+        float z4=max(max(localDepth[i],localDepth[i+1]),max(localDepth[i+8],localDepth[i+9]));
+        uvec2 p=base/4u, grid=(size+3u)/4u;
+        if(all(lessThan(p,grid)))depth[p.y*grid.x+p.x]=z4;
+    }
+    if(i==0u){
+        float z16=0.;
+        for(uint j=0;j<64u;j++)z16=max(z16,localDepth[j]);
+        uvec2 fine=(size+3u)/4u,coarse=(size+15u)/16u;
+        depth[fine.x*fine.y+gl_WorkGroupID.y*coarse.x+gl_WorkGroupID.x]=z16;
+    }
+}

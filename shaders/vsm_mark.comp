@@ -1,0 +1,48 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+#define VSM_FRAME 0
+#include "vsm_frame.glsl"
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=1,std430) buffer Demand {uint wanted[];};
+layout(binding=2) uniform texture2D forestDepth;
+#ifdef ACTOR_DEPTH
+layout(binding=3) uniform texture2D actorDepth;
+#endif
+shared uint mask[10]; // five 8x8 clipmaps
+void markReceiver(vec3 w){
+    vec2 xy=(light.worldToSun*vec4(w,1.)).xy;
+    for(uint l=firstLevel(xy);l<VSM_LEVELS;l++){
+        ivec2 p;vec2 weight;
+        if(!footprint(xy,l,p,weight))continue;
+        uint start=virtualTexel(p,l),end=virtualTexel(p+1,l);
+        atomicOr(mask[start/32u],1u<<(start%32u));
+        if(start==end)continue;
+        for(int i=1;i<4;i++){
+            uint v=virtualTexel(p+ivec2(i&1,i>>1),l);
+            atomicOr(mask[v/32u],1u<<(v%32u));
+        }
+    }
+}
+void main(){
+    uint i=gl_LocalInvocationIndex;
+    if(i<10u)mask[i]=0;
+    barrier();
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy),size=textureSize(forestDepth,0);
+    if(all(lessThan(p,size))){
+        vec2 uv=(vec2(p)+.5)/vec2(size);
+        float z=texelFetch(forestDepth,p,0).r;
+#ifdef ACTOR_DEPTH
+        z=min(z,texelFetch(actorDepth,p,0).r);
+#endif
+        if(z<1.)markReceiver(worldPoint(uv,z));
+        else {
+            vec3 a=worldPoint(uv,0.),d=worldPoint(uv,1.)-a;
+            if(a.y>=0. && d.y<-.00001){
+                vec3 w=a-d*(a.y/d.y);
+                if(distance(w,a)<130.)markReceiver(w);
+            }
+        }
+    }
+    barrier();
+    if(i<10u && mask[i]!=0u)atomicOr(wanted[i],mask[i]);
+}

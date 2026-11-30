@@ -1,0 +1,21 @@
+#version 460
+#include "forest_stream.glsl"
+layout(local_size_x=64) in;
+layout(binding=0,std430) readonly buffer View {Frame f;};
+layout(binding=1,std430) readonly buffer Ranges {uvec4 ranges[];};
+layout(binding=2,std430) readonly buffer State {uint groups[];};
+layout(binding=3,std430) writeonly buffer Work {uvec4 work[];};
+layout(binding=4,std430) buffer Count {uint count;};
+layout(binding=5,std430) buffer Args {uint x,y,z;};
+void main() {
+    uint i=gl_GlobalInvocationID.x, instance=gl_WorkGroupID.y;
+    if (i>=uint(ranges.length())) return;
+    uvec4 r=ranges[i];
+    uint base=instance*f.size.z;
+    if ((r.x!=NONE && (groups[base+r.x]&1u)==0u) ||
+        (r.y!=NONE && (groups[base+r.y]&1u)!=0u)) return;
+    uint dst=atomicAdd(count,1u);
+    work[dst]=uvec4(instance,r.z,r.w,0u);
+    atomicMax(x,min(dst+1u,256u));
+    atomicMax(y,dst/256u+1u);
+}

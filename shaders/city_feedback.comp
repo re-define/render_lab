@@ -1,0 +1,14 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define STREAM_REQUEST_BINDING 1
+#include "stream_requests.glsl"
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) readonly buffer Candidates { vec4 bays[]; };
+layout(push_constant) uniform Params {layout(offset=8) float ex; float ey; float ez; float focal; uint count;} p;
+void main() {
+    uint i=gl_GlobalInvocationID.x;
+    if(i>=p.count) return;
+    vec4 b=bays[i];
+    float pixels=p.focal/max(1.,distance(vec3(p.ex,p.ey,p.ez),b.xyz));
+    if(pixels>=0.80) requestStreamUnit(uint(b.w),1u,uint(min(16777215.,pixels*8192.)));
+}

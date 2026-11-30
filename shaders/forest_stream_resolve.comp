@@ -1,0 +1,115 @@
+#version 460
+#include "forest_stream.glsl"
+#include "visibility_image.glsl"
+layout(binding=1) uniform texture2D tileAtlas;
+#define STREAM_REQUEST_BINDING 4
+#include "stream_requests.glsl"
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=2,std430) readonly buffer Bindings {Unit units[];};
+layout(binding=3,std430) buffer OutputColor {uint colors[];};
+layout(binding=5,std430) buffer Stats {uint stats[];};
+layout(binding=6,std430) readonly buffer ShadowDepths {uint shadowDepths[];};
+#define VSM_FRAME 7
+#include "vsm_frame.glsl"
+layout(binding=10,std430) readonly buffer ShadowTable {uint shadowPages[];};
+layout(binding=8) uniform texture2D mainDepth;
+// Coalesce tile feedback from an 8x8 pixel block. Hash collisions take the exact global path.
+shared uint tileKeys[64], scores[64], totals[17];
+#include "vsm_sample.glsl"
+float sunlight(vec3 w){
+    bool parent,covered;
+    float v=sampleShadow(w,parent,covered);
+    if(parent)atomicAdd(totals[13],1u);
+    if(!covered)atomicAdd(totals[14],1u);
+    if(v<.999)atomicAdd(totals[15],1u);
+    return v;
+}
+void wantTile(uint id, uint score) {
+    uint h=id & 63u;
+    uint key=atomicCompSwap(tileKeys[h],NONE,id);
+    if(key==NONE || key==id) atomicMax(scores[h],score);
+    else requestStreamUnit(id,1u,score);
+}
+#ifdef ACTOR_DEPTH
+layout(binding=11) uniform texture2D actorDepth;
+layout(binding=12,std430) readonly buffer Actors { uint actor[]; };
+#endif
+#include "forest_virtual_texture.glsl"
+vec2 landUV(vec2 xy) {
+    vec3 a=worldPoint(xy,0.), d=worldPoint(xy,1.)-a;
+    return (a.xz-d.xz*(a.y/min(d.y,-.00001)))*.125;
+}
+void shadePixel(){
+    uvec2 p=gl_GlobalInvocationID.xy,size=textureSize(visibilityImage,0);
+    if(any(greaterThanEqual(p,size)))return;
+#ifdef ACTOR_DEPTH
+    float actorZ=texelFetch(actorDepth,ivec2(p),0).r;
+    if(actorZ<texelFetch(mainDepth,ivec2(p),0).r) {
+        uint i=p.y*size.x+p.x;
+        vec4 c=unpackUnorm4x8(actor[i]);
+        c.rgb*=sqrt(sunlight(worldPoint((vec2(p)+.5)/vec2(size),actorZ)));
+        colors[i]=packUnorm4x8(c);
+        return;
+    }
+#endif
+    uvec2 v=visibilityAt(p);uint mat=v.x&255u;
+    vec2 uv=unpackHalf2x16(v.y);
+    float illumination=float((v.x>>8)&255u)/255.;
+    vec3 color=mix(vec3(.72,.79,.80),vec3(.38,.56,.69),1.-float(p.y)/float(size.y));
+    if(mat==1u){
+        float lod=float(v.x>>16)/16.;
+        bool fine;
+        color=sqrt(clamp(sampleVirtual(0u,uv*vec2(1.,.125),lod,fine)*illumination,0.,1.));
+        atomicAdd(totals[fine?3:2],1u);
+    }else if(mat==3u){color=sqrt(mix(vec3(.055,.126,.025),vec3(.13,.207,.042),uv.y)*illumination);
+    }else if(mat==2u || mat==4u || mat==5u){
+        if(mat>=4u)atomicAdd(totals[8],1u);
+        if(mat==5u)atomicAdd(totals[16],1u);
+        color=sqrt(vec3(.115,.225,.073)*illumination*(.65+.26*clamp(uv.y,0.,1.)+.12*fract(uv.x)));
+    }
+    vec2 xy=(vec2(p)+.5)/vec2(size);
+    if(mat!=0u){
+        vec3 w=worldPoint(xy,texelFetch(mainDepth,ivec2(p),0).r);
+        float sun=sunlight(w);
+        if(mat==2u || mat>=4u){
+            // Crown colour varies continuously in world space across triangle/brick transitions.
+            float crownTint=.5+.5*sin(dot(w.xz,vec2(.17,.11))+.45*sin(w.y*.58));
+            color*=mix(vec3(.80,.94,.91),vec3(1.16,1.09,.80),crownTint);
+        }
+        color*=sqrt(sun)*mix(vec3(.87,.94,1.05),vec3(1.06,1.02,.92),sun);
+        color=mix(color,vec3(.55,.65,.68),.48*smoothstep(23.,120.,length(w-worldPoint(xy,0.))));
+    }else{
+        vec3 a=worldPoint(xy,0.),d=worldPoint(xy,1.)-a;
+        if(d.y<-.00001 && a.y>=0.){
+            vec3 w=a+d*(-a.y/d.y);
+            float fog=smoothstep(45.,130.,length(w-a));
+            if(fog<1.){
+                vec2 stepUV=1./vec2(size);
+                // Ray-plane intersections for neighboring pixels give a perspective-correct footprint.
+                vec2 dx=landUV(xy+vec2(stepUV.x,0))-w.xz*.125;
+                vec2 dy=landUV(xy+vec2(0,stepUV.y))-w.xz*.125;
+                float lod=log2(max(1., float(textures[1].y)*max(length(dx),length(dy))));
+                bool fine;
+                vec3 soil=sampleVirtual(1u,fract(w.xz*.125),lod,fine);
+                atomicAdd(totals[fine?12:11],1u);
+                color=mix(sqrt(soil*sunlight(w)),color,fog);
+            }
+        }
+    }
+    colors[p.y*size.x+p.x]=packUnorm4x8(vec4(color.bgr,1));
+}
+void main() {
+    uint i=gl_LocalInvocationIndex;
+    tileKeys[i]=NONE;
+    scores[i]=0u;
+    if(i<17u)totals[i]=0u;
+    barrier();
+    shadePixel();
+    barrier();
+    if(scores[i]!=0u)requestStreamUnit(tileKeys[i],1u,scores[i]);
+    if(i<17u && totals[i]!=0u){
+        if(i>=13u){atomicAdd(stats[i+13u],totals[i]);return;}
+        if(i==9u || i==10u)atomicOr(stats[i],totals[i]);
+        else atomicAdd(stats[i],totals[i]);
+    }
+}

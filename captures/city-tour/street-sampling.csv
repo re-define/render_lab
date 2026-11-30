@@ -1,0 +1,3 @@
+version,edge_pairs,mean_abs_tonemapped,p95_abs_tonemapped,pairs_over_0_10
+e4461cf,1124692,0.008052,0.021708,21274
+area_samples_and_city_lens,1145505,0.001591,0.008328,392

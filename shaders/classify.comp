@@ -1,0 +1,35 @@
+#version 460
+#include "cluster.glsl"
+layout(local_size_x=8,local_size_y=8) in;
+#include "visibility_image.glsl"
+struct Item {Instance obj;uvec4 refs;};
+layout(set=0,binding=1,std430) readonly buffer Objects{Item items[];};
+layout(set=0,binding=2,std430) buffer Bins{uvec4 bins[];}; // count, base, scatter cursor, reserved
+#ifdef HDR
+layout(set=0,binding=3,std430) writeonly buffer Output{vec4 data[];};
+#else
+layout(set=0,binding=3,std430) writeonly buffer Output{uint data[];};
+#endif
+layout(push_constant) uniform Params{layout(offset=16)uvec2 size;uint background;}p;
+void main(){
+    uvec2 xy=gl_GlobalInvocationID.xy;if(any(greaterThanEqual(xy,p.size)))return;
+    uint i=xy.y*p.size.x+xy.x;
+    uvec2 visibility=visibilityAt(xy);
+    uint object=visibility.x;
+    if(object==0){
+#ifndef SCATTER
+#ifdef HDR
+        data[i]=vec4(pow(unpackUnorm4x8(visibility.y==1u ? 0xff33283bu : p.background).bgr,vec3(2.2)),1.0);
+#else
+        data[i]=visibility.y==1u ? 0xff33283bu : p.background;
+#endif
+#endif
+        return;
+    }
+    uint bin=items[object-1].obj.routing.x;
+#ifdef SCATTER
+    uint slot=atomicAdd(bins[bin].z,1);data[bins[bin].y+slot]=i;
+#else
+    atomicAdd(bins[bin].x,1);
+#endif
+}

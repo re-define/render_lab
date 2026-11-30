@@ -1,0 +1,34 @@
+#version 460
+#include "forest_stream.glsl"
+layout(local_size_x=64) in;
+layout(binding=0,std430) readonly buffer View {Frame f;};
+layout(binding=1,std430) readonly buffer Chunks {uvec4 chunks[];};
+layout(binding=2,std430) readonly buffer Work {uvec4 work[];};
+layout(binding=3,std430) buffer Jobs {uvec4 jobs[];};
+layout(binding=4,std430) buffer Args {uvec4 args[];};
+layout(binding=5,std430) buffer Stats {uint stats[];};
+layout(binding=6,std430) readonly buffer Routes {uvec2 routing[];};
+layout(binding=7,std430) buffer Bins {uvec4 bins[];};
+layout(binding=8,std430) readonly buffer Count {uint count;};
+layout(push_constant) uniform Params{layout(offset=36) uint drawSize;}p;
+void main(){
+    uint slotId=gl_WorkGroupID.y*256u+gl_WorkGroupID.x;
+    if(slotId>=count)return;
+    uvec4 range=work[slotId];
+    if(gl_LocalInvocationID.x==0u){atomicAdd(stats[16],1u);atomicAdd(stats[17],range.z);}
+    if(gl_LocalInvocationID.x>=range.z)return;
+    uint i=range.y+gl_LocalInvocationID.x,instance=range.x;
+    uvec4 c=chunks[i];
+    bool brick=(c.w>>31u)!=0u;
+    uvec2 route=routing[i];
+    if(route.y>=uint(bins.length()))return;
+    uint slot=atomicAdd(bins[route.y].w,1u);
+    if(slot>=bins[route.y].z)return;
+    uint index=bins[route.y].x+slot,draw=bins[route.y].y+slot/p.drawSize;
+    if(index>=uint(jobs.length()) || draw>=uint(args.length()))return;
+    jobs[index]=uvec4(instance,route.x,c.w,c.x==NONE?1u:2u);
+    atomicAdd(args[draw].x,1u);
+    atomicAdd(stats[brick?6:4],1u);
+    if(slot%p.drawSize==0u)atomicAdd(stats[5],1u);
+    atomicAdd(stats[brick?7u:(c.x==NONE?0u:1u)],c.w & 255u);
+}

@@ -1,0 +1,42 @@
+#version 460
+#extension GL_EXT_mesh_shader : require
+#include "forest_brick.glsl"
+#include "brick_screen_bounds.glsl"
+layout(local_size_x=8) in;
+layout(triangles,max_vertices=32,max_primitives=16) out;
+layout(binding=2,std430) readonly buffer Jobs {uvec4 jobs[];};
+layout(push_constant) uniform Params {layout(offset=20) uint first; uint material;} p;
+layout(location=0) perprimitiveEXT flat out uvec4 packet[];
+void main() {
+    uint slot=p.first+gl_WorkGroupID.x;
+    uvec4 job=slot<uint(jobs.length())?jobs[slot]:uvec4(0);
+    uint n=job.z&255u,t=gl_LocalInvocationIndex;
+    uint words=(job.z&0x7fffffffu)>>8u,base=job.y;
+    if((job.z>>31u)==0u || job.x>=uint(model.length()) || n>8u || !geometryRange(base,words))n=0u;
+    SetMeshOutputsEXT(4*n,2*n);
+    if(t>=n)return;
+    gl_MeshPrimitivesEXT[2*t].gl_CullPrimitiveEXT=true;
+    gl_MeshPrimitivesEXT[2*t+1].gl_CullPrimitiveEXT=true;
+    gl_PrimitiveTriangleIndicesEXT[2*t]=gl_PrimitiveTriangleIndicesEXT[2*t+1]=uvec3(4*t);
+    uint start=getWord(base+t);
+    if(start<n || start>words || words-start<6u)return;
+    uint first=base+start;
+    uint occupied=bitCount(getWord(first+4))+bitCount(getWord(first+5));
+    if(occupied==0u || 3u*occupied>words-start-6u)return;
+    vec4 grid=brickTransform(first);
+    mat4 localGrid=mat4(grid.w);
+    localGrid[3]=vec4(grid.xyz,1.);
+    float nearest;
+    vec2 pixels=vec2(f.size.xy);
+    uvec4 rect=brickScreenBounds(f.vp*model[job.x]*localGrid,uvec3(0),uvec3(4),pixels,nearest);
+    vec2 lo=2.*vec2(rect.xy)/pixels-1.,hi=2.*vec2(rect.xy+rect.zw)/pixels-1.;
+    for(uint k=0;k<4;k++) {
+        vec2 xy=mix(lo,hi,vec2(k&1u,k>>1u));
+        gl_MeshVerticesEXT[4*t+k].gl_Position=vec4(xy,nearest,1.);
+    }
+    gl_PrimitiveTriangleIndicesEXT[2*t]=4*t+uvec3(0,1,2);
+    gl_PrimitiveTriangleIndicesEXT[2*t+1]=4*t+uvec3(2,1,3);
+    packet[2*t]=packet[2*t+1]=uvec4(first,job.x,occupied,p.material);
+    gl_MeshPrimitivesEXT[2*t].gl_CullPrimitiveEXT=false;
+    gl_MeshPrimitivesEXT[2*t+1].gl_CullPrimitiveEXT=false;
+}

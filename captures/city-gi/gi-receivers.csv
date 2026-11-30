@@ -1,0 +1,10 @@
+mode,shot,x0,y0,x1,y1,display_luma_pct
+direct,approach,552,498,610,571,54.5027
+direct,sidewalk,80,680,255,725,27.1438
+direct,shopfront,760,615,855,661,73.5872
+single,approach,552,498,610,571,57.0685
+single,sidewalk,80,680,255,725,28.5791
+single,shopfront,760,615,855,661,74.2908
+multi,approach,552,498,610,571,57.2741
+multi,sidewalk,80,680,255,725,28.8739
+multi,shopfront,760,615,855,661,74.4425

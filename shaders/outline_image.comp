@@ -1,0 +1,34 @@
+#version 460
+layout(local_size_x=8,local_size_y=8) in;
+#include "visibility_image.glsl"
+layout(set=0,binding=1) uniform texture2D sceneDepth;
+layout(set=0,binding=2,std430) buffer Shaded { uint pixels[]; };
+layout(push_constant) uniform Params { layout(offset=16) uvec2 size; float width; } p;
+const ivec2 offsets[8] = ivec2[](ivec2(-1,0),ivec2(1,0),ivec2(0,-1),ivec2(0,1),
+                                  ivec2(-1,-1),ivec2(1,-1),ivec2(-1,1),ivec2(1,1));
+ivec2 renderPixel(ivec2 xy) {
+    return ivec2((vec2(xy)+.5)*vec2(textureSize(sceneDepth,0))/vec2(p.size));
+}
+void main() {
+    ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(xy, ivec2(p.size)))) return;
+    uint i = uint(xy.y) * p.size.x + uint(xy.x);
+    uint current=visibilityAt(uvec2(renderPixel(xy))).x;
+    float depth=texelFetch(sceneDepth,renderPixel(xy),0).x;
+    float edge = 0.0;
+    for (int j = 0; j < 8; ++j) {
+        for (int r = 1; r <= int(ceil(p.width)); ++r) {
+            ivec2 q = clamp(xy + offsets[j] * r, ivec2(0), ivec2(p.size)-1);
+            uint neighbor=visibilityAt(uvec2(renderPixel(q))).x;
+            // Ink the farther side of an occlusion step. Normalize by inverse
+            // depth so moving the camera does not require a new threshold.
+            bool silhouette = current == 0u && neighbor != 0u;
+            float nearDepth=texelFetch(sceneDepth,renderPixel(q),0).x;
+            bool depthEdge=current != 0u && neighbor != 0u &&
+                depth-nearDepth > 0.023 * max(1e-6, 1.0 - nearDepth);
+            if (silhouette || depthEdge)
+                edge = max(edge, clamp(p.width + 1.0 - length(vec2(offsets[j] * r)), 0.0, 1.0));
+        }
+    }
+    if (edge > 0.0) pixels[i] = packUnorm4x8(mix(unpackUnorm4x8(pixels[i]), unpackUnorm4x8(0xff33283bu), edge));
+}

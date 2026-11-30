@@ -1,0 +1,35 @@
+#version 460
+#include "cluster.glsl"
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=0,std430) buffer Hierarchy{float z[];};
+layout(set=0,binding=1,std430) readonly buffer Camera{View view;};
+#ifdef SOURCE_DEPTH
+#extension GL_EXT_samplerless_texture_functions : require
+layout(set=0,binding=2) uniform texture2D sceneDepth;
+#define START 12
+#else
+#define START 8
+#endif
+layout(push_constant) uniform Params{layout(offset=START) uint width;uint height;uint src;uint dst;}p;
+void main(){
+    uvec2 srcSize=uvec2(p.width,p.height);
+    uvec2 dstSize=(srcSize+1)/2,xy=gl_GlobalInvocationID.xy;
+    if(any(greaterThanEqual(xy,dstSize)))return;
+    float farthest=0;
+    for(uint y=0;y<2;y++)for(uint x=0;x<2;x++){
+        uvec2 src=min(xy*2+uvec2(x,y),srcSize-1);
+        uint index=p.src+src.y*p.width+src.x;
+#ifdef SOURCE_DEPTH
+        float depth=texelFetch(sceneDepth,ivec2(src),0).x;
+        z[index]=depth;
+#else
+        float depth=z[index];
+#endif
+        farthest=max(farthest,depth);
+    }
+    z[p.dst+xy.y*dstSize.x+xy.x]=farthest;
+    if(all(equal(dstSize,uvec2(1)))){
+        for(uint i=0;i<16;i++)z[view.screen.z+i]=view.vp[i/4][i%4];
+        z[view.screen.z+16]=1.0;
+    }
+}

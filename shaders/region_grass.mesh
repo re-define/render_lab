@@ -1,0 +1,37 @@
+#version 460
+#extension GL_EXT_mesh_shader : require
+#include "forest_stream.glsl"
+layout(local_size_x=24) in;
+layout(triangles,max_vertices=120,max_primitives=72) out;
+layout(binding=0,std430) readonly buffer View { Frame f; };
+layout(binding=1,std430) readonly buffer Plants {mat4 model[];};
+layout(location=0) out vec2 uv[];
+layout(location=1) out float light[];
+layout(location=2) flat out uint material[];
+layout(location=3) flat out float coverage[];
+void main(){
+    SetMeshOutputsEXT(120,72);
+    uint blade=gl_LocalInvocationIndex, first=5u*blade;
+    mat4 m=model[gl_WorkGroupID.x];
+    float seed=fract(dot(m[3].xz,vec2(.0731,.0397)));
+    float angle=float(blade)*2.39996+seed*6.28;
+    vec2 dir=vec2(cos(angle),sin(angle)),side=vec2(-dir.y,dir.x);
+    float radius=sqrt((float(blade)+.5)/24.);
+    vec2 root=dir*radius*.48;
+    float length=mix(.26,.55,fract(float(blade)*.619+seed));
+    float width=mix(.012,.026,fract(float(blade)*.391-seed));
+    for(uint k=0u;k<5u;k++){
+        float t=k==4u?1.:k>=2u?.53:0.;
+        float edge=k==4u?0.:(k%2u==0u?-1.:1.);
+        vec2 xz=root+dir*(.04*t+.15*t*t)+side*(edge*width*(1.-.67*t));
+        gl_MeshVerticesEXT[first+k].gl_Position=f.vp*m*vec4(xz.x,t*length,xz.y,1.);
+        coverage[first+k]=woodlandCoverage(f,m);
+        material[first+k]=3u;
+        light[first+k]=.48+.39*t+.10*dir.x;
+        uv[first+k]=vec2(seed,t);
+    }
+    uint tri=3u*blade;
+    gl_PrimitiveTriangleIndicesEXT[tri]=uvec3(first)+uvec3(0,1,2);
+    gl_PrimitiveTriangleIndicesEXT[tri+1]=uvec3(first)+uvec3(2,1,3);
+    gl_PrimitiveTriangleIndicesEXT[tri+2]=uvec3(first)+uvec3(2,3,4);
+}

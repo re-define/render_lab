@@ -1,0 +1,47 @@
+#version 460
+#include "forest_stream.glsl"
+layout(local_size_x=64) in;
+layout(binding=0,std430) readonly buffer View {Frame f;};
+layout(binding=1,std430) readonly buffer Models {mat4 model[];};
+layout(binding=2,std430) readonly buffer Groups {CanopyGroup groups[];};
+layout(binding=3,std430) readonly buffer State {uint cut[];};
+layout(binding=4,std430) readonly buffer Pyramid {float depth[];};
+layout(binding=6,std430) buffer Stats {uint stats[];};
+layout(binding=5,std430) buffer Demand {uint demand[];};
+
+// Project an enclosing box. Any near-plane intersection, sky sample or uncertain bound admits the request.
+bool hidden(mat4 clip, vec4 sphere) {
+    vec2 lo=vec2(1),hi=vec2(-1);
+    float nearest=1.;
+    for(uint k=0;k<8u;k++){
+        vec3 d=vec3(k&1u,(k>>1)&1u,k>>2)*2.-1.;
+        vec4 q=clip*vec4(sphere.xyz+d*sphere.w,1.);
+        if(q.w<=.0001 || q.z<=0.)return false;
+        vec3 ndc=q.xyz/q.w;
+        lo=min(lo,ndc.xy);hi=max(hi,ndc.xy);nearest=min(nearest,ndc.z);
+    }
+    if(any(greaterThan(lo,vec2(1))) || any(lessThan(hi,vec2(-1))))return true;
+    vec2 size=vec2(f.size.xy);
+    uvec2 a=uvec2(clamp(floor((lo*.5+.5)*size)-1.,vec2(0),size-1.));
+    uvec2 b=uvec2(clamp(ceil((hi*.5+.5)*size)+1.,vec2(0),size-1.));
+    uvec2 grid=(f.size.xy+3u)/4u; uint offset=0u, stepSize=4u;
+    if(any(greaterThan(b/4u-a/4u,uvec2(3)))){
+        offset=grid.x*grid.y;grid=(f.size.xy+15u)/16u;stepSize=16u;
+    }
+    a/=stepSize;b/=stepSize;
+    if(any(greaterThan(b-a,uvec2(7))))return false;
+    for(uint y=a.y;y<=b.y;y++)for(uint x=a.x;x<=b.x;x++)
+        if(depth[offset+y*grid.x+x]>=nearest-.0001)return false;
+    return true;
+}
+void main() {
+    uint group=gl_GlobalInvocationID.x, instance=gl_WorkGroupID.y;
+    if(group>=f.size.z)return;
+    uint priority=cut[instance*f.size.z+group]>>1;
+    if(priority==0u)return;
+    atomicAdd(stats[13],1u);
+    CanopyGroup g=groups[group];
+    if(hidden(f.vp*model[instance],g.sphere)){atomicAdd(stats[14],1u);return;}
+    atomicMax(demand[group],priority);
+    atomicAdd(stats[15],1u);
+}

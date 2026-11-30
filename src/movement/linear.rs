@@ -1,0 +1,142 @@
+//! Translation in parent coordinates. Distance is measured in metres and time in seconds.
+mod control;
+mod integrate;
+use crate::{
+    physics::{ANGULAR_BODY, AngularBody},
+    scene::{Id, MOTION_POLICY, MotionPolicy, PhysicsParticipation, World},
+};
+use anyhow::{Context, Result, ensure};
+pub use control::{CONTROL, DRIVER, LinearControl};
+use glam::Vec3;
+pub use integrate::register;
+use serde::{Deserialize, Serialize};
+
+pub const CLOCK: &str = "movement";
+pub const LINEAR_BODY: &str = "engine.motion.linear_body";
+
+/// Parameters and current momentum survive save/load. Kinematic velocity and gravity are independent.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LinearBody {
+    pub mass: f32,
+    pub momentum: Vec3,
+    pub target_velocity: Vec3,
+    pub acceleration: Vec3,
+}
+impl Default for LinearBody {
+    fn default() -> Self {
+        Self {
+            mass: 1.,
+            momentum: Vec3::ZERO,
+            target_velocity: Vec3::ZERO,
+            acceleration: -9.81 * Vec3::Y,
+        }
+    }
+}
+impl LinearBody {
+    pub fn validate(self) -> Result<()> {
+        ensure!(
+            self.mass.is_finite()
+                && self.mass > 0.
+                && self.momentum.is_finite()
+                && self.target_velocity.is_finite()
+                && self.acceleration.is_finite(),
+            "invalid linear motion parameters"
+        );
+        Ok(())
+    }
+}
+
+impl World {
+    pub fn linear_body(&self, id: Id) -> Result<Option<LinearBody>> {
+        Ok(self
+            .typed_component::<LinearBody>(id, LINEAR_BODY)?
+            .map(|body| *body))
+    }
+
+    pub fn set_linear_body(&mut self, id: Id, body: LinearBody) -> Result<()> {
+        body.validate()?;
+        let entity = self
+            .entities
+            .get(&id)
+            .context("missing linear body entity")?;
+        ensure!(
+            self.root_provider(entity).is_none(),
+            "entity {id} already has a root motion provider"
+        );
+        self.set_typed_component(id, LINEAR_BODY, body);
+        Ok(())
+    }
+
+    /// Resolve authored participation once on assembly, before any module claims a root.
+    pub(crate) fn install_motion_providers(
+        &mut self,
+        providers: &'static [crate::scene::RootWriter],
+    ) -> Result<()> {
+        self.motion_writers = providers;
+        // Stored JSON is decoded once before the policy and body validation passes.
+        self.hydrate_components::<MotionPolicy>(MOTION_POLICY)?;
+        self.hydrate_components::<LinearBody>(LINEAR_BODY)?;
+        self.hydrate_components::<AngularBody>(ANGULAR_BODY)?;
+        self.hydrate_components::<LinearControl>(CONTROL)?;
+        for id in self.validate_motion_components()? {
+            self.set_linear_body(id, LinearBody::default())?;
+        }
+        Ok(())
+    }
+
+    /// Return ordinary simulated roots which still need their implicit linear body.
+    pub(crate) fn validate_motion_components(&self) -> Result<Vec<Id>> {
+        let mut claimed = std::collections::BTreeMap::new();
+        for writer in self.motion_writers {
+            for &id in self.entities.component_owners(writer.component) {
+                if writer.active(&self.entities[&id])
+                    && let Some(other) = claimed.insert(id, writer.component)
+                {
+                    anyhow::bail!(
+                        "entity {id} has conflicting root motion providers {other} and {}",
+                        writer.component
+                    );
+                }
+            }
+        }
+        for &id in self.entities.component_owners(LINEAR_BODY) {
+            self.linear_body(id)?
+                .context("missing linear body")?
+                .validate()?;
+            ensure!(
+                self.root_provider(&self.entities[&id]).is_none(),
+                "entity {id} has conflicting root motion providers"
+            );
+        }
+        let mut ordinary = Vec::new();
+        for &id in self.entities.component_owners(MOTION_POLICY) {
+            let policy = self.motion_policy(id, MotionPolicy::STATIC)?;
+            if policy.physics != PhysicsParticipation::Simulated {
+                continue;
+            }
+            let entity = &self.entities[&id];
+            match self.root_provider(entity) {
+                Some(provider) => ensure!(
+                    provider.physics == PhysicsParticipation::Simulated,
+                    "entity {id} needs a physics solver for simulated root motion"
+                ),
+                None if !entity.components.contains_key(LINEAR_BODY) => ordinary.push(id),
+                None => {}
+            }
+        }
+        for &id in self.entities.component_owners(CONTROL) {
+            let control = self
+                .typed_component::<LinearControl>(id, CONTROL)?
+                .context("missing linear control")?;
+            ensure!(
+                control.speed.is_finite() && control.speed > 0.,
+                "invalid linear control speed on {id}"
+            );
+            ensure!(
+                self.linear_body(id)?.is_some() || ordinary.binary_search(&id).is_ok(),
+                "linear control on {id} requires a body"
+            );
+        }
+        Ok(ordinary)
+    }
+}

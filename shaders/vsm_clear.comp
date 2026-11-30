@@ -1,0 +1,11 @@
+#version 460
+#define VSM_FRAME 0
+#include "vsm_frame.glsl"
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=1,std430) readonly buffer Work {uvec2 dirty[];};
+layout(binding=2,std430) buffer Pool {uint depths[];};
+void main(){
+    uvec3 p=gl_GlobalInvocationID;
+    uint side=light.limits.y;
+    depths[(dirty[p.z].y*side+p.y)*side+p.x]=0u;
+}

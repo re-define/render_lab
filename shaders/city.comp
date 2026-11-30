@@ -1,0 +1,215 @@
+#version 460
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#define POSITION_FOOTPRINT_MATERIAL
+#include "resolve.glsl"
+
+float hash21(vec2 p) {
+    vec3 q=fract(vec3(p.xyx)*vec3(.1031,.11369,.13787));
+    q+=dot(q,q.yzx+19.19);
+    return fract((q.x+q.y)*q.z);
+}
+float noise2(vec2 p) {
+    vec2 i=floor(p), f=fract(p); f=f*f*(3.-2.*f);
+    return mix(mix(hash21(i),hash21(i+vec2(1,0)),f.x),mix(hash21(i+vec2(0,1)),hash21(i+1.),f.x),f.y);
+}
+float band(float x,float halfWidth,float aa) {
+    return 1.-smoothstep(halfWidth-aa,halfWidth+aa,abs(x));
+}
+vec3 sky(vec3 d) {
+    float y=max(d.y,0.);
+    vec3 col=mix(vec3(.67,.76,.82),vec3(.18,.43,.71),smoothstep(0.,.8,y));
+    vec2 p=d.xz/max(.14,d.y+.16)*1.8;
+    float cloud=noise2(p*1.4)*.62+noise2(p*4.)*.26+noise2(p*10.)*.12;
+    col=mix(col,vec3(.94,.91,.84),smoothstep(.52,.76,cloud)*smoothstep(.015,.2,y)*.62);
+    return col;
+}
+// Compare the receiver plane at each texel centre before filtering its visibility.
+float shadowTap(vec2 xy, float receiver, vec2 gradient, uvec3 tex) {
+    ivec2 cell=ivec2(floor(xy));
+    vec2 f=fract(xy);
+    vec4 lit;
+    for(int j=0;j<4;j++) {
+        ivec2 q=cell+ivec2(j&1,j>>1);
+        float blocker=uintBitsToFloat(texels[tex.x+uint(q.y)*tex.y+uint(q.x)]);
+        float h=receiver+dot(gradient,vec2(q)-xy);
+        lit[j]=smoothstep(-.18,.18,h-blocker);
+    }
+    return mix(mix(lit.x,lit.y,f.x),mix(lit.z,lit.w,f.x),f.y);
+}
+float streetLevel(uvec3 tex,vec2 xy,uint lod,uint channel){
+    uint stride=1u<<lod, n=(tex.y+stride-1u)/stride;
+    vec2 q=clamp((xy+.5)/float(stride)-.5,vec2(0.),vec2(n-1u));
+    uvec2 cell=uvec2(q);vec2 f=fract(q);
+    uint offset=tex.x+texels[tex.x+4u+lod];vec4 cov;
+    for(uint i=0u;i<4u;i++){
+        uvec2 t=min(cell+uvec2(i&1u,i>>1u),uvec2(n-1u));
+        uint index=t.y*n+t.x;
+        cov[i]=float((texels[offset+index/2u]>>((index&1u)*16u+channel))&255u)/255.;
+    }
+    return mix(mix(cov.x,cov.y,f.x),mix(cov.z,cov.w,f.x),f.y);
+}
+float streetCoverage(uvec3 tex,vec2 xy,vec2 u,vec2 v,uint channel){
+    vec2 major=dot(u,u)>dot(v,v)?u:v;
+    float span=length(major);
+    float minor=abs(u.x*v.y-u.y*v.x)/max(span,.001);
+    uint last=texels[tex.x+3u];
+    float lod=clamp(log2(max(1.,max(minor,span*.25)*1.5)),0.,float(last));
+    uint lo=uint(lod),hi=min(last,lo+1u);
+    float sum=0.;
+    for(int i=0;i<4;i++){
+        vec2 q=xy+major*((float(i)-1.5)*.25);
+        float a=streetLevel(tex,q,lo,channel);
+        sum+=mix(a,streetLevel(tex,q,hi,channel),fract(lod));
+    }
+    return sum*.25;
+}
+float sunVisibility(vec3 p,vec3 n,uvec3 tex,vec2 slope,float scale,vec3 dx,vec3 dy,int kind) {
+    vec2 xy=(p.xz-slope*p.y)*scale+vec2(tex.y)*.5-.5;
+    if(any(lessThan(xy,vec2(10))) || any(greaterThan(xy,vec2(tex.y)-11.))) return 1.;
+    vec3 ray=vec3(slope.x,1.,slope.y);
+    float incidence=dot(n,ray);
+    vec2 gradient=clamp(-n.xz/(scale*max(incidence,.12)),vec2(-2.5),vec2(2.5));
+    float receiver=p.y+.24;
+    // Project one screen pixel onto the sun map. Oblique streets can span many texels along one axis.
+    vec2 u=(dx.xz-slope*dx.y)*scale, v=(dy.xz-slope*dy.y)*scale;
+    float span=max(length(u),length(v));
+    bool levelRoad=kind==0 && abs(p.y+.02)<.015;
+    bool levelWalk=kind==1 && abs(p.y-.20)<.015;
+    if(tex.z>tex.y && n.y>.999 && (levelRoad || levelWalk)){
+        uint channel=levelWalk?8u:0u;
+        if(span<.45) return streetLevel(tex,xy,0u,channel);
+        return streetCoverage(tex,xy,u,v,channel);
+    }
+    if(span<.5) return shadowTap(xy,receiver,gradient,tex);
+    float width=smoothstep(.5,2.,span);
+    u*=width*min(1.,10./max(length(u),.01)); v*=width*min(1.,10./max(length(v),.01));
+    float sum=0.;
+    for(int j=0;j<3;j++) for(int i=0;i<3;i++){
+        vec2 offset=(float(i-1)*u+float(j-1)*v)/3.;
+        sum+=shadowTap(xy+offset,receiver+dot(gradient,offset),gradient,tex);
+    }
+    return sum/9.;
+}
+vec3 shopPaint(float s) {
+    vec3 paint[5]=vec3[](vec3(.35,.09,.056),vec3(.046,.21,.19),vec3(.76,.54,.26),vec3(.095,.16,.25),vec3(.37,.40,.23));
+    return paint[min(int(s*5.),4)];
+}
+// 3 x 5 sign lettering, stored as five rows of three bits.
+const uint glyph[11]=uint[](0x2bedu,0x6baeu,0x3923u,0x79a7u,0x79a4u,0x5badu,0x5fedu,0x2b6au,0x6badu,0x388eu,0x7492u);
+float cafeSign(vec2 p,float seed) {
+    // CAFE, METRO and BOOKS share the same cap height.
+    const uint letters[15]=uint[](2,0,4,3,0,6,3,10,8,7,1,7,7,5,9);
+    int shop=min(int(seed*3.),2);
+    ivec2 q=ivec2(floor(p));
+    if(q.x<0||q.x>=19||q.y<0||q.y>=5||q.x%4==3||(shop==0&&q.x>=15)) return 0.;
+    uint g=glyph[letters[shop*5+q.x/4]];
+    return float((g>>uint(q.y*3+2-q.x%4))&1u);
+}
+vec3 facade(int kind, float s, vec3 p, vec3 n, vec3 view, float footprint) {
+    vec3 masonry=kind==2 ? mix(vec3(.16,.28,.32),vec3(.26,.36,.4),s) :
+        kind==3 ? mix(vec3(.30,.112,.068),vec3(.58,.34,.225),s) : mix(vec3(.47,.44,.35),vec3(.67,.64,.55),s);
+    if(n.y>.6) return masonry*.79;
+    float u=abs(n.x)>.5?-sign(n.x)*p.z:sign(n.z)*p.x;
+    float pitch=kind==2?2.22:2.97, floorH=kind==2?3.18:2.95;
+    vec2 g=vec2(u/pitch+s*4.,(p.y-3.65)/floorH);
+    vec2 edge=abs(fract(g)-.5);
+    vec2 width=kind==2?vec2(.467,.426):vec2(.291,.319);
+    float aa=clamp(footprint/min(pitch,floorH),.008,.19);
+    float win=band(edge.x,width.x,aa)*band(edge.y,width.y,aa);
+    float room=hash21(floor(g)+floor(s*130.));
+    vec3 reflectCol=mix(vec3(.050,.102,.13),vec3(.27,.44,.52),clamp(.37+.56*view.y+.24*sin(u*.09+s*9.)+.16*sin(p.y*.102),0.,1.));
+    vec3 glass=mix(reflectCol*(.70+.38*room),vec3(.67,.42,.19),smoothstep(.89,.98,room)*.72);
+    float shade=step(fract(g.y),.68+room*.32)*step(.46,room);
+    glass=mix(glass,vec3(.32,.33,.29),shade*.24);
+    glass*=1.-.32*band(fract(g.x)-.51,.018,aa);
+    if(kind==3 && footprint<.11) {
+        vec2 brick=vec2(u*2.7+mod(floor(p.y*5.6),2.)*.5,p.y*5.6);
+        masonry*=.91+.13*hash21(floor(brick))+.13*(1.-smoothstep(.015,.075,min(fract(brick.x),fract(brick.y))));
+    }
+    float sill=band(fract(g.y)-.128,.025,aa);
+    vec3 upper=mix(masonry*(.90+.18*sill),glass,win);
+    if(p.y<3.55) {
+        vec3 paint=shopPaint(s);
+        if(p.y>2.62) {
+            vec2 sign=vec2(mod(u+s*3.,8.)-2.7,p.y-2.71)/.105;
+            return mix(paint,vec3(.92,.85,.63),cafeSign(sign,s)*(1.-smoothstep(.025,.10,footprint)));
+        }
+        vec2 shop=vec2(u*.52,p.y/2.60);
+        float pane=band(fract(shop.x)-.5,.468,aa)*band(fract(shop.y)-.55,.385,aa);
+        vec3 interior=mix(vec3(.052,.091,.088),vec3(.37,.255,.125),smoothstep(.54,.78,noise2(vec2(u*.72,p.y*1.7))));
+        return mix(masonry*.78,mix(interior,reflectCol,.33),pane);
+    }
+    return upper;
+}
+vec3 road(vec3 p,float aa) {
+    vec2 grid=abs(mod(p.xz+24.,48.)-24.);
+    if(max(abs(p.x),abs(p.z))>336.) return mix(vec3(.14,.21,.16),vec3(.20,.27,.19),noise2(p.xz*.07));
+    bool vertical=grid.x<grid.y;
+    float across=vertical?grid.x:grid.y, along=vertical?grid.y:grid.x;
+    float dust=noise2(p.xz*.18);
+    vec3 asphalt=mix(vec3(.093,.104,.108),vec3(.158,.15,.135),dust*.55);
+    float edge=band(across-4.91,.065,aa);
+    float dash=band(across,.075,aa)*band(mod(along,7.)-3.5,1.65,aa)*smoothstep(8.,9.,along);
+    float zebra=band(along-7.65,1.12,aa)*band(across,4.5,aa)*band(mod(across,.97)-.48,.252,aa);
+    asphalt=mix(asphalt,vec3(.81,.73,.51),dash);
+    return mix(asphalt,vec3(.77,.76,.65),max(edge*smoothstep(6.,7.,along),zebra)*.84);
+}
+vec3 shadeFootprint(uint pixel,vec3 pos,vec3 normal,vec3 view,vec2 uv,Instance obj,vec3 dx,vec3 dy) {
+    int kind=int(round(uv.x)); float s=clamp(uv.y,0.,.99999);
+    if(kind==13) {
+#ifdef CITY_RECEIVERS
+        return vec3(0.);
+#else
+        return sky(-view);
+#endif
+    }
+    float distanceToEye=length(eye.xyz-pos);
+    float aa=clamp(distanceToEye*.95/float(screen.y),.012,.45);
+    vec2 slope=vec2(uintBitsToFloat(texels[obj.tex.x]),uintBitsToFloat(texels[obj.tex.x+1u]));
+    vec3 L=normalize(vec3(slope.x,1.,slope.y));
+    float direct=max(dot(L,normal),0.);
+    float shadow=direct>0.?sunVisibility(pos,normal,obj.tex.xyz,slope,uintBitsToFloat(texels[obj.tex.x+2u]),dx,dy,kind):0.;
+#ifdef CITY_RECEIVERS
+    // Encode receiver kind and sun visibility independently of the procedural albedo.
+    return vec3(shadow, pow(float(kind+1)/32.,2.2), 1.);
+#endif
+#ifdef CITY_SHADOW_MASK
+    return kind==0 && normal.y>.99 ? vec3(shadow) : vec3(1.,0.,1.);
+#endif
+    vec3 color;
+    if(kind==15){
+        float patches=noise2(pos.xz*.012)*.66+noise2(pos.xz*.048)*.34;
+        vec3 cover=mix(vec3(.059,.102,.076),vec3(.174,.236,.138),patches);
+        color=mix(cover,vec3(.29,.268,.225),smoothstep(.24,.68,1.-normal.y)*(.64+.36*patches));
+    }
+    else if(kind==0) color=road(pos,aa);
+    else if(kind==1) {
+        vec2 slab=abs(fract(pos.xz*vec2(.85,.58))-.5);
+        float grout=smoothstep(.475-aa*.36,.502+aa*.36,max(slab.x,slab.y));
+        color=mix(vec3(.46,.445,.392),vec3(.31,.307,.28),grout)*(.94+.09*noise2(floor(pos.xz*.7)));
+    } else if(kind>=2 && kind<=4) color=facade(kind,s,pos,normal,view,aa);
+    else if(kind==5) color=vec3(.225,.244,.241);
+    else if(kind==6) color=vec3(.064,.091,.090);
+    else if(kind==7) color=mix(vec3(.09,.19,.063),vec3(.23,.32,.10),noise2(pos.xz*2.25));
+    else if(kind==10) color=shopPaint(s)*(.82+.18*step(.5,fract((pos.x+pos.z)*2.4)));
+    else if(kind==11) color=vec3(.343,.184,.085)*(.90+.10*sin(pos.z*82.));
+    else if(kind==12) color=vec3(.88,.80,.51);
+    else if(kind==16) color=vec3(.31,.29,.26);
+    else if(kind==17) color=vec3(.40,.26,.10)+vec3(.54,.40,.22)*pow(max(dot(normal,normalize(L+view)),0.),36.);
+    else if(kind==18) {
+        vec3 reflected=reflect(-view,normal);
+        float room=hash21(floor(pos.xz*.37)+floor(pos.y*.34));
+        vec3 interior=mix(vec3(.036,.069,.076),vec3(.31,.19,.085),smoothstep(.71,.94,room));
+        float fresnel=.18+.58*pow(1.-abs(dot(normal,view)),3.);
+        color=mix(interior,sky(reflected)*(.55+.21*max(reflected.y,0.)),fresnel);
+    }
+    else if(kind==19) color=shopPaint(hash21(floor(pos.xz*.34)));
+    else color=vec3(.53,.51,.44);
+    vec3 radiance=color*(vec3(.32,.384,.44)*(.79+.21*normal.y)+vec3(1.02,.92,.75)*direct*shadow);
+#ifdef CITY_GI
+    radiance+=pbrDiffuse(pbrPalette(obj.mr.xyz)?obj.color.rgb*pbrPaletteColor(obj.mr.xyz,uv):color,obj.params.xy,dot(normal,view))*diffuseIrradiance(pixel);
+#endif
+    float haze=1.-exp(-distanceToEye*.00076);
+    return mix(radiance,vec3(.57,.68,.75),haze);
+}
