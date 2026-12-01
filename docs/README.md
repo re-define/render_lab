@@ -5,7 +5,7 @@
 ## 按阅读目标索引
 
 - **运行预设、相机与控制台命令**：[实验目录与控制台参考](experiment-catalog.md) · [顶层快速开始](../README.md) · [资产与许可署名](../assets/README.md)
-- **引擎管线与运行时架构**：[三线程与模块边界](architecture/README.md) · [ECS 世界、类型化组件池与多频时钟](architecture/world-runtime.md) · [Mover、UAF 动画与物理协同架构](architecture/character-motion.md) · [增量提取、蒙皮空间与子步插值](architecture/extraction.md) · [RDG 渲染图与 Vulkan RHI](architecture/render-graph.md) · [区域、碰撞与 GPU 页流式驻留](architecture/entity-resource-streaming.md) · [音频混音与事件触发](architecture/audio.md)
+- **引擎管线与运行时架构**：[三线程与模块边界](architecture/README.md) · [世界数据结构、修改模型与多频时钟](architecture/world-runtime.md) · [Mover、UAF 动画与物理协同架构](architecture/character-motion.md) · [增量提取、蒙皮空间与子步插值](architecture/extraction.md) · [RDG 渲染图与 Vulkan RHI](architecture/render-graph.md) · [CPU 区域与 GPU 资源流式加载](architecture/entity-resource-streaming.md) · [音频混音与事件触发](architecture/audio.md)
 - **渲染、动画与物理算法**：[算法索引](algorithms/README.md) · [Mover、UAF 虚拟机与共享物理算法](algorithms/animation-physics.md) · [Reverse-Z 可见性缓冲、ReSTIR 与 GI-1.2](algorithms/visibility-lighting.md) · [通用虚拟阴影图（VSM）](algorithms/virtual-shadow-maps.md) · [混合网格簇与稀疏体素光栅](algorithms/cluster-voxels.md) · [流式虚拟几何与虚拟纹理](algorithms/virtual-resources.md) · [120 Hz GPU 发丝模拟](algorithms/hair-simulation.md) · [水体、破碎与神经/Gaussian 纹理](algorithms/effects-textures.md)
 - **大型综合场景专题**：[城市街区漫游与 GI-1.2](city-tour.md) · [流式森林驻留与人群巡逻](forest-library.md)
 - **行业引擎架构对照**：[与 Unreal Engine 5.8 / UE6 架构对照](unreal/README.md)

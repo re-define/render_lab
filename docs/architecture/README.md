@@ -21,11 +21,11 @@ flowchart LR
 
 | 模块 | 核心职责与所有权边界 | 代码入口 |
 | --- | --- | --- |
-| 世界与组件池 | 稳定实体 ID、层级变换、`TypedPool` 稀疏集稠密列（CoW `Arc<T>`）、变更日志与 JSON 存档往返。 | [src/scene.rs](../../src/scene.rs) · [world-runtime.md](world-runtime.md) |
-| 调度器与时钟 | 多频固定时钟债务上限、组件/资源/变换冲突分批、并行暂存提交与失败原子回滚。 | [src/engine/schedule.rs](../../src/engine/schedule.rs) · [world-runtime.md](world-runtime.md) |
+| 世界与组件池 | `World`/`Entities` CoW 内存布局、8B `ComponentSet`、`TypedPool` 稀疏集、8 纪元 `Journal`、直接/暂存修改与原子回滚。 | [src/scene.rs](../../src/scene.rs) · [world-runtime.md](world-runtime.md) |
+| 调度器与时钟 | 多频固定时钟债务上限、组件/资源/实体级变换冲突分批、两级并行暂存提交与性能剖析。 | [src/engine/schedule.rs](../../src/engine/schedule.rs) · [world-runtime.md](world-runtime.md) |
 | Mover、UAF 与物理 | 输入空间解析、根运动权限（`MotionPolicy`）、扫掠碰撞 BVH、弹簧/旋转台、RVO 人群与 UAF 姿态虚拟机。 | [src/movement.rs](../../src/movement.rs) · [src/animation.rs](../../src/animation.rs) · [src/physics.rs](../../src/physics.rs) · [character-motion.md](character-motion.md) |
 | 增量提取与蒙皮 | 变换脏传播、子步 TRS 插值、角色空间蒙皮调色板与 GPU 几何图集增量同步。 | [src/render/scene.rs](../../src/render/scene.rs) · [extraction.md](extraction.md) |
 | RDG 与 Vulkan RHI | 子资源依赖图、SPIR-V 反射、管线磁盘缓存、描述符堆、瞬态别名与多队列时间线同步。 | [src/rdg.rs](../../src/rdg.rs) · [src/rhi/mod.rs](../../src/rhi/mod.rs) · [render-graph.md](render-graph.md) |
-| 流式驻留与音频 | 区域可见/碰撞包异步装卸、GPU 虚拟页池淘汰调度与 CPAL/Rodio 多声部混音。 | [src/scene/regions.rs](../../src/scene/regions.rs) · [src/streaming.rs](../../src/streaming.rs) · [entity-resource-streaming.md](entity-resource-streaming.md) · [audio.md](audio.md) |
+| 流式驻留与音频 | CPU 32 m 区域/迟滞碰撞流式、GPU 64 KiB 虚拟页（Host/DirectStorage、早发布、显存背压）、`UploadAtlas`/`Rows` 与音频混音。 | [src/scene/regions.rs](../../src/scene/regions.rs) · [src/streaming.rs](../../src/streaming.rs) · [entity-resource-streaming.md](entity-resource-streaming.md) · [audio.md](audio.md) |
 
 合成场景 `confluence`（[src/experiments/composition.rs](../../src/experiments/composition.rs)）在同一世界中同时挂载森林、水体、卡通角色、IBL 与 ReSTIR 模块，支持通过控制台 `feature <模块> on|off` 热切换，验证参见 [tests/render_pipeline.rs](../../tests/render_pipeline.rs)。
