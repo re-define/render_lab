@@ -96,8 +96,8 @@ pub(super) fn build(w: &mut World) -> (Id, Id, Id, Fixtures) {
             "Gap edge marking",
             cube,
             2,
-            [0., 0.001, z],
-            [1.88, 0.002, 0.045],
+            [0., 0.006, z],
+            [1.88, 0.008, 0.045],
             flat,
         );
     }
@@ -167,7 +167,7 @@ pub(super) fn build(w: &mut World) -> (Id, Id, Id, Fixtures) {
         "Station approach ramp",
         cube,
         4,
-        [0.85, 0.015, 3.50],
+        [0.85, 0.036, 3.50],
         [0.76, 0.045, 1.32],
         Quat::from_rotation_z(0.11),
     );

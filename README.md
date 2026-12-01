@@ -20,8 +20,11 @@ cargo run --release --locked -- --experiment silver-contact-duo
 # 打开城市街区 GI-1.2 场景（含流式建筑立面、行道树簇、动态角色 VSM 阴影与 RVO 人群避障）
 cargo run --release --locked -- --experiment city-gi
 
-# 离线导出固定步长 PNG 或视频序列
-cargo run --release --locked -- --experiment confluence --record target/confluence.mp4 --frames 180 --fps 60
+# 打开旗舰全特性边界探测场景（高精度 Cluster LOD 建筑/雕塑、体素化植被、160 名多动作 NPC、物理滑道与双层流式加载）
+cargo run --release --locked -- --experiment citadel
+
+# 离线导出固定步长 PNG 或视频序列（支持 --npcs N 调整人群规模）
+cargo run --release --locked -- --experiment citadel --npcs 160 --record target/citadel.mp4 --duration 6 --fps 30
 ```
 
 ## 交互控制与调试入口
@@ -35,4 +38,4 @@ cargo run --release --locked -- --experiment confluence --record target/confluen
 - [文档总览](docs/README.md) · [实验预设与控制台目录](docs/experiment-catalog.md) · [开发与验证规范](CONTRIBUTING.md)
 - **架构设计**：[三线程与模块边界](docs/architecture/README.md) · [ECS 世界与多频时钟](docs/architecture/world-runtime.md) · [Mover、UAF 动画与物理协同](docs/architecture/character-motion.md) · [增量提取与子步插值](docs/architecture/extraction.md) · [RDG 与 Vulkan RHI](docs/architecture/render-graph.md) · [三级流式驻留](docs/architecture/entity-resource-streaming.md)
 - **核心算法**：[Mover、UAF 虚拟机与共享物理](docs/algorithms/animation-physics.md) · [可见性缓冲、ReSTIR 与 GI-1.2](docs/algorithms/visibility-lighting.md) · [通用虚拟阴影图](docs/algorithms/virtual-shadow-maps.md) · [混合簇与体素光栅](docs/algorithms/cluster-voxels.md) · [流式虚拟资源](docs/algorithms/virtual-resources.md) · [GPU 发丝模拟](docs/algorithms/hair-simulation.md)
-- **场景专题与对照**：[城市漫游与 GI-1.2](docs/city-tour.md) · [流式森林与人群巡逻](docs/forest-library.md) · [与 Unreal Engine 5.8 架构对照](docs/unreal/README.md) · [资产与许可署名](assets/README.md)
+- **场景专题与对照**：[Citadel 边界压测与引擎诊断](docs/citadel-benchmark.md) · [城市漫游与 GI-1.2](docs/city-tour.md) · [流式森林与人群巡逻](docs/forest-library.md) · [与 Unreal Engine 5.8 架构对照](docs/unreal/README.md) · [资产与许可署名](assets/README.md)

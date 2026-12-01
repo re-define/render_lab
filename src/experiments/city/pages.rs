@@ -200,6 +200,7 @@ impl FacadePages {
                         vertices,
                         indices: faces,
                         clusters: None,
+                        pages: None,
                     },
                     history,
                 )?;

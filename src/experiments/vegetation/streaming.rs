@@ -44,29 +44,17 @@ pub(in crate::experiments) const MODULE: Registration = Registration {
             "forest pixel_error must be positive"
         );
         let (data, package) = cook::open()?;
-        let woodland = settings["woodland"].as_bool().unwrap_or(false);
-        if woodland {
-            a.camera = Some(woodland_camera(0.));
-            a.camera_route = Some(crate::render::CameraRoute {
-                seconds: 14.,
-                sample: woodland_camera,
-            });
-        } else {
-            a.camera.get_or_insert(Camera {
-                near_floor: 0.,
-                target: Vec3::new(0., 3., 0.),
-                distance: 14.,
-                pitch: 0.08,
-                yaw: 0.14,
-            });
-        }
+        a.camera = Some(woodland_camera(0.));
+        a.camera_route = Some(crate::render::CameraRoute {
+            seconds: 14.,
+            sample: woodland_camera,
+        });
         a.visibility.wrapper = Some(Box::new(move |inner| {
             Arc::new(Forest {
                 inner,
                 mesh,
                 cache_frames,
                 pixel_error,
-                woodland,
                 data,
                 package,
                 active: Mutex::default(),
@@ -78,7 +66,6 @@ pub(in crate::experiments) const MODULE: Registration = Registration {
 mod world;
 pub use world::{
     DEFAULT_NPCS, DEFAULT_PIXEL_ERROR, MAX_NPCS, woodland, woodland_camera, woodland_population,
-    woodland_with_error,
 };
 #[derive(Clone, Copy)]
 struct OakView {
@@ -106,7 +93,6 @@ struct Forest {
     mesh: u64,
     cache_frames: u64,
     pixel_error: f32,
-    woodland: bool,
     data: cook::Cooked,
     package: Package,
     active: Mutex<Option<Active>>,
@@ -206,9 +192,6 @@ fn root(g: &mut FrameGraph, name: &str, data: &Arc<[u8]>) -> Resource {
 impl Technique for Forest {
     fn residency_views(&self, camera: Camera, out: &mut Vec<Vec3>) {
         out.push(camera.eye());
-        if !self.woodland {
-            out.push(camera.target + Vec3::new(-12., 0., 18.));
-        }
     }
     fn accepts_temporal_inputs(&self, _: &Snapshot) -> bool {
         false
@@ -234,9 +217,7 @@ impl Technique for Forest {
         let vp = s.view_projection();
         let visible = |p: &&crate::scene::regions::Proxy| {
             let local = p.model.w_axis.truncate() + Vec3::Y * 3.;
-            if self.woodland
-                && local.distance_squared(s.camera.eye()) > world::TREE_DISTANCE.powi(2)
-            {
+            if local.distance_squared(s.camera.eye()) > world::TREE_DISTANCE.powi(2) {
                 return false;
             }
             let q = vp * local.extend(1.);
@@ -320,11 +301,7 @@ impl Technique for Forest {
                     },
                 );
                 let n_groups = self.data.groups.len() as u32;
-                let fade = if self.woodland {
-                    world::TREE_DISTANCE.to_bits()
-                } else {
-                    0
-                };
+                let fade = world::TREE_DISTANCE.to_bits();
                 let mut params =
                     bytemuck::cast_slice(&s.view_projection().to_cols_array()).to_vec();
                 params.extend(bytemuck::bytes_of(

@@ -9,10 +9,20 @@ layout(buffer_reference, std430) readonly buffer Vertices { vec4 data[]; };
 layout(buffer_reference, std430, buffer_reference_align=4) readonly buffer Indices { uint data[]; };
 struct Bone { vec4 pivotParent; vec4 motion; };
 layout(buffer_reference, std430) readonly buffer Bones { uvec4 count; Bone data[]; };
-// Six device addresses per asset, in the order registered by ClusterScene.
-struct Asset { Nodes tree; LodGroups groups; Meshlets clusters; Vertices vertices; Indices indices; Bones bones; };
+layout(buffer_reference, std430, buffer_reference_align=8) readonly buffer PageTable { uvec2 pages[]; };
+// Seven device addresses per asset, in the order registered by ClusterScene.
+struct Asset { Nodes tree; LodGroups groups; Meshlets clusters; Vertices vertices; Indices indices; Bones bones; PageTable pages; };
 layout(set=0, binding=0, std430) readonly buffer Assets { Asset assets[]; };
 layout(set=0, binding=1, std430) readonly buffer Instances { Instance instances[]; };
+
+uvec2 clusterVertPtr(Asset asset, Cluster c) {
+    uint pageSlot = c.meta.z >> 8u;
+    return pageSlot == 0u ? uvec2(asset.vertices) : asset.pages.pages[pageSlot - 1u];
+}
+uvec2 clusterIdxPtr(Asset asset, Cluster c) {
+    uint pageSlot = c.meta.z >> 8u;
+    return pageSlot == 0u ? uvec2(asset.indices) : asset.pages.pages[pageSlot - 1u];
+}
 
 // Shared by palette generation and CLAS geometry-version selection.
 float plantWindWeight(Instance obj, vec4 bounds, View view) {

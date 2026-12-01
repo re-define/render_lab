@@ -17,6 +17,15 @@ static UPPER: LazyLock<PoseGraph> = LazyLock::new(|| {
     .expect("bundled upper-body pose graph")
 });
 
+pub(super) fn spawn_upper_body_asset(w: &mut World) -> Id {
+    let asset = w.spawn(crate::scene::Entity {
+        name: "Upper-body overlay pose graph".into(),
+        ..Default::default()
+    });
+    w.set_typed_component(asset, ASSET, UPPER.clone());
+    asset
+}
+
 pub(super) fn at_start(t: &f64) -> bool {
     *t == 0.
 }

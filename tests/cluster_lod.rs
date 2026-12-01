@@ -10,9 +10,59 @@ use render_lab::{
 };
 use std::sync::Arc;
 
+fn terrain() -> Result<World> {
+    let mut world = World::default();
+    let n = 64u32;
+    let mut positions = vec![];
+    let mut indices = vec![];
+    for y in 0..=n {
+        for x in 0..=n {
+            let u = x as f32 / n as f32;
+            let v = y as f32 / n as f32;
+            let h = 0.6 * (u * 11.).sin() * (v * 8.).cos() + 0.15 * (v * 37. + u * 25.).sin();
+            positions.push([(u - 0.5) * 8., h, (v - 0.5) * 8.]);
+        }
+    }
+    for y in 0..n {
+        for x in 0..n {
+            let a = y * (n + 1) + x;
+            indices.extend([a, a + n + 1, a + 1, a + 1, a + n + 1, a + n + 2]);
+        }
+    }
+    let mesh = world.spawn(Entity {
+        name: "Ridged terrain".into(),
+        mesh: Some(Arc::new(Mesh {
+            positions,
+            indices,
+            normals: vec![],
+            uv: vec![],
+            joints: vec![],
+            weights: vec![],
+        })),
+        ..Default::default()
+    });
+    let material = world.spawn(Entity {
+        material: Some(Material {
+            base_color: [0.2, 0.62, 0.51, 1.],
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    world.spawn(Entity {
+        name: "Terrain".into(),
+        instance: Some(Instance {
+            outline: true,
+            ..Instance::new(mesh, Some(material))
+        }),
+        ..Default::default()
+    });
+    clusters::prepare(&mut world)?;
+    Ok(world)
+}
+
 #[test]
 fn cluster_cut_refines_and_round_trips() -> Result<()> {
-    let mut w = clusters::terrain()?;
+    let mut w = terrain()?;
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("terrain.json");
     w.save(&path)?;
@@ -45,7 +95,7 @@ fn cluster_cut_refines_and_round_trips() -> Result<()> {
 fn gpu_cluster_lod_matches_cpu_reference_and_chains_hiz() -> Result<()> {
     let mut gpu = Backend::open()?;
     let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build()?;
-    let w = Arc::new(clusters::terrain()?);
+    let w = Arc::new(terrain()?);
     let mut camera = Camera::fit(&w)?;
     camera.pitch = 0.5;
     let mut extraction = SceneExtractor::default();
@@ -78,7 +128,7 @@ fn gpu_cluster_lod_matches_cpu_reference_and_chains_hiz() -> Result<()> {
 #[test]
 #[ignore = "requires Vulkan mesh shader"]
 fn different_assets_share_one_frontier_and_cluster_list() -> Result<()> {
-    let mut world = clusters::terrain()?;
+    let mut world = terrain()?;
     let marker = world.spawn(Entity {
         mesh: Some(Arc::new(Mesh {
             positions: vec![[-0.2, 0., -0.2], [0.2, 0., -0.2], [0., 0., 0.2]],
@@ -157,7 +207,7 @@ fn different_assets_share_one_frontier_and_cluster_list() -> Result<()> {
 #[test]
 #[ignore = "requires Vulkan mesh shader"]
 fn occlusion_history_recovers_after_camera_move() -> Result<()> {
-    let mut world = clusters::terrain()?;
+    let mut world = terrain()?;
     let wall = world.spawn(Entity {
         mesh: Some(Arc::new(Mesh {
             positions: vec![
@@ -266,10 +316,92 @@ fn occlusion_history_recovers_after_camera_move() -> Result<()> {
     Ok(())
 }
 
+fn dragon_farm_scene() -> Result<World> {
+    let mesh = render_lab::assets::library::dragon_mesh()?;
+    let mut w = World::default();
+    let dragon = w.spawn(Entity {
+        name: "Dragon geometry".into(),
+        mesh: Some(Arc::new(mesh)),
+        ..Default::default()
+    });
+    let jade = w.spawn(Entity {
+        name: "Jade PBR".into(),
+        material: Some(Material {
+            base_color: [0.12, 0.49, 0.35, 1.],
+            metallic: 0.17,
+            shading: Shading::Pbr,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    for z in 0..6 {
+        for x in 0..6 {
+            w.spawn(Entity {
+                name: format!("Dragon {}-{}", x + 1, z + 1),
+                local: Mat4::from_translation(Vec3::new(
+                    (x as f32 - 2.5) * 24.,
+                    0.,
+                    (z as f32 - 2.5) * 25.,
+                )) * Mat4::from_rotation_y((x + z) as f32 * 0.19),
+                instance: Some(Instance::new(dragon, Some(jade))),
+                ..Default::default()
+            });
+        }
+    }
+    let cube = w.spawn(Entity {
+        name: "Ordinary indexed block".into(),
+        components: [(clusters::ORDINARY.into(), true.into())].into(),
+        mesh: Some(Arc::new(Mesh {
+            positions: vec![
+                [-8., 0., -4.],
+                [8., 0., -4.],
+                [8., 13., -4.],
+                [-8., 13., -4.],
+                [-8., 0., 4.],
+                [8., 0., 4.],
+                [8., 13., 4.],
+                [-8., 13., 4.],
+            ],
+            indices: vec![
+                0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7, 0, 4, 7, 0, 7, 3, 1, 2, 6, 1, 6, 5, 3, 7, 6, 3,
+                6, 2, 0, 1, 5, 0, 5, 4,
+            ],
+            normals: vec![],
+            uv: vec![],
+            joints: vec![],
+            weights: vec![],
+        })),
+        ..Default::default()
+    });
+    let clay = w.spawn(Entity {
+        name: "Orange toon".into(),
+        material: Some(Material {
+            base_color: [0.97, 0.24, 0.035, 1.],
+            shading: Shading::Toon,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    w.spawn(Entity {
+        name: "Ordinary block".into(),
+        local: Mat4::from_translation(Vec3::new(0., 0., 55.)),
+        instance: Some(Instance::new(cube, Some(clay))),
+        ..Default::default()
+    });
+    clusters::prepare(&mut w)?;
+    let error = w
+        .entities
+        .values_mut()
+        .find_map(|e| e.components.get_mut(clusters::SETTING))
+        .unwrap();
+    *error = 0.25.into();
+    Ok(w)
+}
+
 #[test]
 #[ignore = "requires local dragon glTF and Vulkan mesh shader"]
 fn dragon_farm_shares_geometry_and_displays_different_lod_cuts() -> Result<()> {
-    let mut world = clusters::scene()?;
+    let mut world = dragon_farm_scene()?;
     let geometries = world
         .entities
         .values()

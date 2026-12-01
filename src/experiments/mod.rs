@@ -1,17 +1,15 @@
 mod assembly;
 pub mod cartoon;
+pub mod citadel;
 pub mod city;
-pub mod clusters;
+pub use crate::render::clusters;
 pub mod composition;
 pub mod effects;
 pub mod gaussian;
 pub mod hair;
-pub mod ibl;
-mod light_stack;
+pub use crate::render::ibl;
 use assembly::SceneConfiguration;
-pub mod mixed;
 pub mod motion;
-pub mod movement_lab;
 pub mod restir;
 pub mod texture;
 pub mod vegetation;
@@ -84,7 +82,7 @@ pub(crate) fn snapshot_components() -> impl Iterator<Item = SnapshotComponent> {
     .chain(DEFORMERS.iter().map(|d| d.component))
     .chain(VISIBILITY_OVERLAYS.iter().map(|overlay| overlay.component))
     .chain(
-        light_stack::REGISTRY
+        assembly::LIGHT_REGISTRY
             .iter()
             .map(|r| SnapshotComponent::setting(r.key)),
     )

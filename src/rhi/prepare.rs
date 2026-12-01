@@ -44,9 +44,10 @@ impl Backend {
             .passes
             .iter()
             .flat_map(|p| match p.op {
-                Op::BuildBlas {
-                    vertices, indices, ..
-                } => vec![vertices, indices],
+                Op::BuildBlas { ref builds } => builds
+                    .iter()
+                    .flat_map(|b| [b.vertices, b.indices])
+                    .collect(),
                 Op::BuildClusters {
                     records,
                     count,
@@ -143,25 +144,18 @@ impl Backend {
             }
             _ => None,
         };
-        let static_inputs = graph
-            .passes
-            .iter()
-            .filter_map(|p| {
-                let Op::BuildBlas {
-                    vertices,
-                    topology,
-                    output,
-                    ..
-                } = p.op
-                else {
-                    return None;
-                };
-                Some((
-                    output,
-                    [resident_source(vertices)?, resident_source(topology)?],
-                ))
-            })
-            .collect::<BTreeMap<_, _>>();
+        let mut static_inputs = BTreeMap::new();
+        for p in &graph.passes {
+            if let Op::BuildBlas { ref builds } = p.op {
+                for b in builds {
+                    if let (Some(v), Some(t)) =
+                        (resident_source(b.vertices), resident_source(b.topology))
+                    {
+                        static_inputs.insert(b.output, [v, t]);
+                    }
+                }
+            }
+        }
         let tile_images: BTreeSet<_> = graph
             .passes
             .iter()
@@ -646,14 +640,14 @@ impl Backend {
         for step in &plan.steps {
             let p = &graph.passes[step.index];
             match p.op {
-                Op::BuildBlas {
-                    vertices,
-                    topology,
-                    output,
-                    ..
-                } => {
-                    if let Physical::Acceleration(blas) = &mut slot.resources[output.0] {
-                        blas.prepare_blas(resident_source(vertices), resident_source(topology));
+                Op::BuildBlas { ref builds } => {
+                    for b in builds {
+                        if let Physical::Acceleration(blas) = &mut slot.resources[b.output.0] {
+                            blas.prepare_blas(
+                                resident_source(b.vertices),
+                                resident_source(b.topology),
+                            );
+                        }
                     }
                 }
                 Op::BuildTlas {

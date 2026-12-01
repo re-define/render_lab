@@ -11,7 +11,7 @@ mod pages;
 mod routes;
 use super::lights::{RenderLight, SceneLights};
 use super::{AtlasCache, Camera, MaterialPrograms, MeshCache, Snapshot};
-use crate::{experiments, scene::*};
+use crate::scene::*;
 use anyhow::{Context, Result, ensure};
 use glam::Mat4;
 use incremental::{Dependencies, SkinDependency};
@@ -91,7 +91,7 @@ impl MeshAsset {
     fn ordinary(entity: &Entity) -> bool {
         entity
             .components
-            .get(experiments::clusters::ORDINARY)
+            .get(crate::scene::ORDINARY)
             .and_then(Value::as_bool)
             .unwrap_or(false)
     }
@@ -380,11 +380,11 @@ impl SceneExtractor {
             if let Some(texture) = &entity.texture {
                 textures.insert(id, texture.clone());
             }
-            let Some(instance) = entity.instance.as_ref().filter(|_| {
-                !world
-                    .entities
-                    .has_component(id, crate::experiments::composition::HIDDEN)
-            }) else {
+            let Some(instance) = entity
+                .instance
+                .as_ref()
+                .filter(|_| !world.entities.has_component(id, crate::scene::HIDDEN))
+            else {
                 continue;
             };
             let mesh = world

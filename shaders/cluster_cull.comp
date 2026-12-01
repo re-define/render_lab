@@ -6,6 +6,8 @@ layout(set=0, binding=3, std430) readonly buffer Candidates { uvec4 head; uvec2 
 layout(set=0, binding=4, std430) buffer Selected { uvec4 selectedHead; uvec2 selected[]; };
 layout(set=0, binding=5, std430) buffer Dispatch { uvec4 args; };
 layout(set=0, binding=6, std430) buffer Stats { uint counters[]; };
+#define STREAM_REQUEST_BINDING 7
+#include "stream_requests.glsl"
 
 void main() {
     uint index = workIndex();
@@ -19,8 +21,18 @@ void main() {
     float low = 0.0;
     if (cluster.meta.y != NONE) {
         Group finer = asset.groups.data[cluster.meta.y];
-        low = refinementWeight(finer.error, finer.sphere, obj, view);
-        if (low >= 1.0) return;
+        uint finerUnit = finer.level >> 9u;
+        if (finerUnit != 0u) {
+            float dist = max(view.settings.y, length((obj.model * vec4(finer.sphere.xyz, 1.0)).xyz - view.eyeFocal.xyz) - finer.sphere.w * obj.params.z);
+            float ratio = (finer.error * obj.params.z * view.eyeFocal.w) / (max(view.settings.x, 1e-4) * dist);
+            if (ratio >= 0.50) {
+                requestStreamUnit(finerUnit - 1u, 1u, uint(clamp(ratio * 8192.0, 1.0, 16777215.0)));
+            }
+        }
+        if ((finer.level & GROUP_RESIDENT) != 0u) {
+            low = refinementWeight(finer.error, finer.sphere, obj, view);
+            if (low >= 1.0) return;
+        }
     }
     if (foliageLod(obj)) {
         Group owner = asset.groups.data[cluster.meta.x];

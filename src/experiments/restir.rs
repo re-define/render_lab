@@ -1,16 +1,16 @@
-use super::light_stack::{AddLight, Contribution, Producer, Signal};
-use super::light_stack::{
+use crate::render::FrameGraph;
+use crate::render::lighting::{
+    AddLight, Contribution, Producer, Registration, Signal,
     denoise::{self, Denoise},
     diffuse_gi::{self, DiffuseGi},
 };
-use crate::render::FrameGraph;
 use crate::render::rays::Traversal;
 pub(super) mod geometry;
 pub(super) mod graph;
 mod ray_scene;
 pub(super) mod studies;
-pub use studies::{forest_study, karst_study};
-pub(super) mod scene;
+pub use studies::forest_study;
+pub mod scene;
 
 use crate::{
     engine::Engine,
@@ -336,14 +336,13 @@ impl Restir {
         }
     }
 }
-pub(super) const REGISTRATION: super::light_stack::Registration =
-    super::light_stack::Registration {
-        validate_device: Some(validate_device),
-        key: SETTING,
-        feature: "restir",
-        open: open_producer,
-        camera: || camera("overview"),
-    };
+pub(crate) const REGISTRATION: Registration = Registration {
+    validate_device: Some(validate_device),
+    key: SETTING,
+    feature: "restir",
+    open: open_producer,
+    camera: || camera("overview"),
+};
 impl Producer for Restir {
     fn uses_shadow_rays(&self) -> bool {
         true
@@ -444,7 +443,7 @@ mod tests {
 
     fn snapshot() -> Result<Snapshot> {
         let mut materials = MaterialPrograms::default();
-        super::super::light_stack::LightStack::register_builtin(&mut materials);
+        crate::render::lighting::LightStack::register_builtin(&mut materials);
         Snapshot::new(
             &scene::scene()?,
             camera("overview")?,
@@ -455,10 +454,11 @@ mod tests {
 
     fn temporal_technique() -> Result<Arc<dyn crate::render::Technique>> {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
-        Ok(super::super::light_stack::LightStack::open(
+        Ok(crate::render::lighting::LightStack::open_with(
             &scene::scene()?,
             &mut MaterialPrograms::default(),
             &pool,
+            super::super::assembly::LIGHT_REGISTRY,
         )?
         .unwrap()
         .0)
@@ -521,9 +521,14 @@ mod tests {
         let (entity, mut cfg) = read(&world)?;
         let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
         let mut programs = MaterialPrograms::default();
-        let active = super::super::light_stack::LightStack::open(&world, &mut programs, &pool)?
-            .unwrap()
-            .0;
+        let active = crate::render::lighting::LightStack::open_with(
+            &world,
+            &mut programs,
+            &pool,
+            super::super::assembly::LIGHT_REGISTRY,
+        )?
+        .unwrap()
+        .0;
         let programs = Arc::new(programs);
         let mut extractor = SceneExtractor::default();
         let mut sequence = post::Sequence::default();
@@ -587,7 +592,7 @@ mod tests {
         });
         let mut materials = MaterialPrograms::default();
         let technique = Restir::new();
-        super::super::light_stack::LightStack::register_builtin(&mut materials);
+        crate::render::lighting::LightStack::register_builtin(&mut materials);
         let materials = Arc::new(materials);
         let mut extractor = SceneExtractor::default();
         let mut gpu = Backend::open()?;
@@ -668,7 +673,7 @@ mod tests {
         world.validate()?;
         let mut materials = MaterialPrograms::default();
         let technique = Restir::new();
-        super::super::light_stack::LightStack::register_builtin(&mut materials);
+        crate::render::lighting::LightStack::register_builtin(&mut materials);
         let materials = Arc::new(materials);
         let mut extractor = SceneExtractor::default();
         let camera = camera("overview")?;

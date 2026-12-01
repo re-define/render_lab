@@ -31,6 +31,8 @@ mod tick;
 pub use tick::{ClockCheckpoint, TickRate};
 pub type Id = u64;
 pub const EMITTER: &str = "lab.lighting.emitter";
+pub const ORDINARY: &str = "lab.cluster_lod.ordinary";
+pub const HIDDEN: &str = "lab.render.hidden";
 
 /// Multiplicative (Fibonacci) hasher for dense `u64` entity IDs. Not DoS resistant; only
 /// used for transient per-substep maps whose keys come from the simulation itself.

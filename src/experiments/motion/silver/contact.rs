@@ -23,6 +23,7 @@ mod traversal;
 
 pub use commands::command;
 pub(crate) use population::patrol_world;
+pub(in crate::experiments) use population::{CitadelRole, citadel_population};
 pub use setup::{duo_scene, scene};
 
 use super::*;

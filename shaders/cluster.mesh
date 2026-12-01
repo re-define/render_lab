@@ -27,22 +27,27 @@ void main(){
     SetMeshOutputsEXT(span.y,span.w);
     if(!valid)return;
     Instance obj=instances[pair.x]; Asset asset=assets[obj.routing.z]; mat4 clip=view.vp*obj.model;
-#ifdef PLANTS
     Cluster cluster=asset.clusters.data[pair.y];
+#ifdef PLANTS
     uvec2 fade=clusterFade(asset,obj,cluster,view);
+#else
+    uint pageSlot = cluster.meta.z >> 8u;
+    Vertices vBuf = Vertices(clusterVertPtr(asset, cluster));
+    Indices iBuf = Indices(clusterIdxPtr(asset, cluster));
 #endif
     for(uint i=gl_LocalInvocationID.x;i<span.y;i+=32){
 #ifdef PLANTS
         gl_MeshVerticesEXT[i].gl_Position=clip*clusterPosition(asset,obj,cluster,false,i);
 #else
-        gl_MeshVerticesEXT[i].gl_Position=clip*vec4(asset.vertices.data[2*asset.indices.data[span.x+i]].xyz,1);
+        uint vi = pageSlot == 0u ? iBuf.data[span.x+i] : (span.x+i);
+        gl_MeshVerticesEXT[i].gl_Position=clip*vec4(vBuf.data[2u*vi].xyz,1);
 #endif
     }
     for(uint t=gl_LocalInvocationID.x;t<span.w;t+=32){
 #ifdef PLANTS
         gl_PrimitiveTriangleIndicesEXT[t]=clusterIndices(asset,cluster,false,t);
 #else
-        gl_PrimitiveTriangleIndicesEXT[t]=(uvec3(asset.indices.data[span.z+t])>>uvec3(0,8,16))&255u;
+        gl_PrimitiveTriangleIndicesEXT[t]=(uvec3(iBuf.data[span.z+t])>>uvec3(0,8,16))&255u;
 #endif
         id[t]=uvec2(obj.routing.y+1,(pair.y<<6)|t);
 #ifdef PLANTS

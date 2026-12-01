@@ -62,7 +62,7 @@ void main(){
     }
     if(item.refs.w!=0 && (obj.tex.w&32u)!=0u){
         Cluster c=Meshlets(addr[item.refs.z]).v[vis.y>>6];
-        vec3 color=palette[min(c.meta.z,9u)]/255.;
+        vec3 color=palette[min(c.meta.z&0xffu,9u)]/255.;
 #ifdef HDR_OUTPUT
         storeColor(pixel,pow(color,vec3(2.2)));
 #else

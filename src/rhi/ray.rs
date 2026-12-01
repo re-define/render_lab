@@ -37,6 +37,7 @@ pub(super) struct Acceleration {
     pub raw: vk::AccelerationStructureKHR,
     pub address: u64,
     pub shape: AccelerationShape,
+    flags: vk::BuildAccelerationStructureFlagsKHR,
     backing: Buffer,
     scratch: Option<Buffer>,
     scratch_address: u64,
@@ -85,7 +86,12 @@ impl StaticCache {
                 scratch: None,
             });
         }
-        let mut acceleration = Acceleration::new(g, shape, Purpose { slot: None, ..tag })?;
+        let mut acceleration = Acceleration::new_with_flags(
+            g,
+            shape,
+            vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE,
+            Purpose { slot: None, ..tag },
+        )?;
         let scratch = acceleration.scratch.take();
         let blas = Arc::new(StaticBlas {
             acceleration,
@@ -154,6 +160,22 @@ fn level(shape: AccelerationShape) -> vk::AccelerationStructureTypeKHR {
 
 impl Acceleration {
     pub fn new(gpu: &Arc<Gpu>, shape: AccelerationShape, tag: Purpose<'_>) -> Result<Self> {
+        let flags = if matches!(shape, AccelerationShape::Triangles { .. }) {
+            vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_BUILD
+                | vk::BuildAccelerationStructureFlagsKHR::ALLOW_UPDATE
+        } else {
+            vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE
+                | vk::BuildAccelerationStructureFlagsKHR::ALLOW_UPDATE
+        };
+        Self::new_with_flags(gpu, shape, flags, tag)
+    }
+
+    pub fn new_with_flags(
+        gpu: &Arc<Gpu>,
+        shape: AccelerationShape,
+        flags: vk::BuildAccelerationStructureFlagsKHR,
+        tag: Purpose<'_>,
+    ) -> Result<Self> {
         unsafe {
             let properties = &gpu
                 .ray
@@ -177,10 +199,7 @@ impl Acceleration {
             let geometries = [geometry(shape, 0, 0)];
             let info = vk::AccelerationStructureBuildGeometryInfoKHR::builder()
                 .type_(level(shape))
-                .flags(
-                    vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE
-                        | vk::BuildAccelerationStructureFlagsKHR::ALLOW_UPDATE,
-                )
+                .flags(flags)
                 .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
                 .geometries(&geometries);
             let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
@@ -241,6 +260,7 @@ impl Acceleration {
                 raw,
                 address,
                 shape,
+                flags,
                 update: false,
                 backing,
                 scratch: Some(scratch),
@@ -290,42 +310,59 @@ impl Acceleration {
         self.source = Some(BuildSource::Instances(records));
         Ok(())
     }
-    pub unsafe fn record(&self, cmd: vk::CommandBuffer, vertices: Option<(u64, u64)>) {
-        let (address, indices) = vertices.unwrap_or_else(|| {
-            (
-                self.instance.as_ref().unwrap().address.next_multiple_of(16),
-                0,
-            )
-        });
-        let geometry = [geometry(self.shape, address, indices)];
-        let info = vk::AccelerationStructureBuildGeometryInfoKHR::builder()
-            .type_(level(self.shape))
-            .flags(
-                vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE
-                    | vk::BuildAccelerationStructureFlagsKHR::ALLOW_UPDATE,
-            )
-            .mode(if self.update {
-                vk::BuildAccelerationStructureModeKHR::UPDATE
-            } else {
-                vk::BuildAccelerationStructureModeKHR::BUILD
-            })
-            .src_acceleration_structure(if self.update {
-                self.raw
-            } else {
-                vk::AccelerationStructureKHR::null()
-            })
-            .dst_acceleration_structure(self.raw)
-            .geometries(&geometry)
-            .scratch_data(vk::DeviceOrHostAddressKHR {
-                device_address: self.scratch_address,
-            });
-        let ranges = [vk::AccelerationStructureBuildRangeInfoKHR {
-            primitive_count: self.shape.count(),
-            ..Default::default()
-        }];
-        self.gpu
-            .dev
-            .cmd_build_acceleration_structures_khr(cmd, &[info], &[&ranges]);
+    pub fn instance_address(&self) -> u64 {
+        self.instance.as_ref().unwrap().address.next_multiple_of(16)
+    }
+
+    pub unsafe fn record(gpu: &Gpu, cmd: vk::CommandBuffer, batch: &[(&Self, u64, u64)]) {
+        for chunk in batch.chunks(256) {
+            let geometries: Vec<[vk::AccelerationStructureGeometryKHR; 1]> = chunk
+                .iter()
+                .map(|&(acc, v_addr, i_addr)| [geometry(acc.shape, v_addr, i_addr)])
+                .collect();
+            let infos: Vec<vk::AccelerationStructureBuildGeometryInfoKHR> = chunk
+                .iter()
+                .zip(&geometries)
+                .map(|(&(acc, _, _), geom)| {
+                    vk::AccelerationStructureBuildGeometryInfoKHR::builder()
+                        .type_(level(acc.shape))
+                        .flags(acc.flags)
+                        .mode(if acc.update {
+                            vk::BuildAccelerationStructureModeKHR::UPDATE
+                        } else {
+                            vk::BuildAccelerationStructureModeKHR::BUILD
+                        })
+                        .src_acceleration_structure(if acc.update {
+                            acc.raw
+                        } else {
+                            vk::AccelerationStructureKHR::null()
+                        })
+                        .dst_acceleration_structure(acc.raw)
+                        .geometries(geom)
+                        .scratch_data(vk::DeviceOrHostAddressKHR {
+                            device_address: acc.scratch_address,
+                        })
+                        .build()
+                })
+                .collect();
+            let ranges: Vec<[vk::AccelerationStructureBuildRangeInfoKHR; 1]> = chunk
+                .iter()
+                .map(|&(acc, _, _)| {
+                    [vk::AccelerationStructureBuildRangeInfoKHR {
+                        primitive_count: acc.shape.count(),
+                        ..Default::default()
+                    }]
+                })
+                .collect();
+            let range_ptrs: Vec<*const vk::AccelerationStructureBuildRangeInfoKHR> =
+                ranges.iter().map(|r| r.as_ptr()).collect();
+            (gpu.dev.commands().cmd_build_acceleration_structures_khr)(
+                cmd,
+                infos.len() as u32,
+                infos.as_ptr(),
+                range_ptrs.as_ptr(),
+            );
+        }
     }
 
     pub fn allocations(&self) -> impl Iterator<Item = &AllocationInfo> {

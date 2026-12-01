@@ -1,0 +1,213 @@
+//! Plant wind simulation, hybrid triangle/voxel LOD controls, and aerial perspective pass.
+use crate::{
+    engine::{SimulationData, SimulationSystem, SystemAccess, SystemContext, SystemOrder},
+    rdg::{Access, Dispatch, Op, PassPhase, Shader},
+    render::{FrameGraph, SceneLayers, Snapshot, post::ColorEncoding},
+    scene::{Id, LightKind, World},
+};
+use anyhow::{Context, Result, ensure};
+use glam::Vec3;
+use serde::{Deserialize, Serialize};
+
+pub const PLANT_SETTING: &str = "lab.vegetation";
+pub const DEFAULT_SUN_DIRECTION: Vec3 = Vec3::new(0.42, -0.73, -0.55);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[repr(u32)]
+#[serde(rename_all = "lowercase")]
+pub enum FoliageMode {
+    #[default]
+    Auto,
+    Triangles,
+    Voxels,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BrickRaster {
+    #[default]
+    Auto,
+    Compute,
+    Mesh,
+    Compare,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AtmospherePreset {
+    #[default]
+    Meadow,
+    River,
+    City,
+    Citadel,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct PlantSettings {
+    pub time: f32,
+    pub wind: f32,
+    pub pixels: f32,
+    pub mode: FoliageMode,
+    #[serde(default)]
+    pub raster: BrickRaster,
+    pub visualize: bool,
+    #[serde(default)]
+    pub coarse_shadows: bool,
+    #[serde(default)]
+    pub mega_shadows: bool,
+    #[serde(default)]
+    pub rebuild_clusters: bool,
+    #[serde(default)]
+    pub preset: AtmospherePreset,
+}
+
+impl Default for PlantSettings {
+    fn default() -> Self {
+        Self {
+            time: 0.,
+            wind: 1.,
+            pixels: 1.45,
+            mode: FoliageMode::Auto,
+            raster: BrickRaster::Auto,
+            visualize: false,
+            coarse_shadows: false,
+            mega_shadows: false,
+            rebuild_clusters: false,
+            preset: AtmospherePreset::Meadow,
+        }
+    }
+}
+
+impl PlantSettings {
+    pub fn decode(raw: &serde_json::Value) -> Result<Self> {
+        let s = Self::deserialize(raw)?;
+        ensure!(
+            (0. ..=4096.).contains(&s.time)
+                && (0. ..=2.).contains(&s.wind)
+                && (0.1..=16.).contains(&s.pixels),
+            "invalid vegetation time, wind or pixel threshold"
+        );
+        Ok(s)
+    }
+
+    pub fn read(world: &World) -> Result<(Id, Self)> {
+        let (id, raw) = world
+            .first_raw_component(PLANT_SETTING)
+            .context("open a scene with vegetation settings first")?;
+        Ok((id, Self::decode(raw)?))
+    }
+}
+
+/// Frame-rate wind phase driver for GPU-skinned `PlantGeometry` hierarchies.
+pub struct WindSystem;
+
+impl SimulationSystem for WindSystem {
+    fn order(&self) -> SystemOrder {
+        SystemOrder {
+            key: Some(PLANT_SETTING),
+            after: &[],
+        }
+    }
+    fn access(&self) -> SystemAccess {
+        SystemAccess {
+            name: "Vegetation wind",
+            reads: &[SimulationData::Component(PLANT_SETTING)],
+            writes: &[SimulationData::Component(PLANT_SETTING)],
+        }
+    }
+    fn run(&self, cx: &mut SystemContext<'_>, dt: f32) -> Result<()> {
+        if dt == 0. {
+            return Ok(());
+        }
+        let Some((id, raw)) = cx.first_raw_component(PLANT_SETTING)? else {
+            return Ok(());
+        };
+        let mut settings = PlantSettings::decode(raw)?;
+        settings.time = (settings.time + dt).rem_euclid(4096.);
+        cx.set_component(id, PLANT_SETTING, serde_json::to_value(settings)?)
+    }
+}
+
+pub(crate) fn render_atmosphere(
+    graph: &mut FrameGraph,
+    snapshot: &Snapshot,
+    inputs: SceneLayers,
+    debug: bool,
+) {
+    #[repr(C)]
+    #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+    struct Atmosphere {
+        inverse_vp: [f32; 16],
+        eye: [f32; 4],
+        sun: [f32; 4],
+        params: [u32; 4],
+        vp: [f32; 16],
+    }
+    let [width, height] = snapshot.extent;
+    let sun = snapshot
+        .scene
+        .lights()
+        .iter()
+        .filter(|light| light.kind == LightKind::Directional)
+        .map(|light| {
+            (
+                -light.direction,
+                light.radiance.iter().sum::<f32>() * (1. - light.sky_fraction),
+            )
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1));
+    let (sun_direction, strength) = sun.unwrap_or((
+        -DEFAULT_SUN_DIRECTION.normalize(),
+        if snapshot.scene.lights.present {
+            0.
+        } else {
+            3.
+        },
+    ));
+    let preset = snapshot
+        .scene
+        .setting(PLANT_SETTING)
+        .and_then(|s| s.get("preset"))
+        .and_then(|p| p.as_str());
+    let view = Atmosphere {
+        inverse_vp: snapshot.view_projection().inverse().to_cols_array(),
+        eye: snapshot.camera.eye().extend(0.).into(),
+        sun: sun_direction.extend((strength / 3.).min(1.)).into(),
+        params: [
+            width,
+            height,
+            u32::from(debug) | (u32::from(inputs.has_backdrop) << 1),
+            match preset {
+                Some("river") => 1,
+                Some("citadel") => 2,
+                _ => 0,
+            },
+        ],
+        vp: snapshot.view_projection().to_cols_array(),
+    };
+    let view = graph.input(
+        "Vegetation atmosphere view",
+        bytemuck::bytes_of(&view).to_vec(),
+    );
+    graph.pass_in(
+        PassPhase::Lighting,
+        "Vegetation atmosphere",
+        Op::Compute {
+            program: Dispatch {
+                shader: Shader::Compute(if inputs.color.encoding == ColorEncoding::LinearRgba32 {
+                    include_bytes!(concat!(env!("OUT_DIR"), "/vegetation_sky_hdr.comp.spv"))
+                } else {
+                    include_bytes!(concat!(env!("OUT_DIR"), "/vegetation_sky.comp.spv"))
+                }),
+                bindings: vec![
+                    (inputs.ids, Access::ComputeSample),
+                    (inputs.depth, Access::ComputeSample),
+                    (inputs.color.resource, Access::ComputeReadWrite),
+                    (view, Access::ComputeRead),
+                ],
+                push: vec![],
+            },
+            groups: [width.div_ceil(8), height.div_ceil(8), 1],
+        },
+    );
+}

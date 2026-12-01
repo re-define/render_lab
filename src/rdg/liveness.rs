@@ -98,8 +98,10 @@ impl Graph {
         }
         // The driver consumes topology and device addresses indirectly, even for address-copy passes.
         for pass in &graph.passes {
-            if let Op::BuildBlas { topology, .. } = pass.op {
-                used[topology.0] = true;
+            if let Op::BuildBlas { ref builds } = pass.op {
+                for b in builds {
+                    used[b.topology.0] = true;
+                }
             }
         }
         for (version, cache) in &graph.cluster_caches {

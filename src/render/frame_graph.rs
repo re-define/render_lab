@@ -4,6 +4,12 @@ use crate::rdg::{Graph, Op, Plan, Resource, Storage};
 use anyhow::{Context, Result, ensure};
 use std::ops::{Deref, DerefMut};
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RayShadowHints {
+    pub indirect: bool,
+    pub scene_lights: bool,
+}
+
 #[derive(Default)]
 pub struct FrameProducts {
     pub final_color: Option<Resource>,
@@ -12,10 +18,16 @@ pub struct FrameProducts {
     pub motion: Option<Resource>,
     /// Final posed triangle inputs, in draw order, before optional acceleration builds.
     pub ray_surfaces: Vec<super::RaySurface>,
+    /// Already-posed GPU-skinned `SurfaceBuffers` keyed by `RenderInstance::id` for GPU VSM shadow casters.
+    pub(crate) skinned_surfaces:
+        std::collections::BTreeMap<crate::scene::Id, super::SurfaceBuffers>,
+    /// Shared packed `[u32; 3]` ray index buffers within a frame keyed by `(faces_resource, tri_count)`.
+    pub(crate) ray_indices: std::collections::BTreeMap<(Resource, u32), Resource>,
     /// Visual and occlusion TLAS may reference the same BLAS within a frame.
     pub(crate) ray_meshes:
         std::collections::BTreeMap<(Resource, Resource, Resource, u32), Resource>,
     pub(crate) request_ray_proxies: bool,
+    pub(crate) ray_shadow_hints: Option<RayShadowHints>,
     pub(crate) cluster_shadow: Option<rays::ClusterShadow>,
     pub(crate) material_atlas: Option<Resource>,
     pub(crate) atlas_build: (u64, usize),

@@ -2,9 +2,9 @@
 
 ## 台阶流水与森林河流
 
-在 `confluence` 的台阶流水模块（`feature water on`）里，GPU 为 49 条横向流线和每条 241 个年龄采样点各生成一个水团。给定播放时刻、横向位置和年龄，可以确定它从入口何时发射。积分着色器以至多 1/90 秒的步长推进前向位置与竖直速度，加入重力，遇到阶面时校正高度、更新冲击与泡沫信号。相邻流线与相邻年龄的差分产生两条切线，其叉积给出水面法线。按上一显示时刻再求位置，能为同一水面提供运动向量。这个模型适合复现已知渠道的流动，水团之间没有压力投影或体积守恒求解。[台阶参数与 GPU 构图](../../src/experiments/effects/water.rs) · [积分](../../shaders/water_integrate.comp) · [水面重建](../../shaders/water_surface.comp)
+在 `citadel` 的台阶流水模块（`feature water on`）里，GPU 为 49 条横向流线和每条 241 个年龄采样点各生成一个水团。给定播放时刻、横向位置和年龄，可以确定它从入口何时发射。积分着色器以至多 1/90 秒的步长推进前向位置与竖直速度，加入重力，遇到阶面时校正高度、更新冲击与泡沫信号。相邻流线与相邻年龄的差分产生两条切线，其叉积给出水面法线。按上一显示时刻再求位置，能为同一水面提供运动向量。这个模型适合复现已知渠道的流动，水团之间没有压力投影或体积守恒求解。[台阶参数与 GPU 构图](../../src/experiments/effects/water.rs) · [积分](../../shaders/water_integrate.comp) · [水面重建](../../shaders/water_surface.comp)
 
-`river-forest` 采用另一套河道网格。中心线、宽度和水位函数供河床造型、植被选址及水面生成共同使用，所以改一段河道会同时改变岸线和植被分布。复现台阶水体与场景折射辐射度请选 `confluence`；观察河岸、倒影与植被交界请选 `river-forest`。[河道函数与绘制](../../src/experiments/effects/river.rs) · [场景目录与命令](../experiment-catalog.md)
+`river-forest` 采用另一套河道网格。中心线、宽度和水位函数供河床造型、植被选址及水面生成共同使用，所以改一段河道会同时改变岸线和植被分布。复现台阶水体与场景折射辐射度请选 `citadel`；观察河岸、倒影与植被交界请选 `river-forest`。[河道函数与绘制](../../src/experiments/effects/river.rs) · [场景目录与命令](../experiment-catalog.md)
 
 ## 破碎与消融
 

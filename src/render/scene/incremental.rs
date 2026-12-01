@@ -92,11 +92,10 @@ impl RenderScene {
         }
         match (
             self.instance_index(id),
-            entity.instance.as_ref().filter(|_| {
-                !entity
-                    .components
-                    .contains_key(crate::experiments::composition::HIDDEN)
-            }),
+            entity
+                .instance
+                .as_ref()
+                .filter(|_| !entity.components.contains_key(crate::scene::HIDDEN)),
         ) {
             (Some(index), Some(instance)) => {
                 let old = &self.instances[index];

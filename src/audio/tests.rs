@@ -132,9 +132,53 @@ fn default_device_consumes_the_clip() -> Result<()> {
 fn scene_commands_and_replacement_manage_voice_lifetime() -> Result<()> {
     use crate::{
         console::Console,
-        experiments::{self, movement_lab},
+        experiments,
+        movement::linear::LinearBody,
+        physics::AngularBody,
+        scene::{Entity, MotionPolicy, World},
     };
-    let mut engine = experiments::open(movement_lab::scene()?)?;
+    use glam::{Mat4, Vec3};
+    let build_scene = || -> Result<World> {
+        let mut world = World::demo();
+        let mut ids = world
+            .entities
+            .iter()
+            .filter_map(|(&id, e)| e.instance.is_some().then_some(id));
+        let fixed = ids.next().unwrap();
+        let walker = ids.next().unwrap();
+        let falling = world.spawn(Entity {
+            name: "Free body".into(),
+            instance: world.entities[&fixed].instance.clone(),
+            ..Default::default()
+        });
+        for (id, x, policy) in [
+            (fixed, -3., MotionPolicy::STATIC),
+            (walker, 0., MotionPolicy::KINEMATIC),
+            (falling, 3., MotionPolicy::DYNAMIC),
+        ] {
+            world.set_local(id, Mat4::from_translation(Vec3::new(x, 2., 0.)))?;
+            world.set_linear_body(
+                id,
+                LinearBody {
+                    target_velocity: 0.6 * Vec3::X,
+                    ..Default::default()
+                },
+            )?;
+            world.set_motion_policy(id, policy)?;
+        }
+        world.set_angular_body(
+            falling,
+            AngularBody {
+                inertia: Vec3::splat(0.2),
+                momentum: Vec3::ZERO,
+                torque: Vec3::ZERO,
+            },
+        )?;
+        world.enable_linear_control(walker, 1.5)?;
+        world.validate()?;
+        Ok(world)
+    };
+    let mut engine = experiments::open(build_scene()?)?;
     let (audio, mut output) = memory();
     engine.audio = audio;
     let mut console = Console::default();
@@ -160,11 +204,11 @@ fn scene_commands_and_replacement_manage_voice_lifetime() -> Result<()> {
         &format!(r#"audio play "{}""#, file.display()),
     )?;
     assert_eq!(engine.audio.voices.len(), 2);
-    let mut bad = movement_lab::scene()?;
+    let mut bad = build_scene()?;
     bad.entities.get_mut(&6).unwrap().parent = Some(6);
     assert!(experiments::replace(&mut engine, bad).is_err());
     assert_eq!(engine.audio.voices.len(), 2);
-    experiments::replace(&mut engine, movement_lab::scene()?)?;
+    experiments::replace(&mut engine, build_scene()?)?;
     assert!(engine.audio.voices.is_empty() && engine.audio.paused);
     Ok(())
 }

@@ -45,12 +45,13 @@ void main() {
     if(lane<8u) {
         uint pixels=0u;
         if(lane<count) {
-            BrickWords words=BrickWords(uvec2(asset.vertices));
+            uvec2 brickPtr=clusterVertPtr(asset, cluster);
+            BrickWords words=BrickWords(brickPtr);
             PlantBrick brick=loadBrick(words,cluster.span.x,start+lane);
             mat4 clip; mat3 toLocal; vec3 eye; float nearest;
             uvec4 rect=projectBrick(brick,obj,clip,toLocal,eye,nearest);
             mat4 rows=transpose(clip);
-            bricks[lane]=ProjectedBrick(rect,uvec4(brick.occupancy,uvec2(asset.vertices)),
+            bricks[lane]=ProjectedBrick(rect,uvec4(brick.occupancy,brickPtr),
                 brickRayBasis(toLocal,brick.originSize.w),eye,rows[2],rows[3],nearest,
                 cellAddress(words,cluster.span.x,brick.first),brick.bounds);
             pixels=rect.z*rect.w;

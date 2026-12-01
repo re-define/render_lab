@@ -1,0 +1,54 @@
+#version 460
+#define VSM_FRAME 0
+#include "vsm_frame.glsl"
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 1, std430) readonly buffer DirtyPages { uvec2 dirty[]; };
+layout(set = 0, binding = 2, std430) readonly buffer Metrics { uint stats[]; };
+layout(set = 0, binding = 3, std430) readonly buffer SurfaceTable { uvec4 surfaces[]; };
+layout(set = 0, binding = 4, std430) readonly buffer BoundsTable { vec4 surfaceBounds[]; };
+layout(set = 0, binding = 5, std430) writeonly buffer RasterJobs { uvec2 jobs[]; };
+layout(set = 0, binding = 6, std430) buffer JobCounter { uint jobCount; };
+layout(set = 0, binding = 7, std430) buffer JobIndirect { uint indirectArgs[]; };
+
+shared vec4 sPageRect[128];
+
+void main() {
+    uint lane = gl_LocalInvocationIndex;
+    uint work = min(stats[23], 128u);
+    uint n = light.limits.x;
+
+    for (uint d = lane; d < work; d += 64u) {
+        uint id = dirty[d].x;
+        uint l = id / (n * n);
+        ivec2 origin = light.levels[l].xy + ivec2(id % n, (id / n) % n);
+        float w = pageWidth(l);
+        sPageRect[d] = vec4(vec2(origin) * w, vec2(origin + ivec2(1)) * w);
+    }
+    barrier();
+
+    uint s = gl_GlobalInvocationID.x;
+    uint surfaceCount = surfaces[0].x;
+    uint maxJobs = surfaces[0].y;
+    if (s >= surfaceCount || work == 0u) return;
+
+    vec4 b = surfaceBounds[s];
+    uint triCount = surfaces[1u + s].y;
+    uint chunks = (triCount + 63u) / 64u;
+    if (b.x > b.z || chunks == 0u) return;
+
+    for (uint d = 0u; d < work; ++d) {
+        vec4 r = sPageRect[d];
+        if (b.z >= r.x - 1e-3 && b.x <= r.z + 1e-3 && b.w >= r.y - 1e-3 && b.y <= r.w + 1e-3) {
+            uint base = atomicAdd(jobCount, chunks);
+            if (base < maxJobs) {
+                uint end = min(base + chunks, maxJobs);
+                uint header = (d & 0xffu) | (s << 8u);
+                for (uint c = 0u; base + c < end; ++c) {
+                    jobs[base + c] = uvec2(header, c * 64u);
+                }
+                atomicMax(indirectArgs[1], (end + 63u) / 64u);
+            }
+        }
+    }
+}

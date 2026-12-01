@@ -1,6 +1,8 @@
 //! Replay the out-of-core woodland streaming route and Vulkan submission, logging per-frame residency metrics.
 #[path = "world_residency/patrol.rs"]
 mod patrol;
+#[path = "support/mod.rs"]
+mod support;
 
 use anyhow::{Context, Result, ensure};
 use render_lab::experiments::{self, vegetation::streaming};
@@ -83,14 +85,11 @@ fn main() -> Result<()> {
             .context("forest camera route missing")?
             .sample)(progress);
         ensure!(engine.tick(1. / 30., extent)?, "unexpected admission drop");
-        let deadline = Instant::now() + Duration::from_secs(45);
-        let f = loop {
-            if let Some(v) = engine.take_frame() {
-                break v.map_err(anyhow::Error::msg)?;
-            }
-            ensure!(Instant::now() < deadline, "frame timeout");
-            std::thread::sleep(Duration::from_micros(200));
-        };
+        let f = support::wait_frame(
+            &engine,
+            Instant::now() + Duration::from_secs(45),
+            Duration::from_micros(200),
+        )?;
         let c = engine.residency.as_ref().unwrap().counts();
         crowd.observe(&engine.world, i.checked_sub(preroll), c, &f.profile)?;
         let k = |s| f.counters.get(s).copied().unwrap_or_default();

@@ -2,11 +2,53 @@ use anyhow::Result;
 use glam::{Mat4, Vec3};
 use render_lab::{
     engine::Schedule,
-    experiments::movement_lab,
     movement::linear::{self, LINEAR_BODY, LinearBody},
-    scene::{Mobility, MotionPolicy, PhysicsParticipation, World},
+    physics::AngularBody,
+    scene::{Entity, Mobility, MotionPolicy, PhysicsParticipation, World},
 };
 use std::sync::Arc;
+
+fn movement_fixture() -> Result<World> {
+    let mut world = World::demo();
+    let mut ids = world
+        .entities
+        .iter()
+        .filter_map(|(&id, e)| e.instance.is_some().then_some(id));
+    let fixed = ids.next().unwrap();
+    let walker = ids.next().unwrap();
+    let falling = world.spawn(Entity {
+        name: "Free body".into(),
+        instance: world.entities[&fixed].instance.clone(),
+        ..Default::default()
+    });
+    for (id, name, x, policy) in [
+        (fixed, "Fixed object", -3., MotionPolicy::STATIC),
+        (walker, "Kinematic object", 0., MotionPolicy::KINEMATIC),
+        (falling, "Gravity body", 3., MotionPolicy::DYNAMIC),
+    ] {
+        world.entities.get_mut(&id).unwrap().name = name.into();
+        world.set_local(id, Mat4::from_translation(Vec3::new(x, 2., 0.)))?;
+        world.set_linear_body(
+            id,
+            LinearBody {
+                target_velocity: 0.6 * Vec3::X,
+                ..Default::default()
+            },
+        )?;
+        world.set_motion_policy(id, policy)?;
+    }
+    world.set_angular_body(
+        falling,
+        AngularBody {
+            inertia: Vec3::splat(0.2),
+            momentum: Vec3::ZERO,
+            torque: Vec3::ZERO,
+        },
+    )?;
+    world.enable_linear_control(walker, 1.5)?;
+    world.validate()?;
+    Ok(world)
+}
 
 fn advance(world: &mut Arc<World>, steps: usize, dt: f32, workers: usize) -> Result<()> {
     let pool = rayon::ThreadPoolBuilder::new()
@@ -24,7 +66,7 @@ fn advance(world: &mut Arc<World>, steps: usize, dt: f32, workers: usize) -> Res
 fn motion_authority_survives_save_and_numeric_integration_is_frame_rate_independent() -> Result<()>
 {
     let dir = tempfile::tempdir()?;
-    let mut world = Arc::new(movement_lab::scene()?);
+    let mut world = Arc::new(movement_fixture()?);
     let ids = world.entities.component_owners(LINEAR_BODY).to_vec();
     let mut alternate = world.clone();
     let before: Vec<_> = ids.iter().map(|id| world.entities[id].local).collect();
@@ -51,7 +93,7 @@ fn motion_authority_survives_save_and_numeric_integration_is_frame_rate_independ
 
 #[test]
 fn changing_participation_and_teleporting_uses_current_transform() -> Result<()> {
-    let mut w = movement_lab::scene()?;
+    let mut w = movement_fixture()?;
     let id = w.entities.component_owners(LINEAR_BODY)[2];
     let invalid = MotionPolicy {
         mobility: Mobility::Static,
@@ -88,7 +130,7 @@ fn changing_participation_and_teleporting_uses_current_transform() -> Result<()>
 
 #[test]
 fn movable_linear_modes_transfer_velocity_and_keep_vertical_momentum() -> Result<()> {
-    let mut w = movement_lab::scene()?;
+    let mut w = movement_fixture()?;
     let id = w.entities.component_owners(linear::CONTROL)[0];
     let inputs = render_lab::movement::MovementControls::new(Some(linear::DRIVER));
     inputs.apply_analog(
@@ -134,7 +176,7 @@ fn movable_linear_modes_transfer_velocity_and_keep_vertical_momentum() -> Result
 
 #[test]
 fn deleting_the_selected_actor_releases_control_across_id_reuse_and_save() -> Result<()> {
-    let mut world = movement_lab::scene()?;
+    let mut world = movement_fixture()?;
     let initial = world.entities.component_owners(linear::CONTROL)[0];
     let mut controls = render_lab::movement::MovementControls::new(Some(linear::DRIVER));
     let add = |w: &mut World| -> Result<_> {
@@ -164,7 +206,7 @@ fn deleting_the_selected_actor_releases_control_across_id_reuse_and_save() -> Re
 
 #[test]
 fn eccentric_impulse_changes_both_momenta_and_survives_reload() -> Result<()> {
-    let mut world = movement_lab::scene()?;
+    let mut world = movement_fixture()?;
     let ids = world.entities.component_owners(LINEAR_BODY).to_vec();
     let id = ids[2];
     let center = world.entities[&id].local.w_axis.truncate();

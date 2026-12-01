@@ -27,7 +27,7 @@ fn rigid_derived_assets_change_shadows_but_preserve_visual_and_gi_geometry() -> 
     }
     world.entities.get_mut(&proxy_id).unwrap().mesh = Some(Arc::new(enlarged));
     let mut materials = MaterialPrograms::default();
-    crate::experiments::light_stack::LightStack::register_builtin(&mut materials);
+    crate::render::lighting::LightStack::register_builtin(&mut materials);
     let materials = Arc::new(materials);
     let tasks = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
     let mut gpu = Backend::open()?;
@@ -175,7 +175,7 @@ fn replacing_proxy_mesh_contents_invalidates_only_the_shadow_payload() -> Result
     let products = row.geometry_assets.as_ref().unwrap().as_ref().clone();
     let proxy = products.shadow_mesh.unwrap();
     let mut materials = MaterialPrograms::default();
-    crate::experiments::light_stack::LightStack::register_builtin(&mut materials);
+    crate::render::lighting::LightStack::register_builtin(&mut materials);
     let materials = Arc::new(materials);
     let technique = Restir::new();
     let mut extract = SceneExtractor::default();

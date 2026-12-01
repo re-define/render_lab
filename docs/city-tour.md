@@ -16,7 +16,7 @@
 
 ## `city-gi`：ReSTIR DI 与 GI-1.2 间接光照
 
-启用 `city-gi`（或在漫游示例中传入 `--gi`）后，照明由 [light_stack.rs](../src/experiments/light_stack.rs) 接管：
+启用 `city-gi`（或在漫游示例中传入 `--gi`）后，照明由 [lighting.rs](../src/render/lighting.rs) 接管：
 1. **直接光**：对太阳立体角与街区光源执行 ReSTIR DI 时空水塘重采样与 SVGF 空域滤波。
 2. **GI-1.2 混合追踪**：[gi12_trace.glsl](../shaders/gi12_trace.glsl) 先在当前帧 Reverse-Z 深度缓冲上执行 **7 步屏幕空间深度预追踪（`intersectScreen`）**，捕获窗台、栏杆与角色脚底的高频近场接触遮蔽；未命中或越出屏幕边缘的光线再交由硬件 `rayQueryEXT` 查询 TLAS，并与世界空间哈希辐射度缓存（球谐/水塘重采样）融合，在背光街谷与骑楼下提供稳定的多次反弹漫反射。
 

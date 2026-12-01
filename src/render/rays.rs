@@ -12,6 +12,8 @@ pub struct Surface {
     pub(crate) shadow_proxy: Option<SurfaceBuffers>,
     /// Immutable source identifying the triangle indices, independent of vertex pose.
     pub(crate) topology: Resource,
+    /// Optional stable identity across frames so dynamic deformed BLASes refit in-place.
+    pub(crate) owner: Option<u64>,
     pub color: [f32; 4],
     pub dynamic: bool,
     pub material_slot: u32,
@@ -39,6 +41,7 @@ impl Surface {
         Self {
             shadow_proxy: None,
             topology: geometry.faces,
+            owner: None,
             geometry,
             color,
             dynamic,
@@ -86,21 +89,12 @@ pub(crate) fn dispatch(
     );
 }
 pub(crate) fn software(g: &mut FrameGraph, dynamic_only: bool) -> Result<Software> {
-    software_geometry(g, dynamic_only, false)
-}
-
-pub(crate) fn software_geometry(
-    g: &mut FrameGraph,
-    dynamic_only: bool,
-    occlusion: bool,
-) -> Result<Software> {
     let surfaces: Vec<_> = g
         .products
         .ray_surfaces
         .iter()
         .copied()
         .filter(|s| !dynamic_only || s.dynamic)
-        .map(|s| if occlusion { s.occluder() } else { s })
         .collect();
     let count = surfaces
         .iter()
@@ -199,6 +193,37 @@ pub(crate) enum RayHits {
     IndexedTriangles,
 }
 
+type PackedIndexCache = std::collections::HashMap<(usize, u32), (std::sync::Weak<[u8]>, Arc<[u8]>)>;
+
+static RESIDENT_RAY_INDICES: std::sync::LazyLock<std::sync::Mutex<PackedIndexCache>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn packed_resident_indices(faces_bytes: &Arc<[u8]>, count: u32) -> Option<Arc<[u8]>> {
+    let needed = (count as usize).checked_mul(16)?;
+    if faces_bytes.len() < needed {
+        return None;
+    }
+    let key = (faces_bytes.as_ptr() as usize, count);
+    let weak = Arc::downgrade(faces_bytes);
+    {
+        let cache = RESIDENT_RAY_INDICES.lock().unwrap();
+        if let Some((w, packed)) = cache.get(&key)
+            && w.ptr_eq(&weak)
+        {
+            return Some(packed.clone());
+        }
+    }
+    let mut out = Vec::with_capacity(count as usize * 12);
+    for tri in faces_bytes[..needed].chunks_exact(16) {
+        out.extend_from_slice(&tri[..12]);
+    }
+    let packed: Arc<[u8]> = out.into();
+    let mut cache = RESIDENT_RAY_INDICES.lock().unwrap();
+    cache.retain(|_, (w, _)| w.strong_count() > 0);
+    cache.insert(key, (weak, packed.clone()));
+    Some(packed)
+}
+
 pub(crate) fn native_scene(
     g: &mut FrameGraph,
     surfaces: &[Surface],
@@ -207,6 +232,7 @@ pub(crate) fn native_scene(
 ) -> Result<(Resource, Vec<Resource>, u32)> {
     let mut meshes = std::collections::BTreeSet::new();
     let mut instances = Vec::new();
+    let mut pending_builds = Vec::new();
     let mut first = 0u32;
     for source in surfaces {
         let surface = source.geometry;
@@ -222,18 +248,41 @@ pub(crate) fn native_scene(
             let Storage::Buffer { bytes, .. } = g.resources[surface.vertices.0].1 else {
                 anyhow::bail!("ray surface needs vertex buffer")
             };
-            let indices = buffer(g, "Packed native ray indices", surface.count as usize * 12);
-            dispatch(
-                g,
-                "Pack native ray indices",
-                include_bytes!(concat!(env!("OUT_DIR"), "/ray_indices.comp.spv")),
-                vec![
-                    (surface.faces, Access::ComputeRead),
-                    (indices, Access::ComputeWrite),
-                ],
-                surface.count.to_ne_bytes().to_vec(),
-                surface.count,
-            );
+            let idx_key = (surface.faces, surface.count);
+            let indices = if let Some(&cached) = g.products.ray_indices.get(&idx_key) {
+                cached
+            } else {
+                let resident_faces = g
+                    .resident_inputs
+                    .contains(&surface.faces)
+                    .then(|| match &g.resources[surface.faces.0].1 {
+                        Storage::Buffer {
+                            initial: Some(raw), ..
+                        } => packed_resident_indices(raw, surface.count),
+                        _ => None,
+                    })
+                    .flatten();
+                let indices = if let Some(packed_bytes) = resident_faces {
+                    g.resident_input("Packed native ray indices", packed_bytes)
+                } else {
+                    let indices =
+                        buffer(g, "Packed native ray indices", surface.count as usize * 12);
+                    dispatch(
+                        g,
+                        "Pack native ray indices",
+                        include_bytes!(concat!(env!("OUT_DIR"), "/ray_indices.comp.spv")),
+                        vec![
+                            (surface.faces, Access::ComputeRead),
+                            (indices, Access::ComputeWrite),
+                        ],
+                        surface.count.to_ne_bytes().to_vec(),
+                        surface.count,
+                    );
+                    indices
+                };
+                g.products.ray_indices.insert(idx_key, indices);
+                indices
+            };
             let blas = g.resource(
                 "Mesh BLAS",
                 Storage::Acceleration(AccelerationShape::Triangles {
@@ -241,15 +290,15 @@ pub(crate) fn native_scene(
                     vertices: (bytes / 32).try_into()?,
                 }),
             );
-            g.pass(
-                "Build triangle BLAS",
-                Op::BuildBlas {
-                    vertices: surface.vertices,
-                    indices,
-                    topology: source.topology,
-                    output: blas,
-                },
-            );
+            if let Some(owner) = source.owner {
+                g.scratch_owners.insert(blas, owner);
+            }
+            pending_builds.push(crate::rdg::BlasBuild {
+                vertices: surface.vertices,
+                indices,
+                topology: source.topology,
+                output: blas,
+            });
             g.products.ray_meshes.insert(key, blas);
             blas
         };
@@ -274,6 +323,14 @@ pub(crate) fn native_scene(
             transform,
             first_triangle,
         });
+    }
+    if !pending_builds.is_empty() {
+        g.pass(
+            "Build triangle BLAS batch",
+            Op::BuildBlas {
+                builds: pending_builds,
+            },
+        );
     }
     let mut blases: Vec<_> = meshes.into_iter().collect();
     if let Some(blas) = cluster {

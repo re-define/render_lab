@@ -82,11 +82,15 @@ impl FrameSlot {
             self.layout.push(key);
         }
         available.retain(|key, (item, _)| {
-            if key.owner.is_some()
-                && let Physical::Buffer(buffer) = item
-            {
-                buffer.use_bytes(0);
-                true
+            if key.owner.is_some() {
+                match item {
+                    Physical::Buffer(buffer) => {
+                        buffer.use_bytes(0);
+                        true
+                    }
+                    Physical::Acceleration(_) => true,
+                    _ => false,
+                }
             } else {
                 false
             }

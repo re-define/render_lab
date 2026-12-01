@@ -469,27 +469,26 @@ impl Recorder {
                     },
                 );
             }
-            Op::BuildBlas {
-                vertices,
-                indices,
-                output,
-                ..
-            } => {
-                let (acceleration, build) = match &res[output.0] {
-                    Physical::StaticBlas { blas, scratch } => {
-                        (&blas.acceleration, scratch.is_some())
+            Op::BuildBlas { ref builds } => {
+                let mut pending = Vec::with_capacity(builds.len());
+                for b in builds {
+                    let (acceleration, build) = match &res[b.output.0] {
+                        Physical::StaticBlas { blas, scratch } => {
+                            (&blas.acceleration, scratch.is_some())
+                        }
+                        Physical::Acceleration(a) => (a.as_ref(), a.needs_build),
+                        _ => unreachable!(),
+                    };
+                    if build {
+                        pending.push((
+                            acceleration,
+                            res[b.vertices.0].buffer().address,
+                            res[b.indices.0].buffer().address,
+                        ));
                     }
-                    Physical::Acceleration(a) => (a.as_ref(), a.needs_build),
-                    _ => unreachable!(),
-                };
-                if build {
-                    acceleration.record(
-                        cmd,
-                        Some((
-                            res[vertices.0].buffer().address,
-                            res[indices.0].buffer().address,
-                        )),
-                    );
+                }
+                if !pending.is_empty() {
+                    ray::Acceleration::record(&self.gpu, cmd, &pending);
                 }
             }
             Op::BuildTlas { output, .. } => {
@@ -497,7 +496,11 @@ impl Recorder {
                     unreachable!()
                 };
                 if acceleration.needs_build {
-                    acceleration.record(cmd, None);
+                    ray::Acceleration::record(
+                        &self.gpu,
+                        cmd,
+                        &[(acceleration.as_ref(), acceleration.instance_address(), 0)],
+                    );
                 }
             }
             Op::TraceRays {

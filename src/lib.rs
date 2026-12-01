@@ -1,5 +1,5 @@
 pub mod animation;
-pub(crate) mod assets;
+pub mod assets;
 pub mod audio;
 pub mod console;
 pub mod engine;

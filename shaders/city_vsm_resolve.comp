@@ -19,11 +19,15 @@ void main() {
     if (z <= 0.0) return;
     vec2 uv = (vec2(xy) + 0.5) / vec2(size);
     vec3 w = worldPoint(uv, z);
-    // Pedestrians walk on sidewalks (y = 0.20) and roads (y = -0.02); avoid darkening sky dome or distant peaks.
-    if (w.y < -1.0 || w.y > 12.0) return;
+    // Cover sunken Parkour courts (y = -1.12) through elevated plaza terraces without darkening distant peaks.
+    if (w.y < -3.0 || w.y > 18.0) return;
     vec3 sunDir = vec3(light.worldToSun[0][2], light.worldToSun[1][2], light.worldToSun[2][2]);
+    vec3 sampleW = w + sunDir * 0.025;
+    vec2 coarseP = (light.worldToSun * vec4(sampleW, 1.0)).xy / pageWidth(VSM_LEVELS - 1u)
+        - vec2(light.levels[VSM_LEVELS - 1u].xy);
+    if (any(lessThan(coarseP, vec2(0.0))) || any(greaterThanEqual(coarseP, vec2(float(light.limits.x))))) return;
     bool parent, covered;
-    float v = sampleShadow(w + sunDir * 0.025, parent, covered);
+    float v = sampleShadow(sampleW, parent, covered);
     if (!covered || v >= 0.999) return;
     uint index = xy.y * size.x + xy.x;
     vec3 color = loadSceneColor(index);

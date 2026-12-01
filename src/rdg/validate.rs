@@ -188,27 +188,28 @@ impl Graph {
                     "invalid cluster BLAS input"
                 );
             }
-            Op::BuildBlas {
-                vertices,
-                indices,
-                topology,
-                output,
-            } => {
-                let Some(AccelerationShape::Triangles { count, vertices: n }) =
-                    acceleration(output)
-                else {
-                    anyhow::bail!("expected BLAS")
-                };
-
-                ensure!(
-                    n > 0
-                        && count > 0
-                        && fits(vertices, u64::from(n) * 32)
-                        && fits(indices, u64::from(count) * 12),
-                    "invalid ray geometry streams"
-                );
-                ensure!(!defined[output.0], "duplicate BLAS build");
-                ensure!(fits(topology, 1), "invalid BLAS topology version buffer");
+            Op::BuildBlas { ref builds } => {
+                ensure!(!builds.is_empty(), "empty BLAS batch");
+                let mut batch_outputs = BTreeSet::new();
+                for b in builds {
+                    let Some(AccelerationShape::Triangles { count, vertices: n }) =
+                        acceleration(b.output)
+                    else {
+                        anyhow::bail!("expected BLAS")
+                    };
+                    ensure!(
+                        n > 0
+                            && count > 0
+                            && fits(b.vertices, u64::from(n) * 32)
+                            && fits(b.indices, u64::from(count) * 12),
+                        "invalid ray geometry streams"
+                    );
+                    ensure!(
+                        !defined[b.output.0] && batch_outputs.insert(b.output),
+                        "duplicate BLAS build"
+                    );
+                    ensure!(fits(b.topology, 1), "invalid BLAS topology version buffer");
+                }
             }
             Op::BuildTlas {
                 ref instances,
@@ -469,10 +470,12 @@ mod tests {
         graph.pass(
             "build",
             Op::BuildBlas {
-                vertices,
-                indices,
-                topology: Resource(usize::MAX),
-                output,
+                builds: vec![BlasBuild {
+                    vertices,
+                    indices,
+                    topology: Resource(usize::MAX),
+                    output,
+                }],
             },
         );
         assert!(

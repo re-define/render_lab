@@ -34,132 +34,28 @@ pub(super) const WIND_SYSTEM: SceneModule = SceneModule {
         Ok(())
     },
 };
-use crate::rdg::PassPhase;
-use crate::render::FrameGraph;
-mod generate;
+pub(super) use crate::assets::foliage as generate;
 mod karst;
 mod landscape;
 pub(in crate::experiments) mod library;
 mod river_forest;
 pub mod streaming;
+pub(crate) use crate::render::clusters::plant::{
+    AtmospherePreset as Preset, BrickRaster, DEFAULT_SUN_DIRECTION as SUN_DIRECTION,
+    FoliageMode as Mode, PLANT_SETTING as SETTING, PlantSettings as Settings, WindSystem as Wind,
+};
 use crate::{
-    engine::{Engine, SimulationData, SimulationSystem, SystemAccess, SystemContext, SystemOrder},
-    experiments::clusters,
-    rdg::{Access, Dispatch, Op, Shader},
-    render::{Camera, MaterialPrograms, Snapshot},
+    engine::Engine,
+    render::{Camera, MaterialPrograms, clusters},
     scene::*,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail};
 use glam::{Mat4, Quat, Vec3};
-pub(in crate::experiments) use karst::scene as karst_forest;
 pub use river_forest::river_forest;
-use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-pub const SETTING: &str = "lab.vegetation";
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
-#[repr(u32)]
-#[serde(rename_all = "lowercase")]
-pub(super) enum Mode {
-    #[default]
-    Auto,
-    Triangles,
-    Voxels,
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub(super) enum BrickRaster {
-    #[default]
-    Auto,
-    Compute,
-    Mesh,
-    Compare,
-}
-
-#[derive(Clone, Copy, Deserialize, Serialize)]
-pub(super) struct Settings {
-    pub time: f32,
-    pub wind: f32,
-    pub pixels: f32,
-    pub mode: Mode,
-    #[serde(default)]
-    pub raster: BrickRaster,
-    pub visualize: bool,
-    #[serde(default)]
-    pub coarse_shadows: bool,
-    #[serde(default)]
-    pub mega_shadows: bool,
-    #[serde(default)]
-    pub rebuild_clusters: bool,
-    #[serde(default)]
-    pub preset: Preset,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            time: 0.,
-            wind: 1.,
-            pixels: 1.45,
-            mode: Mode::Auto,
-            raster: BrickRaster::Auto,
-            visualize: false,
-            coarse_shadows: false,
-            mega_shadows: false,
-            rebuild_clusters: false,
-            preset: Preset::Meadow,
-        }
-    }
-}
-
-impl Settings {
-    pub fn decode(raw: &serde_json::Value) -> Result<Self> {
-        let s = Self::deserialize(raw)?;
-        ensure!(
-            (0. ..=4096.).contains(&s.time)
-                && (0. ..=2.).contains(&s.wind)
-                && (0.1..=16.).contains(&s.pixels),
-            "invalid vegetation time, wind or pixel threshold"
-        );
-        Ok(s)
-    }
-}
-
 fn read(world: &World) -> Result<(Id, Settings)> {
-    let (id, raw) = world
-        .first_raw_component(SETTING)
-        .context("open the vegetation experiment first")?;
-    Ok((id, Settings::decode(raw)?))
-}
-
-pub(super) struct Wind;
-impl SimulationSystem for Wind {
-    fn order(&self) -> SystemOrder {
-        SystemOrder {
-            key: Some(SETTING),
-            after: &[],
-        }
-    }
-    fn access(&self) -> SystemAccess {
-        SystemAccess {
-            name: "Vegetation wind",
-            reads: &[SimulationData::Component(SETTING)],
-            writes: &[SimulationData::Component(SETTING)],
-        }
-    }
-    fn run(&self, cx: &mut SystemContext<'_>, dt: f32) -> Result<()> {
-        if dt == 0. {
-            return Ok(());
-        }
-        let (id, raw) = cx
-            .first_raw_component(SETTING)?
-            .context("open the vegetation experiment first")?;
-        let mut settings = Settings::decode(raw)?;
-        settings.time = (settings.time + dt).rem_euclid(4096.);
-        cx.set_component(id, SETTING, serde_json::to_value(settings)?)
-    }
+    Settings::read(world)
 }
 
 const PROGRAM: &str = "Vegetation pixels";
@@ -172,7 +68,6 @@ const GI_PROGRAMS: [(&str, crate::render::MaterialCode); 5] = [
     ("GI soil", material_code!("gi_soil.comp")),
 ];
 const BARK: &str = "Tree bark";
-const SUN_DIRECTION: Vec3 = Vec3::new(0.42, -0.73, -0.55);
 pub(super) fn configure(world: &World, registry: &mut MaterialPrograms) -> Result<()> {
     for (name, code) in GI_PROGRAMS {
         if world.entities.values().any(|e| {
@@ -217,9 +112,7 @@ pub(super) fn camera(preset: &str) -> Result<Camera> {
         "overview" => ([0., 3.2, -8.], 32., 0.035, 0.13),
         "near" => ([-4.6, 4.1, 6.], 13.4, 0.30, 0.20),
         "far" => ([0., 0.9, -43.], 113., 0.11, 0.42),
-        "karst" => ([-1., 13., -33.], 88., 0.09, 0.65),
-        "karst-grove" => ([1., 12., -39.], 65., -0.52, 0.31),
-        _ => bail!("vegetation camera overview/near/far/river/basin/grass/glade/karst/karst-grove"),
+        _ => bail!("vegetation camera overview/near/far/river/basin/grass/glade"),
     };
     Ok(Camera {
         target: target.into(),
@@ -230,108 +123,11 @@ pub(super) fn camera(preset: &str) -> Result<Camera> {
     })
 }
 
-#[derive(Clone, Copy, Default, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub(super) enum Preset {
-    #[default]
-    Meadow,
-    River,
-    Karst,
-    City,
-}
-
 pub(super) fn initial_camera(world: &World) -> Result<Camera> {
     camera(match read(world)?.1.preset {
-        Preset::Meadow | Preset::City => "overview",
+        Preset::Meadow | Preset::City | Preset::Citadel => "overview",
         Preset::River => "river",
-        Preset::Karst => "karst",
     })
-}
-
-pub(super) fn atmosphere(
-    graph: &mut FrameGraph,
-    snapshot: &Snapshot,
-    inputs: crate::render::SceneLayers,
-    debug: bool,
-) {
-    #[repr(C)]
-    #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
-    struct Atmosphere {
-        inverse_vp: [f32; 16],
-        eye: [f32; 4],
-        sun: [f32; 4],
-        params: [u32; 4],
-        vp: [f32; 16],
-    }
-    let [width, height] = snapshot.extent;
-    let sun = snapshot
-        .scene
-        .lights()
-        .iter()
-        .filter(|light| light.kind == LightKind::Directional)
-        .map(|light| {
-            (
-                -light.direction,
-                light.radiance.iter().sum::<f32>() * (1. - light.sky_fraction),
-            )
-        })
-        .max_by(|a, b| a.1.total_cmp(&b.1));
-    let (sun_direction, strength) = sun.unwrap_or((
-        -SUN_DIRECTION.normalize(),
-        if snapshot.scene.lights.present {
-            0.
-        } else {
-            3.
-        },
-    ));
-    let preset = snapshot
-        .scene
-        .setting(SETTING)
-        .and_then(|s| s.get("preset"))
-        .and_then(|p| p.as_str());
-    let view = Atmosphere {
-        inverse_vp: snapshot.view_projection().inverse().to_cols_array(),
-        eye: snapshot.camera.eye().extend(0.).into(),
-        sun: sun_direction.extend((strength / 3.).min(1.)).into(),
-        params: [
-            width,
-            height,
-            u32::from(debug) | (u32::from(inputs.has_backdrop) << 1),
-            match preset {
-                Some("river") => 1,
-                Some("karst") => 2,
-                _ => 0,
-            },
-        ],
-        vp: snapshot.view_projection().to_cols_array(),
-    };
-    let view = graph.input(
-        "Vegetation atmosphere view",
-        bytemuck::bytes_of(&view).to_vec(),
-    );
-    graph.pass_in(
-        PassPhase::Lighting,
-        "Vegetation atmosphere",
-        Op::Compute {
-            program: Dispatch {
-                shader: Shader::Compute(
-                    if inputs.color.encoding == crate::render::post::ColorEncoding::LinearRgba32 {
-                        include_bytes!(concat!(env!("OUT_DIR"), "/vegetation_sky_hdr.comp.spv"))
-                    } else {
-                        include_bytes!(concat!(env!("OUT_DIR"), "/vegetation_sky.comp.spv"))
-                    },
-                ),
-                bindings: vec![
-                    (inputs.ids, Access::ComputeSample),
-                    (inputs.depth, Access::ComputeSample),
-                    (inputs.color.resource, Access::ComputeReadWrite),
-                    (view, Access::ComputeRead),
-                ],
-                push: vec![],
-            },
-            groups: [width.div_ceil(8), height.div_ceil(8), 1],
-        },
-    );
 }
 
 pub fn command(engine: &mut Engine, args: &str) -> Result<String> {
@@ -374,7 +170,7 @@ pub fn command(engine: &mut Engine, args: &str) -> Result<String> {
             return Ok(format!("vegetation {args}"));
         }
         _ => bail!(
-            "vegetation auto/triangles/voxels · raster auto/compute/mesh/compare · shadows mega/adaptive/coarse · cache on/off · pixels P · wind 0..2 · time S · view paths/beauty · camera overview/near/far/river/basin/grass/glade/karst/karst-grove"
+            "vegetation auto/triangles/voxels · raster auto/compute/mesh/compare · shadows mega/adaptive/coarse · cache on/off · pixels P · wind 0..2 · time S · view paths/beauty · camera overview/near/far/river/basin/grass/glade"
         ),
     }
     let value = serde_json::to_value(s)?;
@@ -455,21 +251,12 @@ fn prototypes(world: &mut World, river: bool) -> (Vec<[Part; 2]>, Vec<Part>) {
     (tree_prototypes(world), grass)
 }
 fn environment(world: &mut World, preset: Preset) -> Result<()> {
-    let karst = matches!(preset, Preset::Karst);
     world.spawn(Entity {
         name: "Late afternoon sun".into(),
-        local: Light::aiming(if karst {
-            Vec3::new(0.87, -0.78, 0.04)
-        } else {
-            SUN_DIRECTION
-        })?,
+        local: Light::aiming(SUN_DIRECTION)?,
         light: Some(Light {
             angular_radius_degrees: 0.27,
-            ..if karst {
-                Light::directional([1., 0.94, 0.80], 1.95)
-            } else {
-                Light::directional([1., 0.84, 0.63], 1.85)
-            }
+            ..Light::directional([1., 0.84, 0.63], 1.85)
         }),
         ..Default::default()
     });

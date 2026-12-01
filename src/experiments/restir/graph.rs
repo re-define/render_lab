@@ -1,6 +1,6 @@
 use super::geometry;
 use super::*;
-use crate::experiments::light_stack::{Samples, SurfaceLighting, pass, pixel_buffer};
+use crate::render::lighting::{Samples, SurfaceLighting, pass, pixel_buffer};
 use crate::{
     rdg::{Access, Op, PassPhase},
     render::{ResolveInputs, rays::RayScene},
@@ -31,7 +31,7 @@ struct Uniform {
 pub(super) fn build(s: &Snapshot, technique: &Restir, cfg: Settings) -> Result<FrameGraph> {
     let surfaces = crate::render::Forward::default().posed_surfaces(s, |_| true)?;
     let layer = technique.prepare_with(s, &surfaces, cfg)?;
-    super::super::light_stack::build(s, surfaces, layer, false)
+    crate::render::lighting::build(s, surfaces, layer, false)
 }
 
 #[derive(Default)]

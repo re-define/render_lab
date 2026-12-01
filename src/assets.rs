@@ -10,6 +10,8 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+pub mod citadel;
+pub(crate) mod foliage;
 pub mod library;
 pub(crate) mod primitives;
 

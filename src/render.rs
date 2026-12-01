@@ -6,12 +6,15 @@ use rayon::prelude::*;
 use std::{collections::BTreeMap, sync::Arc};
 pub(crate) use visibility::{FrameLighting, MaterialInputs, ResolveInputs};
 mod frame_graph;
-pub(crate) use frame_graph::FrameStamp;
 pub use frame_graph::{FrameGraph, FramePlan, FrameProducts};
+pub(crate) use frame_graph::{FrameStamp, RayShadowHints};
 mod atlas;
 pub(crate) use atlas::{Atlas, AtlasCache};
+pub mod clusters;
 mod draw_list;
 mod geometry;
+pub mod ibl;
+pub(crate) mod lighting;
 pub(crate) use draw_list::{MeshTemplate, OrdinaryDrawList};
 mod lights;
 mod motion;
@@ -470,6 +473,7 @@ pub(crate) struct Geometry {
     pub vertices: Resource,
     pub indices: Resource,
     pub clusters: Option<Resource>,
+    pub pages: Option<Resource>,
 }
 pub(crate) struct SurfacePrefix {
     pub count: u32,
@@ -571,6 +575,13 @@ impl Targets {
         Ok(id)
     }
     fn geometry_addresses(&mut self, geometry: Geometry) -> Result<[u32; 4]> {
+        let cluster_word = match (geometry.clusters, geometry.pages) {
+            (None, _) => 0,
+            (Some(_), None) => 1,
+            (Some(_), Some(pages)) => 2u32
+                .checked_add(self.address(pages)?)
+                .ok_or_else(|| anyhow::anyhow!("page table address slot overflow"))?,
+        };
         Ok([
             self.address(geometry.vertices)?,
             self.address(geometry.indices)?,
@@ -579,7 +590,7 @@ impl Targets {
                 .map(|r| self.address(r))
                 .transpose()?
                 .unwrap_or(0),
-            geometry.clusters.is_some() as u32,
+            cluster_word,
         ])
     }
     pub(crate) fn motion_address(&mut self, r: Resource) -> Result<u32> {

@@ -162,7 +162,7 @@ fn analytical_pass_ms(graph: &Graph, pass: &Pass) -> f64 {
         }
         Op::ComputeIndirect { .. } => 0.08,
         Op::BuildClusters { .. } | Op::BuildClusterBottom { .. } => 0.45,
-        Op::BuildBlas { .. } => 0.30,
+        Op::BuildBlas { builds } => 0.15 + (builds.len() as f64) * 0.004,
         Op::BuildTlas { instances, .. } => 0.05 + (instances.len() as f64) * 0.002,
         Op::RayQuery { groups, .. } => {
             let g = f64::from(groups[0]) * f64::from(groups[1]) * f64::from(groups[2]);
@@ -381,12 +381,15 @@ impl Timelines {
             };
             let mut present = false;
             for step in &p.steps[start..end] {
-                if let Op::BuildBlas { output, .. } = p.graph.passes[step.index].op
-                    && let Physical::StaticBlas { blas, .. } = &resources[output.0]
-                    && let Some(&(src, value)) = blas.ready.get()
-                    && src != q
-                {
-                    require(src, value, Stage::ALL_COMMANDS);
+                if let Op::BuildBlas { ref builds } = p.graph.passes[step.index].op {
+                    for b in builds {
+                        if let Physical::StaticBlas { blas, .. } = &resources[b.output.0]
+                            && let Some(&(src, value)) = blas.ready.get()
+                            && src != q
+                        {
+                            require(src, value, Stage::ALL_COMMANDS);
+                        }
+                    }
                 }
                 for &parent in &step.parents {
                     let (src, v) = signals[parent];

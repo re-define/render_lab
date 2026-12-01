@@ -101,14 +101,28 @@ impl Spring {
             * dt
             / self.mass;
         let y = old_y + self.velocity * dt;
-        plate.w_axis.y = self.clamp_height(y);
-        if y != plate.w_axis.y {
+        let clamped = self.clamp_height(y);
+        plate.w_axis.y = clamped;
+        let min_y = self.rest_y + self.min_travel;
+        let max_y = self.rest_y + self.max_travel;
+        if (clamped <= min_y && self.velocity < 0.) || (clamped >= max_y && self.velocity > 0.) {
+            self.velocity = 0.;
+        } else if (clamped - self.rest_y).abs() < 1e-5 && self.velocity.abs() < 1e-4 {
+            plate.w_axis.y = self.rest_y;
             self.velocity = 0.;
         }
     }
 
     pub fn clamp_height(self, y: f32) -> f32 {
         y.clamp(self.rest_y + self.min_travel, self.rest_y + self.max_travel)
+    }
+
+    fn clamp_stop_velocity(&mut self, y: f32) {
+        let min_y = self.rest_y + self.min_travel;
+        let max_y = self.rest_y + self.max_travel;
+        if (y <= min_y && self.velocity < 0.) || (y >= max_y && self.velocity > 0.) {
+            self.velocity = 0.;
+        }
     }
 }
 
@@ -188,7 +202,9 @@ impl SpringSet {
         if let Some(sp) = self.plates.get_mut(&plate_id) {
             sp.spring.velocity += dv;
             if sp.active {
-                sp.local.w_axis.y = sp.spring.clamp_height(sp.local.w_axis.y + dy);
+                let clamped = sp.spring.clamp_height(sp.local.w_axis.y + dy);
+                sp.local.w_axis.y = clamped;
+                sp.spring.clamp_stop_velocity(clamped);
             }
         }
     }
@@ -291,6 +307,85 @@ impl SimulationSystem for Turntables {
                     Mat4::from_scale_rotation_translation(scale, rotated, translation),
                 )])?;
             }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        engine::{FixedDomain, Schedule},
+        scene::Entity,
+    };
+    use std::{sync::Arc, time::Duration};
+
+    #[test]
+    fn spring_set_clamps_downward_velocity_at_travel_stop_without_accumulation() -> Result<()> {
+        struct HeavyPress(Id);
+        impl SimulationSystem for HeavyPress {
+            fn access(&self) -> SystemAccess {
+                SystemAccess {
+                    name: "spring_stop_test",
+                    reads: &[
+                        Component(SPRING),
+                        Component(MOTION_POLICY),
+                        LocalTransformsById,
+                    ],
+                    writes: &[Component(SPRING), LocalTransformsById],
+                }
+            }
+            fn transform_targets(
+                &self,
+                _bindings: &TransformBindings<'_>,
+            ) -> Result<TransformTargets> {
+                Ok(TransformTargets {
+                    reads: vec![self.0],
+                    writes: vec![self.0],
+                })
+            }
+            fn run(&self, cx: &mut SystemContext<'_>, dt: f32) -> Result<()> {
+                let mut set = SpringSet::predict(cx, dt, true)?;
+                set.apply_impulse(self.0, -1.8, -0.05);
+                let sp = set.get(self.0).unwrap();
+                assert!(
+                    sp.local.w_axis.y >= 0.10 - 0.075 - 1e-6,
+                    "spring height penetrated min_travel: {}",
+                    sp.local.w_axis.y
+                );
+                if sp.local.w_axis.y <= 0.10 - 0.075 + 1e-6 {
+                    assert!(
+                        sp.spring.velocity >= 0.0,
+                        "spring retained negative velocity into bottom stop: {}",
+                        sp.spring.velocity
+                    );
+                }
+                set.commit(cx)
+            }
+        }
+
+        let mut world = World::default();
+        let plate = world.spawn(Entity {
+            local: Mat4::from_translation(glam::Vec3::new(0., 0.10, 0.)),
+            ..Default::default()
+        });
+        world.set_motion_policy(plate, MotionPolicy::DYNAMIC)?;
+        world.set_spring(plate, Spring::new(0.10))?;
+
+        let mut schedule = Schedule::default();
+        schedule.add_fixed_system(
+            FixedDomain {
+                name: "test-spring",
+                step: Duration::from_secs_f64(1. / 60.),
+                max_steps: 8,
+            },
+            Arc::new(HeavyPress(plate)),
+        )?;
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build()?;
+        let mut world = Arc::new(world);
+        for _ in 0..30 {
+            schedule.tick(&mut world, 1. / 60., &pool)?;
         }
         Ok(())
     }

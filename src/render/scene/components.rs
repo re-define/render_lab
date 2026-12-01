@@ -212,7 +212,7 @@ impl SceneExtractor {
 
 impl Default for SceneExtractor {
     fn default() -> Self {
-        Self::with_components(experiments::snapshot_components())
+        Self::with_components(crate::experiments::snapshot_components())
             .expect("unique built-in snapshot component keys")
     }
 }

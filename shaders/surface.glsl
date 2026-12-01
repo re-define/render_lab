@@ -19,6 +19,7 @@ struct Vertex { vec4 p; vec4 n; };
 layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer Verts { Vertex v[]; };
 layout(buffer_reference,std430,buffer_reference_align=4) readonly buffer Words { uint v[]; };
 layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer Meshlets { Cluster v[]; };
+layout(buffer_reference,std430,buffer_reference_align=8) readonly buffer SurfacePageTable { uvec2 pages[]; };
 
 vec3 barycentric(mat3x4 clip,vec2 ndc) {
     vec3 x,y;
@@ -30,18 +31,26 @@ void surfaceTriangleWithPalette(Item item, uint primitive, uvec2 palette,
                                 out mat3x4 clip, out mat3 pos, out mat3 norms,
                                 out mat3x2 uv, out uint mask) {
     Instance obj=item.obj;
-    Words index=Words(addr[item.refs.y]);
+    uvec2 vertAddr=addr[item.refs.x];
+    uvec2 idxAddr=addr[item.refs.y];
     uvec3 tri;
     mask=7;
     bool deform = (obj.tex.w & WIND_DEFORM) != 0u;
     mat3 nm=transpose(inverse(mat3(obj.model)));
     if(item.refs.w!=0){
         Cluster c=Meshlets(addr[item.refs.z]).v[primitive>>6];
+        uint pageSlot=c.meta.z>>8u;
+        if(pageSlot!=0u){
+            uvec2 pagePtr=SurfacePageTable(addr[item.refs.w-2u]).pages[pageSlot-1u];
+            vertAddr=pagePtr;
+            idxAddr=pagePtr;
+        }
+        Words index=Words(idxAddr);
         if ((c.meta.w & VOXEL_CLUSTER) != 0u) {
             uint hit=primitive & 63u;
             uint faceWord=index.v[c.span.z+hit/2u];
             uint face=faceWord&7u;
-            BrickWords words=BrickWords(addr[item.refs.x]);
+            BrickWords words=BrickWords(vertAddr);
             PlantCell cell=loadCell(words,c.span.x,faceWord>>3u);
             PlantBrick brick=loadBrick(words,c.span.x,(cell.location>>6u)&127u);
             vec4 bounds=cellBounds(brick,cell.location);
@@ -57,14 +66,19 @@ void surfaceTriangleWithPalette(Item item, uint primitive, uvec2 palette,
             return;
         }
         uvec3 local=(uvec3(index.v[c.span.z+(primitive&63u)])>>uvec3(0,8,16))&255u;
-        for(int j=0;j<3;j++)tri[j]=index.v[c.span.x+local[j]];
+        if(pageSlot==0u){
+            for(int j=0;j<3;j++)tri[j]=index.v[c.span.x+local[j]];
+        }else{
+            tri=uvec3(c.span.x)+local;
+        }
     }else{
+        Words index=Words(idxAddr);
         for(int j=0;j<3;j++)tri[j]=index.v[4*primitive+j];
         mask=index.v[4*primitive+3];
     }
     for(int j=0;j<3;j++){
         if ((obj.tex.w & PLANT) != 0u) {
-            PlantVertex v = PlantVertices(addr[item.refs.x]).data[tri[j]];
+            PlantVertex v = PlantVertices(vertAddr).data[tri[j]];
             mat4 pose = deform ? plantMatrix(v,PlantPalette(palette),obj.routing.w) : mat4(1.0);
             vec4 p = obj.model * pose * vec4(v.p.xyz,1.0);
             clip[j]=vp*p;pos[j]=p.xyz;
@@ -72,7 +86,7 @@ void surfaceTriangleWithPalette(Item item, uint primitive, uvec2 palette,
             uv[j]=vec2(v.p.w,v.n.w);
             continue;
         }
-        Vertex v=Verts(addr[item.refs.x]).v[tri[j]];vec4 p=obj.model*vec4(v.p.xyz,1);
+        Vertex v=Verts(vertAddr).v[tri[j]];vec4 p=obj.model*vec4(v.p.xyz,1);
         clip[j]=vp*p;pos[j]=p.xyz;vec3 n=nm*v.n.xyz;norms[j]=dot(n,n)>0?normalize(n):vec3(0);uv[j]=vec2(v.p.w,v.n.w);
     }
 }

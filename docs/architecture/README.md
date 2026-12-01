@@ -13,7 +13,7 @@ flowchart LR
 
 1. **世界驻留与模拟步进**（[src/engine.rs](../../src/engine.rs)）：`Engine::advance_world` 先根据相机与受控实体推进区域驻留（`Residency`），按需更新共享 `SimLodConfig` 资源，再调用 `Schedule::tick` 按截止时间顺序交错执行所有到期的固定频率子步（60 Hz `movement` / `character` / `silver-motion`，120 Hz `hair`）与每帧系统（`wind` / `effects`），记录固定时钟上一子步局部 TRS 位姿与剩余相位 `clock_alpha`。
 2. **增量提取与子步插值**（[src/render/scene.rs](../../src/render/scene.rs)）：`SceneExtractor` 消费 `Entities` 变更日志，按 `TransformTRS::blend(prev, curr, alpha)` 插值高刷帧局部矩阵，在角色根空间增量更新蒙皮调色板（`PoseSpace`）并执行 `VisualBudget` 轮转节流，生成不可变 `Snapshot`。
-3. **材质与主技术建图**（[src/render.rs](../../src/render.rs)）：选定的渲染技术（前向混合、可见性缓冲 + `light_stack`、高斯或光线检视）向 `FrameGraph` 声明计算/图形/网格着色器/光追 Pass 及缓冲与图像读写访问。
+3. **材质与主技术建图**（[src/render.rs](../../src/render.rs)）：选定的渲染技术（前向混合、可见性缓冲 + `LightStack`（[src/render/lighting.rs](../../src/render/lighting.rs)）、高斯或光线检视）向 `FrameGraph` 声明计算/图形/网格着色器/光追 Pass 及缓冲与图像读写访问。
 4. **RDG 验证、调度与内存别名规划**（[src/rdg.rs](../../src/rdg.rs)）：编译器基于纯 Rust SPIR-V 反射（`rdg/spirv.rs`）校验描述符绑定与 Push Constants，追踪缓冲字节区间与图像 `(mip, layer)` 二维子资源范围，计算存活周期并缓存拓扑计划（`Plan`）。
 5. **RHI 准备、异步计算分流与提交**（[src/rhi/mod.rs](../../src/rhi/mod.rs)）：在帧槽内复用容量兼容缓冲与 `ImageArena` 瞬态别名图像，按 `PassCostHistory` 实测 GPU 时间戳评估异步计算队列收益，插入精确屏障与时间线信号量后提交显示或离线回读。
 
@@ -28,4 +28,4 @@ flowchart LR
 | RDG 与 Vulkan RHI | 子资源依赖图、SPIR-V 反射、管线磁盘缓存、描述符堆、瞬态别名与多队列时间线同步。 | [src/rdg.rs](../../src/rdg.rs) · [src/rhi/mod.rs](../../src/rhi/mod.rs) · [render-graph.md](render-graph.md) |
 | 流式驻留与音频 | CPU 32 m 区域/迟滞碰撞流式、GPU 64 KiB 虚拟页（Host/DirectStorage、早发布、显存背压）、`UploadAtlas`/`Rows` 与音频混音。 | [src/scene/regions.rs](../../src/scene/regions.rs) · [src/streaming.rs](../../src/streaming.rs) · [entity-resource-streaming.md](entity-resource-streaming.md) · [audio.md](audio.md) |
 
-合成场景 `confluence`（[src/experiments/composition.rs](../../src/experiments/composition.rs)）在同一世界中同时挂载森林、水体、卡通角色、IBL 与 ReSTIR 模块，支持通过控制台 `feature <模块> on|off` 热切换，验证参见 [tests/render_pipeline.rs](../../tests/render_pipeline.rs)。
+旗舰场景 `citadel`（[src/experiments/citadel.rs](../../src/experiments/citadel.rs)）复用合成装配层（[src/experiments/composition.rs](../../src/experiments/composition.rs)）在同一世界中同时挂载森林、水体、多动作角色群、IBL 与 ReSTIR 模块，支持通过控制台 `feature <模块> on|off` 热切换，验证参见 [tests/render_pipeline.rs](../../tests/render_pipeline.rs)。

@@ -21,7 +21,6 @@ fn main() -> Result<()> {
         return Ok(());
     };
     let startup = Instant::now();
-    let dragon_demo = experiment == "clusters" && scene.is_none();
     let world = presets::load(&experiment, scene.as_deref(), npcs)?;
     let scene_ms = startup.elapsed().as_secs_f64() * 1000.;
     let init = Instant::now();
@@ -32,15 +31,11 @@ fn main() -> Result<()> {
             init.elapsed().as_secs_f64() * 1000.
         );
     }
-    if dragon_demo {
-        engine.camera.pitch = 0.48;
-        engine.camera.distance *= 0.59;
-    }
     engine
         .audio
         .set_scene_cues(matches!(output, Output::Window { benchmark: None }));
     let mut console = render_lab::console::Console::default();
-    if experiment == "forest-karst" {
+    if experiment == "citadel" {
         console.execute(&mut engine, &[], "post taa")?;
     }
     for line in commands {

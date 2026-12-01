@@ -57,6 +57,14 @@ pub struct RayInstance {
     pub first_triangle: u32,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct BlasBuild {
+    pub vertices: Resource,
+    pub indices: Resource,
+    pub topology: Resource,
+    pub output: Resource,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ImageFormat {
     Visibility,
@@ -96,11 +104,6 @@ impl ImageDesc {
 
     pub const fn with_mips(mut self, mip_levels: u32) -> Self {
         self.mip_levels = mip_levels;
-        self
-    }
-
-    pub const fn with_layers(mut self, array_layers: u32) -> Self {
-        self.array_layers = array_layers;
         self
     }
 
@@ -147,24 +150,6 @@ impl ImageRange {
             base_mip: mip,
             mip_count: 1,
             base_layer: 0,
-            layer_count: 1,
-        }
-    }
-
-    pub const fn layer(layer: u32, mip_count: u32) -> Self {
-        Self {
-            base_mip: 0,
-            mip_count,
-            base_layer: layer,
-            layer_count: 1,
-        }
-    }
-
-    pub const fn subresource(mip: u32, layer: u32) -> Self {
-        Self {
-            base_mip: mip,
-            mip_count: 1,
-            base_layer: layer,
             layer_count: 1,
         }
     }
@@ -409,10 +394,7 @@ pub enum Op {
         output: Resource,
     },
     BuildBlas {
-        vertices: Resource,
-        indices: Resource,
-        topology: Resource,
-        output: Resource,
+        builds: Vec<BlasBuild>,
     },
     BuildTlas {
         instances: Vec<RayInstance>,
@@ -541,16 +523,15 @@ impl Op {
                 (clusters, Access::AccelerationRead),
                 (output, Access::AccelerationWrite),
             ]),
-            Self::BuildBlas {
-                vertices,
-                indices,
-                output,
-                ..
-            } => out.extend([
-                (vertices, Access::AccelerationInput),
-                (indices, Access::AccelerationInput),
-                (output, Access::AccelerationWrite),
-            ]),
+            Self::BuildBlas { ref builds } => {
+                let mut inputs = BTreeSet::new();
+                for b in builds {
+                    inputs.insert(b.vertices);
+                    inputs.insert(b.indices);
+                }
+                out.extend(inputs.into_iter().map(|r| (r, Access::AccelerationInput)));
+                out.extend(builds.iter().map(|b| (b.output, Access::AccelerationWrite)));
+            }
             Self::BuildTlas {
                 ref instances,
                 output,

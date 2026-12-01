@@ -9,7 +9,7 @@ use crate::{
 use anyhow::{Context, Result};
 
 impl RayScene {
-    pub(in crate::experiments) fn probe_inputs(&self, atlas: Resource) -> Result<Vec<Resource>> {
+    pub(crate) fn probe_inputs(&self, atlas: Resource) -> Result<Vec<Resource>> {
         Ok(match self {
             Self::Software {
                 nodes,
@@ -64,7 +64,7 @@ impl NativeScene {
         g.pass_in(PassPhase::Lighting, name, trace);
     }
 
-    pub(in crate::experiments) fn probes(
+    pub(crate) fn probes(
         &self,
         g: &mut FrameGraph,
         extent: [u32; 2],

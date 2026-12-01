@@ -26,6 +26,9 @@ pub(super) struct Assembly {
     pub visibility: composition::GeometryModules,
 }
 
+pub(super) const LIGHT_REGISTRY: &[crate::render::lighting::Registration] =
+    &[restir::REGISTRATION, crate::render::ibl::REGISTRATION];
+
 pub(super) static ROOT_PROVIDERS: std::sync::LazyLock<Vec<crate::scene::RootWriter>> =
     std::sync::LazyLock::new(|| {
         MODULES
@@ -34,8 +37,6 @@ pub(super) static ROOT_PROVIDERS: std::sync::LazyLock<Vec<crate::scene::RootWrit
             .collect()
     });
 const MODULES: &[Registration] = &[
-    super::movement_lab::MODULE,
-    clusters::MODULE,
     vegetation::MODULE,
     effects::MODULE,
     super::hair::MODULE,
@@ -45,17 +46,18 @@ const MODULES: &[Registration] = &[
     motion::silver::contact::MODULE,
     vegetation::streaming::MODULE,
     super::city::MODULE,
+    super::citadel::MODULE,
     gaussian::MODULE,
     texture::MODULE,
 ];
 
 pub(super) struct SceneConfiguration {
-    camera: Camera,
-    camera_route: Option<crate::render::CameraRoute>,
-    materials: Arc<MaterialPrograms>,
-    schedule: Schedule,
-    movement: crate::engine::MovementControls,
-    technique: Arc<dyn Technique>,
+    pub(super) camera: Camera,
+    pub(super) camera_route: Option<crate::render::CameraRoute>,
+    pub(super) materials: Arc<MaterialPrograms>,
+    pub(super) schedule: Schedule,
+    pub(super) movement: crate::engine::MovementControls,
+    pub(super) technique: Arc<dyn Technique>,
 }
 impl SceneConfiguration {
     pub fn restore(world: &mut World) -> Result<()> {
@@ -75,8 +77,10 @@ impl SceneConfiguration {
         caps: RayCapabilities,
     ) -> Result<Self> {
         let has = |key| world.first_raw_component(key).is_some();
+        let has_clusters = has(crate::render::clusters::SETTING)
+            || world.entities.values().any(|e| e.hierarchy.is_some());
         let active = MODULES.iter().filter(|m| has(m.key));
-        let lights = light_stack::REGISTRY
+        let lights = LIGHT_REGISTRY
             .iter()
             .find(|r| has(r.key) && composition::enabled(world, r.feature));
         let mut owners = active
@@ -92,6 +96,7 @@ impl SceneConfiguration {
                         .find(|m| matches!(m.primary, Primary::Visibility))
                         .map(|m| m.key)
                 })
+                .or_else(|| has_clusters.then_some(crate::render::clusters::SETTING))
                 .or_else(|| lights.map(|m| m.key));
             if let Some(other) = other {
                 anyhow::bail!(
@@ -100,7 +105,7 @@ impl SceneConfiguration {
                 );
             }
         }
-        for light in light_stack::REGISTRY {
+        for light in LIGHT_REGISTRY {
             if let Some(check) = light.validate_device
                 && has(light.key)
                 && composition::enabled(world, light.feature)
@@ -123,6 +128,32 @@ impl SceneConfiguration {
             technique: None,
             visibility: Default::default(),
         };
+        if !world
+            .entities
+            .component_owners(crate::movement::linear::LINEAR_BODY)
+            .is_empty()
+        {
+            crate::movement::linear::register(&mut a.schedule)?;
+            a.movement.register(crate::movement::linear::DRIVER)?;
+        }
+        if !world
+            .entities
+            .component_owners(crate::physics::TURNTABLE)
+            .is_empty()
+            && !has(motion::silver::contact::SETTING)
+        {
+            a.schedule.add_fixed_system(
+                crate::engine::FixedDomain {
+                    name: crate::movement::linear::CLOCK,
+                    step: std::time::Duration::from_secs_f64(1. / 60.),
+                    max_steps: 8,
+                },
+                std::sync::Arc::new(crate::physics::Turntables),
+            )?;
+        }
+        if has_clusters && composition::enabled(world, "forest") {
+            a.visibility.clustered();
+        }
         for m in active {
             (m.install)(world, &mut a)?;
         }
@@ -303,8 +334,13 @@ mod tests {
     #[test]
     #[ignore = "requires a Vulkan device"]
     fn failed_configuration_keeps_the_live_world_and_schedule() -> Result<()> {
+        use crate::movement::linear::LinearBody;
         use crate::scene::{Entity, MotionPolicy};
-        let mut engine = crate::experiments::open(movement_lab::scene()?)?;
+        let mut w = World::demo();
+        let body = w.spawn(Entity::default());
+        w.set_linear_body(body, LinearBody::default())?;
+        w.set_motion_policy(body, MotionPolicy::DYNAMIC)?;
+        let mut engine = crate::experiments::open(w)?;
         engine.schedule.set_tick_rate(
             crate::movement::linear::CLOCK,
             crate::scene::TickRate::Hertz(30),

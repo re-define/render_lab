@@ -367,6 +367,7 @@ impl SurfaceGeometry<'_> {
                 vertices,
                 indices: faces,
                 clusters: None,
+                pages: None,
             },
             motion,
         )?;
@@ -376,7 +377,24 @@ impl SurfaceGeometry<'_> {
             count,
             model,
         };
-        if !instance.emitter {
+        if self.palette.is_some() && self.selected.is_none() {
+            g.products.skinned_surfaces.insert(
+                instance.id,
+                SurfaceBuffers {
+                    faces: inputs.faces,
+                    ..surface
+                },
+            );
+        }
+        let within_ray_range = self.palette.is_none()
+            || rays::view(s).is_some()
+            || self
+                .palette_root
+                .w_axis
+                .truncate()
+                .distance_squared(s.camera.eye())
+                <= 48.0 * 48.0;
+        if !instance.emitter && within_ray_range {
             let mut ray = rays::Surface::new(
                 SurfaceBuffers {
                     faces: if self.selected.is_none() {
@@ -393,6 +411,9 @@ impl SurfaceGeometry<'_> {
                     .material
                     .map_or(0, |m| s.scene.routes.material_slots[&m] as u32),
             );
+            if self.palette.is_some() {
+                ray.owner = Some(instance.id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ self.mesh_id.0);
+            }
             if let Some(proxy) = s
                 .scene
                 .products_for(instance)

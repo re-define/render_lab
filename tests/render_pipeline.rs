@@ -319,7 +319,38 @@ fn raster_and_ray_capture_export_the_same_pixels_with_extra_readbacks() -> Resul
 #[test]
 #[ignore = "requires Vulkan 1.4 and VK_EXT_descriptor_heap"]
 fn mixed_lighting_combines_material_bins_and_keeps_live_scene_on_failed_load() -> Result<()> {
-    let mut engine = render_lab::experiments::open(render_lab::experiments::mixed::scene()?)?;
+    let mut mixed_world = render_lab::experiments::restir::scene::scene()?;
+    for entity in mixed_world.entities.values_mut() {
+        if let Some(material) = &mut entity.material {
+            match entity.name.as_str() {
+                "Blue ceramic" | "Iron oxide" => material.shading = Shading::Toon,
+                "Ivory" => {
+                    material.shading = Shading::Pbr;
+                    material.roughness = 0.22;
+                    material.metallic = 0.0;
+                }
+                "Teal ceramic" => {
+                    material.shading = Shading::Pbr;
+                    material.roughness = 0.14;
+                    material.metallic = 1.0;
+                }
+                _ => material.shading = Shading::Pbr,
+            }
+        }
+    }
+    mixed_world.spawn(Entity {
+        name: "Environment light settings".into(),
+        components: [(
+            render_lab::render::ibl::SETTING.into(),
+            serde_json::json!({
+                "exposure": -4., "yaw": 0., "sky": false, "view": "combined",
+            }),
+        )]
+        .into(),
+        ..Default::default()
+    });
+    mixed_world.validate()?;
+    let mut engine = render_lab::experiments::open(mixed_world)?;
     Console::default().execute(&mut engine, &[], "ibl sky on")?;
     let world = engine.world.clone();
     let technique = engine.technique.clone();

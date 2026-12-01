@@ -204,6 +204,114 @@
       "skins": 0,
       "plant_rigs": 0,
       "textures": 1
+    },
+    {
+      "id": "citadel-astral-spire",
+      "source": "assets/citadel/astral_spire.clod",
+      "scene": "citadel/astral_spire.clod",
+      "meshes": 1,
+      "vertices": 42796,
+      "triangles": 164480,
+      "instances": 1,
+      "skins": 0,
+      "plant_rigs": 0,
+      "textures": 1
+    },
+    {
+      "id": "citadel-corinthian-arch",
+      "source": "assets/citadel/corinthian_arch.clod",
+      "scene": "citadel/corinthian_arch.clod",
+      "meshes": 1,
+      "vertices": 20878,
+      "triangles": 42882,
+      "instances": 1,
+      "skins": 0,
+      "plant_rigs": 0,
+      "textures": 1
+    },
+    {
+      "id": "citadel-runic-obelisk",
+      "source": "assets/citadel/runic_obelisk.clod",
+      "scene": "citadel/runic_obelisk.clod",
+      "meshes": 1,
+      "vertices": 23150,
+      "triangles": 89972,
+      "instances": 1,
+      "skins": 0,
+      "plant_rigs": 0,
+      "textures": 1
+    },
+    {
+      "id": "citadel-sacred-banyan",
+      "source": "assets/citadel/sacred_banyan_canopy.clod",
+      "scene": "citadel/sacred_banyan_canopy.clod",
+      "meshes": 2,
+      "vertices": 50219,
+      "triangles": 45619,
+      "instances": 2,
+      "skins": 0,
+      "plant_rigs": 2,
+      "textures": 0
+    },
+    {
+      "id": "citadel-imperial-pine",
+      "source": "assets/citadel/imperial_pine_canopy.clod",
+      "scene": "citadel/imperial_pine_canopy.clod",
+      "meshes": 2,
+      "vertices": 88457,
+      "triangles": 45727,
+      "instances": 2,
+      "skins": 0,
+      "plant_rigs": 2,
+      "textures": 0
+    },
+    {
+      "id": "citadel-blossom-fern",
+      "source": "assets/citadel/blossom_fern.clod",
+      "scene": "citadel/blossom_fern.clod",
+      "meshes": 1,
+      "vertices": 5090,
+      "triangles": 4398,
+      "instances": 1,
+      "skins": 0,
+      "plant_rigs": 1,
+      "textures": 0
+    },
+    {
+      "id": "citadel-sanctuary-shrine",
+      "source": "assets/citadel/sanctuary_shrine.clod",
+      "scene": "citadel/sanctuary_shrine.clod",
+      "meshes": 1,
+      "vertices": 7384,
+      "triangles": 28424,
+      "instances": 1,
+      "skins": 0,
+      "plant_rigs": 0,
+      "textures": 1
+    },
+    {
+      "id": "citadel-relief-medallion",
+      "source": "assets/citadel/relief_medallion.clod",
+      "scene": "citadel/relief_medallion.clod",
+      "meshes": 1,
+      "vertices": 5384,
+      "triangles": 20482,
+      "instances": 1,
+      "skins": 0,
+      "plant_rigs": 0,
+      "textures": 1
+    },
+    {
+      "id": "citadel-sanctuary-regions",
+      "source": "assets/citadel/regions/directory.json",
+      "scene": "citadel/regions/directory.json",
+      "meshes": 0,
+      "vertices": 0,
+      "triangles": 0,
+      "instances": 7055,
+      "skins": 0,
+      "plant_rigs": 0,
+      "textures": 0
     }
   ]
 }

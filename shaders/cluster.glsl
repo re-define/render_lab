@@ -11,6 +11,7 @@ const uint GEOMETRY_VIEW=512u;
 const uint TEMPORAL_REACTIVE=1024u;
 const uint WIND_DEFORM=4096u;
 const uint VOXEL_CLUSTER=1u;
+const uint GROUP_RESIDENT=256u;
 #include "frustum.glsl"
 bool foliageLod(Instance inst){
     return (inst.tex.w & (PLANT | HAS_VOXEL)) == (PLANT | HAS_VOXEL);

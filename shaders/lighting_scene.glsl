@@ -1,20 +1,6 @@
 struct Triangle { vec4 point[3]; vec4 normal[3]; vec4 color; uvec4 material; };
 struct RayNode { vec3 low; uint first; vec3 high; uint count; };
-struct LightingPixel { vec4 position; vec4 normal; vec4 direct; };
 const float TAU = 6.28318531;
-
-#ifdef LIGHTING_CONFIG
-layout(set=0,binding=LIGHTING_CONFIG,std430) readonly buffer LightingConfig {
-    mat4 lightVP;
-    vec4 lightPosition;
-    vec4 lightRight;
-    vec4 lightUp;
-    vec4 lightForward;
-    vec4 lens; // near, far, tan(fov/2), world bias
-    uvec4 modes; // experiment, GI, shadow, output
-    uvec4 probeExtent;
-};
-#endif
 
 uint hash(uint x) {
     x ^= x >> 16;

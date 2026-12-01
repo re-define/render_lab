@@ -31,7 +31,8 @@ void main() {
     Instance obj=instances[job.x];
     Asset asset=assets[obj.routing.z];
     Cluster cluster=asset.clusters.data[job.y];
-    BrickWords words=BrickWords(uvec2(asset.vertices));
+    uvec2 brickPtr=clusterVertPtr(asset, cluster);
+    BrickWords words=BrickWords(brickPtr);
     uint stream=cluster.span.x;
     uint bricks=valid?min(8u,(cluster.meta.w>>1u)-job.z):0u;
     SetMeshOutputsEXT(12u*bricks,4u*bricks);
@@ -46,7 +47,7 @@ void main() {
     gl_PrimitiveTriangleIndicesEXT[t]=uvec3(v);
     gl_MeshPrimitivesEXT[t].gl_CullPrimitiveEXT=true;
     if(any(equal(dims,ivec2(0)))) return;
-    uvec4 mask=uvec4(brick.occupancy,uvec2(asset.vertices));
+    uvec4 mask=uvec4(brick.occupancy,brickPtr);
     uint first=cellAddress(words,stream,brick.first);
     uvec2 transition=clusterFade(asset,obj,cluster,view);
     mat4 rows=transpose(clip);

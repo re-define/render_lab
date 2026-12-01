@@ -1,11 +1,9 @@
 //! Named experiments and file-backed scenes accepted by the executable.
 use anyhow::{Result, bail, ensure};
 use render_lab::{
-    experiments::{
-        city, clusters, composition, effects, gaussian, hair, mixed, motion, movement_lab, restir,
-        texture, vegetation,
-    },
+    experiments::{citadel, city, effects, gaussian, hair, motion, texture, vegetation},
     import,
+    render::clusters,
     scene::World,
 };
 use std::path::Path;
@@ -13,18 +11,14 @@ use std::path::Path;
 type SceneBuilder = fn() -> Result<World>;
 
 pub(super) const PRESETS: &[(&str, SceneBuilder)] = &[
+    ("citadel", citadel::scene),
     ("city", city::scene),
     ("city-gi", city::gi_scene),
     ("forest-library", vegetation::streaming::woodland),
-    ("forest-karst", restir::karst_study),
     ("river-forest", vegetation::river_forest),
-    ("confluence", composition::scene),
     ("silver-contact-duo", motion::silver::contact::duo_scene),
-    ("clusters", clusters::scene),
-    ("movement", movement_lab::scene),
     ("hair", hair::scene),
     ("destruction", effects::destruction),
-    ("mixed", mixed::scene),
     ("texture", texture::scene),
     ("gaussian", || gaussian::scene(None)),
 ];
@@ -32,13 +26,17 @@ pub(super) const PRESETS: &[(&str, SceneBuilder)] = &[
 pub(super) fn load(name: &str, path: Option<&Path>, npcs: Option<usize>) -> Result<World> {
     if let Some(npcs) = npcs {
         ensure!(
-            name == "forest-library" && path.is_none(),
-            "--npcs applies to a new forest-library world"
+            path.is_none() && matches!(name, "citadel" | "forest-library"),
+            "--npcs applies to a new citadel or forest-library world"
         );
-        return vegetation::streaming::woodland_population(
-            vegetation::streaming::DEFAULT_PIXEL_ERROR,
-            npcs,
-        );
+        return match name {
+            "citadel" => citadel::scene_with_npcs(npcs),
+            "forest-library" => vegetation::streaming::woodland_population(
+                vegetation::streaming::DEFAULT_PIXEL_ERROR,
+                npcs,
+            ),
+            _ => unreachable!(),
+        };
     }
     let Some(path) = path else {
         if name.is_empty() {
@@ -77,9 +75,10 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn npc_override_requires_a_new_forest() {
-        assert!(load("movement", None, Some(0)).is_err());
+    fn npc_override_requires_a_supported_world() {
+        assert!(load("hair", None, Some(0)).is_err());
         assert!(load("forest-library", Some(Path::new("world.json")), Some(8)).is_err());
+        assert!(load("citadel", Some(Path::new("world.json")), Some(8)).is_err());
         assert!(
             load(
                 "forest-library",
@@ -88,6 +87,7 @@ mod tests {
             )
             .is_err()
         );
+        assert!(load("citadel", None, Some(citadel::MAX_NPCS + 1)).is_err());
     }
 
     #[test]

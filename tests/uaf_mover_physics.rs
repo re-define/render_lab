@@ -12,7 +12,7 @@ use render_lab::{
     experiments::motion::silver,
     movement::{
         AnalogMove, FacingMode, InputSpace, MoveContext, MoveIntent, MovementControls,
-        linear::{self, LINEAR_BODY, LinearBody},
+        linear::{self, LinearBody},
     },
     physics::{
         BoxCollider, BoxSurface, Spring,
@@ -223,7 +223,7 @@ fn humanoid_rig_supports_non_21_bone_counts_secondary_arm_and_additive_trs() -> 
     let r_sh = spawn_bone("r_sh", spine, Vec3::new(0.18, 0.2, 0.));
     let r_el = spawn_bone("r_el", r_sh, Vec3::new(0.25, 0., 0.));
     let r_wr = spawn_bone("r_wr", r_el, Vec3::new(0.22, 0., 0.));
-    let r_tip = spawn_bone("tip_r", r_wr, Vec3::new(0.08, 0., 0.));
+    spawn_bone("tip_r", r_wr, Vec3::new(0.08, 0., 0.));
 
     let l_sh = spawn_bone("l_sh", spine, Vec3::new(-0.18, 0.2, 0.));
     let l_el = spawn_bone("l_el", l_sh, Vec3::new(-0.25, 0., 0.));
@@ -234,7 +234,6 @@ fn humanoid_rig_supports_non_21_bone_counts_secondary_arm_and_additive_trs() -> 
         r_el, r_wr, l_sh, l_el, l_wr,
     ];
     assert_eq!(bones.len(), 16);
-    let _ = r_tip;
 
     let map = RigMap {
         pelvis: 0,
@@ -595,9 +594,21 @@ fn limb_island_self_collides_with_torso_capsule_and_solid_boxes() -> Result<()> 
 
 #[test]
 fn substep_render_interpolation_eliminates_144hz_beat_judder() -> Result<()> {
-    let mut w = render_lab::experiments::movement_lab::scene()?;
-    let walker = w.entities.component_owners(LINEAR_BODY)[1]; // Kinematic 0.6 m/s along +X
+    let mut w = World::demo();
+    let walker = w
+        .entities
+        .iter()
+        .find_map(|(&id, e)| e.instance.is_some().then_some(id))
+        .unwrap();
     w.set_local(walker, Mat4::IDENTITY)?;
+    w.set_linear_body(
+        walker,
+        LinearBody {
+            target_velocity: 0.6 * Vec3::X,
+            ..Default::default()
+        },
+    )?;
+    w.set_motion_policy(walker, MotionPolicy::KINEMATIC)?;
 
     let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build()?;
     let mut schedule = Schedule::default();

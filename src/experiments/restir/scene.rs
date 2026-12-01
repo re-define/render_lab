@@ -40,7 +40,7 @@ pub(super) fn lights() -> Arc<[u8]> {
     pack_lights(&lights)
 }
 
-pub(in crate::experiments) fn scene() -> Result<World> {
+pub fn scene() -> Result<World> {
     let mut world = World::default();
     let box_mesh = mesh(&mut world, "Hall boxes", cube());
     let sphere_mesh = mesh(&mut world, "Test sphere", sphere(20, 10));

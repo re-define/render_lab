@@ -3,18 +3,15 @@ use super::*;
 use std::{collections::BTreeMap, ops::Range};
 
 type Slices = Vec<(Range<usize>, Access)>;
-type ImageSlices = Vec<(ImageRange, Access)>;
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct Declarations {
     passes: BTreeMap<(usize, Resource), Slices>,
-    images: BTreeMap<(usize, Resource), ImageSlices>,
     pub(super) split: BTreeSet<Resource>,
 }
 impl Declarations {
     pub(super) fn slice_count(&self) -> usize {
-        self.passes.values().map(Vec::len).sum::<usize>()
-            + self.images.values().map(Vec::len).sum::<usize>()
+        self.passes.values().map(Vec::len).sum()
     }
 
     pub(super) fn remap_passes(&mut self, live: &[bool], remap: &[usize]) {
@@ -23,15 +20,10 @@ impl Declarations {
             .filter(|((p, _), _)| live[*p])
             .map(|((p, r), v)| ((remap[p], r), v))
             .collect();
-        self.images = std::mem::take(&mut self.images)
-            .into_iter()
-            .filter(|((p, _), _)| live[*p])
-            .map(|((p, r), v)| ((remap[p], r), v))
-            .collect();
     }
 }
 impl Graph {
-    // Split buffers and split images use their bounds to determine dependency interval boundaries.
+    // Split buffers use their bounds to determine dependency interval boundaries.
     pub(super) fn range_sizes(&self) -> impl Iterator<Item = [usize; 2]> + '_ {
         self.subranges
             .split
@@ -42,58 +34,6 @@ impl Graph {
                     .image(self.extent)
                     .map_or([0, 0], |d| [d.mip_levels as usize, d.array_layers as usize]),
             })
-    }
-
-    /// Narrow one image pass binding to disjoint `(mip, layer)` subresource rectangles.
-    pub fn image_ranges(
-        &mut self,
-        pass: usize,
-        image: Resource,
-        slices: Vec<(ImageRange, Access)>,
-    ) -> Result<()> {
-        ensure!(
-            !matches!(
-                self.resources.get(image.0),
-                Some((_, Storage::ImageView { .. }))
-            ),
-            "image_ranges requires a root image resource"
-        );
-        let desc = self
-            .image_desc(image)
-            .context("image_ranges requires an image resource")?;
-        let op = &self.passes.get(pass).context("unknown range pass")?.op;
-        let binding = op
-            .uses()
-            .into_iter()
-            .find(|(r, _)| *r == image)
-            .context("undeclared image range binding")?
-            .1;
-        ensure!(!slices.is_empty(), "empty image range declaration");
-        for (idx, (range, a)) in slices.iter().enumerate() {
-            ensure!(
-                range.in_bounds(desc),
-                "image subresource range out of bounds"
-            );
-            ensure!(
-                slices[..idx]
-                    .iter()
-                    .all(|(prior, _)| !prior.overlaps(*range)),
-                "overlapping image subresource ranges"
-            );
-            ensure!(
-                *a == binding
-                    || binding == Access::ImageReadWrite
-                        && matches!(a, Access::ImageRead | Access::ImageWrite),
-                "incompatible image range access"
-            );
-        }
-        ensure!(
-            !self.subranges.images.contains_key(&(pass, image)),
-            "duplicate image range declaration"
-        );
-        self.subranges.images.insert((pass, image), slices);
-        self.subranges.split.insert(image);
-        Ok(())
     }
 
     /// Narrow one compute buffer binding to disjoint byte intervals with its actual read/write modes.
@@ -217,24 +157,6 @@ impl Tracks {
                 }
             }
         }
-        for ((_, r), slices) in &g.subranges.images {
-            let desc = g.resources[r.0].1.image(g.extent).unwrap();
-            let (mips, layers) = image_cuts.entry(*r).or_default();
-            mips.insert(0);
-            layers.insert(0);
-            for (range, _) in slices {
-                mips.insert(range.base_mip);
-                let mip_end = range.base_mip + range.mip_count;
-                if mip_end < desc.mip_levels {
-                    mips.insert(mip_end);
-                }
-                layers.insert(range.base_layer);
-                let layer_end = range.base_layer + range.layer_count;
-                if layer_end < desc.array_layers {
-                    layers.insert(layer_end);
-                }
-            }
-        }
 
         let mut physical: Vec<_> = (0..g.resources.len())
             .map(|idx| g.root_resource(Resource(idx)))
@@ -320,17 +242,7 @@ impl Tracks {
                     }
                 }
             } else if let Some(grid) = self.image_grids.get(&r) {
-                if let Some(slices) = g.subranges.images.get(&(pass, r)) {
-                    for &(range, a) in slices {
-                        for &(cell, track) in &grid.cells {
-                            if cell.overlaps(range) {
-                                out.push((track, a));
-                            }
-                        }
-                    }
-                } else {
-                    out.extend(grid.cells.iter().map(|&(_, track)| (track, access)));
-                }
+                out.extend(grid.cells.iter().map(|&(_, track)| (track, access)));
             } else if let Some(parts) = self.intervals.get(&r) {
                 if let Some(slices) = g.subranges.passes.get(&(pass, r)) {
                     for (range, a) in slices {

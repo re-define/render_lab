@@ -5,13 +5,42 @@ use crate::rdg::{Access, Dispatch, Op, PassPhase, Resource};
 pub(super) const LANES: u32 = 49;
 pub(super) const ROWS: u32 = 241;
 pub(super) const VERTICES: usize = (LANES * ROWS) as usize;
-const STEPS: u32 = 5;
-const START: f32 = -4.;
-const TREAD: f32 = 1.38;
-const RISE: f32 = 0.50;
-const FLOOR: f32 = 0.14;
+pub(in crate::experiments) const STEPS: u32 = 5;
+pub(in crate::experiments) const START: f32 = -4.;
+pub(in crate::experiments) const TREAD: f32 = 1.38;
+pub(in crate::experiments) const RISE: f32 = 0.50;
+pub(in crate::experiments) const FLOOR: f32 = 0.14;
 const AGE: f32 = 5.23;
 const OUTLET: f32 = 6.25;
+
+pub(in crate::experiments) fn cascade_grid() -> Mesh {
+    let mut grid = Mesh {
+        positions: Vec::with_capacity(VERTICES),
+        indices: Vec::with_capacity(((LANES - 1) * (ROWS - 1) * 6) as usize),
+        normals: vec![],
+        uv: vec![],
+        joints: vec![],
+        weights: vec![],
+    };
+    for row in 0..ROWS {
+        for lane in 0..LANES {
+            // Persist the rest grid as a normal ECS mesh for inspection and scene bounds.
+            let z = START + row as f32 / (ROWS - 1) as f32 * 9.0;
+            let level = (STEPS as f32 - ((z - START) / TREAD).floor()).clamp(0., STEPS as f32);
+            grid.positions.push([
+                (lane as f32 / (LANES - 1) as f32 - 0.5) * 2.18,
+                FLOOR + RISE * level + 0.08,
+                z,
+            ]);
+            if lane + 1 < LANES && row + 1 < ROWS {
+                let i = row * LANES + lane;
+                grid.indices
+                    .extend([i, i + LANES, i + 1, i + 1, i + LANES, i + LANES + 1]);
+            }
+        }
+    }
+    grid
+}
 
 pub(super) fn scene() -> Result<World> {
     let mut world = setup(Kind::Water);
@@ -96,33 +125,8 @@ pub(super) fn scene() -> Result<World> {
         [0., head + 0.09, START - 0.26],
         [2.48, 0.18, 0.32],
     );
-    let mut grid = Mesh {
-        positions: Vec::with_capacity(VERTICES),
-        indices: vec![],
-        normals: vec![],
-        uv: vec![],
-        joints: vec![],
-        weights: vec![],
-    };
-    for row in 0..ROWS {
-        for lane in 0..LANES {
-            // Persist the rest grid as a normal ECS mesh for inspection and scene bounds.
-            let z = START + row as f32 / (ROWS - 1) as f32 * 9.0;
-            let level = (STEPS as f32 - ((z - START) / TREAD).floor()).clamp(0., STEPS as f32);
-            grid.positions.push([
-                (lane as f32 / (LANES - 1) as f32 - 0.5) * 2.18,
-                FLOOR + RISE * level + 0.08,
-                z,
-            ]);
-            if lane + 1 < LANES && row + 1 < ROWS {
-                let i = row * LANES + lane;
-                grid.indices
-                    .extend([i, i + LANES, i + 1, i + 1, i + LANES, i + LANES + 1]);
-            }
-        }
-    }
-    let surface = mesh(&mut world, "Cascade grid", grid);
-    world.set_setting(surface, crate::experiments::clusters::ORDINARY, true.into());
+    let surface = mesh(&mut world, "Cascade grid", cascade_grid());
+    world.set_setting(surface, crate::scene::ORDINARY, true.into());
     let water = material(&mut world, "Aerated water", WATER, [0.025, 0.24, 0.26]);
     instance(&mut world, "Cascade", surface, water, Mat4::IDENTITY);
     world.validate()?;

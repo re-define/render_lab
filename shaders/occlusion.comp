@@ -68,7 +68,7 @@ void main(){
 #else
     atomicAdd(counters[3],1);
 #endif
-    atomicAdd(counters[6+min(c.meta.z,9u)],c.span.w);
+    atomicAdd(counters[6+min(c.meta.z&0xffu,9u)],c.span.w);
     if ((obj.tex.w & PLANT) != 0u)
         atomicAdd(counters[(c.meta.w & VOXEL_CLUSTER) != 0u ? 19u : 18u], 1u);
 #ifdef BRICKS

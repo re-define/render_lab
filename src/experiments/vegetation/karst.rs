@@ -13,32 +13,6 @@ fn ground(p: Vec2) -> f32 {
         + 0.85 * (p.x * 0.15 + p.y * 0.10).sin()
 }
 
-fn valley_floor() -> Mesh {
-    let mut mesh = generate::empty();
-    let (cols, rows) = (206, 166);
-    for z in 0..=rows {
-        for x in 0..=cols {
-            let p = Vec2::new((x as f32 - 103.) * 3.2, 84. - z as f32 * 3.2);
-            let h = ground(p);
-            let normal = Vec3::new(
-                h - ground(p + Vec2::X * 0.15),
-                0.15,
-                h - ground(p + Vec2::Y * 0.15),
-            )
-            .normalize();
-            mesh.positions.push([p.x, h, p.y]);
-            mesh.normals.push(normal.into());
-            mesh.uv.push((p / 46.).to_array());
-            if x < cols && z < rows {
-                let i = z * (cols + 1) + x;
-                mesh.indices
-                    .extend([i, i + 1, i + cols + 1, i + 1, i + cols + 2, i + cols + 1]);
-            }
-        }
-    }
-    mesh
-}
-
 struct Pillar {
     center: Vec2,
     radius: Vec2,
@@ -76,10 +50,6 @@ impl Pillar {
             ground(self.center) + self.height,
             self.center.y,
         )
-    }
-    fn distance(&self, p: Vec2) -> f32 {
-        let local = Vec2::from_angle(-self.angle).rotate(p - self.center);
-        (local / self.radius).length()
     }
     fn ring(&self, i: usize, y: f32, width: f32) -> Vec3 {
         let a = i as f32 * TAU / SIDES as f32;
@@ -301,112 +271,4 @@ fn install_limestone(world: &mut World, rocks: &[Pillar], shader: Shading) -> Re
         Mat4::IDENTITY,
     );
     Ok(())
-}
-pub(in crate::experiments) fn scene() -> Result<World> {
-    let mut world = World::default();
-    environment(&mut world, Preset::Karst)?;
-    let trees = tree_prototypes(&mut world);
-    let mut dry_grove = trees.clone();
-    for (i, color) in [(2, [0.285, 0.265, 0.119]), (3, [0.226, 0.200, 0.086])] {
-        dry_grove[i][1].1 = material(&mut world, "Dry ridge foliage", color, PROGRAM, None);
-    }
-    let mut rng = Random::new(0x40b3_8173);
-    let rocks = outcrops(&mut rng);
-    install_limestone(&mut world, &rocks, Shading::Custom("GI limestone".into()))?;
-    let soil = scanned_material(
-        &mut world,
-        "Karst woodland soil",
-        Shading::Custom("GI woodland soil".into()),
-        include_bytes!("../../../assets/environments/rocky_terrain_diff_1k.jpg"),
-        512,
-    )?;
-    let floor = mesh(&mut world, "Karst valley floor", valley_floor(), None);
-    spawn(
-        &mut world,
-        "Karst valley floor",
-        &[(floor, soil)],
-        Mat4::IDENTITY,
-    );
-    for row in 0..48 {
-        for col in 0..50 {
-            let p = Vec2::new(
-                (col as f32 - 25.) * 5.65 + rng.signed() * 2.62,
-                53. - row as f32 * 5.65 + rng.signed() * 2.62,
-            );
-            let patch =
-                (p.x * 0.079 + p.y * 0.061).sin() + 0.64 * (p.y * 0.103 - p.x * 0.041).cos();
-            if rng.next() < 0.16 + 0.18 * patch || rocks.iter().any(|r| r.distance(p) < 1.13) {
-                continue;
-            }
-            let species = if rng.next() < 0.12 {
-                usize::from(rng.next() > 0.30)
-            } else if rng.next() < 0.58 {
-                3
-            } else {
-                2
-            };
-            let scale = 0.57 + 0.82 * rng.next() + 0.19 * patch;
-            let breadth = 0.88 + 0.42 * rng.next();
-            let transform = Mat4::from_scale_rotation_translation(
-                Vec3::new(
-                    scale * breadth,
-                    scale,
-                    scale * (breadth + 0.12 * rng.signed()),
-                ),
-                Quat::from_rotation_y(TAU * rng.next())
-                    * Quat::from_rotation_z(rng.signed() * 0.09),
-                Vec3::new(p.x, ground(p) - 0.075, p.y),
-            );
-            let palette = if patch > 0.32 && (p.x * 0.97 + p.y * 1.61).sin() > 0.43 {
-                &dry_grove
-            } else {
-                &trees
-            };
-            spawn(&mut world, "Forest tree", &palette[species], transform);
-        }
-    }
-    // Saplings on the talus break up the bare band between crowns and cliff bases.
-    for rock in rocks.iter().filter(|r| r.height > 8.) {
-        for _ in 0..12 {
-            let p = rock.center
-                + Vec2::from_angle(rng.next() * TAU) * rock.radius * (1.2 + 0.85 * rng.next());
-            if rocks.iter().any(|r| r.distance(p) < 1.04) {
-                continue;
-            }
-            let scale = 0.23 + 0.37 * rng.next();
-            let model = Mat4::from_scale_rotation_translation(
-                Vec3::new(1.3, 0.91, 1.2) * scale,
-                Quat::from_rotation_y(TAU * rng.next()),
-                Vec3::new(p.x, ground(p) - 0.075, p.y),
-            );
-            spawn(
-                &mut world,
-                "Talus sapling",
-                &trees[if rng.next() < 0.65 { 3 } else { 2 }],
-                model,
-            );
-        }
-    }
-    for r in rocks.iter().filter(|r| r.height > 5.) {
-        if rng.next() < 0.28
-            || rocks
-                .iter()
-                .any(|other| other.top().y > r.top().y && other.distance(r.center) < 0.96)
-        {
-            continue;
-        }
-        let transform = Mat4::from_scale_rotation_translation(
-            Vec3::splat(0.25 + 0.33 * rng.next()),
-            Quat::from_rotation_y(TAU * rng.next()),
-            r.top() - 0.06 * Vec3::Y,
-        );
-        spawn(
-            &mut world,
-            "Ledge tree",
-            &trees[if rng.next() < 0.47 { 2 } else { 3 }],
-            transform,
-        );
-    }
-    clusters::prepare(&mut world)?;
-    Ok(world)
 }

@@ -1,26 +1,81 @@
 //! Assembly of independently configured raster geometry, lighting and overlays.
-use super::{
-    cartoon, clusters, effects,
-    light_stack::{self, LightStack},
-    motion, restir, vegetation,
-};
+use super::{assembly::LIGHT_REGISTRY, effects, restir};
+#[cfg(test)]
+use super::{cartoon, motion, vegetation};
 use crate::{
     engine::Engine,
     render::FrameGraph,
     render::{
         Camera, Forward, MaterialPrograms, PosedSurface, RenderInstance, Snapshot, Targets,
-        Technique,
+        Technique, clusters,
+        lighting::{self as light_stack, LightStack},
     },
     scene::*,
 };
 use anyhow::{Context, Result, bail, ensure};
+#[cfg(test)]
 mod scene;
 use glam::Vec3;
-pub use scene::scene;
+#[cfg(test)]
+use scene::scene;
 use std::sync::Arc;
 pub(super) const SETTING: &str = "lab.composition";
 const LAYER: &str = "lab.composition.layer";
 pub(crate) const HIDDEN: &str = "lab.render.hidden";
+
+pub(super) fn install_skinned_vsm(
+    a: &mut super::assembly::Assembly,
+    cfg: crate::render::vsm::VsmConfig,
+) {
+    use crate::{
+        rdg::{Access, Dispatch, Op, PassPhase, Shader},
+        render::{post::ColorEncoding, spirv, vsm},
+    };
+    static NEXT_SKINNED_VSM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let generation = NEXT_SKINNED_VSM.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let casters = std::sync::Mutex::new(vsm::TriangleCasters::new(cfg));
+    a.visibility.layers.scene.push((
+        SceneStage::Shadows,
+        Box::new(move |g, s, layers, _| {
+            if !s.scene.instances.iter().any(|inst| inst.is_skinned()) {
+                return Ok(());
+            }
+            let map = casters.lock().unwrap().install(
+                g,
+                s,
+                generation,
+                |inst| inst.is_skinned(),
+                (layers.depth, None),
+                None,
+            )?;
+            let shader: &'static [u8] = if layers.color.encoding == ColorEncoding::LinearRgba32 {
+                spirv!("city_vsm_resolve_hdr.comp")
+            } else {
+                spirv!("city_vsm_resolve.comp")
+            };
+            g.pass_in(
+                PassPhase::Shade,
+                "Apply dynamic VSM sun shadows",
+                Op::Compute {
+                    program: Dispatch {
+                        shader: Shader::Compute(shader),
+                        bindings: vec![
+                            (layers.ids, Access::ComputeSample),
+                            (layers.depth, Access::ComputeSample),
+                            (layers.color.resource, Access::ComputeReadWrite),
+                            (map.frame, Access::ComputeRead),
+                            (map.table, Access::ComputeRead),
+                            (map.pool, Access::ComputeRead),
+                        ],
+                        push: vec![],
+                    },
+                    groups: [s.extent[0].div_ceil(8), s.extent[1].div_ceil(8), 1],
+                },
+            );
+            Ok(())
+        }),
+    ));
+}
 
 pub(super) fn is_scene(world: &World) -> bool {
     world.first_raw_component(SETTING).is_some()
@@ -154,9 +209,18 @@ pub(super) fn assemble(
         wrapper,
     } = geometry;
     layers.scene.sort_by_key(|(stage, _)| *stage);
-    let lights = LightStack::open_modules(world, materials, tasks, !providers.is_empty())?;
+    let lights = LightStack::open_modules(
+        world,
+        materials,
+        tasks,
+        !providers.is_empty(),
+        LIGHT_REGISTRY,
+        color_revision,
+        super::draw_visibility_overlays,
+    )?;
     let (lights, light_camera) = lights.map_or((None, None), |(l, c)| (Some(l), Some(c)));
-    let camera = if is_scene(world) {
+    let camera = if is_scene(world) && world.first_raw_component(super::citadel::SETTING).is_none()
+    {
         Camera {
             target: Vec3::new(0., 1.15, 0.),
             distance: 10.8,
@@ -259,6 +323,17 @@ impl Technique for Modules {
             |g, t| {
                 g.products.request_ray_proxies |=
                     self.lights.as_ref().is_some_and(|l| l.uses_shadow_rays(s));
+                if let Some(cfg) = s
+                    .scene
+                    .setting(restir::SETTING)
+                    .map(restir::decode)
+                    .transpose()?
+                {
+                    g.products.ray_shadow_hints = Some(crate::render::RayShadowHints {
+                        indirect: cfg.indirect(),
+                        scene_lights: cfg.scene_lights(s),
+                    });
+                }
                 g.products.instance_visits += visits;
                 let draw = |g: &mut FrameGraph, t: &mut crate::render::Targets| {
                     if let Some(draw) = &self.ordinary {
@@ -306,7 +381,7 @@ pub fn command(engine: &mut Engine, arg: &str) -> Result<String> {
     };
     ensure!(
         ["forest", "water", "actor"].contains(layer)
-            || light_stack::REGISTRY.iter().any(|r| r.feature == *layer),
+            || LIGHT_REGISTRY.iter().any(|r| r.feature == *layer),
         "unknown scene feature"
     );
     let active = match *state {
@@ -317,13 +392,13 @@ pub fn command(engine: &mut Engine, arg: &str) -> Result<String> {
     let (id, config) = engine
         .world
         .first_raw_component(SETTING)
-        .context("open the confluence scene first")?;
+        .context("open a composed scene first")?;
     if enabled(&engine.world, layer) == active {
         return Ok(format!("{layer} {state}"));
     }
     let mut config = config.clone();
     config[*layer] = active.into();
-    if let Some(registration) = light_stack::REGISTRY.iter().find(|r| r.feature == *layer) {
+    if let Some(registration) = LIGHT_REGISTRY.iter().find(|r| r.feature == *layer) {
         if active {
             ensure!(
                 engine.world.first_raw_component(registration.key).is_some(),
@@ -647,8 +722,10 @@ mod tests {
         use crate::rdg::{Op, Resource};
         let mut world = cartoon::scene()?;
         effects::river::install(&mut world);
-        let mut env = ibl::Settings::default();
-        env.sky = true;
+        let env = ibl::Settings {
+            sky: true,
+            ..Default::default()
+        };
         world.spawn(Entity {
             components: [(ibl::SETTING.into(), serde_json::to_value(env)?)].into(),
             ..Default::default()

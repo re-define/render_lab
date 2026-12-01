@@ -236,7 +236,7 @@ RHI 端四项关键机制（[src/rhi/prepare.rs](../../src/rhi/prepare.rs)、[qu
 
 ### 5.2 回归测试与基准命令
 
-```bash
+```powershell
 # CPU 区域流式（内容寻址烘焙、双源半径、迟滞提升、时钟冻结、修改持久化与瞬移）
 cargo test --release --locked --lib scene::regions::tests
 
@@ -249,5 +249,5 @@ cargo test --release --locked --lib rhi::streaming::tests
 cargo test --release --locked --lib rhi::streaming::tests -- --ignored
 
 # 完整流式森林（虚拟几何 + 虚拟纹理 + 区域驻留 + 人群巡逻）端到端测试
-cargo run --release --locked -- --preset forest-streaming
+cargo run --release --locked -- --experiment forest-library
 ```

@@ -436,13 +436,16 @@ impl Backend {
             timeline_waits += batch.waits.len();
         }
         for (step, batch) in plan.steps.iter().zip(&batches) {
-            if let Op::BuildBlas { output, .. } = plan.graph.passes[step.index].op
-                && let Physical::StaticBlas {
-                    blas,
-                    scratch: Some(_),
-                } = &slot.resources[output.0]
-            {
-                let _ = blas.ready.set((batch.queue, batch.signal));
+            if let Op::BuildBlas { ref builds } = plan.graph.passes[step.index].op {
+                for b in builds {
+                    if let Physical::StaticBlas {
+                        blas,
+                        scratch: Some(_),
+                    } = &slot.resources[b.output.0]
+                    {
+                        let _ = blas.ready.set((batch.queue, batch.signal));
+                    }
+                }
             }
         }
         self.submitted_frames += 1;

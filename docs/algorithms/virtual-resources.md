@@ -19,7 +19,7 @@
 
 ## 与 Unreal 的对应范围
 
-这条路径实现了可单独驻留的细化组、屏幕误差选择、可绘制的粗级、渲染需求驱动的页调度，以及共享纹理物理池。Epic 对 Nanite 的公开演讲详细讨论层级遍历、流送依赖和压缩页。当前森林仍用实验专用图元编码，渲染端逐视图建立页批次，GPU 按 DAG 层发起选择。当前帧 Hi-Z 用于筛选加载需求；常驻簇实验另外具有历史遮挡、当前深度复查和补绘。两条路径的光栅统计应分开解读。[Nanite 技术演讲](https://advances.realtimerendering.com/s2021/Karis_Nanite_SIGGRAPH_Advances_2021_final.pdf) · [常驻簇渲染](../../src/experiments/clusters/gpu.rs)
+这条路径实现了可单独驻留的细化组、屏幕误差选择、可绘制的粗级、渲染需求驱动的页调度，以及共享纹理物理池。Epic 对 Nanite 的公开演讲详细讨论层级遍历、流送依赖和压缩页。在此基础上，引擎核心 `ClusterLod` 已通过 `CLOD\x02` 与 `ScenePagePool`（[虚拟簇分页](../../src/render/clusters/paging.rs)）将常驻双阶段 Hi-Z 簇管线与 `Streamer` 64 KiB 核外页池统一为单一虚拟几何后端（`citadel` 全场景建筑、体素林与 `WorldIndex` 区域代理均由此驱动）；而 `forest-library` 继续保留上述含 12 槽 RGBA8 虚拟树皮/地表纹理页池的专题流式管线用于对照验证。[Nanite 技术演讲](https://advances.realtimerendering.com/s2021/Karis_Nanite_SIGGRAPH_Advances_2021_final.pdf) · [统一簇渲染](../../src/render/clusters/gpu.rs)
 
 Epic 的流式虚拟纹理使用按格式配置的固定物理池，并通过最近使用情况回收瓦片。森林目前支持两份方形 RGBA8 颜色纹理和一级边框，物理图像按在途帧槽复制。块压缩、多图层材质、各向异性采样与随池压力调整 mip 偏置仍是扩展点。[Epic 虚拟纹理物理池](https://dev.epicgames.com/documentation/unreal-engine/virtual-texture-memory-pools-in-unreal-engine) · [Epic 流式虚拟纹理](https://dev.epicgames.com/documentation/unreal-engine/streaming-virtual-texturing-in-unreal-engine)
 

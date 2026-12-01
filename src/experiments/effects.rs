@@ -47,7 +47,7 @@ pub(crate) use fracture::SHARD;
 pub(in crate::experiments) mod river;
 #[cfg(test)]
 mod tests;
-mod water;
+pub(in crate::experiments) mod water;
 use crate::{
     engine::{
         Engine, Schedule, SimulationData, SimulationSystem, SystemAccess, SystemContext,
@@ -382,6 +382,7 @@ impl Effects {
                 vertices: surface.vertices,
                 indices: faces,
                 clusters: None,
+                pages: None,
             },
             history.map(|h| (h, motion)),
         )?;

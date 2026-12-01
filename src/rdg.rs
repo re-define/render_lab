@@ -346,8 +346,10 @@ impl Graph {
     pub(super) fn uses(&self, op: &Op) -> Vec<(Resource, Access)> {
         let mut uses = op.uses();
         let mut seen: Option<HashSet<(Resource, Access)>> = None;
-        for index in 0..uses.len() {
+        let mut index = 0;
+        while index < uses.len() {
             let (r, a) = uses[index];
+            index += 1;
             let mut append = |item| {
                 let seen = seen.get_or_insert_with(|| uses.iter().copied().collect());
                 if seen.insert(item) {

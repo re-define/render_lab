@@ -6,12 +6,7 @@ pub const MAX_NPCS: usize = 128;
 pub(super) const TREE_DISTANCE: f32 = 160.;
 
 pub fn woodland() -> Result<World> {
-    woodland_with_error(DEFAULT_PIXEL_ERROR)
-}
-
-/// Open the standard patrol population with an explicit geometry error budget.
-pub fn woodland_with_error(pixel_error: f32) -> Result<World> {
-    woodland_population(pixel_error, DEFAULT_NPCS)
+    woodland_population(DEFAULT_PIXEL_ERROR, DEFAULT_NPCS)
 }
 
 pub fn woodland_population(pixel_error: f32, npcs: usize) -> Result<World> {

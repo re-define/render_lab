@@ -2,13 +2,13 @@
 use super::*;
 use crate::{
     experiments::{restir, vegetation},
-    scene::{Light, Texture},
+    scene::Light,
 };
 
 pub(super) fn palette(w: &mut World) -> u64 {
     use super::blocks::Surface::*;
     // Average linear reflectance, roughness and metallic fraction across each procedural surface.
-    let surfaces = [
+    let surfaces: Vec<_> = [
         (Road, [0.12, 0.13, 0.13], 0.94, 0.),
         (Walk, [0.44, 0.43, 0.38], 0.87, 0.),
         (Glass, [0.17, 0.27, 0.31], 0.48, 0.12),
@@ -27,32 +27,16 @@ pub(super) fn palette(w: &mut World) -> u64 {
         (Brass, [0.40, 0.26, 0.10], 0.3, 0.90),
         (Pane, [0.10, 0.15, 0.17], 0.12, 0.),
         (Enamel, [0.30, 0.26, 0.15], 0.61, 0.),
-    ];
-    let width = Enamel as usize + 1;
-    let mut rgba = vec![0; 8 * width];
-    let (base, params) = rgba.split_at_mut(4 * width);
-    let unorm = |v: f32| (255. * v).round() as u8;
-    for (tag, rgb, r, m) in surfaces {
-        let i = 4 * tag as usize;
-        let [r8, g8, b8] = rgb.map(|c: f32| {
-            unorm(if c <= 0.0031308 {
-                12.92 * c
-            } else {
-                1.055 * c.powf(1. / 2.4) - 0.055
-            })
-        });
-        base[i..i + 4].copy_from_slice(&[r8, g8, b8, 255]);
-        params[i..i + 4].copy_from_slice(&[0, unorm(r), unorm(m), 255]);
-    }
-    w.spawn(Entity {
-        name: "Urban physical surface palette".into(),
-        texture: Some(Arc::new(Texture {
-            width: width as u32,
-            height: 2,
-            rgba,
-        })),
-        ..Default::default()
-    })
+    ]
+    .into_iter()
+    .map(|(tag, rgb, r, m)| (tag as usize, rgb, r, m))
+    .collect();
+    crate::assets::primitives::spawn_surface_palette(
+        w,
+        "Urban physical surface palette",
+        Enamel as usize + 1,
+        &surfaces,
+    )
 }
 pub fn scene() -> Result<World> {
     let mut w = super::scene()?;
