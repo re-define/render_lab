@@ -147,7 +147,7 @@ fn populate(
             .unwrap()
             .into_owned();
         let mut b = seed
-            .typed_component::<dynamics::Body>(actor, dynamics::BODY)?
+            .typed_component::<CharacterBody>(actor, CHARACTER_BODY)?
             .unwrap()
             .into_owned();
         b.remap_supports(map);
@@ -199,7 +199,7 @@ fn populate(
         }
         w.set_typed_component(map(actor), PLAYER, p);
         w.set_typed_component(map(actor), SETTING, c);
-        w.set_typed_component(map(actor), dynamics::BODY, b);
+        w.set_typed_component(map(actor), CHARACTER_BODY, b);
     }
     w.validate()?;
     let skinned = w
@@ -216,7 +216,7 @@ fn populate(
         prototype_parts > 0
             && skinned == prototype_parts * n
             && w.entities.component_owners(PLAYER).len() == n
-            && w.entities.component_owners(dynamics::BODY).len() == n
+            && w.entities.component_owners(CHARACTER_BODY).len() == n
     );
     Ok(w)
 }

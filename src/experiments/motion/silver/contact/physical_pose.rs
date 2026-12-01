@@ -1,100 +1,95 @@
+//! Console authoring and inspection of one actor's `PhysicalLimbs` configuration.
 use super::*;
-use crate::physics::{
-    SupportFace,
-    articulation::{LimbDrive, LimbEnv, LimbIsland, TorsoCapsule},
-};
+use crate::physics::articulation::{BendRange, LimbDrive};
 
-/// Partial physical animation. The fixed root of each island follows its animation
-/// socket, so this layer does not compete with the controller for root ownership.
-/// Preserves longitudinal bone twist and collides against the character's torso capsule
-/// and nearby solid obstacles.
-#[derive(Clone, Default, Serialize, Deserialize)]
-pub(super) struct PhysicalPose {
-    weight: f32,
-    limbs: Option<[LimbIsland; 3]>,
-    #[serde(default, skip_serializing_if = "default_drives")]
-    drives: [LimbDrive; 3],
-}
+const NAMES: [&str; 3] = ["arm", "right-leg", "left-leg"];
 
-mod controls;
-
-fn default_drives(drives: &[LimbDrive; 3]) -> bool {
-    *drives == [LimbDrive::default(); 3]
-}
-
-impl PhysicalPose {
-    pub fn active(&self) -> bool {
-        self.weight > 0.
-    }
-
-    pub fn validate(&self) -> Result<()> {
-        ensure!(
-            (0.0..=1.0).contains(&self.weight),
-            "invalid physical pose weight"
+pub(super) fn describe(layer: Option<&PhysicalLimbs>) -> String {
+    let default = PhysicalLimbs::default();
+    let value = layer.unwrap_or(&default);
+    let mut lines = vec![format!("Physical limb weight {:.2}", value.weight)];
+    for (i, name) in NAMES.into_iter().enumerate() {
+        let drive = value.drives[i];
+        let range = drive.bend.map_or_else(
+            || "off".into(),
+            |r| format!("{}..{} deg", r.min_degrees, r.max_degrees),
         );
-        for drive in self.drives {
-            drive.validate()?;
-        }
-        Ok(())
-    }
-
-    pub fn reset(&mut self) {
-        self.limbs = None;
-    }
-
-    pub fn apply(
-        &mut self,
-        rig: &HumanoidRig,
-        pose: &mut RigPose<'_>,
-        gravity: Vec3,
-        faces: &[SupportFace],
-        solid_boxes: &[Mat4],
-        dt: f32,
-    ) -> Result<()> {
-        let leg = |[thigh, knee, ankle, _]: [usize; 4]| [thigh, knee, ankle];
-        let chains = [rig.arm, leg(rig.legs[0]), leg(rig.legs[1])];
-        let targets = chains.map(|chain| chain.map(|joint| pose.position(joint)));
-        let hip_pos = pose.position(rig.hip);
-        let up = pose.rotation(0) * Vec3::Y;
-        let torso = TorsoCapsule {
-            base: hip_pos + up * 0.06,
-            top: hip_pos + up * 0.36,
-            radius: 0.075,
-        };
-        let limbs = self
+        let bend = value
             .limbs
-            .get_or_insert_with(|| targets.map(LimbIsland::new));
-        for (i, (([a, b, c], goal), limb)) in chains.into_iter().zip(targets).zip(limbs).enumerate()
-        {
-            let authored_rot_a = pose.rotation(a);
-            let authored_rot_b = pose.rotation(b);
-            let axis_a = (authored_rot_a.conjugate() * (goal[1] - goal[0])).normalize_or_zero();
-            let axis_b = (authored_rot_b.conjugate() * (goal[2] - goal[1])).normalize_or_zero();
-            let env = LimbEnv {
-                gravity,
-                faces,
-                torso: (i == 0).then_some(torso),
-                solid_boxes,
-                dt,
-            };
-            let solved = limb.advance(goal, self.drives[i], &env)?;
-            pose.aim_preserving_twist(
-                a,
-                b,
-                goal[1].lerp(solved[1], self.weight),
-                authored_rot_a,
-                axis_a,
-            );
-            pose.aim_preserving_twist(
-                b,
-                c,
-                goal[2].lerp(solved[2], self.weight),
-                authored_rot_b,
-                axis_b,
-            );
-        }
-        Ok(())
+            .as_ref()
+            .and_then(|limbs| limbs[i].flexion_degrees())
+            .map_or_else(|| "inactive".into(), |v| format!("{v:.2} deg"));
+        lines.push(format!(
+            "{name} · solved {bend} · limit {range} · compliance {} m/N · damping {} /s",
+            drive.compliance, drive.damping
+        ));
     }
+    lines.join("\n")
+}
+
+pub(super) fn edit(
+    layer: &mut Option<Arc<PhysicalLimbs>>,
+    limb: &str,
+    args: &[&str],
+) -> Result<()> {
+    let i = NAMES
+        .iter()
+        .position(|name| *name == limb)
+        .context("choose arm, right-leg or left-leg")?;
+    let mut drive = layer
+        .as_ref()
+        .map_or_else(LimbDrive::default, |v| v.drives[i]);
+    match args {
+        ["limit", "off"] => drive.bend = None,
+        ["limit", min, max] => {
+            drive.bend = Some(BendRange {
+                min_degrees: min.parse()?,
+                max_degrees: max.parse()?,
+            })
+        }
+        ["drive", compliance, damping] => {
+            drive.compliance = compliance.parse()?;
+            drive.damping = damping.parse()?;
+        }
+        _ => {
+            anyhow::bail!("contact limbs LIMB limit MIN MAX | limit off | drive COMPLIANCE DAMPING")
+        }
+    }
+    drive.validate()?;
+    let current = Arc::make_mut(layer.get_or_insert_with(Default::default));
+    current.drives[i] = drive;
+    if !current.active() && current.is_default_profile() {
+        *layer = None;
+    }
+    Ok(())
+}
+
+pub(super) fn configure(layer: &mut Option<Arc<PhysicalLimbs>>, arg: &str) -> Result<()> {
+    let weight = match arg {
+        "off" => 0.,
+        "on" => 1.,
+        other => other.parse()?,
+    };
+    ensure!(
+        (0.0..=1.0).contains(&weight),
+        "limb blend weight must be in 0..=1"
+    );
+    if let Some(current) = layer {
+        let state = Arc::make_mut(current);
+        state.weight = weight;
+        if weight == 0. {
+            state.reset();
+            if state.is_default_profile() {
+                *layer = None;
+            }
+        }
+    } else if weight > 0. {
+        *layer = Some(Arc::new(PhysicalLimbs {
+            weight,
+            ..Default::default()
+        }));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -107,7 +102,7 @@ mod tests {
         let id = actor(&w).unwrap();
         let rig = rig::bind(&w, id, &children_map(&w.entities))?;
         let joints = rig.arm.map(|index| rig.ids[index]);
-        let configure = |mut w: World, limited: bool| -> Result<_> {
+        let configure_actor = |mut w: World, limited: bool| -> Result<_> {
             let mut c = w
                 .typed_component::<Contact>(id, SETTING)?
                 .unwrap()
@@ -116,20 +111,20 @@ mod tests {
             c.foot_ik = false;
             c.hand_ik = false;
             if limited {
-                PhysicalPose::edit(&mut c.physical_pose, "arm", &["limit", "80", "90"])?;
-                PhysicalPose::edit(&mut c.physical_pose, "arm", &["drive", "0.008", "5"])?;
-                PhysicalPose::configure(&mut c.physical_pose, "off")?;
+                edit(&mut c.physical_pose, "arm", &["limit", "80", "90"])?;
+                edit(&mut c.physical_pose, "arm", &["drive", "0.008", "5"])?;
+                configure(&mut c.physical_pose, "off")?;
                 assert!(!c.physical_pose.as_ref().unwrap().active());
             }
-            PhysicalPose::configure(&mut c.physical_pose, "on")?;
+            configure(&mut c.physical_pose, "on")?;
             w.set_typed_component(id, SETTING, c);
             let mut schedule = Schedule::default();
             install(&w, &mut schedule)?;
             Ok((Arc::new(w), schedule))
         };
         let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
-        let (mut control, mut a) = configure(w.clone(), false)?;
-        let (mut driven, mut b) = configure(w, true)?;
+        let (mut control, mut a) = configure_actor(w.clone(), false)?;
+        let (mut driven, mut b) = configure_actor(w, true)?;
         let angle = |w: &World| -> Result<f32> {
             let m = w.transforms()?;
             let [a, b, c] = joints.map(|id| m[&id].w_axis.truncate());
@@ -151,7 +146,7 @@ mod tests {
         let profile = c.physical_pose.as_ref().unwrap();
         assert_eq!(profile.drives[1..], [LimbDrive::default(); 2]);
         let mut edited = c.physical_pose.clone();
-        assert!(PhysicalPose::edit(&mut edited, "arm", &["limit", "90", "30"]).is_err());
+        assert!(edit(&mut edited, "arm", &["limit", "90", "30"]).is_err());
         assert!(Arc::ptr_eq(profile, edited.as_ref().unwrap()));
         let dir = tempfile::tempdir()?;
         let file = dir.path().join("constrained.json");

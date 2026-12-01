@@ -52,10 +52,11 @@ fn apply_control_traction(
         body.target_velocity.x - current.x,
         body.target_velocity.z - current.z,
     );
-    if dv.length_squared() <= 1e-12 {
+    let authority = control.authority(body);
+    if dv.length_squared() <= 1e-12 || authority == 0. {
         return Ok(());
     }
-    let clamped = dv.clamp_length_max(control.max_acceleration * dt);
+    let clamped = dv.clamp_length_max(authority * control.max_acceleration * dt);
     particle.impulse(Vec3::new(clamped.x, 0., clamped.y) * particle.mass);
     Ok(())
 }
@@ -160,8 +161,9 @@ impl SimulationSystem for Integrate {
                         particle.position.is_finite() && particle.momentum.is_finite(),
                         "non-finite linear motion on entity {id}"
                     );
-                    if body.momentum != particle.momentum {
+                    if body.momentum != particle.momentum || body.support.is_some() {
                         body.momentum = particle.momentum;
+                        body.support = None;
                         cx.set_bound_state(id, LINEAR_BODY, body)?;
                     }
                     let (rotation, dirty_ang) = step_angular(id, local, cx, dt)?;
@@ -184,6 +186,8 @@ impl SimulationSystem for Integrate {
             });
         };
 
+        // Spring plates have exactly one writer per substep: the character clock owns them whenever
+        // characters exist, and linear bodies then rest on them as kinematic supports.
         let character_owns_springs = cx
             .resource::<CollisionWorld>(CHARACTER_COLLISION)?
             .is_some_and(CollisionWorld::has_actors);
@@ -191,6 +195,7 @@ impl SimulationSystem for Integrate {
         let env = LinearCollisionEnv {
             query,
             springs: &springs,
+            reactive_springs: !character_owns_springs,
             dt,
         };
 
@@ -220,8 +225,14 @@ impl SimulationSystem for Integrate {
                 apply_control_traction(id, &body, &mut particle, cx, dt)?;
                 particle.advance(body.acceleration, dt);
                 if let Some(proxy) = body_proxy(id, cx)? {
-                    let (sup, imp) =
-                        collide_linear_body(id, proxy, before_pos, &mut particle, &env);
+                    let (sup, imp) = collide_linear_body(
+                        id,
+                        proxy,
+                        before_pos,
+                        body.restitution,
+                        &mut particle,
+                        &env,
+                    );
                     support = sup;
                     spring_impulse = imp;
                 }
@@ -230,6 +241,7 @@ impl SimulationSystem for Integrate {
                     "non-finite linear motion on entity {id}"
                 );
                 body.momentum = particle.momentum;
+                body.support = support;
                 let (rotation, dirty_ang) = step_angular(id, local, cx, dt)?;
                 angular_after = dirty_ang;
                 Some(SolvedRoot {
@@ -285,6 +297,9 @@ impl SimulationSystem for Integrate {
             }
         }
 
+        if character_owns_springs {
+            return Ok(());
+        }
         springs.commit(cx)
     }
 }

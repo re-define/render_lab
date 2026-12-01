@@ -52,7 +52,7 @@ pub(super) fn bind_program(
             .is_none_or(|p| c.course.is_some() && p.valid(c.section)),
         "invalid saved traversal playback"
     );
-    w.typed_component::<dynamics::Body>(actor, dynamics::BODY)?
+    w.typed_component::<CharacterBody>(actor, CHARACTER_BODY)?
         .context("missing character body")?
         .validate()?;
     ensure!(
@@ -157,8 +157,8 @@ pub fn scene() -> Result<World> {
     w.entities.get_mut(&actor).unwrap().local = Mat4::from_translation(Vec3::new(0., 0., -3.89));
     w.set_typed_component(
         actor,
-        dynamics::BODY,
-        dynamics::Body::new(w.entities[&actor].local.w_axis.truncate()),
+        CHARACTER_BODY,
+        CharacterBody::new(w.entities[&actor].local.w_axis.truncate()),
     );
     let (floor, plate, target, fixtures) = course::build(&mut w);
     install_course_shapes(&mut w, floor, plate, Some(fixtures))?;
@@ -171,23 +171,19 @@ pub fn scene() -> Result<World> {
     {
         w.set_motion_policy(id, MotionPolicy::FIXED_COLLIDER)?;
     }
-    w.set_spring(
-        plate,
-        Spring {
-            rest_y: 0.10,
-            velocity: 0.,
-        },
-    )?;
+    w.set_spring(plate, Spring::new(0.10))?;
     w.set_typed_component(
         actor,
         SETTING,
         Contact {
             graph: None,
             graph_seconds: 0.,
+            graph_phases: Default::default(),
             parameters: Default::default(),
             injections: Default::default(),
             active_lod: SimLod::Full,
             lod_transition: None,
+            prev_lod_pose: None,
             coarse_parity: false,
             source_binding: None,
             finger: None,

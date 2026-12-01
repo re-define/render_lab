@@ -1,10 +1,12 @@
 //! Silver Wolf traverses a maintenance course and operates a contact station,
 //! driven by the UAF (`PoseProgram` + `EvaluationPlan`) animation architecture.
+#[cfg(test)]
+mod bench;
+#[cfg(test)]
 mod collision;
 mod commands;
 mod course;
 mod display_pose;
-mod dynamics;
 mod fixture;
 mod ik;
 mod modes;
@@ -26,11 +28,15 @@ pub use setup::{duo_scene, scene};
 use super::*;
 use crate::{
     animation::{
-        FingerOverride, HumanoidRig, InertialState, InjectedPose, ParameterBag, PoseScratch,
-        RigMap, RigPose, SimLod, TransformTRS, children_map,
+        FingerOverride, FootAnchor as Foot, HumanoidRig, InertialState, InjectedPose, LayerPhases,
+        ParameterBag, PhysicalLimbs, PoseScratch, RigMap, RigPose, SimLod, TransformTRS,
+        children_map,
     },
     engine::Schedule,
-    movement::character::{GripSupport, PROPOSED, ProposedMotion, RESOLVED, ResolvedMotion},
+    movement::character::{
+        CHARACTER_BODY, CharacterBody, GripSupport, Launch, PROPOSED, ProposedMotion, RESOLVED,
+        ResolvedMotion,
+    },
     physics::{SPRING, Spring, TURNTABLE},
     render::Camera,
 };
@@ -78,7 +84,7 @@ fn hydrate_contact(w: &mut World) -> Result<()> {
     w.hydrate_components::<crate::physics::BoxCollider>(crate::physics::COLLIDER)?;
     w.hydrate_components::<crate::animation::PoseGraph>(pose_graph::ASSET)?;
     w.hydrate_components::<Contact>(SETTING)?;
-    w.hydrate_components::<dynamics::Body>(dynamics::BODY)?;
+    w.hydrate_components::<CharacterBody>(CHARACTER_BODY)?;
     w.hydrate_components::<Spring>(SPRING)?;
     w.hydrate_components::<f32>(TURNTABLE)?;
     for actor in w.entities.component_owners(SETTING).to_vec() {
@@ -94,21 +100,11 @@ fn hydrate_contact(w: &mut World) -> Result<()> {
             );
         }
         ensure!(
-            w.entities.has_component(actor, dynamics::BODY),
+            w.entities.has_component(actor, CHARACTER_BODY),
             "missing character body"
         );
     }
     Ok(())
-}
-
-#[derive(Clone, Default, Serialize, Deserialize)]
-struct Foot {
-    // Locked in the support's local coordinates so it rides the plate.
-    anchor: Option<(Id, Vec3)>,
-    #[serde(default)]
-    weight: f32,
-    #[serde(default)]
-    releasing: bool,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -152,6 +148,8 @@ struct Contact {
     graph: Option<Id>,
     #[serde(default, skip_serializing_if = "pose_graph::at_start")]
     graph_seconds: f64,
+    #[serde(default, skip_serializing_if = "LayerPhases::is_empty")]
+    graph_phases: LayerPhases,
     #[serde(default, skip_serializing_if = "empty_params")]
     parameters: ParameterBag,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -160,6 +158,8 @@ struct Contact {
     active_lod: SimLod,
     #[serde(skip)]
     lod_transition: Option<InertialState>,
+    #[serde(skip)]
+    prev_lod_pose: Option<(f32, Arc<[TransformTRS]>)>,
     #[serde(skip)]
     coarse_parity: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -197,7 +197,7 @@ struct Contact {
     foot_ik: bool,
     hand_ik: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    physical_pose: Option<Arc<physical_pose::PhysicalPose>>,
+    physical_pose: Option<Arc<PhysicalLimbs>>,
     source: Arc<Vec<TransformTRS>>,
     error_m: f32,
 }
@@ -234,8 +234,12 @@ type CharacterSystems = crate::engine::BoundSystems<Actors>;
 pub(super) fn register(w: &World, schedule: &mut Schedule, bank: Arc<SilverMatcher>) -> Result<()> {
     let mut systems = CharacterSystems::default();
     stage::register_motion(&mut systems, bank.clone());
-    dynamics::register(&mut systems, schedule)?;
-    collision::register(w, schedule)?;
+    crate::movement::character::install(
+        w,
+        schedule,
+        crate::movement::character::CharacterPhysics::new(character_clock(), &[PLAYER])
+            .with_actor_component(SETTING),
+    )?;
     display_pose::register(&mut systems, bank.clone());
     struct Bindings {
         topology: Option<(Arc<()>, u64)>,

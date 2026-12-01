@@ -380,38 +380,53 @@ impl Change {
         match self {
             Self::Pose(pose) => {
                 if let Some(clock) = fixed_clock {
-                    for &(id, next_local) in pose.entries() {
-                        if let Some(e) = world.entities.get(&id)
-                            && e.local != next_local
-                            && !world.substep_history.contains_key(&id)
-                        {
-                            let prior = crate::animation::TransformTRS::from_mat4(e.local);
-                            Arc::make_mut(&mut world.substep_history).insert(id, (clock, prior));
-                        }
-                    }
+                    record_substep_priors(world, clock, pose.entries().iter().copied());
                 }
                 pose.apply(world);
             }
-            Self::PublishedPose(owner, layout, locals) => {
-                if let Some(clock) = fixed_clock {
-                    for (&id, &next_local) in layout.joints().iter().zip(&locals) {
-                        if let Some(e) = world.entities.get(&id)
-                            && e.local != next_local
-                            && !world.substep_history.contains_key(&id)
-                        {
-                            let prior = crate::animation::TransformTRS::from_mat4(e.local);
-                            Arc::make_mut(&mut world.substep_history).insert(id, (clock, prior));
-                        }
-                    }
+            Self::PublishedPose(owner, layout, locals) => match fixed_clock {
+                Some(clock) => {
+                    let history = Arc::make_mut(&mut world.substep_history);
+                    world
+                        .entities
+                        .publish_pose_with(owner, layout, locals, |id, prior| {
+                            history.entry(id).or_insert((clock, prior));
+                        });
                 }
-                world.entities.publish_pose(owner, layout, locals)
-            }
+                None => world.entities.publish_pose(owner, layout, locals),
+            },
             Self::RawComponent(..) | Self::TypedBatch(..) => unreachable!(),
             Self::Resource(key, value) => {
                 world.simulation_resources.insert(key, value);
             }
             Self::Whole(edit) => edit(world),
         }
+    }
+}
+
+/// Remember the start-of-substep transform of every entity this change moves (first write wins).
+fn record_substep_priors(
+    world: &mut World,
+    clock: &'static str,
+    writes: impl Iterator<Item = (Id, Mat4)>,
+) {
+    let entities = &world.entities;
+    let mut history: Option<&mut crate::scene::SubstepHistory> = None;
+    for (id, next_local) in writes {
+        let Some(e) = entities.get(&id) else {
+            continue;
+        };
+        if e.local == next_local {
+            continue;
+        }
+        if history.is_none() {
+            history = Some(Arc::make_mut(&mut world.substep_history));
+        }
+        history
+            .as_mut()
+            .expect("history map")
+            .entry(id)
+            .or_insert((clock, e.local));
     }
 }
 

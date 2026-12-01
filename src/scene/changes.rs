@@ -327,26 +327,39 @@ impl Entities {
         }
     }
     pub(crate) fn publish_pose(&mut self, owner: Id, layout: PoseLayout, locals: Vec<Mat4>) {
+        self.publish_pose_with(owner, layout, locals, |_, _| {});
+    }
+    /// Publish a pose and report `(joint, previous local)` for every joint whose transform changes.
+    pub(crate) fn publish_pose_with(
+        &mut self,
+        owner: Id,
+        layout: PoseLayout,
+        locals: Vec<Mat4>,
+        mut on_change: impl FnMut(Id, Mat4),
+    ) {
         let joints = layout.0;
         debug_assert_eq!(joints.len(), locals.len());
-        let any_changed = joints
+        // Read-only scan up to the first edit avoids cloning shared rows for unchanged poses.
+        let Some(first) = joints
             .iter()
             .zip(&locals)
-            .any(|(id, local)| self.rows.get(id).is_some_and(|r| r.local != *local));
-        if !any_changed {
+            .position(|(id, local)| self.rows.get(id).is_some_and(|r| r.local != *local))
+        else {
             return;
-        }
+        };
         let rows = Arc::make_mut(&mut self.rows);
         let journal = &mut self.journal;
         let mut changed = joints
             .iter()
             .zip(&locals)
             .enumerate()
-            .filter_map(|(i, (id, local))| {
-                let row = rows.get_mut(id)?;
+            .skip(first)
+            .filter_map(|(i, (&id, local))| {
+                let row = rows.get_mut(&id)?;
                 if row.local == *local {
                     return None;
                 }
+                on_change(id, row.local);
                 row.local = *local;
                 Some(i)
             });

@@ -24,10 +24,10 @@ pub(in crate::experiments) fn sidewalks(w: &mut World, half_length: f32) -> Resu
             if let Some(binding) = &mut contact.source_binding {
                 Arc::make_mut(binding).plate = None;
             }
-            if let Some(body) = w.typed_component::<dynamics::Body>(id, dynamics::BODY)? {
+            if let Some(body) = w.typed_component::<CharacterBody>(id, CHARACTER_BODY)? {
                 let mut body = body.into_owned();
                 body.forget_support(plate);
-                w.set_typed_component(id, dynamics::BODY, body);
+                w.set_typed_component(id, CHARACTER_BODY, body);
             }
             if let Some(resolved) = w.typed_component::<ResolvedMotion>(id, RESOLVED)?
                 && resolved.support == Some(plate)

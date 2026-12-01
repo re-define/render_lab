@@ -20,8 +20,8 @@ use pipeline::Pipeline;
 mod schedule;
 pub use schedule::{
     BindingCheck, BoundSystems, Edit, FixedDomain, Schedule, SimulationData, SimulationSystem,
-    System, SystemAccess, SystemContext, SystemOrder, TickProfile, TickRate, TransformBindings,
-    TransformTargets,
+    System, SystemAccess, SystemContext, SystemOrder, SystemProfile, TickProfile, TickRate,
+    TransformBindings, TransformTargets,
 };
 
 pub type FrameResult = Result<Frame, String>;

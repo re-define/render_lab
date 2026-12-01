@@ -23,9 +23,9 @@
 | --- | --- | --- | --- |
 | `movement` | `1/60 s` (60 Hz) | `8` | `Linear body collision BVH` → `Linear motion`（含 `SpringSet` 与 `AngularBody`） |
 | `silver-motion` | `1/60 s` (60 Hz) | `8` | 独立角色的 `Silver Wolf motion matcher` |
-| `character` | `1/60 s` (60 Hz) | `8` | `Turntables` → `Shared character collision BVH` → `Prepare` → `Character dynamics` → `DisplayPose` |
+| `character` | `1/60 s` (60 Hz) | `8` | `Turntables` → `Shared character collision BVH` → `Prepare` → `Character mover` → `DisplayPose` |
 | `hair` | `1/120 s` (120 Hz) | `16` | GPU/CPU 引导发丝状态推进与风场参数同步 |
 | *每帧域* | 随帧 `dt` | — | 植被风场（`wind`）、破碎与溶解时间轴（`effects`） |
 
 - **确定性截止时间排序与防雪崩**：`Schedule::tick` 将外部 `dt` 累加进各时钟余量（超出 `max_steps * step` 的整步债务被丢弃但保留小数相位），每次总是挑选**最早到期**的子步推进世界时间，结果与帧率无关。
-- **自动冲突分批与原子回滚**：计划编译器根据每个系统声明的组件、资源及精确实体变换读写集（`TransformTargets`）自动划分无冲突并行批次。系统通过 `SystemContext` 暂存写入，子步末尾统一校验有限性并提交；任一系统报错时，当前子步对 `World`、`substep_history` 与时钟游标的修改全部原子回滚，详见 [tests/simulation_schedule.rs](../../tests/simulation_schedule.rs)。
+- **自动冲突分批、逐系统剖析与原子回滚**：计划编译器根据每个系统声明的组件、资源及精确实体变换读写集（`TransformTargets`）自动划分无冲突并行批次；开启 `Schedule::set_profiling(true)` 后可通过 `tick_profile()` 与 `system_profile()` 采集各系统求值与提交耗时。系统通过 `SystemContext` 暂存写入，子步末尾统一校验有限性并提交（`substep_history` 仅惰性保存原始 `Mat4`，零提交期 TRS 分解）；任一系统报错时，当前子步对 `World`、`substep_history` 与时钟游标的修改全部原子回滚，详见 [tests/simulation_schedule.rs](../../tests/simulation_schedule.rs)。

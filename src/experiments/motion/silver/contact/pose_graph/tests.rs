@@ -6,15 +6,24 @@ fn graph_links_validate_types_masks_and_state_ownership() -> Result<()> {
     let bank = SilverMatcher::load()?;
     let compile = |g: &PoseGraph| g.compile(&bank.channels, &bank.clips);
     let mut graph = UPPER.clone();
+    let compiled_upper = compile(&graph)?;
     assert!(matches!(
-        compile(&graph)?.operations(),
+        compiled_upper.operations(),
         [
             Operation::Blend(_),
-            Operation::PhysicalLimbs,
-            Operation::FootPlacement,
-            Operation::HandIk
+            Operation::Procedural { node: 0, .. },
+            Operation::Procedural { node: 1, .. },
+            Operation::Procedural { node: 2, .. }
         ]
     ));
+    assert_eq!(
+        compiled_upper.procedural_nodes(),
+        &[
+            crate::animation::PHYSICAL_LIMBS,
+            crate::animation::FOOT_PLACEMENT,
+            crate::animation::HAND_IK
+        ]
+    );
     let mut timed = graph.clone();
     if let StackedTrait::MaskedOverlay { window, .. } = &mut timed.traits[0] {
         *window = Some([0.5, 1., 2., 2.5]);
@@ -35,14 +44,23 @@ fn graph_links_validate_types_masks_and_state_ownership() -> Result<()> {
     if let StackedTrait::MaskedOverlay { weight, .. } = &mut zero.traits[0] {
         *weight = 0.;
     }
+    let compiled_zero = compile(&zero)?;
     assert!(matches!(
-        compile(&zero)?.operations(),
+        compiled_zero.operations(),
         [
-            Operation::PhysicalLimbs,
-            Operation::FootPlacement,
-            Operation::HandIk
+            Operation::Procedural { node: 0, .. },
+            Operation::Procedural { node: 1, .. },
+            Operation::Procedural { node: 2, .. }
         ]
     ));
+    assert_eq!(
+        compiled_zero.procedural_nodes(),
+        &[
+            crate::animation::PHYSICAL_LIMBS,
+            crate::animation::FOOT_PLACEMENT,
+            crate::animation::HAND_IK
+        ]
+    );
 
     // Unknown base clip, duplicate writer traits, and empty slot are rejected.
     let mut bad_base = graph.clone();

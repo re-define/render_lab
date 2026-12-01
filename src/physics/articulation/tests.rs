@@ -171,6 +171,7 @@ fn compliance_changes_sag_and_damping_changes_release_velocity() -> Result<()> {
         compliance: 1.,
         damping: 0.,
         bend: None,
+        ..Default::default()
     };
     let env_zero = LimbEnv {
         gravity: Vec3::ZERO,

@@ -10,13 +10,20 @@ pub struct BendRange {
     pub max_degrees: f32,
 }
 
+fn default_masses() -> [f32; 2] {
+    [1., 1.]
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LimbDrive {
-    /// Positional drive compliance in m/N. Zero is a hard drive.
+    /// Positional drive compliance in m/N (`1 / k`). Zero is a hard drive.
     pub compliance: f32,
     /// Exponential velocity damping in inverse seconds.
     pub damping: f32,
+    /// Segment masses `[proximal, distal]` in kg (default `[1.0, 1.0]`).
+    #[serde(default = "default_masses")]
+    pub masses: [f32; 2],
     pub bend: Option<BendRange>,
 }
 impl Default for LimbDrive {
@@ -24,18 +31,40 @@ impl Default for LimbDrive {
         Self {
             compliance: 0.008,
             damping: 5.,
+            masses: default_masses(),
             bend: None,
         }
     }
 }
 impl LimbDrive {
+    /// Anthropometric segment-mass preset for an adult human arm (`~1.3 kg` upper arm, `~1.0 kg` forearm+hand).
+    pub fn human_arm() -> Self {
+        Self {
+            compliance: 0.004,
+            damping: 8.,
+            masses: [1.3, 1.0],
+            bend: None,
+        }
+    }
+
+    /// Anthropometric segment-mass preset for an adult human leg (`~4.8 kg` thigh, `~2.4 kg` shank+foot).
+    pub fn human_leg() -> Self {
+        Self {
+            compliance: 0.002,
+            damping: 8.,
+            masses: [4.8, 2.4],
+            bend: None,
+        }
+    }
+
     pub fn validate(self) -> Result<()> {
         ensure!(
             self.compliance.is_finite()
                 && self.compliance >= 0.
                 && self.damping.is_finite()
-                && self.damping >= 0.,
-            "invalid limb compliance or damping"
+                && self.damping >= 0.
+                && self.masses.iter().all(|m| m.is_finite() && *m > 0.),
+            "invalid limb compliance, damping, or segment mass"
         );
         if let Some(r) = self.bend {
             ensure!(

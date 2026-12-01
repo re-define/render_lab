@@ -6,8 +6,9 @@ use super::{
 };
 use crate::{
     animation::{
-        EvalTask, InertialState, MoverDataInterface, Operation, RotationLayer, SIM_LOD_CONFIG,
-        SimLod, SimLodConfig, TransformTRS, UpdateContext, apply_additive_rotations,
+        EvalTask, FOOT_PLACEMENT, HAND_IK, InertialState, MoverDataInterface, PHYSICAL_LIMBS,
+        PROCEDURAL_REGISTRY, ProceduralContext, ProceduralRegistry, SIM_LOD_CONFIG, SimLod,
+        SimLodConfig, TransformTRS, UpdateContext, apply_additive_rotations,
         apply_masked_rotations, blend_rotation_layers,
     },
     engine::SimulationData::{Component, LocalTransformsById, Resource as SimResource},
@@ -26,11 +27,18 @@ struct DisplayPose {
     bank: Arc<SilverMatcher>,
 }
 
+struct EvalEnv<'a> {
+    bank: &'a SilverMatcher,
+    lod_cfg: Option<SimLodConfig>,
+    query: Option<&'a CollisionWorld>,
+    operators: Option<&'a ProceduralRegistry>,
+}
+
 impl SimulationSystem for DisplayPose {
     fn order(&self) -> SystemOrder {
         SystemOrder {
             key: Some(SETTING),
-            after: &[dynamics::BODY],
+            after: &[CHARACTER_BODY],
         }
     }
 
@@ -40,10 +48,11 @@ impl SimulationSystem for DisplayPose {
             reads: &[
                 Component(SETTING),
                 Component(PLAYER),
-                Component(dynamics::BODY),
+                Component(CHARACTER_BODY),
                 Component(RESOLVED),
                 SimResource(SIM_LOD_CONFIG),
                 SimResource(CHARACTER_COLLISION),
+                SimResource(PROCEDURAL_REGISTRY),
                 LocalTransformsById,
             ],
             writes: &[Component(SETTING), LocalTransformsById],
@@ -67,12 +76,16 @@ impl SimulationSystem for DisplayPose {
     }
 
     fn run(&self, cx: &mut SystemContext<'_>, dt: f32) -> Result<()> {
-        let lod_cfg = cx.resource::<SimLodConfig>(SIM_LOD_CONFIG)?.copied();
-        let query = cx.resource::<CollisionWorld>(CHARACTER_COLLISION)?;
+        let env = EvalEnv {
+            bank: &self.bank,
+            lod_cfg: cx.resource::<SimLodConfig>(SIM_LOD_CONFIG)?.copied(),
+            query: cx.resource::<CollisionWorld>(CHARACTER_COLLISION)?,
+            operators: cx.resource::<ProceduralRegistry>(PROCEDURAL_REGISTRY)?,
+        };
         cx.for_each_parallel_init(
             &self.actors,
             pose_graph::Scratch::default,
-            |scratch, s, cx| evaluate_pose(s, cx, dt, &self.bank, lod_cfg, query, scratch),
+            |scratch, s, cx| evaluate_pose(s, cx, dt, &env, scratch),
         )
     }
 }
@@ -81,26 +94,28 @@ fn evaluate_pose(
     s: &Stage,
     cx: &mut SystemContext<'_>,
     dt: f32,
-    bank: &SilverMatcher,
-    lod_cfg: Option<SimLodConfig>,
-    query: Option<&CollisionWorld>,
+    env: &EvalEnv<'_>,
     scratch: &mut pose_graph::Scratch,
 ) -> Result<()> {
+    let bank = env.bank;
     let r = &s.rig;
     let mut c = s.state(cx)?;
     let p = cx
         .component::<State>(s.actor, PLAYER)?
         .context("missing motion player")?;
     let body = cx
-        .component::<dynamics::Body>(s.actor, dynamics::BODY)?
+        .component::<CharacterBody>(s.actor, CHARACTER_BODY)?
         .context("missing character body")?;
     let solved = cx
         .component::<ResolvedMotion>(s.actor, RESOLVED)?
         .context("missing resolved motion for pose feedback")?;
+    traversal::apply_motion_events(&mut c, &solved.events, body.flight_time, dt);
 
     let parent_world = s.parent_world(cx)?;
     let world_pos = parent_world.transform_point3(solved.root_local.w_axis.truncate());
-    let lod = lod_cfg.map_or(SimLod::Full, |cfg| cfg.classify(s.actor, world_pos));
+    let lod = env
+        .lod_cfg
+        .map_or(SimLod::Full, |cfg| cfg.classify(s.actor, world_pos));
     let promoted = lod < c.active_lod;
     let previous_published_trs: Option<Vec<TransformTRS>> = promoted
         .then(|| {
@@ -110,6 +125,7 @@ fn evaluate_pose(
                 .collect::<Result<Vec<_>>>()
         })
         .transpose()?;
+    let prior_lod_pose = c.prev_lod_pose.take();
     c.active_lod = lod;
 
     if s.program.uses_clips() {
@@ -120,6 +136,9 @@ fn evaluate_pose(
     if lod == SimLod::Coarse {
         c.coarse_parity = !c.coarse_parity;
         if c.coarse_parity && !c.source.is_empty() {
+            if let Some((age, prev)) = prior_lod_pose {
+                c.prev_lod_pose = Some((age + dt, prev));
+            }
             cx.set_bound_state(s.actor, SETTING, c)?;
             return Ok(());
         }
@@ -165,8 +184,10 @@ fn evaluate_pose(
     // 2. UAF `IUpdate` phase -> `EvaluationPlan`.
     s.program.update(
         &mut scratch.plan,
+        &mut c.graph_phases,
         &UpdateContext {
             seconds: c.graph_seconds,
+            dt,
             hz: HZ,
             params: &c.parameters,
             mover: &mover,
@@ -177,15 +198,16 @@ fn evaluate_pose(
         },
     )?;
 
+    let nodes = s.program.procedural_nodes();
     // Gather nearby solid obstacles only when physical limbs will actually run.
     scratch.solid_boxes.clear();
     if scratch
         .plan
         .tasks
         .iter()
-        .any(|t| matches!(t, EvalTask::PhysicalLimbs))
+        .any(|t| matches!(t, EvalTask::Procedural { node } if nodes[*node] == PHYSICAL_LIMBS))
         && c.physical_pose.as_ref().is_some_and(|l| l.active())
-        && let Some(q) = query
+        && let Some(q) = env.query
     {
         let root_p = solved.root_local.w_axis.truncate();
         let area = Bounds {
@@ -199,15 +221,6 @@ fn evaluate_pose(
         }
     }
 
-    let blend_ops: Vec<&[RotationLayer]> = s
-        .program
-        .operations()
-        .iter()
-        .filter_map(|op| match op {
-            Operation::Blend(layers) => Some(layers.as_slice()),
-            _ => None,
-        })
-        .collect();
     let map = s.binding.rig.as_deref().unwrap_or(&profile::DEFAULT.rig);
 
     // 3. UAF `IEvaluate` phase: execute compiled bytecode tasks in TRS space.
@@ -227,7 +240,7 @@ fn evaluate_pose(
                 blend_rotation_layers(
                     &mut pose,
                     map,
-                    blend_ops[*blend_slot],
+                    s.program.blend_layers(*blend_slot),
                     layers,
                     &s.blend_joints[*blend_slot],
                     &mut scratch.clips,
@@ -250,29 +263,42 @@ fn evaluate_pose(
                     applied_inertialize = true;
                 }
             }
-            EvalTask::PhysicalLimbs => {
-                ran_limbs = true;
-                if let Some(layer) = &mut c.physical_pose
-                    && layer.active()
-                {
-                    Arc::make_mut(layer).apply(
-                        r,
-                        &mut pose,
-                        solved.gravity,
-                        &solved.surfaces,
-                        &scratch.solid_boxes,
-                        dt,
-                    )?;
+            EvalTask::Procedural { node } => match nodes[*node].as_str() {
+                PHYSICAL_LIMBS => {
+                    ran_limbs = true;
+                    if let Some(layer) = &mut c.physical_pose
+                        && layer.active()
+                    {
+                        Arc::make_mut(layer).apply(
+                            r,
+                            &mut pose,
+                            solved.gravity,
+                            &solved.surfaces,
+                            &scratch.solid_boxes,
+                            dt,
+                        )?;
+                    }
                 }
-            }
-            EvalTask::FootPlacement => {
-                ran_feet = true;
-                place_feet(r, &mut c, &mut pose, &solved, dt);
-            }
-            EvalTask::HandIk => {
-                ran_hand = true;
-                reach_hand(r, &mut c, &mut pose, rail_contact, target, dt);
-            }
+                FOOT_PLACEMENT => {
+                    ran_feet = true;
+                    place_feet(r, &mut c, &mut pose, &mover, dt);
+                }
+                HAND_IK => {
+                    ran_hand = true;
+                    reach_hand(r, &mut c, &mut pose, rail_contact, target, dt);
+                }
+                custom => {
+                    if let Some(registry) = env.operators {
+                        let pctx = ProceduralContext {
+                            dt,
+                            mover: &mover,
+                            params: &c.parameters,
+                            defaults: s.program.defaults(),
+                        };
+                        registry.apply(custom, &mut pose, &pctx)?;
+                    }
+                }
+            },
         }
     }
 
@@ -287,9 +313,15 @@ fn evaluate_pose(
         Arc::make_mut(layer).reset();
     }
 
-    // Smooth LOD promotion (`Coarse -> Medium/Full`) with C1 Inertialization so limbs never pop.
+    // Smooth LOD promotion (`Coarse/Medium -> Full`) with C1 Inertialization using the outgoing
+    // pose velocity captured while below `Full` LOD.
     if let Some(prev_trs) = previous_published_trs {
-        c.lod_transition = InertialState::from_pose_cut(&prev_trs, pose.local, r.hip);
+        c.lod_transition = match prior_lod_pose {
+            Some((age, prev_prev)) => {
+                InertialState::from_pose_cut_c1(&prev_prev, &prev_trs, pose.local, r.hip, age)
+            }
+            None => InertialState::from_pose_cut(&prev_trs, pose.local, r.hip),
+        };
         if let Some(trans) = &c.lod_transition {
             trans.apply(pose.local, r.hip);
             pose.forward();
@@ -301,6 +333,12 @@ fn evaluate_pose(
         } else {
             c.lod_transition = None;
         }
+    }
+
+    // Retain the previous pose only while below Full LOD so promotion has a real velocity sample
+    // without allocating on Full-LOD actors.
+    if lod != SimLod::Full {
+        c.prev_lod_pose = Some((dt, Arc::from(pose.local.to_vec())));
     }
 
     c.error_m = pose.world[r.finger]

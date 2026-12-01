@@ -3,6 +3,7 @@ mod collide;
 mod control;
 mod integrate;
 use crate::{
+    movement::character::{CHARACTER_BODY, CharacterBody},
     physics::{ANGULAR_BODY, AngularBody},
     scene::{Id, MOTION_POLICY, MotionPolicy, PhysicsParticipation, World},
 };
@@ -22,6 +23,13 @@ pub struct LinearBody {
     pub momentum: Vec3,
     pub target_velocity: Vec3,
     pub acceleration: Vec3,
+    /// Coefficient of restitution in `[0, 1]` on support impact (0 = inelastic).
+    #[serde(default)]
+    pub restitution: f32,
+    /// Walkable support found by the previous simulated step. Planar control only has full
+    /// authority while supported (or in zero gravity); see `LinearControl::air_control`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub support: Option<Id>,
 }
 impl Default for LinearBody {
     fn default() -> Self {
@@ -30,6 +38,8 @@ impl Default for LinearBody {
             momentum: Vec3::ZERO,
             target_velocity: Vec3::ZERO,
             acceleration: -9.81 * Vec3::Y,
+            restitution: 0.,
+            support: None,
         }
     }
 }
@@ -40,7 +50,8 @@ impl LinearBody {
                 && self.mass > 0.
                 && self.momentum.is_finite()
                 && self.target_velocity.is_finite()
-                && self.acceleration.is_finite(),
+                && self.acceleration.is_finite()
+                && (0.0..=1.0).contains(&self.restitution),
             "invalid linear motion parameters"
         );
         Ok(())
@@ -82,6 +93,7 @@ impl World {
         self.hydrate_components::<crate::physics::Spring>(crate::physics::SPRING)?;
         self.hydrate_components::<f32>(crate::physics::TURNTABLE)?;
         self.hydrate_components::<LinearBody>(LINEAR_BODY)?;
+        self.hydrate_components::<CharacterBody>(CHARACTER_BODY)?;
         self.hydrate_components::<AngularBody>(ANGULAR_BODY)?;
         self.hydrate_components::<LinearControl>(CONTROL)?;
         for id in self.validate_motion_components()? {
@@ -115,9 +127,15 @@ impl World {
                 .context("missing linear body")?
                 .validate()?;
             ensure!(
-                self.root_provider(id).is_none(),
+                self.root_provider(id).is_none()
+                    && !self.entities.has_component(id, CHARACTER_BODY),
                 "entity {id} has conflicting root motion providers"
             );
+        }
+        for &id in self.entities.component_owners(CHARACTER_BODY) {
+            self.typed_component::<CharacterBody>(id, CHARACTER_BODY)?
+                .context("missing character body")?
+                .validate()?;
         }
         let mut ordinary = Vec::new();
         for &id in self.entities.component_owners(MOTION_POLICY) {
@@ -130,7 +148,11 @@ impl World {
                     provider.physics == PhysicsParticipation::Simulated,
                     "entity {id} needs a physics solver for simulated root motion"
                 ),
-                None if !self.entities.has_component(id, LINEAR_BODY) => ordinary.push(id),
+                None if !self.entities.has_component(id, LINEAR_BODY)
+                    && !self.entities.has_component(id, CHARACTER_BODY) =>
+                {
+                    ordinary.push(id)
+                }
                 None => {}
             }
         }
@@ -142,7 +164,8 @@ impl World {
                 control.speed.is_finite()
                     && control.speed > 0.
                     && control.max_acceleration.is_finite()
-                    && control.max_acceleration > 0.,
+                    && control.max_acceleration > 0.
+                    && (0.0..=1.0).contains(&control.air_control),
                 "invalid linear control speed on {id}"
             );
             ensure!(

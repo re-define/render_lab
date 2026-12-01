@@ -4,6 +4,7 @@ mod angular;
 pub mod articulation;
 pub(crate) mod collision;
 mod crowd;
+pub mod kinematic;
 mod platforms;
 mod support;
 mod sweep;
@@ -11,7 +12,9 @@ pub mod world;
 
 pub use angular::{ANGULAR_BODY, AngularBody};
 pub use collision::{BoxCollider, BoxSurface, CAPSULE, COLLIDER, Capsule};
-pub use crowd::{CROWD_SNAPSHOT, CharacterProxy, CrowdSnapshot};
+pub use crowd::{
+    CROWD_SNAPSHOT, CharacterProxy, CrowdSnapshot, PlanarGrid, SeparationBody, separate_capsules,
+};
 use glam::Vec3;
 pub use platforms::{
     PLATE_MASS, PredictedSpring, SPRING, Spring, SpringSet, TURNTABLE, Turntables,
@@ -35,6 +38,11 @@ impl crate::scene::World {
         for &id in self.entities.component_owners(CAPSULE) {
             self.typed_component::<Capsule>(id, CAPSULE)?
                 .context("missing capsule shape")?
+                .validate()?;
+        }
+        for &id in self.entities.component_owners(SPRING) {
+            self.typed_component::<Spring>(id, SPRING)?
+                .context("missing spring state")?
                 .validate()?;
         }
         for &id in self.entities.component_owners(ANGULAR_BODY) {
@@ -78,12 +86,32 @@ impl Particle {
         support_inv_mass: f32,
         friction: f32,
     ) -> Vec3 {
+        self.contact_with_restitution(normal, support_velocity, support_inv_mass, friction, 0.)
+    }
+
+    /// Normal impulse with coefficient of restitution `e` in `[0, 1]` and Coulomb `friction`.
+    /// Return the impulse on the particle. Apply its opposite to the support's free axis.
+    pub fn contact_with_restitution(
+        &mut self,
+        normal: Vec3,
+        support_velocity: Vec3,
+        support_inv_mass: f32,
+        friction: f32,
+        restitution: f32,
+    ) -> Vec3 {
         let relative = self.velocity() - support_velocity;
+        let vn = relative.dot(normal);
+        if vn >= 0. {
+            return Vec3::ZERO;
+        }
         let inv_mass = 1. / self.mass;
+        let e = restitution.clamp(0., 1.);
+        // Suppress micro-bounces below 0.35 m/s so resting bodies settle cleanly without jitter.
+        let bounce = if -vn > 0.35 { e } else { 0. };
         let jn =
-            (-relative.dot(normal) / (inv_mass + normal.y * normal.y * support_inv_mass)).max(0.);
+            (-(1. + bounce) * vn / (inv_mass + normal.y * normal.y * support_inv_mass)).max(0.);
         let mut impulse = jn * normal;
-        let tangent = relative - normal * relative.dot(normal);
+        let tangent = relative - normal * vn;
         if let Some(dir) = tangent.try_normalize() {
             let jt = tangent.length() / (inv_mass + dir.y * dir.y * support_inv_mass);
             impulse -= dir * jt.min(friction * jn);

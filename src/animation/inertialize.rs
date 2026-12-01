@@ -46,7 +46,8 @@ impl InertialState {
         self.elapsed < DEFAULT_HORIZON_SECONDS && self.joints.len() == expected_joints
     }
 
-    /// Capture an instantaneous pose discontinuity (e.g. LOD promotion or state injection) with zero initial velocity.
+    /// Capture a pose discontinuity with zero initial velocity (C0-continuous when no prior
+    /// pose sample is available to estimate outgoing velocity).
     pub fn from_pose_cut(
         previous: &[TransformTRS],
         target: &[TransformTRS],
@@ -68,6 +69,48 @@ impl InertialState {
             hip: InertialOffset {
                 value: previous[pelvis].translation - target[pelvis].translation,
                 velocity: Vec3::ZERO,
+            },
+            joints,
+        })
+    }
+
+    /// Capture a C1-continuous pose cut matching both the outgoing pose (`previous`) and its
+    /// outgoing angular/linear velocity estimated from `(prev_prev, previous)` over `dt` seconds.
+    pub fn from_pose_cut_c1(
+        prev_prev: &[TransformTRS],
+        previous: &[TransformTRS],
+        target: &[TransformTRS],
+        pelvis: usize,
+        dt: f32,
+    ) -> Option<Self> {
+        if !dt.is_finite() || dt <= 1e-5 || prev_prev.len() != previous.len() {
+            return Self::from_pose_cut(previous, target, pelvis);
+        }
+        if previous.len() != target.len() || pelvis >= previous.len() {
+            return None;
+        }
+        let inv_dt = 1. / dt;
+        let joints = prev_prev
+            .iter()
+            .zip(previous)
+            .zip(target)
+            .map(|((p0, p1), dst)| {
+                let velocity =
+                    (rotation_difference(p0.rotation, p1.rotation) * inv_dt).clamp_length_max(12.0);
+                InertialOffset {
+                    value: rotation_difference(dst.rotation, p1.rotation),
+                    velocity,
+                }
+            })
+            .collect();
+        let hip_velocity = ((previous[pelvis].translation - prev_prev[pelvis].translation)
+            * inv_dt)
+            .clamp_length_max(6.0);
+        Some(Self {
+            elapsed: 0.,
+            hip: InertialOffset {
+                value: previous[pelvis].translation - target[pelvis].translation,
+                velocity: hip_velocity,
             },
             joints,
         })

@@ -305,11 +305,16 @@ fn timed<T>(counter: Option<&mut Duration>, work: impl FnOnce() -> T) -> T {
         work()
     }
 }
+/// Per-system evaluation time (wall clock inside `run`, summed across substeps) for the
+/// most recent tick. Commit time is reported separately in `TickProfile::commit`.
+pub type SystemProfile = BTreeMap<&'static str, Duration>;
+
 #[derive(Default)]
 pub struct Schedule {
     interrupted: bool,
     profiling: bool,
     profile: TickProfile,
+    system_profile: SystemProfile,
     phases: Vec<Phase>,
     compiled: OnceLock<std::result::Result<Plan, String>>,
 }
@@ -606,14 +611,20 @@ impl Schedule {
     pub fn set_profiling(&mut self, enabled: bool) {
         self.profiling = enabled;
         self.profile = TickProfile::default();
+        self.system_profile.clear();
     }
     pub fn tick_profile(&self) -> Option<TickProfile> {
         self.profiling.then_some(self.profile)
+    }
+    /// Per-system evaluation times of the most recent tick while profiling is enabled.
+    pub fn system_profile(&self) -> Option<&SystemProfile> {
+        self.profiling.then_some(&self.system_profile)
     }
     pub fn tick(&mut self, world: &mut Arc<World>, dt: f32, pool: &ThreadPool) -> Result<()> {
         anyhow::ensure!(dt.is_finite() && dt >= 0., "invalid simulation time");
         self.validate()?;
         self.profile = TickProfile::default();
+        self.system_profile.clear();
         if self.interrupted {
             self.finish_tick(world, world.time_seconds(), pool)?;
             if dt == 0. {
@@ -674,6 +685,7 @@ impl Schedule {
         let plan = self.compiled.get_mut().unwrap().as_mut().unwrap();
         plan.reports.take();
         let profile = &mut self.profile;
+        let systems = &mut self.system_profile;
         let enabled = self.profiling;
         let mut last = 0.;
         while let Some((first, deadline)) = clocks::next_due(&self.phases, end) {
@@ -747,8 +759,10 @@ impl Schedule {
                 world,
                 interval,
                 pool,
-                enabled,
-                profile,
+                enabled.then_some(Profiler {
+                    profile: &mut *profile,
+                    systems: &mut *systems,
+                }),
             )?;
             if let Some(f) = &mut phase.fixed {
                 f.remainder = (f.remainder - f.seconds).max(0.);
@@ -760,26 +774,48 @@ impl Schedule {
     }
 }
 
+struct Profiler<'a> {
+    profile: &'a mut TickProfile,
+    systems: &'a mut SystemProfile,
+}
+
 fn run_substep(
     phase: &Phase,
     segments: &mut [plan::Segment],
     world: &mut Arc<World>,
     dt: f32,
     pool: &ThreadPool,
-    enabled: bool,
-    profile: &mut TickProfile,
+    mut profiler: Option<Profiler<'_>>,
 ) -> Result<()> {
+    let enabled = profiler.is_some();
+    let mut scratch = TickProfile::default();
+    let profile = match &mut profiler {
+        Some(p) => &mut *p.profile,
+        None => &mut scratch,
+    };
+    let mut system_times: Vec<(&'static str, Duration, bool)> = Vec::new();
     let fixed_clock = phase
         .fixed
         .as_ref()
         .and_then(|_| phase.clock.map(|c| c.name));
+    // Drop this clock's previous-substep samples, keeping them for rollback. Taking them out
+    // (instead of cloning the shared map) keeps the map uniquely owned so commits never copy it.
     let prior_substep_history = fixed_clock.map(|clock_name| {
-        let previous = world.substep_history.clone();
-        if previous.values().any(|(c, _)| *c == clock_name) {
-            Arc::make_mut(&mut Arc::make_mut(world).substep_history)
-                .retain(|_, (c, _)| *c != clock_name);
+        let mut removed = Vec::new();
+        if world
+            .substep_history
+            .values()
+            .any(|(c, _)| *c == clock_name)
+        {
+            Arc::make_mut(&mut Arc::make_mut(world).substep_history).retain(|&id, entry| {
+                let keep = entry.0 != clock_name;
+                if !keep {
+                    removed.push((id, *entry));
+                }
+                keep
+            });
         }
-        previous
+        (clock_name, removed)
     });
     let mut undo = Vec::new();
     let segment_count = segments.len();
@@ -795,11 +831,13 @@ fn run_substep(
                             .ids
                             .par_iter()
                             .map(|&i| {
-                                phase.entries[i].prepare(
+                                let start = enabled.then(std::time::Instant::now);
+                                let changes = phase.entries[i].prepare(
                                     world,
                                     dt,
                                     segment.bindings.get(&i).map(Arc::as_ref),
-                                )
+                                )?;
+                                Ok((changes, start.map(|s| s.elapsed())))
                             })
                             .collect::<Result<Vec<_>>>()
                     })
@@ -807,14 +845,24 @@ fn run_substep(
                 let more = index + 1 < segment_count || level + 1 < segment.batches.len();
                 let mut capture = Duration::ZERO;
                 timed(enabled.then_some(&mut profile.commit), || {
-                    for change in edits.into_iter().flatten() {
-                        change.apply_timed(
-                            Arc::make_mut(world),
-                            more.then_some(&mut undo),
-                            enabled.then_some(&mut capture),
-                            enabled.then_some(&mut profile.counts),
-                            fixed_clock,
-                        );
+                    for (&i, (changes, elapsed)) in batch.ids.iter().zip(edits) {
+                        let name = phase.entries[i].access.name;
+                        if let Some(elapsed) = elapsed {
+                            system_times.push((name, elapsed, false));
+                        }
+                        let start = enabled.then(std::time::Instant::now);
+                        for change in changes {
+                            change.apply_timed(
+                                Arc::make_mut(world),
+                                more.then_some(&mut undo),
+                                enabled.then_some(&mut capture),
+                                enabled.then_some(&mut profile.counts),
+                                fixed_clock,
+                            );
+                        }
+                        if let Some(start) = start {
+                            system_times.push((name, start.elapsed(), true));
+                        }
                     }
                 });
                 profile.capture_undo += capture;
@@ -828,10 +876,27 @@ fn run_substep(
             for revert in undo.into_iter().rev() {
                 revert.restore(Arc::make_mut(world));
             }
-            if let Some(previous) = prior_substep_history {
-                Arc::make_mut(world).substep_history = previous;
+            if let Some((clock_name, removed)) = prior_substep_history {
+                let history = Arc::make_mut(&mut Arc::make_mut(world).substep_history);
+                history.retain(|_, (c, _)| *c != clock_name);
+                history.extend(removed);
             }
         });
     }
+    if let Some(p) = profiler {
+        for (name, elapsed, commit) in system_times {
+            let key = if commit { commit_key(name) } else { name };
+            *p.systems.entry(key).or_default() += elapsed;
+        }
+    }
     result
+}
+
+/// Interned `"<system> · commit"` labels so per-system commit time shares the `&'static str` key space.
+fn commit_key(name: &'static str) -> &'static str {
+    static KEYS: std::sync::Mutex<BTreeMap<&'static str, &'static str>> =
+        std::sync::Mutex::new(BTreeMap::new());
+    let mut keys = KEYS.lock().expect("commit profile keys");
+    keys.entry(name)
+        .or_insert_with(|| Box::leak(format!("{name} · commit").into_boxed_str()))
 }

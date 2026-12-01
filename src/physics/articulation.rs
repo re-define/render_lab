@@ -154,6 +154,8 @@ impl LimbIsland {
         }
         let steps = (env.dt * 120.).ceil().max(1.) as u32;
         let h = env.dt / steps as f32;
+        let inv_mass = [1. / drive.masses[0], 1. / drive.masses[1]];
+        let inv_sum = inv_mass[0] + inv_mass[1];
         let alpha = if drive.compliance == 0. {
             0.
         } else {
@@ -173,13 +175,14 @@ impl LimbIsland {
             }
             for _ in 0..8 {
                 for i in 1..3 {
-                    let delta = if alpha.is_finite() {
-                        (goals[i] - self.position[i] - alpha * multipliers[i]) / (1. + alpha)
+                    let w = inv_mass[i - 1];
+                    let delta_lambda = if alpha.is_finite() {
+                        (goals[i] - self.position[i] - alpha * multipliers[i]) / (w + alpha)
                     } else {
                         -multipliers[i]
                     };
-                    self.position[i] += delta;
-                    multipliers[i] += delta;
+                    self.position[i] += w * delta_lambda;
+                    multipliers[i] += delta_lambda;
                     if let Some(torso) = env.torso {
                         torso.push_out(&mut self.position[i], 0.025);
                     }
@@ -192,8 +195,8 @@ impl LimbIsland {
                         if i == 1 {
                             self.position[i] -= correction;
                         } else {
-                            self.position[i - 1] += correction * 0.5;
-                            self.position[i] -= correction * 0.5;
+                            self.position[i - 1] += correction * (inv_mass[0] / inv_sum);
+                            self.position[i] -= correction * (inv_mass[1] / inv_sum);
                         }
                     }
                     if i == 2

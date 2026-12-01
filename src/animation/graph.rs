@@ -1,6 +1,6 @@
 //! UAF (`AnimNext`) `PoseGraph` (`TraitStack`) asset schema and compiler into flat `PoseProgram` IR.
 use super::{
-    data_interface::{MoverDataInterface, ParamValue, ParameterBag},
+    data_interface::{MoverDataInterface, ParamValue, ParameterBag, SimLod},
     traits::{BaseTrait, BlendSample1D, StackedTrait},
 };
 use anyhow::{Context, Result, ensure};
@@ -44,6 +44,8 @@ pub struct RotationLayer {
     pub weight_param: Option<String>,
     pub sync_group: Option<String>,
     window: Option<[f32; 4]>,
+    /// Slot in `LayerPhases` accumulating this blend space's normalized cycle phase.
+    pub(super) phase_slot: Option<usize>,
 }
 
 impl RotationLayer {
@@ -109,14 +111,11 @@ pub enum Operation {
     /// Local-space additive delta (`ETraitMode::Additive`).
     Additive(AdditiveLayer),
     /// Dynamic UAF runtime injection slot (`AnimNextInjectionSite`).
-    InjectionSite {
-        slot: String,
-    },
+    InjectionSite { slot: String },
     /// C1-continuous inertialization pass.
     Inertialize,
-    PhysicalLimbs,
-    FootPlacement,
-    HandIk,
+    /// Host procedural operator `PoseProgram::procedural_nodes()[node]`, run while `lod <= max_lod`.
+    Procedural { node: usize, max_lod: SimLod },
 }
 
 #[derive(Debug)]
@@ -124,6 +123,9 @@ pub struct PoseProgram {
     pub(super) ops: Vec<Operation>,
     pub(super) defaults: BTreeMap<String, ParamValue>,
     pub(super) uses_clips: bool,
+    pub(super) procedural: Vec<String>,
+    pub(super) phase_slots: usize,
+    blend_op_indices: Vec<usize>,
 }
 
 impl PoseProgram {
@@ -133,6 +135,19 @@ impl PoseProgram {
 
     pub fn uses_clips(&self) -> bool {
         self.uses_clips
+    }
+
+    /// Procedural operator names referenced by this program, indexed by `EvalTask::Procedural`.
+    pub fn procedural_nodes(&self) -> &[String] {
+        &self.procedural
+    }
+
+    /// Compiled layers for a fused `EvalTask::BlendRun { blend_slot, .. }` in O(1) without allocation.
+    pub fn blend_layers(&self, blend_slot: usize) -> &[RotationLayer] {
+        match &self.ops[self.blend_op_indices[blend_slot]] {
+            Operation::Blend(layers) => layers,
+            _ => unreachable!("blend_op_indices always points to Operation::Blend"),
+        }
     }
 }
 
@@ -176,6 +191,14 @@ pub(super) fn compile_mask(
         }
     }
     Ok(bound)
+}
+
+fn validate_speed(speed: f32, label: &str) -> Result<()> {
+    ensure!(
+        speed.is_finite() && (0.0..=16.).contains(&speed),
+        "invalid {label} clip speed"
+    );
+    Ok(())
 }
 
 fn validate_window(window: Option<[f32; 4]>) -> Result<()> {
@@ -238,9 +261,12 @@ impl PoseGraph {
         let mut ops: Vec<Operation> = Vec::new();
         let mut uses_clips = false;
         let mut has_inertialize = false;
-        let mut has_limbs = false;
-        let mut has_feet = false;
-        let mut has_hand = false;
+        let mut procedural_nodes: Vec<String> = Vec::new();
+        let mut phase_slots = 0usize;
+        let mut next_phase_slot = || {
+            phase_slots += 1;
+            Some(phase_slots - 1)
+        };
 
         let push_op = |ops: &mut Vec<Operation>, op: Operation| match (ops.last_mut(), op) {
             (Some(Operation::Blend(existing)), Operation::Blend(layers)) => {
@@ -256,10 +282,7 @@ impl PoseGraph {
                 speed,
                 sync_group,
             } => {
-                ensure!(
-                    speed.is_finite() && (0.0..=16.).contains(speed),
-                    "invalid base clip speed"
-                );
+                validate_speed(*speed, "base")?;
                 let frames = find_clip(clips, clip)?;
                 uses_clips = true;
                 push_op(
@@ -273,6 +296,7 @@ impl PoseGraph {
                         weight_param: None,
                         sync_group: sync_group.clone(),
                         window: None,
+                        phase_slot: None,
                     }),
                 );
             }
@@ -294,6 +318,7 @@ impl PoseGraph {
                         weight_param: None,
                         sync_group: sync_group.clone(),
                         window: None,
+                        phase_slot: next_phase_slot(),
                     }),
                 );
             }
@@ -310,10 +335,7 @@ impl PoseGraph {
                     window,
                     mask,
                 } => {
-                    ensure!(
-                        speed.is_finite() && (0.0..=16.).contains(speed),
-                        "invalid overlay clip speed"
-                    );
+                    validate_speed(*speed, "overlay")?;
                     validate_window(*window)?;
                     let frames = find_clip(clips, clip)?;
                     let bound = compile_mask(mask, *weight, channels, false)?;
@@ -330,6 +352,7 @@ impl PoseGraph {
                                 weight_param: weight_param.clone(),
                                 sync_group: sync_group.clone(),
                                 window: *window,
+                                phase_slot: None,
                             }]),
                         );
                     }
@@ -357,6 +380,7 @@ impl PoseGraph {
                                 weight_param: weight_param.clone(),
                                 sync_group: sync_group.clone(),
                                 window: None,
+                                phase_slot: next_phase_slot(),
                             }]),
                         );
                     }
@@ -370,10 +394,7 @@ impl PoseGraph {
                     sync_group,
                     mask,
                 } => {
-                    ensure!(
-                        speed.is_finite() && (0.0..=16.).contains(speed),
-                        "invalid additive clip speed"
-                    );
+                    validate_speed(*speed, "additive")?;
                     let frames = find_clip(clips, clip)?;
                     ensure!(
                         *reference_frame < frames.len(),
@@ -406,28 +427,39 @@ impl PoseGraph {
                     has_inertialize = true;
                     push_op(&mut ops, Operation::Inertialize);
                 }
-                StackedTrait::PhysicalLimbs => {
-                    ensure!(!has_limbs, "physical limbs have two writers");
-                    has_limbs = true;
-                    push_op(&mut ops, Operation::PhysicalLimbs);
-                }
-                StackedTrait::FootPlacement => {
-                    ensure!(!has_feet, "foot placement has two writers");
-                    has_feet = true;
-                    push_op(&mut ops, Operation::FootPlacement);
-                }
-                StackedTrait::HandIk => {
-                    ensure!(!has_hand, "hand IK has two writers");
-                    has_hand = true;
-                    push_op(&mut ops, Operation::HandIk);
+                procedural => {
+                    let (node, max_lod) =
+                        procedural.procedural().context("unhandled stacked trait")?;
+                    ensure!(!node.is_empty(), "empty procedural node name");
+                    ensure!(
+                        !procedural_nodes.iter().any(|n| n == node),
+                        "procedural node {node} has two writers"
+                    );
+                    procedural_nodes.push(node.to_owned());
+                    push_op(
+                        &mut ops,
+                        Operation::Procedural {
+                            node: procedural_nodes.len() - 1,
+                            max_lod,
+                        },
+                    );
                 }
             }
         }
+
+        let blend_op_indices = ops
+            .iter()
+            .enumerate()
+            .filter_map(|(i, op)| matches!(op, Operation::Blend(_)).then_some(i))
+            .collect();
 
         Ok(PoseProgram {
             ops,
             defaults: self.parameters.clone(),
             uses_clips,
+            procedural: procedural_nodes,
+            phase_slots,
+            blend_op_indices,
         })
     }
 }

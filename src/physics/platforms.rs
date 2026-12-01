@@ -15,17 +15,91 @@ use std::collections::BTreeMap;
 pub const TURNTABLE: &str = "lab.physics.turntable";
 pub const SPRING: &str = "lab.physics.spring_plate";
 pub const PLATE_MASS: f32 = 22.;
+const DEFAULT_STIFFNESS: f32 = 7200.;
+const DEFAULT_DAMPING: f32 = 670.;
+const DEFAULT_MIN_TRAVEL: f32 = -0.075;
+const DEFAULT_MAX_TRAVEL: f32 = 0.01;
 
+fn default_plate_mass() -> f32 {
+    PLATE_MASS
+}
+fn default_stiffness() -> f32 {
+    DEFAULT_STIFFNESS
+}
+fn default_damping() -> f32 {
+    DEFAULT_DAMPING
+}
+fn default_min_travel() -> f32 {
+    DEFAULT_MIN_TRAVEL
+}
+fn default_max_travel() -> f32 {
+    DEFAULT_MAX_TRAVEL
+}
+
+/// Vertical spring-damper support plate with per-plate SI mass, stiffness, damping, and travel limits.
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Spring {
     pub rest_y: f32,
     pub velocity: f32,
+    /// Plate mass in kg (defaults to `PLATE_MASS = 22.0`).
+    #[serde(default = "default_plate_mass")]
+    pub mass: f32,
+    /// Spring constant in N/m (defaults to `7200.0`).
+    #[serde(default = "default_stiffness")]
+    pub stiffness: f32,
+    /// Viscous damping in N·s/m (defaults to `670.0`, ζ ≈ 0.84 at 22 kg).
+    #[serde(default = "default_damping")]
+    pub damping: f32,
+    /// Minimum vertical travel relative to `rest_y` in metres (default `-0.075`).
+    #[serde(default = "default_min_travel")]
+    pub min_travel: f32,
+    /// Maximum vertical travel relative to `rest_y` in metres (default `+0.01`).
+    #[serde(default = "default_max_travel")]
+    pub max_travel: f32,
+}
+
+impl Default for Spring {
+    fn default() -> Self {
+        Self::new(0.)
+    }
 }
 
 impl Spring {
+    pub fn new(rest_y: f32) -> Self {
+        Self {
+            rest_y,
+            velocity: 0.,
+            mass: PLATE_MASS,
+            stiffness: DEFAULT_STIFFNESS,
+            damping: DEFAULT_DAMPING,
+            min_travel: DEFAULT_MIN_TRAVEL,
+            max_travel: DEFAULT_MAX_TRAVEL,
+        }
+    }
+
+    pub fn validate(self) -> Result<()> {
+        ensure!(
+            self.rest_y.is_finite()
+                && self.velocity.is_finite()
+                && self.mass.is_finite()
+                && self.mass > 0.
+                && self.stiffness.is_finite()
+                && self.stiffness >= 0.
+                && self.damping.is_finite()
+                && self.damping >= 0.
+                && self.min_travel.is_finite()
+                && self.max_travel.is_finite()
+                && self.min_travel <= self.max_travel,
+            "invalid spring plate parameters"
+        );
+        Ok(())
+    }
+
     pub fn advance(&mut self, plate: &mut Mat4, dt: f32) {
         let old_y = plate.w_axis.y;
-        self.velocity += (-7200. * (old_y - self.rest_y) - 670. * self.velocity) * dt / PLATE_MASS;
+        self.velocity += (-self.stiffness * (old_y - self.rest_y) - self.damping * self.velocity)
+            * dt
+            / self.mass;
         let y = old_y + self.velocity * dt;
         plate.w_axis.y = self.clamp_height(y);
         if y != plate.w_axis.y {
@@ -34,7 +108,7 @@ impl Spring {
     }
 
     pub fn clamp_height(self, y: f32) -> f32 {
-        y.clamp(self.rest_y - 0.075, self.rest_y + 0.01)
+        y.clamp(self.rest_y + self.min_travel, self.rest_y + self.max_travel)
     }
 }
 
@@ -102,6 +176,14 @@ impl SpringSet {
         self.plates.get(&id).is_some_and(|sp| sp.active)
     }
 
+    /// Active plate's mass in kg, or `None` if `id` is not an active simulated spring plate.
+    pub fn active_mass(&self, id: Id) -> Option<f32> {
+        self.plates
+            .get(&id)
+            .filter(|sp| sp.active)
+            .map(|sp| sp.spring.mass)
+    }
+
     pub fn apply_impulse(&mut self, plate_id: Id, dv: f32, dy: f32) {
         if let Some(sp) = self.plates.get_mut(&plate_id) {
             sp.spring.velocity += dv;
@@ -137,10 +219,7 @@ impl World {
             self.entities.contains_key(&id),
             "unknown spring plate owner {id}"
         );
-        ensure!(
-            spring.rest_y.is_finite() && spring.velocity.is_finite(),
-            "non-finite spring plate state"
-        );
+        spring.validate()?;
         self.set_typed_component(id, SPRING, spring);
         Ok(())
     }

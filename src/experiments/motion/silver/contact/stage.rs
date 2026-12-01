@@ -103,6 +103,8 @@ impl SimulationSystem for Prepare {
                     Arc::make_mut(layer).reset();
                 }
                 c.lod_transition = None;
+                c.prev_lod_pose = None;
+                c.graph_phases.clear();
                 (c.pelvis, c.reach, c.palm_load) = (0., 0., 0.);
                 p.transition = None;
                 p.search_in = 0;
@@ -194,8 +196,9 @@ impl SimulationSystem for Prepare {
             {
                 let mut vault_root = root;
                 vault_root.w_axis.y = match previous.as_deref() {
+                    // Ballistic prediction with the solver's own gravity (parent frame).
                     Some(m) if m.support.is_none() => {
-                        actual_root.w_axis.y + m.velocity.y * dt - 0.5 * 9.81 * dt * dt
+                        actual_root.w_axis.y + m.velocity.y * dt + 0.5 * m.gravity.y * dt * dt
                     }
                     _ => actual_root.w_axis.y,
                 };
@@ -231,16 +234,21 @@ impl SimulationSystem for Prepare {
                     load: c.palm_load,
                     fraction: c.grip_fraction,
                 });
-            cx.set_bound_state(
-                id,
-                PROPOSED,
-                ProposedMotion::next(
-                    previous.as_deref(),
-                    RootMotionRequest::new(root)?,
-                    inherited_velocity,
-                    grip,
-                )?,
+            let mut proposal = ProposedMotion::next(
+                previous.as_deref(),
+                RootMotionRequest::new(root)?,
+                inherited_velocity,
+                grip,
             )?;
+            // Authored takeoff: the mover applies it only if the body is supported this substep.
+            if let Some(play) = c.play {
+                proposal.launch = c.section.launch(play).map(|(speed, scale)| Launch {
+                    horizontal_velocity: play.forward() * speed,
+                    vertical_scale: scale,
+                });
+                proposal.track_landing = play.launched && !play.landed;
+            }
+            cx.set_bound_state(id, PROPOSED, proposal)?;
             cx.set_bound_state(id, SETTING, c)?;
             cx.set_bound_state(id, PLAYER, p)
         })

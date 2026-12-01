@@ -149,6 +149,7 @@ pub(super) fn command(w: &mut World, id: Id, arg: &str) -> Result<String> {
     if c.graph != next {
         c.graph = next;
         c.graph_seconds = 0.;
+        c.graph_phases.clear();
         w.set_typed_component(id, SETTING, c);
     }
     Ok(format!(

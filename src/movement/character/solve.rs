@@ -1,0 +1,387 @@
+//! Solve one character root substep against the shared collision snapshot: carrier motion,
+//! traction, launches, gravity and grip lift, swept solids, support acquisition and landing.
+use super::{
+    CHARACTER_BODY, MotionEvents, PROPOSED, ProposedMotion, RESOLVED, ResolvedMotion,
+    body::{CharacterBody, PreviousFace},
+};
+use crate::{
+    engine::SystemContext,
+    movement::RootMotionRequest,
+    physics::{
+        CollisionWorld, SpringSet, SupportFace,
+        collision::Bounds,
+        kinematic::{SlideQuery, slide_capsule, solid, support_faces},
+    },
+    scene::{Id, MotionPolicy, PhysicsParticipation},
+};
+use anyhow::{Context, Result};
+use glam::{Mat4, Vec3};
+
+pub(super) struct Solved {
+    pub actor: Id,
+    pub step: u64,
+    pub blocking_normal: Option<Vec3>,
+    pub request: RootMotionRequest,
+    pub before: Mat4,
+    pub policy: MotionPolicy,
+    pub body: CharacterBody,
+    pub spring_impulse: Option<(Id, f32, f32)>,
+    pub faces: Vec<SupportFace>,
+    pub events: MotionEvents,
+}
+
+const PLANAR: Vec3 = Vec3::new(1., 0., 1.);
+
+/// `None` when the actor has no proposal yet (no producer has run for it).
+pub(super) fn solve(
+    actor: Id,
+    cx: &SystemContext<'_>,
+    dt: f32,
+    springs: &SpringSet,
+    query: &CollisionWorld,
+) -> Result<Option<Solved>> {
+    let Some(motion) = cx.component::<ProposedMotion>(actor, PROPOSED)? else {
+        return Ok(None);
+    };
+    let motion = *motion;
+    motion.validate_after(cx.component::<ResolvedMotion>(actor, RESOLVED)?.as_deref())?;
+    let mut body = cx
+        .component::<CharacterBody>(actor, CHARACTER_BODY)?
+        .context("missing character body")?
+        .into_owned();
+    let settings = body.settings;
+    let before_root = cx.local(actor)?.context("missing character root")?;
+    let events = MotionEvents::default();
+    if let Some(velocity) = motion.inherited_velocity {
+        body.reset_motion(before_root.w_axis.truncate());
+        body.particle.momentum = velocity * body.particle.mass;
+    }
+    let request = motion.root;
+    let policy = cx.motion_policy(actor, MotionPolicy::DYNAMIC)?;
+    let spring_impulse: Option<(Id, f32, f32)> = None;
+    let start = before_root.w_axis.truncate();
+    let target = request.target_local().w_axis.truncate();
+    let predicted =
+        start + body.particle.velocity() * dt - Vec3::Y * (0.5 * body.gravity * dt * dt);
+    // Include both feet and the root sweep. While tracking a landing retain distant candidates.
+    let margin = Vec3::new(
+        body.capsule.radius.max(0.75),
+        0.4,
+        body.capsule.radius.max(0.75),
+    );
+    let mut area = Bounds {
+        lo: start.min(target).min(predicted) - margin,
+        hi: start.max(target).max(predicted) + margin + Vec3::Y * body.capsule.height,
+    };
+    if motion.track_landing {
+        let end = start + body.particle.velocity() * 3.;
+        area.lo = area.lo.min(end - Vec3::Y * (4.5 * body.gravity) - margin);
+        area.hi = area.hi.max(end + margin);
+    }
+    let mut candidates = if policy.physics != PhysicsParticipation::Off {
+        query.near(actor, body.capsule, area)
+    } else {
+        vec![]
+    };
+    // A missing sample after hot rebinding is a discontinuity. Persisted face poses only seed
+    // the first snapshot after load.
+    let saved_faces = if query.restore_history {
+        body.previous_faces.clone()
+    } else {
+        Vec::new()
+    };
+    let prior = |id: Id| {
+        saved_faces
+            .iter()
+            .find(|(k, _)| *k == id)
+            .map(|(_, p)| p.pose())
+    };
+    let mut floors = support_faces(
+        actor,
+        &candidates,
+        springs,
+        query,
+        prior,
+        settings.walkable_normal_y,
+        dt,
+    );
+    if body.support.is_some_and(|id| {
+        !candidates
+            .iter()
+            .any(|c| c.id == id && (c.previous.is_some() || query.restore_history))
+    }) {
+        body.support = None;
+        body.base_velocity = Vec3::ZERO;
+    }
+    if policy.physics != PhysicsParticipation::Simulated {
+        let resolved = request.resolve(policy, before_root, None)?;
+        let at = resolved.w_axis.truncate();
+        let velocity = (at - before_root.w_axis.truncate()) / dt;
+        body.reset_motion(at);
+        body.particle.momentum = velocity * body.particle.mass;
+        body.support = SupportFace::highest_below(at, &floors, at.y + settings.max_step)
+            .filter(|(_, point)| point.y >= at.y - settings.max_step)
+            .map(|(face, _)| face.id);
+        body.previous_faces
+            .extend(floors.iter().map(|f| (f.id, PreviousFace::of(*f))));
+        return Ok(Some(Solved {
+            actor,
+            step: motion.step,
+            blocking_normal: None,
+            before: before_root,
+            request,
+            policy,
+            body,
+            spring_impulse,
+            faces: floors,
+            events,
+        }));
+    }
+    let mut step = StepOut {
+        springs,
+        spring_impulse,
+        events,
+        dt,
+    };
+    let previous_support = body.support;
+    let active_spring_support = previous_support.filter(|&id| springs.is_active(id));
+    let support_face = previous_support.and_then(|id| floors.iter().find(|f| f.id == id).copied());
+    let mut base = support_face.map_or(Vec3::ZERO, |f| f.velocity_at(body.particle.position));
+    if active_spring_support.is_some() {
+        base.y = 0.;
+    }
+    let before = body.particle.position;
+    apply_drive_and_launch(
+        &mut body,
+        &motion,
+        support_face,
+        base,
+        active_spring_support,
+        &mut step,
+    );
+    let mut acceleration = -body.gravity * Vec3::Y;
+    if body.support.is_none()
+        && let Some(grip) = motion.grip
+        && query.permits_grip(grip.support, body.capsule.mask)
+    {
+        let lift = grip.fraction * body.gravity * grip.load;
+        acceleration += Vec3::Y * lift;
+        body.palm_impulse += body.particle.mass * lift * dt;
+    }
+    body.particle.advance(acceleration, dt);
+    // Carrier impulses and launches can send the capsule beyond the initial velocity prediction.
+    let end = body.particle.position;
+    let radius = Vec3::new(body.capsule.radius, 0., body.capsule.radius);
+    let swept = Bounds {
+        lo: before.min(end) - radius,
+        hi: before.max(end) + radius + Vec3::Y * body.capsule.height,
+    };
+    if swept.lo.cmplt(area.lo).any() || swept.hi.cmpgt(area.hi).any() {
+        candidates = query.near(actor, body.capsule, area.union(swept));
+        floors = support_faces(
+            actor,
+            &candidates,
+            springs,
+            query,
+            prior,
+            settings.walkable_normal_y,
+            dt,
+        );
+    }
+    let slide = slide_capsule(
+        SlideQuery {
+            shape: body.capsule,
+            start: before,
+            end: body.particle.position,
+            dt,
+            friction: settings.wall_friction,
+            walkable_normal_y: settings.walkable_normal_y,
+        },
+        &candidates,
+        solid,
+        &mut body.particle,
+    );
+    body.particle.position = slide.end;
+    let blocking_normal = slide.blocking;
+    resolve_support_contact(&mut body, before, &motion, &floors, &mut step);
+    body.base_velocity = if body.support == previous_support && body.support.is_some() {
+        base
+    } else {
+        body.support
+            .and_then(|id| floors.iter().find(|s| s.id == id))
+            .map_or(Vec3::ZERO, |s| s.velocity_at(body.particle.position))
+    };
+    if body.support.is_some_and(|id| springs.is_active(id)) {
+        body.base_velocity.y = 0.;
+    }
+    body.previous_faces.clear();
+    body.previous_faces
+        .extend(floors.iter().map(|s| (s.id, PreviousFace::of(*s))));
+    Ok(Some(Solved {
+        actor,
+        step: motion.step,
+        blocking_normal,
+        before: before_root,
+        request,
+        policy,
+        body,
+        spring_impulse: step.spring_impulse,
+        faces: floors,
+        events: step.events,
+    }))
+}
+
+struct StepOut<'a> {
+    springs: &'a SpringSet,
+    spring_impulse: Option<(Id, f32, f32)>,
+    events: MotionEvents,
+    dt: f32,
+}
+
+/// Apply carrier velocity sync and either a takeoff `Launch` or bounded slope/air traction.
+fn apply_drive_and_launch(
+    body: &mut CharacterBody,
+    motion: &ProposedMotion,
+    support_face: Option<SupportFace>,
+    base: Vec3,
+    active_spring_support: Option<Id>,
+    step: &mut StepOut<'_>,
+) {
+    let dt = step.dt;
+    let settings = body.settings;
+    let was_grounded = body.support.is_some();
+    if was_grounded {
+        body.particle
+            .impulse((base - body.base_velocity) * body.particle.mass);
+    }
+    step.events.was_grounded = was_grounded;
+    step.events.carrier_velocity = base;
+    let mass = body.particle.mass;
+    let before = body.particle.position;
+    let goal = motion.root.target_local().w_axis.truncate();
+    if let Some(launch) = motion.launch.filter(|_| was_grounded) {
+        let dv = launch.horizontal_velocity * PLANAR - (body.particle.velocity() - base) * PLANAR;
+        let impulse = dv * mass + Vec3::Y * (body.jump_impulse * launch.vertical_scale);
+        if let Some(plate_id) = active_spring_support
+            && let Some(plate_mass) = step.springs.active_mass(plate_id)
+        {
+            step.spring_impulse = Some((plate_id, -impulse.y / plate_mass, 0.));
+        }
+        body.particle.impulse(impulse);
+        body.support = None;
+        body.flight_time = 0.;
+        body.palm_impulse = 0.;
+        step.events.launched = true;
+        return;
+    }
+    let desired_horiz = (goal - before) * PLANAR / dt;
+    let weight_impulse = mass * body.gravity * dt;
+    let impulse = if was_grounded {
+        match support_face.filter(|f| f.normal.y < 0.9999) {
+            // Project desired horizontal velocity onto the slope tangent; scale traction by normal force.
+            Some(face) => {
+                let desired_tangent = face.project_horizontal_velocity(desired_horiz);
+                let rel = body.particle.velocity() - base;
+                let current_tangent = rel - face.normal * rel.dot(face.normal);
+                ((desired_tangent - current_tangent) * mass)
+                    .clamp_length_max(settings.traction * weight_impulse * face.normal.y)
+            }
+            None => {
+                let current_horiz = (body.particle.velocity() - base) * PLANAR;
+                ((desired_horiz - current_horiz) * mass)
+                    .clamp_length_max(settings.traction * weight_impulse)
+            }
+        }
+    } else if settings.air_control > 0. {
+        let current_horiz = body.particle.velocity() * PLANAR;
+        ((desired_horiz - current_horiz) * mass)
+            .clamp_length_max(settings.air_control * settings.traction * weight_impulse)
+    } else {
+        Vec3::ZERO
+    };
+    body.particle.impulse(impulse);
+}
+
+/// Acquire walkable support (step snap or continuous sweep), apply landing/spring impulse,
+/// and track airborne flight time and landing ETA.
+fn resolve_support_contact(
+    body: &mut CharacterBody,
+    before: Vec3,
+    motion: &ProposedMotion,
+    floors: &[SupportFace],
+    step: &mut StepOut<'_>,
+) {
+    let dt = step.dt;
+    let settings = body.settings;
+    let end = body.particle.position;
+    let grounded = body.support.is_some();
+    let mut contact = if grounded {
+        SupportFace::highest_below(end, floors, before.y + settings.max_step)
+            .filter(|(_, p)| p.y >= before.y - settings.max_step)
+            .map(|(s, p)| (1., s, p))
+    } else {
+        None
+    };
+    if contact.is_none() {
+        contact = floors
+            .iter()
+            .filter_map(|&surface| {
+                surface
+                    .sweep(before, end, surface.carry(before, dt) - before)
+                    .map(|(t, p)| (t, surface, p))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+    }
+    body.support = contact.map(|(_, s, _)| s.id);
+    if grounded && contact.is_none() {
+        body.flight_time = dt;
+    } else if !grounded {
+        body.flight_time += contact.map_or(dt, |(t, _, _)| dt * t);
+    }
+    if contact.is_none() && (motion.track_landing || step.events.launched) {
+        step.events.landing_eta = floors
+            .iter()
+            .filter_map(|f| f.landing_time(end, body.particle.velocity(), body.gravity))
+            .min_by(f32::total_cmp);
+    }
+    if let Some((fraction, surf, at)) = contact {
+        let plate_mass = step.springs.active_mass(surf.id);
+        let inv_mass = plate_mass.map_or(0., |m| 1. / m);
+        let impulse = body.particle.contact(
+            surf.normal,
+            surf.velocity_at(at),
+            inv_mass,
+            if grounded {
+                0.
+            } else {
+                settings.landing_friction
+            },
+        );
+        if grounded {
+            body.particle.position.y = at.y;
+        } else {
+            // Sweep returns the impact point expressed on the end-of-step face.
+            body.particle.position =
+                at + (body.particle.velocity() - surf.velocity_at(at)) * dt * (1. - fraction);
+            if let Some(point) = surf.below(body.particle.position) {
+                body.particle.position.y = point.y;
+            }
+        }
+        if let Some(m) = plate_mass {
+            let dv = -impulse.y / m;
+            let remaining = if grounded { dt } else { dt * (1. - fraction) };
+            let dy = dv * remaining;
+            match &mut step.spring_impulse {
+                Some((id, prev_dv, prev_dy)) if *id == surf.id => {
+                    *prev_dv += dv;
+                    *prev_dy += dy;
+                }
+                _ => step.spring_impulse = Some((surf.id, dv, dy)),
+            }
+        }
+        if !grounded {
+            body.landing_impulse = impulse.dot(surf.normal);
+            step.events.landed_at = Some(body.particle.position);
+        }
+    }
+}

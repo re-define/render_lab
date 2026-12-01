@@ -16,8 +16,12 @@ pub const CONTROL: &str = "engine.motion.linear_control";
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct LinearControl {
     pub speed: f32,
+    /// Horizontal traction limit while supported (m/s²). Equivalent to `μ·g` for a friction drive.
     #[serde(default = "default_max_acceleration")]
     pub max_acceleration: f32,
+    /// Fraction of `max_acceleration` available without support under gravity (0 = ballistic).
+    #[serde(default)]
+    pub air_control: f32,
     #[serde(default)]
     pub(super) engaged: bool,
 }
@@ -25,6 +29,15 @@ pub struct LinearControl {
 impl LinearControl {
     pub fn is_engaged(self) -> bool {
         self.engaged
+    }
+
+    /// Traction authority in `[0, 1]` for a body with the given support and constant acceleration.
+    pub(super) fn authority(self, body: &super::LinearBody) -> f32 {
+        if body.support.is_some() || body.acceleration == glam::Vec3::ZERO {
+            1.
+        } else {
+            self.air_control.clamp(0., 1.)
+        }
     }
 }
 
@@ -78,10 +91,10 @@ impl World {
         );
         self.linear_body(id)?
             .context("linear control requires a body")?;
-        let (engaged, max_acceleration) = self
+        let (engaged, max_acceleration, air_control) = self
             .typed_component::<LinearControl>(id, CONTROL)?
-            .map_or((false, default_max_acceleration()), |c| {
-                (c.engaged, c.max_acceleration)
+            .map_or((false, default_max_acceleration(), 0.), |c| {
+                (c.engaged, c.max_acceleration, c.air_control)
             });
         self.set_typed_component(
             id,
@@ -89,6 +102,7 @@ impl World {
             LinearControl {
                 speed,
                 max_acceleration,
+                air_control,
                 engaged,
             },
         );

@@ -87,11 +87,11 @@ impl Section {
             .context("missing contact actor")?
             .local = Mat4::from_rotation_translation(Quat::from_rotation_y(reference.yaw), entry);
         let mut b = w
-            .typed_component::<dynamics::Body>(id, dynamics::BODY)?
+            .typed_component::<CharacterBody>(id, CHARACTER_BODY)?
             .context("missing character body")?
             .into_owned();
         b.reset_motion(entry);
-        w.set_typed_component(id, dynamics::BODY, b);
+        w.set_typed_component(id, CHARACTER_BODY, b);
         c.palm_load = 0.;
         c.section = self;
         c.play = Some(reference.start(&clip, self, c, entry));
@@ -183,6 +183,36 @@ pub(super) fn validate_actions(actions: &profile::Actions) -> Result<()> {
             .validate(section.clip().unwrap().end())?;
     }
     Ok(())
+}
+
+/// Fold the mover's discrete outcomes for this substep into the authored playback: carrier
+/// drift while supported, takeoff, ballistic time-stretching of the jump pose, and touchdown.
+pub(super) fn apply_motion_events(
+    c: &mut Contact,
+    events: &crate::movement::character::MotionEvents,
+    flight_time: f32,
+    dt: f32,
+) {
+    let section = c.section;
+    let Some(play) = &mut c.play else {
+        return;
+    };
+    if events.was_grounded {
+        play.ground_offset += events.carrier_velocity * Vec3::new(1., 0., 1.) * dt;
+    }
+    if events.launched {
+        play.launched = true;
+    }
+    if !play.launched || play.landed {
+        return;
+    }
+    if let Some(at) = events.landed_at {
+        section.land(play, at);
+    } else if section == Section::Gap
+        && let Some(remaining) = events.landing_eta
+    {
+        section.sample_flight(play, flight_time, remaining);
+    }
 }
 
 /// Actor-parent frame of the course. Playback freezes its destination when an action starts.

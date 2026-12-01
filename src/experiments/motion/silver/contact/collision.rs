@@ -1,31 +1,11 @@
-//! Character-clock collision snapshot backed by `crate::physics::world::CollisionWorld`.
+//! Character-clock collision snapshot (`crate::movement::character::register_collision`) tests.
 use super::*;
-use crate::{
-    engine::SimulationData::{Component, LocalTransformsById, Resource as SimResource},
-    physics::{CHARACTER_COLLISION, CollisionPublisherSpec, TURNTABLE, world::register_bound},
-};
+use crate::physics::CHARACTER_COLLISION;
 
-pub(super) fn register(w: &World, schedule: &mut Schedule) -> Result<()> {
-    register_bound(
-        w,
-        schedule,
-        CollisionPublisherSpec {
-            domain: character_clock(),
-            resource_key: CHARACTER_COLLISION,
-            actor_component: SETTING,
-            after: &[TURNTABLE],
-            reads: &[
-                LocalTransformsById,
-                Component(MOTION_POLICY),
-                Component(TURNTABLE),
-                SimResource(CHARACTER_COLLISION),
-            ],
-            writes: &[SimResource(CHARACTER_COLLISION)],
-        },
-    )
+fn register(w: &World, schedule: &mut Schedule) -> Result<()> {
+    crate::movement::character::register_collision(w, schedule, character_clock(), CHARACTER_BODY)
 }
 
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
@@ -44,7 +24,7 @@ mod tests {
             parent: Some(frame),
             ..Default::default()
         });
-        w.set_setting(actor, SETTING, serde_json::json!({}));
+        w.set_typed_component(actor, CHARACTER_BODY, CharacterBody::new(Vec3::ZERO));
         let late_shape = w.spawn(Entity {
             local: Mat4::from_translation(Vec3::X * 100.),
             ..Default::default()
@@ -144,12 +124,16 @@ mod tests {
                 .is_some()
         );
         // Nothing samples geometry while every character is detached.
-        Arc::make_mut(&mut w).remove_typed_component(actor, SETTING);
+        Arc::make_mut(&mut w).remove_typed_component(actor, CHARACTER_BODY);
         for x in [1., 2., 3.] {
             Arc::make_mut(&mut w).set_local(new_wall, Mat4::from_translation(Vec3::X * x))?;
             tick(&mut schedule, &mut w)?;
         }
-        Arc::make_mut(&mut w).set_setting(actor, SETTING, serde_json::json!({}));
+        Arc::make_mut(&mut w).set_typed_component(
+            actor,
+            CHARACTER_BODY,
+            CharacterBody::new(Vec3::ZERO),
+        );
         tick(&mut schedule, &mut w)?;
         let query = w.simulation_resources[CHARACTER_COLLISION]
             .downcast_ref::<crate::physics::CollisionWorld>()
@@ -180,11 +164,11 @@ mod tests {
             c.play = None;
             world.set_typed_component(actor, SETTING, c);
             world.set_local(actor, Mat4::from_translation(at))?;
-            let mut body = dynamics::Body::new(at);
+            let mut body = CharacterBody::new(at);
             body.capsule.mask = 1;
             body.particle.momentum = Vec3::new(4., 6., 0.) * body.particle.mass;
             let cap = body.capsule;
-            world.set_typed_component(actor, dynamics::BODY, body);
+            world.set_typed_component(actor, CHARACTER_BODY, body);
             let parent = world.spawn(Entity {
                 local: Mat4::from_translation(Vec3::X * 8.),
                 ..Default::default()

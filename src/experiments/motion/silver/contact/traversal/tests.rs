@@ -127,7 +127,7 @@ fn vault(visual: bool, grip: f32) -> Result<Vec<Sample>> {
         let proposal = w.typed_component::<ProposedMotion>(id, PROPOSED)?.unwrap();
         let resolved = w.typed_component::<ResolvedMotion>(id, RESOLVED)?.unwrap();
         let body = w
-            .typed_component::<dynamics::Body>(id, dynamics::BODY)?
+            .typed_component::<CharacterBody>(id, CHARACTER_BODY)?
             .unwrap();
         assert_eq!((proposal.step, resolved.step), (step, step));
         assert_eq!(resolved.root_local, w.entities[&id].local);

@@ -2,11 +2,11 @@ use anyhow::Result;
 use glam::{Mat4, Quat, Vec2, Vec3};
 use render_lab::{
     animation::{
-        AdditiveTask, BaseTrait, BlendSample1D, EvalTask, EvaluationPlan, HumanoidRig,
-        InjectedPose, MoverDataInterface, PalmMarker, ParamValue, ParameterBag, PoseGraph,
-        PoseScratch, RigMap, RigPose, SamplePair, SimLod, StackedTrait, SyncGroupTable,
-        TransformTRS, UpdateContext, apply_additive_rotations, children_map,
-        sample_resolved_rotation,
+        AdditiveTask, BaseTrait, BlendSample1D, EvalTask, EvaluationPlan, FOOT_PLACEMENT, HAND_IK,
+        HumanoidRig, InjectedPose, LayerPhases, MoverDataInterface, PHYSICAL_LIMBS, PalmMarker,
+        ParamValue, ParameterBag, PoseGraph, PoseScratch, RigMap, RigPose, SamplePair, SimLod,
+        StackedTrait, SyncGroupTable, TransformTRS, UpdateContext, apply_additive_rotations,
+        children_map, sample_resolved_rotation,
     },
     engine::Schedule,
     experiments::motion::silver,
@@ -87,6 +87,7 @@ fn uaf_trait_stack_blend_space_additive_sync_group_and_injection_vm() -> Result<
 
     let program = graph.compile(&channels, &clips)?;
     let mut plan = EvaluationPlan::default();
+    let mut phases = LayerPhases::default();
     let mut params = ParameterBag::default();
     let mut sync = SyncGroupTable::default();
     sync.set_leader_phase("locomotion", 0.25);
@@ -113,8 +114,10 @@ fn uaf_trait_stack_blend_space_additive_sync_group_and_injection_vm() -> Result<
 
     program.update(
         &mut plan,
+        &mut phases,
         &UpdateContext {
             seconds: 0.4,
+            dt: 1. / 60.,
             hz: 30.0,
             params: &params,
             mover: &mover,
@@ -147,8 +150,10 @@ fn uaf_trait_stack_blend_space_additive_sync_group_and_injection_vm() -> Result<
     mover.sim_lod = SimLod::Medium;
     program.update(
         &mut plan,
+        &mut phases,
         &UpdateContext {
             seconds: 0.4,
+            dt: 1. / 60.,
             hz: 30.0,
             params: &params,
             mover: &mover,
@@ -158,25 +163,25 @@ fn uaf_trait_stack_blend_space_additive_sync_group_and_injection_vm() -> Result<
             clips: &clips,
         },
     )?;
-    assert!(
-        !plan
-            .tasks
-            .iter()
-            .any(|t| matches!(t, EvalTask::HandIk | EvalTask::PhysicalLimbs))
-    );
-    assert!(
-        plan.tasks
-            .iter()
-            .any(|t| matches!(t, EvalTask::FootPlacement))
-    );
+    let nodes = program.procedural_nodes();
+    assert!(!plan.tasks.iter().any(|t| matches!(
+        t,
+        EvalTask::Procedural { node } if nodes[*node] == HAND_IK || nodes[*node] == PHYSICAL_LIMBS
+    )));
+    assert!(plan.tasks.iter().any(|t| matches!(
+        t,
+        EvalTask::Procedural { node } if nodes[*node] == FOOT_PLACEMENT
+    )));
 
     // Coarse LOD prunes overlays, injections, FootPlacement, HandIk, and PhysicalLimbs.
     mover.sim_lod = SimLod::Coarse;
     params.set_float("lean_weight", 1.0)?;
     program.update(
         &mut plan,
+        &mut phases,
         &UpdateContext {
             seconds: 0.4,
+            dt: 1. / 60.,
             hz: 30.0,
             params: &params,
             mover: &mover,
@@ -374,13 +379,7 @@ fn dynamic_linear_body_collides_with_rotated_floor_wall_and_spring_plate() -> Re
         },
     )?;
     w.set_motion_policy(plate, MotionPolicy::DYNAMIC)?;
-    w.set_spring(
-        plate,
-        Spring {
-            rest_y: 0.10,
-            velocity: 0.,
-        },
-    )?;
+    w.set_spring(plate, Spring::new(0.10))?;
 
     let weight_id = w.spawn(Entity {
         local: Mat4::from_translation(Vec3::new(0., 0.6, 6.0)),
@@ -653,5 +652,453 @@ fn substep_render_interpolation_eliminates_144hz_beat_judder() -> Result<()> {
     // Direct teleport immediately clears substep interpolation history (zero smear).
     Arc::make_mut(&mut world).set_local(walker, Mat4::from_translation(Vec3::X * 10.0))?;
     assert!((sample_x(&mut smooth, &world)? - 10.0).abs() < 1e-6);
+    Ok(())
+}
+
+#[test]
+fn standalone_character_mover_works_without_scene_specific_modules() -> Result<()> {
+    use render_lab::{
+        engine::{
+            FixedDomain,
+            SimulationData::{Component, LocalTransformsById},
+            SimulationSystem, SystemAccess, SystemContext, SystemOrder, TransformBindings,
+            TransformTargets,
+        },
+        movement::{
+            RootMotionRequest,
+            character::{
+                CharacterBody, CharacterPhysics, Launch, MoverSettings, PROPOSED, ProposedMotion,
+                RESOLVED, ResolvedMotion, install as install_character,
+            },
+        },
+        physics::SPRING,
+    };
+    use std::time::Duration;
+
+    const PRODUCER: &str = "test.custom_producer";
+    struct CustomProducer {
+        actor: u64,
+        launch_on_step: u64,
+        desired_vx: f32,
+    }
+    impl SimulationSystem for CustomProducer {
+        fn order(&self) -> SystemOrder {
+            SystemOrder {
+                key: Some(PRODUCER),
+                after: &[],
+            }
+        }
+        fn access(&self) -> SystemAccess {
+            SystemAccess {
+                name: "Custom mover producer",
+                reads: &[Component(RESOLVED), LocalTransformsById],
+                writes: &[Component(PROPOSED)],
+            }
+        }
+        fn transform_targets(&self, _: &TransformBindings<'_>) -> Result<TransformTargets> {
+            Ok(TransformTargets {
+                reads: vec![self.actor],
+                writes: Vec::new(),
+            })
+        }
+        fn run(&self, cx: &mut SystemContext<'_>, dt: f32) -> Result<()> {
+            let prev = cx.component::<ResolvedMotion>(self.actor, RESOLVED)?;
+            let local = cx.local(self.actor)?.unwrap();
+            let mut target = local;
+            target.w_axis.x += self.desired_vx * dt;
+            let mut proposal =
+                ProposedMotion::next(prev.as_deref(), RootMotionRequest::new(target)?, None, None)?;
+            if proposal.step == self.launch_on_step {
+                proposal.launch = Some(Launch {
+                    horizontal_velocity: Vec3::new(1.5, 0., 0.),
+                    vertical_scale: 1.0,
+                });
+                proposal.track_landing = true;
+            } else if prev
+                .as_deref()
+                .is_some_and(|r| r.support.is_none() && r.step > self.launch_on_step)
+            {
+                proposal.track_landing = true;
+            }
+            cx.set_typed_component(self.actor, PROPOSED, proposal)
+        }
+    }
+
+    let mut w = World::default();
+    // Heavy custom spring plate engineered for an 80 kg character (static sag ≈ 0.056 m < 0.15 m travel).
+    let plate = w.spawn(Entity {
+        local: Mat4::from_scale_rotation_translation(
+            Vec3::new(4.0, 0.2, 4.0),
+            Quat::IDENTITY,
+            Vec3::new(0., -0.1, 0.),
+        ),
+        ..Default::default()
+    });
+    w.set_box_collider(
+        plate,
+        BoxCollider {
+            surface: BoxSurface::Platform,
+            ..Default::default()
+        },
+    )?;
+    w.set_motion_policy(plate, MotionPolicy::DYNAMIC)?;
+    w.set_spring(
+        plate,
+        Spring {
+            rest_y: -0.1,
+            velocity: 0.,
+            mass: 40.,
+            stiffness: 14_000.,
+            damping: 1_200.,
+            min_travel: -0.15,
+            max_travel: 0.02,
+        },
+    )?;
+
+    // Steep 42° ramp (normal.y ≈ 0.743 < walkable_normal_y 0.82 -> should block, not support).
+    let ramp = w.spawn(Entity {
+        local: Mat4::from_scale_rotation_translation(
+            Vec3::new(2.0, 0.2, 4.0),
+            Quat::from_rotation_z(42f32.to_radians()),
+            Vec3::new(2.2, 0.4, 0.),
+        ),
+        ..Default::default()
+    });
+    w.set_box_collider(ramp, BoxCollider::default())?;
+    w.set_motion_policy(ramp, MotionPolicy::FIXED_COLLIDER)?;
+
+    let actor = w.spawn(Entity {
+        local: Mat4::from_translation(Vec3::new(0., 0.01, 0.)),
+        ..Default::default()
+    });
+    let mut body = CharacterBody::new(Vec3::new(0., 0.01, 0.));
+    body.particle.mass = 80.;
+    body.jump_impulse = 80. * 2.8;
+    body.settings = MoverSettings {
+        walkable_normal_y: 0.82,
+        air_control: 0.25,
+        ..Default::default()
+    };
+    w.set_character_body(actor, body)?;
+    w.set_motion_policy(actor, MotionPolicy::DYNAMIC)?;
+    w.validate()?;
+
+    let domain = FixedDomain {
+        name: "custom-char",
+        step: Duration::from_secs_f64(1. / 60.),
+        max_steps: 4,
+    };
+    let mut schedule = Schedule::default();
+    schedule.add_fixed_system(
+        domain,
+        Arc::new(CustomProducer {
+            actor,
+            launch_on_step: 45,
+            desired_vx: 0.,
+        }),
+    )?;
+    install_character(
+        &w,
+        &mut schedule,
+        CharacterPhysics::new(domain, &[PRODUCER]),
+    )?;
+
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
+    let mut world = Arc::new(w);
+    let mut saw_launch = false;
+    let mut saw_eta = false;
+    let mut saw_land = false;
+    let mut sag_at_settle = 0f32;
+    for step in 1..=90 {
+        schedule.tick(&mut world, 1. / 60., &pool)?;
+        let resolved = world.resolved_motion(actor)?.unwrap();
+        if step == 40 {
+            sag_at_settle = -0.1 - world.entities[&plate].local.w_axis.y;
+        }
+        saw_launch |= resolved.events.launched;
+        saw_eta |= resolved.events.landing_eta.is_some();
+        saw_land |= resolved.events.landed_at.is_some();
+    }
+    assert!(
+        (0.045..0.070).contains(&sag_at_settle),
+        "80 kg character should settle near 0.056 m without bottoming out: sag={sag_at_settle}"
+    );
+    assert!(
+        saw_launch && saw_eta && saw_land,
+        "launch={saw_launch} eta={saw_eta} land={saw_land}"
+    );
+    assert!(world.entities.has_component(plate, SPRING));
+    Ok(())
+}
+
+#[test]
+fn blend_space_phase_is_continuous_and_custom_pose_operator_runs_by_lod() -> Result<()> {
+    use render_lab::animation::{PoseOperator, ProceduralContext, ProceduralRegistry};
+
+    let channels = vec!["pelvis".to_owned(), "head".to_owned()];
+    let clips = vec![(0..20, "walk".to_owned()), (20..36, "run".to_owned())];
+    let graph = PoseGraph {
+        parameters: Default::default(),
+        base: BaseTrait::BlendSpace1D {
+            parameter: "mover.speed".to_owned(),
+            samples: vec![
+                BlendSample1D {
+                    clip: "walk".to_owned(),
+                    position: 1.5,
+                    speed: 1.0,
+                },
+                BlendSample1D {
+                    clip: "run".to_owned(),
+                    position: 3.5,
+                    speed: 1.2,
+                },
+            ],
+            sync_group: None,
+        },
+        traits: vec![StackedTrait::Procedural {
+            node: "head_nod".to_owned(),
+            max_lod: SimLod::Medium,
+        }],
+    };
+    let program = graph.compile(&channels, &clips)?;
+    let mut plan = EvaluationPlan::default();
+    let mut phases = LayerPhases::default();
+    let params = ParameterBag::default();
+    let sync = SyncGroupTable::default();
+    let injections = BTreeMap::new();
+    let mut mover = MoverDataInterface {
+        planar_speed: 1.5,
+        sim_lod: SimLod::Medium,
+        ..Default::default()
+    };
+
+    // Advance 600 steps (10.0 s) at walk speed, then jump abruptly to run speed.
+    let dt = 1. / 60.;
+    for i in 0..600 {
+        program.update(
+            &mut plan,
+            &mut phases,
+            &UpdateContext {
+                seconds: f64::from(i) * f64::from(dt),
+                dt,
+                hz: 30.0,
+                params: &params,
+                mover: &mover,
+                sync_groups: &sync,
+                injections: &injections,
+                channels: &channels,
+                clips: &clips,
+            },
+        )?;
+    }
+    let phase_before = phases.slots[0];
+    mover.planar_speed = 3.5;
+    program.update(
+        &mut plan,
+        &mut phases,
+        &UpdateContext {
+            seconds: 10.0 + f64::from(dt),
+            dt,
+            hz: 30.0,
+            params: &params,
+            mover: &mover,
+            sync_groups: &sync,
+            injections: &injections,
+            channels: &channels,
+            clips: &clips,
+        },
+    )?;
+    let phase_after = phases.slots[0];
+    let delta = (phase_after - phase_before).rem_euclid(1.0);
+    let expected = dt * 30.0 * 1.2 / 16.0;
+    assert!(
+        (delta - expected).abs() < 1e-4,
+        "BlendSpace1D jumped phase on speed change: before={phase_before} after={phase_after} delta={delta} expected={expected}"
+    );
+
+    // Custom ProceduralRegistry operator runs at Medium LOD and is pruned at Coarse LOD.
+    struct HeadNod;
+    impl PoseOperator for HeadNod {
+        fn apply(&self, pose: &mut RigPose<'_>, _ctx: &ProceduralContext<'_>) -> Result<()> {
+            pose.local[0].rotation = Quat::from_rotation_x(0.25);
+            pose.forward();
+            Ok(())
+        }
+    }
+    let mut registry = ProceduralRegistry::default();
+    registry.register("head_nod", Arc::new(HeadNod));
+    assert!(plan.tasks.iter().any(|t| matches!(
+        t,
+        EvalTask::Procedural { node } if program.procedural_nodes()[*node] == "head_nod"
+    )));
+    assert!(registry.get("head_nod").is_some());
+
+    mover.sim_lod = SimLod::Coarse;
+    program.update(
+        &mut plan,
+        &mut phases,
+        &UpdateContext {
+            seconds: 10.0 + 2.0 * f64::from(dt),
+            dt,
+            hz: 30.0,
+            params: &params,
+            mover: &mover,
+            sync_groups: &sync,
+            injections: &injections,
+            channels: &channels,
+            clips: &clips,
+        },
+    )?;
+    assert!(!plan.tasks.iter().any(|t| matches!(
+        t,
+        EvalTask::Procedural { node } if program.procedural_nodes()[*node] == "head_nod"
+    )));
+    Ok(())
+}
+
+#[test]
+fn c1_inertialization_matches_outgoing_pose_and_velocity() -> Result<()> {
+    use render_lab::animation::InertialState;
+
+    let dt = 1. / 60.;
+    let omega = 3.0f32;
+    let prev_prev = [TransformTRS::new(
+        Vec3::new(0., 0.90, 0.),
+        Quat::from_rotation_y(0.2),
+        Vec3::ONE,
+    )];
+    let prev = [TransformTRS::new(
+        Vec3::new(0., 0.90 + 1.2 * dt, 0.),
+        Quat::from_rotation_y(0.2 + omega * dt),
+        Vec3::ONE,
+    )];
+    let target = [TransformTRS::new(
+        Vec3::new(0., 1.00, 0.),
+        Quat::from_rotation_y(0.8),
+        Vec3::ONE,
+    )];
+
+    let state = InertialState::from_pose_cut_c1(&prev_prev, &prev, &target, 0, dt).unwrap();
+    // C0 check at t = 0: applying the offset reproduces `prev` exactly.
+    let mut at_zero = target;
+    state.apply(&mut at_zero, 0);
+    assert!(at_zero[0].rotation.dot(prev[0].rotation).abs() > 0.99999);
+    assert!((at_zero[0].translation - prev[0].translation).length() < 1e-5);
+
+    // C1 check at t = 0+: initial derivative matches outgoing angular & linear velocity.
+    let eps = 1e-4f32;
+    let dv_rot = (state.joints[0].at(eps) - state.joints[0].at(0.)) / eps;
+    let dv_hip = (state.hip.at(eps) - state.hip.at(0.)) / eps;
+    assert!(
+        (dv_rot.y - omega).abs() < 0.05,
+        "joint angular velocity derivative mismatch: got {} expected {omega}",
+        dv_rot.y
+    );
+    assert!(
+        (dv_hip.y - 1.2).abs() < 0.05,
+        "hip linear velocity derivative mismatch: got {} expected 1.2",
+        dv_hip.y
+    );
+    Ok(())
+}
+
+#[test]
+fn linear_body_air_control_restitution_and_mass_weighted_xpbd() -> Result<()> {
+    // 1. Airborne LinearBody with default air_control=0 ignores horizontal input under gravity.
+    let mut w = World::default();
+    let floor = w.spawn(Entity {
+        local: Mat4::from_scale_rotation_translation(
+            Vec3::new(10., 0.2, 10.),
+            Quat::IDENTITY,
+            Vec3::new(0., -0.1, 0.),
+        ),
+        ..Default::default()
+    });
+    w.set_box_collider(floor, BoxCollider::default())?;
+    w.set_motion_policy(floor, MotionPolicy::FIXED_COLLIDER)?;
+
+    let airborne = w.spawn(Entity {
+        local: Mat4::from_translation(Vec3::new(0., 5.0, 0.)),
+        ..Default::default()
+    });
+    w.set_linear_body(airborne, LinearBody::default())?;
+    w.set_motion_policy(airborne, MotionPolicy::DYNAMIC)?;
+    w.enable_linear_control(airborne, 6.0)?;
+
+    // 2. Bouncy body (restitution = 0.7) rebounds upward off the floor.
+    let ball = w.spawn(Entity {
+        local: Mat4::from_translation(Vec3::new(2., 1.2, 0.)),
+        ..Default::default()
+    });
+    w.set_box_collider(
+        ball,
+        BoxCollider {
+            half_extents: Vec3::splat(0.15),
+            ..Default::default()
+        },
+    )?;
+    w.set_linear_body(
+        ball,
+        LinearBody {
+            restitution: 0.7,
+            ..Default::default()
+        },
+    )?;
+    w.set_motion_policy(ball, MotionPolicy::DYNAMIC)?;
+
+    let controls = MovementControls::new(Some(linear::DRIVER));
+    controls.apply(
+        &mut w,
+        airborne,
+        MoveIntent {
+            side: 1,
+            forward: 0,
+        },
+    )?;
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
+    let mut schedule = Schedule::default();
+    linear::register(&mut schedule)?;
+    let mut world = Arc::new(w);
+    let mut max_rebound_vy = 0f32;
+    for _ in 0..35 {
+        schedule.tick(&mut world, 1. / 60., &pool)?;
+        let vy = world.linear_body(ball)?.unwrap().momentum.y;
+        max_rebound_vy = max_rebound_vy.max(vy);
+    }
+    assert!(
+        world.entities[&airborne].local.w_axis.x.abs() < 1e-5,
+        "airborne linear body should remain ballistic with air_control=0: x={}",
+        world.entities[&airborne].local.w_axis.x
+    );
+    assert!(
+        max_rebound_vy > 1.5,
+        "bouncy linear body should rebound upward: max_vy={max_rebound_vy}"
+    );
+
+    // 3. Mass-weighted XPBD LimbIsland: heavier segments sag proportionally more at the same SI compliance.
+    let pose = [Vec3::ZERO, Vec3::X * 0.3, Vec3::X * 0.6];
+    let mut light = LimbIsland::new(pose);
+    let mut heavy = LimbIsland::new(pose);
+    let light_drive = LimbDrive {
+        compliance: 0.004,
+        damping: 10.,
+        masses: [1.0, 1.0],
+        bend: None,
+    };
+    let heavy_drive = LimbDrive {
+        masses: [3.0, 3.0],
+        ..light_drive
+    };
+    let env = LimbEnv::default();
+    for _ in 0..90 {
+        light.advance(pose, light_drive, &env)?;
+        heavy.advance(pose, heavy_drive, &env)?;
+    }
+    let light_sag = -light.advance(pose, light_drive, &env)?[2].y;
+    let heavy_sag = -heavy.advance(pose, heavy_drive, &env)?[2].y;
+    assert!(
+        heavy_sag > light_sag * 2.0,
+        "3x segment mass should sag >2x more at equal SI compliance: light={light_sag} heavy={heavy_sag}"
+    );
     Ok(())
 }

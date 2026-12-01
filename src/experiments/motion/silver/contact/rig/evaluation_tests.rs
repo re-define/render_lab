@@ -1,7 +1,8 @@
 use super::*;
 use crate::animation::{
-    EvalTask, EvaluationPlan, LayerSource, MoverDataInterface, Operation, ParameterBag, PoseGraph,
-    RotationLayer, SampleCache, StackedTrait, SyncGroupTable, UpdateContext, blend_rotation_layers,
+    EvalTask, EvaluationPlan, LayerPhases, LayerSource, MoverDataInterface, Operation,
+    ParameterBag, PoseGraph, RotationLayer, SampleCache, StackedTrait, SyncGroupTable,
+    UpdateContext, blend_rotation_layers,
 };
 
 fn setup(two_layers: bool) -> Result<(World, Stage, SilverMatcher)> {
@@ -121,8 +122,10 @@ fn study(two_layers: bool) -> Result<()> {
         pose.world.copy_from_slice(&start_world);
         s.program.update(
             &mut plan,
+            &mut LayerPhases::default(),
             &UpdateContext {
                 seconds: t,
+                dt: 0.,
                 hz: HZ,
                 params: &params,
                 mover: &mover,

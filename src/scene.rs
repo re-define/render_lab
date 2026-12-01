@@ -32,6 +32,30 @@ pub use tick::{ClockCheckpoint, TickRate};
 pub type Id = u64;
 pub const EMITTER: &str = "lab.lighting.emitter";
 
+/// Multiplicative (Fibonacci) hasher for dense `u64` entity IDs. Not DoS resistant; only
+/// used for transient per-substep maps whose keys come from the simulation itself.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct IdHasher(u64);
+impl std::hash::Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+    fn write_u64(&mut self, id: u64) {
+        self.0 = (self.0 ^ id).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+pub(crate) type IdMap<V> =
+    std::collections::HashMap<Id, V, std::hash::BuildHasherDefault<IdHasher>>;
+/// Transform at the start of the latest fixed substep for entities written during it, keyed by
+/// the clock that wrote them. Stored as raw `Mat4` so simulation commits never pay for TRS
+/// decomposition unless render interpolation actually samples the entity.
+pub(crate) type SubstepHistory = IdMap<(&'static str, Mat4)>;
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Mesh {
     pub positions: Vec<[f32; 3]>,
@@ -250,7 +274,7 @@ pub struct World {
     #[serde(skip)]
     binding_edits: BTreeMap<&'static str, u64>,
     #[serde(skip)]
-    pub(crate) substep_history: Arc<BTreeMap<Id, (&'static str, crate::animation::TransformTRS)>>,
+    pub(crate) substep_history: Arc<SubstepHistory>,
     #[serde(skip)]
     pub(crate) clock_alpha: BTreeMap<&'static str, f32>,
     #[serde(skip)]
@@ -286,12 +310,13 @@ impl World {
         if !enabled {
             return curr;
         }
-        let Some(&(clock, prev_trs)) = self.substep_history.get(&id) else {
+        let Some(&(clock, prev_mat)) = self.substep_history.get(&id) else {
             return curr;
         };
         let Some(&alpha) = self.clock_alpha.get(clock) else {
             return curr;
         };
+        let prev_trs = crate::animation::TransformTRS::from_mat4(prev_mat);
         let curr_trs = crate::animation::TransformTRS::from_mat4(curr);
         prev_trs.blend(curr_trs, alpha).to_mat4()
     }

@@ -71,6 +71,12 @@ impl SupportFace {
         })
     }
 
+    /// Override the walkable slope threshold (`normal.y >= min_normal_y`) without rebuilding the face.
+    pub fn with_min_normal_y(mut self, min_normal_y: f32) -> Self {
+        self.min_normal_y = min_normal_y.clamp(0., 1.);
+        self
+    }
+
     /// Sample the center and orientation of this same material face on an earlier box transform.
     pub(crate) fn prior_pose_on(self, old_world: Mat4) -> Option<(Vec3, Quat)> {
         if !old_world.is_finite() || old_world.determinant().abs() <= 1e-12 {

@@ -27,9 +27,7 @@ pub fn command(engine: &mut Engine, arg: &str) -> Result<String> {
         .context("selected entity has no contact controller")?;
     match arg.split_whitespace().collect::<Vec<_>>().as_slice() {
         ["limbs"] => {
-            return Ok(physical_pose::PhysicalPose::describe(
-                c.physical_pose.as_deref(),
-            ));
+            return Ok(physical_pose::describe(c.physical_pose.as_deref()));
         }
         [] | ["status"] => {
             if c.source.is_empty() {
@@ -60,7 +58,7 @@ pub fn command(engine: &mut Engine, arg: &str) -> Result<String> {
         ["physics"] => {
             let b = engine
                 .world
-                .typed_component::<dynamics::Body>(id, dynamics::BODY)?
+                .typed_component::<CharacterBody>(id, CHARACTER_BODY)?
                 .context("missing body")?;
             return Ok(format!(
                 "{} · gravity {:.2} m/s² · mass {:.1} kg · jump {:.1} N·s · velocity {:?} m/s · momentum {:?} kg·m/s · flight {:.3} s · landing normal impulse {:.2} N·s · palm {:.2} N·s",
@@ -82,7 +80,7 @@ pub fn command(engine: &mut Engine, arg: &str) -> Result<String> {
         [param @ ("gravity" | "impulse"), v] => {
             let mut b = engine
                 .world
-                .typed_component::<dynamics::Body>(id, dynamics::BODY)?
+                .typed_component::<CharacterBody>(id, CHARACTER_BODY)?
                 .context("missing body")?
                 .into_owned();
             let value = v.parse()?;
@@ -92,7 +90,7 @@ pub fn command(engine: &mut Engine, arg: &str) -> Result<String> {
                 b.jump_impulse = value;
             }
             b.validate()?;
-            Arc::make_mut(&mut engine.world).set_typed_component(id, dynamics::BODY, b);
+            Arc::make_mut(&mut engine.world).set_typed_component(id, CHARACTER_BODY, b);
             return Ok(format!("Contact {arg}"));
         }
         ["spin", speed] => {
@@ -153,9 +151,9 @@ fn edit_controller(engine: &mut Engine, id: Id, mut c: Contact, words: &[&str]) 
         }
         ["hand", v @ ("on" | "off")] => c.hand_ik = *v == "on",
         ["limbs", limb, args @ ..] if !args.is_empty() => {
-            physical_pose::PhysicalPose::edit(&mut c.physical_pose, limb, args)?
+            physical_pose::edit(&mut c.physical_pose, limb, args)?
         }
-        ["limbs", value] => physical_pose::PhysicalPose::configure(&mut c.physical_pose, value)?,
+        ["limbs", value] => physical_pose::configure(&mut c.physical_pose, value)?,
         ["grip", "off"] => c.grip_fraction = 0.,
         ["grip", "on"] => c.grip_fraction = default_grip_fraction(),
         ["grip", v] => {

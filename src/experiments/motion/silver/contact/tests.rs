@@ -74,7 +74,7 @@ fn plain_and_contact_characters_follow_their_own_clocks_after_membership_changes
     // A save can land between reattaching the component and its first physics tick.
     let at = world.entities[&b].local.w_axis.truncate();
     let old_body = world
-        .typed_component::<dynamics::Body>(b, dynamics::BODY)?
+        .typed_component::<CharacterBody>(b, CHARACTER_BODY)?
         .unwrap();
     assert!(at.distance(old_body.particle.position) > 0.15);
     let dir = tempfile::tempdir()?;
@@ -87,7 +87,7 @@ fn plain_and_contact_characters_follow_their_own_clocks_after_membership_changes
     let mut loaded = Arc::new(loaded);
     schedule.tick(&mut loaded, 1. / 60., &pool)?;
     let body = loaded
-        .typed_component::<dynamics::Body>(b, dynamics::BODY)?
+        .typed_component::<CharacterBody>(b, CHARACTER_BODY)?
         .unwrap();
     assert_eq!(
         body.particle.position,
@@ -273,7 +273,7 @@ fn walks_loads_plate_and_touches_with_the_skinned_vertex() -> Result<()> {
                 }
                 traversal::Section::Rail => {
                     palm_impulse = palm_impulse.max(
-                        w.typed_component::<dynamics::Body>(actor, dynamics::BODY)?
+                        w.typed_component::<CharacterBody>(actor, CHARACTER_BODY)?
                             .unwrap()
                             .palm_impulse,
                     );
@@ -486,8 +486,8 @@ fn saved_contact_substep_continues_with_same_load_and_pose() -> Result<()> {
         replay.tick(&mut loaded, 1. / 30., &pool)?;
         schedule.tick(&mut world, 1. / 60., &pool)?;
     }
-    let dynamics = |w: &World| -> Result<dynamics::Body> {
-        Ok(w.typed_component::<dynamics::Body>(id, dynamics::BODY)?
+    let dynamics = |w: &World| -> Result<CharacterBody> {
+        Ok(w.typed_component::<CharacterBody>(id, CHARACTER_BODY)?
             .unwrap()
             .into_owned())
     };
@@ -560,13 +560,13 @@ fn jump_height_time_and_range_respond_to_gravity_and_impulse() -> Result<()> {
         let landing = c.course.unwrap().landing;
         world.set_typed_component(actor, SETTING, c);
         let mut b = world
-            .typed_component::<dynamics::Body>(actor, dynamics::BODY)?
+            .typed_component::<CharacterBody>(actor, CHARACTER_BODY)?
             .unwrap()
             .into_owned();
         b.gravity = g;
         b.jump_impulse = j;
         let mass = b.particle.mass;
-        world.set_typed_component(actor, dynamics::BODY, b);
+        world.set_typed_component(actor, CHARACTER_BODY, b);
         let mut w = Arc::new(world);
         let mut schedule = Schedule::default();
         install(&w, &mut schedule)?;
@@ -578,7 +578,7 @@ fn jump_height_time_and_range_respond_to_gravity_and_impulse() -> Result<()> {
             let start = w.entities[&actor].local.w_axis.truncate();
             schedule.tick(&mut w, dt, &pool)?;
             let body = w
-                .typed_component::<dynamics::Body>(actor, dynamics::BODY)?
+                .typed_component::<CharacterBody>(actor, CHARACTER_BODY)?
                 .unwrap();
             let c = w.typed_component::<Contact>(actor, SETTING)?.unwrap();
             if c.play.is_some_and(|p| p.launched && !p.landed) {
@@ -627,7 +627,7 @@ fn a_missed_jump_hits_the_lower_floor_without_an_animation_event() -> Result<()>
     world.set_typed_component(actor, SETTING, c);
     let at = Vec3::new(0., 0., course::GAP_Z);
     world.set_local(actor, Mat4::from_translation(at))?;
-    world.set_typed_component(actor, dynamics::BODY, dynamics::Body::new(at));
+    world.set_typed_component(actor, CHARACTER_BODY, CharacterBody::new(at));
     let mut w = Arc::new(world);
     let mut schedule = Schedule::default();
     install(&w, &mut schedule)?;
@@ -636,7 +636,7 @@ fn a_missed_jump_hits_the_lower_floor_without_an_animation_event() -> Result<()>
         schedule.tick(&mut w, 1. / 60., &pool)?;
     }
     let b = w
-        .typed_component::<dynamics::Body>(actor, dynamics::BODY)?
+        .typed_component::<CharacterBody>(actor, CHARACTER_BODY)?
         .unwrap();
     assert_eq!(b.support, Some(service));
     let height = w.entities[&service].local.transform_point3(0.5 * Vec3::Y).y;
@@ -671,7 +671,7 @@ fn moving_decks_transfer_contact_velocity_and_replay_across_save_and_cadence() -
         }
         schedule.tick(&mut w, 1. / 60., &pool)?;
         let b = w
-            .typed_component::<dynamics::Body>(id, dynamics::BODY)?
+            .typed_component::<CharacterBody>(id, CHARACTER_BODY)?
             .unwrap();
         if b.support.is_none() {
             airborne_steps += 1;
@@ -714,13 +714,13 @@ fn moving_decks_transfer_contact_velocity_and_replay_across_save_and_cadence() -
     for _ in 0..16 {
         for _ in 0..2 {
             let before = w
-                .typed_component::<dynamics::Body>(id, dynamics::BODY)?
+                .typed_component::<CharacterBody>(id, CHARACTER_BODY)?
                 .unwrap();
             let grounded = before.support == Some(floor);
             let root = before.particle.position;
             s.tick(&mut w, 1. / 60., &one)?;
             let after = w
-                .typed_component::<dynamics::Body>(id, dynamics::BODY)?
+                .typed_component::<CharacterBody>(id, CHARACTER_BODY)?
                 .unwrap();
             if grounded && after.support.is_none() {
                 let expected_x = rate * (root.z - axis_center.z);
@@ -735,10 +735,10 @@ fn moving_decks_transfer_contact_velocity_and_replay_across_save_and_cadence() -
         }
         resumed_s.tick(&mut resumed, 1. / 30., &four)?;
         let a = w
-            .typed_component::<dynamics::Body>(id, dynamics::BODY)?
+            .typed_component::<CharacterBody>(id, CHARACTER_BODY)?
             .unwrap();
         let b = resumed
-            .typed_component::<dynamics::Body>(id, dynamics::BODY)?
+            .typed_component::<CharacterBody>(id, CHARACTER_BODY)?
             .unwrap();
         assert_eq!(a.support, b.support);
         assert!(a.particle.position.abs_diff_eq(b.particle.position, 2e-5));
@@ -895,7 +895,7 @@ fn fixed_kinematic_and_dynamic_roots_pass_actual_contacts_to_ik() -> Result<()> 
     assert_eq!(w.entities[&floor].local, floor_start);
     assert_eq!(w.entities[&plate].local, plate_start);
     assert_eq!(
-        w.typed_component::<dynamics::Body>(id, dynamics::BODY)?
+        w.typed_component::<CharacterBody>(id, CHARACTER_BODY)?
             .unwrap()
             .support,
         Some(floor)
@@ -906,7 +906,7 @@ fn fixed_kinematic_and_dynamic_roots_pass_actual_contacts_to_ik() -> Result<()> 
     }
     assert!(w.entities[&id].local.w_axis.z > actor_start.w_axis.z + 0.1);
     let body = w
-        .typed_component::<dynamics::Body>(id, dynamics::BODY)?
+        .typed_component::<CharacterBody>(id, CHARACTER_BODY)?
         .unwrap();
     assert!(
         w.typed_component::<ResolvedMotion>(id, RESOLVED)?
@@ -922,7 +922,7 @@ fn fixed_kinematic_and_dynamic_roots_pass_actual_contacts_to_ik() -> Result<()> 
     Arc::make_mut(&mut w).set_motion_policy(id, MotionPolicy::MOVING_COLLIDER)?;
     schedule.tick(&mut w, 1. / 60., &workers)?;
     assert_eq!(
-        w.typed_component::<dynamics::Body>(id, dynamics::BODY)?
+        w.typed_component::<CharacterBody>(id, CHARACTER_BODY)?
             .unwrap()
             .support,
         Some(floor)
@@ -934,7 +934,7 @@ fn fixed_kinematic_and_dynamic_roots_pass_actual_contacts_to_ik() -> Result<()> 
         schedule.tick(&mut w, 1. / 60., &workers)?;
     }
     let body = w
-        .typed_component::<dynamics::Body>(id, dynamics::BODY)?
+        .typed_component::<CharacterBody>(id, CHARACTER_BODY)?
         .unwrap();
     assert!(body.support.is_none() && body.particle.position.y < from);
     assert!(
@@ -1081,7 +1081,7 @@ fn file_backed_forest_advances_world_time_while_character_waits_for_colliders() 
         crossed |= (pos.z / 32.).floor() != (start.z / 32.).floor()
             || (pos.x / 32.).floor() != (start.x / 32.).floor();
         supported |= world
-            .typed_component::<dynamics::Body>(id, dynamics::BODY)?
+            .typed_component::<CharacterBody>(id, CHARACTER_BODY)?
             .unwrap()
             .support
             .is_some();
@@ -1174,10 +1174,10 @@ fn shared_platform_reduces_occupants_once_and_keeps_skeletons_independent() -> R
             });
         }
         w.set_typed_component(id, SETTING, c);
-        let mut b = dynamics::Body::new(at);
+        let mut b = CharacterBody::new(at);
         b.support = Some(plate);
         b.crowd_separation = false;
-        w.set_typed_component(id, dynamics::BODY, b);
+        w.set_typed_component(id, CHARACTER_BODY, b);
     }
     let mut single = w.clone();
     single
@@ -1350,14 +1350,7 @@ fn sidewalk_removes_ghost_plates_and_discovers_world_springs_crowd_separation_an
         },
     )?;
     w.set_motion_policy(shared_plank, MotionPolicy::DYNAMIC)?;
-    w.set_typed_component(
-        shared_plank,
-        SPRING,
-        Spring {
-            rest_y: 0.05,
-            velocity: 0.,
-        },
-    );
+    w.set_typed_component(shared_plank, SPRING, Spring::new(0.05));
 
     // Place both actors overlapping horizontally on the same parent lane to verify crowd separation,
     // and configure SimLod so actor[1] starts at Coarse and promotes to Full!
@@ -1377,7 +1370,7 @@ fn sidewalk_removes_ghost_plates_and_discovers_world_springs_crowd_separation_an
         c.auto_walk = false;
         c.play = None;
         w.set_typed_component(id, SETTING, c);
-        w.set_typed_component(id, dynamics::BODY, dynamics::Body::new(at));
+        w.set_typed_component(id, CHARACTER_BODY, CharacterBody::new(at));
     }
 
     // Place actor[1] far away first to test Coarse -> Full LOD promotion with C1 inertialization.
@@ -1385,9 +1378,9 @@ fn sidewalk_removes_ghost_plates_and_discovers_world_springs_crowd_separation_an
         actors[1],
         Mat4::from_translation(Vec3::new(1.0, 0.10, 80.0)),
     )?;
-    let mut b1 = dynamics::Body::new(Vec3::new(1.0, 0.10, 80.0));
+    let mut b1 = CharacterBody::new(Vec3::new(1.0, 0.10, 80.0));
     b1.crowd_separation = true;
-    w.set_typed_component(actors[1], dynamics::BODY, b1);
+    w.set_typed_component(actors[1], CHARACTER_BODY, b1);
     w.simulation_resources.insert(
         SIM_LOD_CONFIG,
         Arc::new(SimLodConfig {
@@ -1443,7 +1436,7 @@ fn sidewalk_removes_ghost_plates_and_discovers_world_springs_crowd_separation_an
     {
         let edit = Arc::make_mut(&mut w);
         edit.set_local(actors[1], Mat4::from_translation(p1_overlap))?;
-        edit.set_typed_component(actors[1], dynamics::BODY, dynamics::Body::new(p1_overlap));
+        edit.set_typed_component(actors[1], CHARACTER_BODY, CharacterBody::new(p1_overlap));
     }
     schedule.tick(&mut w, 1. / 60., &pool)?;
     let a0 = w.entities[&actors[0]].local.w_axis.truncate();

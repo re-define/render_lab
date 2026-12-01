@@ -1,4 +1,5 @@
 //! UAF (`AnimNext`) Trait & TraitStack definitions (`BaseTrait` + `StackedTrait`).
+use super::data_interface::SimLod;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -86,13 +87,37 @@ pub enum StackedTrait {
     InjectionSite { slot: String },
     /// C1-continuous inertialization damper across pose cuts / LOD promotions.
     Inertialize,
-    /// XPBD secondary limb dynamics with torso/wall collision and twist preservation.
+    /// Host-registered procedural pose operator (IK, physics, look-at, …) evaluated in stack
+    /// order. It runs while the actor's `SimLod` is at or finer than `max_lod`.
+    Procedural {
+        node: String,
+        #[serde(default)]
+        max_lod: SimLod,
+    },
+    /// Shorthand for `Procedural { node: "physical_limbs", max_lod: Full }`.
     PhysicalLimbs,
-    /// Analytic Two-Bone foot locking and pelvis height adaptation.
+    /// Shorthand for `Procedural { node: "foot_placement", max_lod: Medium }`.
     FootPlacement,
-    /// Analytic Two-Bone reach and rail brace IK.
+    /// Shorthand for `Procedural { node: "hand_ik", max_lod: Full }`.
     HandIk,
 }
+
+impl StackedTrait {
+    /// The procedural node name and LOD policy, for built-in shorthands and explicit nodes.
+    pub fn procedural(&self) -> Option<(&str, SimLod)> {
+        match self {
+            Self::Procedural { node, max_lod } => Some((node.as_str(), *max_lod)),
+            Self::PhysicalLimbs => Some((PHYSICAL_LIMBS, SimLod::Full)),
+            Self::FootPlacement => Some((FOOT_PLACEMENT, SimLod::Medium)),
+            Self::HandIk => Some((HAND_IK, SimLod::Full)),
+            _ => None,
+        }
+    }
+}
+
+pub const PHYSICAL_LIMBS: &str = "physical_limbs";
+pub const FOOT_PLACEMENT: &str = "foot_placement";
+pub const HAND_IK: &str = "hand_ik";
 
 fn default_one() -> f32 {
     1.

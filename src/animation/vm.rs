@@ -1,6 +1,6 @@
 //! Two-phase UAF virtual machine (`IUpdate` -> `EvaluationPlan` -> `IEvaluate`) and TRS pose kernels.
 use super::{
-    data_interface::{InjectedPose, MoverDataInterface, ParameterBag, SimLod},
+    data_interface::{InjectedPose, MoverDataInterface, ParamValue, ParameterBag, SimLod},
     graph::{LayerSource, Operation, PoseProgram, RotationLayer, compile_mask, find_clip},
     pose::TransformTRS,
     rig::{RigMap, RigPose},
@@ -8,7 +8,8 @@ use super::{
 };
 use anyhow::{Result, ensure};
 use glam::Quat;
-use std::{collections::BTreeMap, ops::Range};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
 /// Sampled clip interpolation request emitted during `IUpdate`.
 #[derive(Clone, Copy, Debug)]
@@ -68,9 +69,59 @@ pub enum EvalTask {
     },
     Additive(AdditiveTask),
     Inertialize,
-    PhysicalLimbs,
-    FootPlacement,
-    HandIk,
+    /// Host-registered procedural operator `program.procedural_nodes()[node]`.
+    Procedural {
+        node: usize,
+    },
+}
+
+/// Persistent per-instance normalized cycle phases (`[0.0, 1.0)`) for `BlendSpace1D` layers.
+/// Integrating phase incrementally prevents foot-phase jumps when the blend parameter changes.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LayerPhases {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slots: Vec<f32>,
+}
+
+impl LayerPhases {
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.slots.clear();
+    }
+
+    fn advance_slot(
+        &mut self,
+        slot: usize,
+        eff_speed: f32,
+        eff_len: f32,
+        sync_phase: Option<f32>,
+        ctx: &UpdateContext<'_>,
+    ) -> f32 {
+        if self.slots.len() <= slot {
+            self.slots.resize(slot + 1, f32::NAN);
+        }
+        if let Some(p) = sync_phase {
+            let norm = p.rem_euclid(1.0);
+            self.slots[slot] = norm;
+            return norm;
+        }
+        let denom = eff_len.max(1.);
+        if !self.slots[slot].is_finite() {
+            let seeded = ((ctx.seconds * f64::from(ctx.hz) * f64::from(eff_speed))
+                / f64::from(denom))
+            .rem_euclid(1.0) as f32;
+            self.slots[slot] = seeded;
+            return seeded;
+        }
+        if ctx.dt > 0. {
+            self.slots[slot] =
+                (self.slots[slot] + ctx.dt * ctx.hz * eff_speed / denom).rem_euclid(1.0);
+        }
+        self.slots[slot]
+    }
 }
 
 /// Reusable compiled execution plan populated by `PoseProgram::update` (`IUpdate`) and run by `IEvaluate`.
@@ -79,9 +130,61 @@ pub struct EvaluationPlan {
     pub tasks: Vec<EvalTask>,
 }
 
+/// Context passed to custom [`PoseOperator`] implementations during UAF `IEvaluate`.
+pub struct ProceduralContext<'a> {
+    pub dt: f32,
+    pub mover: &'a MoverDataInterface,
+    pub params: &'a ParameterBag,
+    pub defaults: &'a BTreeMap<String, ParamValue>,
+}
+
+/// Open, host-registered procedural pose operator evaluated in stack order during `IEvaluate`.
+pub trait PoseOperator: Send + Sync {
+    fn apply(&self, pose: &mut RigPose<'_>, ctx: &ProceduralContext<'_>) -> Result<()>;
+}
+
+/// Shared simulation resource key for host-registered custom [`PoseOperator`]s.
+pub const PROCEDURAL_REGISTRY: &str = "engine.animation.procedural_registry";
+
+/// Registry mapping procedural node names (e.g. `"look_at"`, `"recoil"`, `"aim_offset"`)
+/// to stateless or internally synchronized [`PoseOperator`] implementations.
+#[derive(Default, Clone)]
+pub struct ProceduralRegistry {
+    operators: BTreeMap<String, Arc<dyn PoseOperator>>,
+}
+
+impl ProceduralRegistry {
+    pub fn register(
+        &mut self,
+        name: impl Into<String>,
+        operator: Arc<dyn PoseOperator>,
+    ) -> &mut Self {
+        self.operators.insert(name.into(), operator);
+        self
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Arc<dyn PoseOperator>> {
+        self.operators.get(name)
+    }
+
+    pub fn apply(
+        &self,
+        name: &str,
+        pose: &mut RigPose<'_>,
+        ctx: &ProceduralContext<'_>,
+    ) -> Result<bool> {
+        let Some(op) = self.operators.get(name) else {
+            return Ok(false);
+        };
+        op.apply(pose, ctx)?;
+        Ok(true)
+    }
+}
+
 /// Context passed to UAF `IUpdate` traversal before pose generation.
 pub struct UpdateContext<'a> {
     pub seconds: f64,
+    pub dt: f32,
     pub hz: f32,
     pub params: &'a ParameterBag,
     pub mover: &'a MoverDataInterface,
@@ -92,78 +195,109 @@ pub struct UpdateContext<'a> {
 }
 
 impl PoseProgram {
-    /// UAF `IUpdate` phase: resolves parameters, BlendSpaces, SyncGroups, Injections, and SimLod into `plan`.
-    pub fn update(&self, plan: &mut EvaluationPlan, ctx: &UpdateContext<'_>) -> Result<()> {
-        plan.tasks.clear();
-        let lod = ctx.mover.sim_lod;
-        let mut blend_slot = 0usize;
+    pub fn defaults(&self) -> &BTreeMap<String, ParamValue> {
+        &self.defaults
+    }
 
-        let resolve_layer_source = |layer: &RotationLayer| -> ResolvedSource {
-            let sync_phase = layer
-                .sync_group
-                .as_deref()
-                .and_then(|g| ctx.sync_groups.phase(g));
-            match &layer.source {
-                LayerSource::Clip { frames, speed } => ResolvedSource::Single(
-                    SamplePair::from_frames(frames, ctx.seconds, ctx.hz, *speed, sync_phase),
-                ),
-                LayerSource::BlendSpace1D { parameter, samples } => {
-                    let x = ctx
-                        .params
-                        .float(parameter, &self.defaults)
-                        .or_else(|| ctx.mover.builtin_float(parameter))
-                        .unwrap_or(samples[0].position);
-                    if samples.len() == 1 || x <= samples[0].position {
-                        let s = &samples[0];
-                        return ResolvedSource::Single(SamplePair::from_frames(
-                            &s.frames,
-                            ctx.seconds,
-                            ctx.hz,
+    fn resolve_layer_source(
+        &self,
+        layer: &RotationLayer,
+        phases: &mut LayerPhases,
+        ctx: &UpdateContext<'_>,
+    ) -> ResolvedSource {
+        let sync_phase = layer
+            .sync_group
+            .as_deref()
+            .and_then(|g| ctx.sync_groups.phase(g));
+        match &layer.source {
+            LayerSource::Clip { frames, speed } => ResolvedSource::Single(SamplePair::from_frames(
+                frames,
+                ctx.seconds,
+                ctx.hz,
+                *speed,
+                sync_phase,
+            )),
+            LayerSource::BlendSpace1D { parameter, samples } => {
+                let x = ctx
+                    .params
+                    .float(parameter, &self.defaults)
+                    .or_else(|| ctx.mover.builtin_float(parameter))
+                    .unwrap_or(samples[0].position);
+                let slot = layer.phase_slot;
+                let single_sample = |s: &super::graph::CompiledSample1D,
+                                     phases: &mut LayerPhases|
+                 -> ResolvedSource {
+                    let phase = slot.map_or(sync_phase, |k| {
+                        Some(phases.advance_slot(
+                            k,
                             s.speed,
+                            s.frames.len() as f32,
                             sync_phase,
-                        ));
-                    }
-                    let last = samples.last().unwrap();
-                    if x >= last.position {
-                        return ResolvedSource::Single(SamplePair::from_frames(
-                            &last.frames,
-                            ctx.seconds,
-                            ctx.hz,
-                            last.speed,
-                            sync_phase,
-                        ));
-                    }
-                    let hi_idx = samples.partition_point(|s| s.position < x);
-                    let lo = &samples[hi_idx - 1];
-                    let hi = &samples[hi_idx];
-                    let alpha = ((x - lo.position) / (hi.position - lo.position)).clamp(0., 1.);
-                    let blended_phase = sync_phase.unwrap_or_else(|| {
-                        let lo_len = lo.frames.len() as f32;
-                        let hi_len = hi.frames.len() as f32;
-                        let eff_len = lo_len + (hi_len - lo_len) * alpha;
-                        let eff_speed = lo.speed + (hi.speed - lo.speed) * alpha;
+                            ctx,
+                        ))
+                    });
+                    ResolvedSource::Single(SamplePair::from_frames(
+                        &s.frames,
+                        ctx.seconds,
+                        ctx.hz,
+                        s.speed,
+                        phase,
+                    ))
+                };
+                if samples.len() == 1 || x <= samples[0].position {
+                    return single_sample(&samples[0], phases);
+                }
+                let last = samples.last().unwrap();
+                if x >= last.position {
+                    return single_sample(last, phases);
+                }
+                let hi_idx = samples.partition_point(|s| s.position < x);
+                let (lo, hi) = (&samples[hi_idx - 1], &samples[hi_idx]);
+                let alpha = ((x - lo.position) / (hi.position - lo.position)).clamp(0., 1.);
+                let eff_len = lo.frames.len() as f32
+                    + (hi.frames.len() as f32 - lo.frames.len() as f32) * alpha;
+                let eff_speed = lo.speed + (hi.speed - lo.speed) * alpha;
+                let blended_phase = match slot {
+                    Some(k) => phases.advance_slot(k, eff_speed, eff_len, sync_phase, ctx),
+                    None => sync_phase.unwrap_or_else(|| {
                         ((ctx.seconds * f64::from(ctx.hz) * f64::from(eff_speed))
                             / f64::from(eff_len.max(1.)))
                         .rem_euclid(1.0) as f32
-                    });
-                    let a = SamplePair::from_frames(
-                        &lo.frames,
-                        ctx.seconds,
-                        ctx.hz,
-                        lo.speed,
-                        Some(blended_phase),
-                    );
-                    let b = SamplePair::from_frames(
-                        &hi.frames,
-                        ctx.seconds,
-                        ctx.hz,
-                        hi.speed,
-                        Some(blended_phase),
-                    );
-                    ResolvedSource::Blend2(a, b, alpha)
-                }
+                    }),
+                };
+                let a = SamplePair::from_frames(
+                    &lo.frames,
+                    ctx.seconds,
+                    ctx.hz,
+                    lo.speed,
+                    Some(blended_phase),
+                );
+                let b = SamplePair::from_frames(
+                    &hi.frames,
+                    ctx.seconds,
+                    ctx.hz,
+                    hi.speed,
+                    Some(blended_phase),
+                );
+                ResolvedSource::Blend2(a, b, alpha)
             }
-        };
+        }
+    }
+
+    /// UAF `IUpdate` phase: resolves parameters, BlendSpaces (with phase continuity in `phases`),
+    /// SyncGroups, Injections, and SimLod into `plan`.
+    pub fn update(
+        &self,
+        plan: &mut EvaluationPlan,
+        phases: &mut LayerPhases,
+        ctx: &UpdateContext<'_>,
+    ) -> Result<()> {
+        plan.tasks.clear();
+        if phases.slots.len() > self.phase_slots {
+            phases.slots.truncate(self.phase_slots);
+        }
+        let lod = ctx.mover.sim_lod;
+        let mut blend_slot = 0usize;
 
         for op in &self.ops {
             match op {
@@ -172,7 +306,7 @@ impl PoseProgram {
                         layer.resolve_weight(ctx.seconds, ctx.params, &self.defaults, ctx.mover);
                     if w > 0. {
                         plan.tasks.push(EvalTask::MaskedOverlay {
-                            source: resolve_layer_source(layer),
+                            source: self.resolve_layer_source(layer, phases, ctx),
                             channels: layer.channels.iter().map(|&(c, cw)| (c, cw * w)).collect(),
                         });
                     }
@@ -192,7 +326,11 @@ impl PoseProgram {
                             ctx.mover,
                         );
                         if w > 0. {
-                            active.push((resolve_layer_source(layer), layer_idx, w));
+                            active.push((
+                                self.resolve_layer_source(layer, phases, ctx),
+                                layer_idx,
+                                w,
+                            ));
                         }
                     }
                     if !active.is_empty() {
@@ -236,87 +374,77 @@ impl PoseProgram {
                     }
                 }
                 Operation::InjectionSite { slot } => {
-                    if lod == SimLod::Coarse {
-                        continue;
-                    }
-                    if let Some(injected) = ctx.injections.get(slot) {
-                        match injected {
-                            InjectedPose::MaskedClip {
-                                clip,
-                                speed,
-                                weight,
-                                mask,
-                                sync_group,
-                            } => {
-                                let frames = find_clip(ctx.clips, clip)?;
-                                let channels = compile_mask(mask, *weight, ctx.channels, false)?;
-                                if !channels.is_empty() {
-                                    let sync_phase = sync_group
-                                        .as_deref()
-                                        .and_then(|g| ctx.sync_groups.phase(g));
-                                    plan.tasks.push(EvalTask::MaskedOverlay {
-                                        source: ResolvedSource::Single(SamplePair::from_frames(
-                                            &frames,
-                                            ctx.seconds,
-                                            ctx.hz,
-                                            *speed,
-                                            sync_phase,
-                                        )),
-                                        channels,
-                                    });
-                                }
-                            }
-                            InjectedPose::AdditiveClip {
-                                clip,
-                                reference_frame,
-                                speed,
-                                weight,
-                                mask,
-                            } => {
-                                let frames = find_clip(ctx.clips, clip)?;
-                                ensure!(
-                                    *reference_frame < frames.len(),
-                                    "injected additive reference_frame out of bounds"
-                                );
-                                let channels = compile_mask(mask, 1.0, ctx.channels, true)?;
-                                if *weight > 0. && !channels.is_empty() {
-                                    plan.tasks.push(EvalTask::Additive(AdditiveTask {
-                                        source: SamplePair::from_frames(
-                                            &frames,
-                                            ctx.seconds,
-                                            ctx.hz,
-                                            *speed,
-                                            None,
-                                        ),
-                                        reference_pose: frames.start + *reference_frame,
-                                        scale: (*weight).clamp(0., 1.),
-                                        channels,
-                                    }));
-                                }
-                            }
-                        }
+                    if lod != SimLod::Coarse
+                        && let Some(injected) = ctx.injections.get(slot)
+                    {
+                        push_injection_task(&mut plan.tasks, injected, ctx)?;
                     }
                 }
                 Operation::Inertialize => plan.tasks.push(EvalTask::Inertialize),
-                Operation::PhysicalLimbs => {
-                    if lod == SimLod::Full {
-                        plan.tasks.push(EvalTask::PhysicalLimbs);
-                    }
-                }
-                Operation::FootPlacement => {
-                    if lod != SimLod::Coarse {
-                        plan.tasks.push(EvalTask::FootPlacement);
-                    }
-                }
-                Operation::HandIk => {
-                    if lod == SimLod::Full {
-                        plan.tasks.push(EvalTask::HandIk);
+                Operation::Procedural { node, max_lod } => {
+                    if lod <= *max_lod {
+                        plan.tasks.push(EvalTask::Procedural { node: *node });
                     }
                 }
             }
         }
         Ok(())
     }
+}
+
+fn push_injection_task(
+    tasks: &mut Vec<EvalTask>,
+    injected: &InjectedPose,
+    ctx: &UpdateContext<'_>,
+) -> Result<()> {
+    match injected {
+        InjectedPose::MaskedClip {
+            clip,
+            speed,
+            weight,
+            mask,
+            sync_group,
+        } => {
+            let frames = find_clip(ctx.clips, clip)?;
+            let channels = compile_mask(mask, *weight, ctx.channels, false)?;
+            if !channels.is_empty() {
+                let sync_phase = sync_group.as_deref().and_then(|g| ctx.sync_groups.phase(g));
+                tasks.push(EvalTask::MaskedOverlay {
+                    source: ResolvedSource::Single(SamplePair::from_frames(
+                        &frames,
+                        ctx.seconds,
+                        ctx.hz,
+                        *speed,
+                        sync_phase,
+                    )),
+                    channels,
+                });
+            }
+        }
+        InjectedPose::AdditiveClip {
+            clip,
+            reference_frame,
+            speed,
+            weight,
+            mask,
+        } => {
+            let frames = find_clip(ctx.clips, clip)?;
+            ensure!(
+                *reference_frame < frames.len(),
+                "injected additive reference_frame out of bounds"
+            );
+            let channels = compile_mask(mask, 1.0, ctx.channels, true)?;
+            if *weight > 0. && !channels.is_empty() {
+                tasks.push(EvalTask::Additive(AdditiveTask {
+                    source: SamplePair::from_frames(&frames, ctx.seconds, ctx.hz, *speed, None),
+                    reference_pose: frames.start + *reference_frame,
+                    scale: (*weight).clamp(0., 1.),
+                    channels,
+                }));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[derive(Default)]

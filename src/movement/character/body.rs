@@ -1,0 +1,208 @@
+//! Persistent state and tuning of a simulated character root (translation-only body).
+use crate::{
+    physics::{Capsule, Particle, SupportFace, kinematic::WALKABLE_NORMAL_Y},
+    scene::{Id, World},
+};
+use anyhow::{Result, ensure};
+use glam::{Quat, Vec3};
+use serde::{Deserialize, Serialize};
+
+pub const CHARACTER_BODY: &str = "engine.character.body";
+
+/// Tuning shared by every character mover. All values are SI and configurable per character.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MoverSettings {
+    /// Highest ledge (m) a grounded body steps onto or down from without becoming airborne.
+    pub max_step: f32,
+    /// Ground drive limit as a multiple of the supported weight (`μ` of the shoe/ground pair).
+    /// Slopes reduce the normal force and therefore the available traction.
+    pub traction: f32,
+    /// Fraction of `traction` available while airborne (0 = purely ballistic flight).
+    pub air_control: f32,
+    /// Coulomb friction applied by the landing impulse.
+    pub landing_friction: f32,
+    /// Coulomb friction against blocking walls and ceilings.
+    pub wall_friction: f32,
+    /// Minimum world-up component of a walkable support normal (`0.65` ≈ 49.5°; realistic human walking ≈ `0.82` / 35°).
+    pub walkable_normal_y: f32,
+}
+
+impl Default for MoverSettings {
+    fn default() -> Self {
+        Self {
+            max_step: 0.16,
+            traction: 1.4,
+            air_control: 0.,
+            landing_friction: 0.38,
+            wall_friction: 0.,
+            walkable_normal_y: WALKABLE_NORMAL_Y,
+        }
+    }
+}
+
+impl MoverSettings {
+    pub fn validate(self) -> Result<()> {
+        ensure!(
+            (0.0..=1.0).contains(&self.max_step)
+                && self.traction.is_finite()
+                && self.traction >= 0.
+                && (0.0..=1.0).contains(&self.air_control)
+                && (0.0..=2.0).contains(&self.landing_friction)
+                && (0.0..=2.0).contains(&self.wall_friction)
+                && (0.0..=1.0).contains(&self.walkable_normal_y),
+            "invalid character mover settings"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(super) struct PreviousFace {
+    center: Vec3,
+    rotation: Quat,
+}
+
+impl PreviousFace {
+    pub fn of(face: SupportFace) -> Self {
+        Self {
+            center: face.center,
+            rotation: face.rotation,
+        }
+    }
+
+    pub fn pose(self) -> (Vec3, Quat) {
+        (self.center, self.rotation)
+    }
+}
+
+/// A character root simulated as a point mass with a vertical capsule proxy. Posed limbs
+/// supply contact intents (grip load, launches) through `ProposedMotion`.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct CharacterBody {
+    pub particle: Particle,
+    /// Gravitational acceleration magnitude (m/s², acting along parent −Y).
+    pub gravity: f32,
+    /// Vertical takeoff impulse (N·s) for a launch with `vertical_scale = 1`.
+    pub jump_impulse: f32,
+    pub support: Option<Id>,
+    pub flight_time: f32,
+    pub landing_impulse: f32,
+    pub palm_impulse: f32,
+    #[serde(default)]
+    pub capsule: Capsule,
+    #[serde(default = "default_crowd_separation")]
+    pub crowd_separation: bool,
+    #[serde(default)]
+    pub settings: MoverSettings,
+    #[serde(default)]
+    pub(super) previous_faces: Vec<(Id, PreviousFace)>,
+    #[serde(default)]
+    pub(super) base_velocity: Vec3,
+}
+
+fn default_crowd_separation() -> bool {
+    true
+}
+
+impl CharacterBody {
+    /// A 48 kg body with a 0.42 m standing jump (`137.34 N·s`) under standard gravity.
+    pub fn new(at: Vec3) -> Self {
+        Self {
+            particle: Particle {
+                position: at,
+                momentum: Vec3::ZERO,
+                mass: 48.,
+            },
+            gravity: 9.81,
+            jump_impulse: 137.34,
+            support: None,
+            flight_time: 0.,
+            landing_impulse: 0.,
+            palm_impulse: 0.,
+            capsule: Capsule::default(),
+            crowd_separation: true,
+            settings: MoverSettings::default(),
+            previous_faces: Vec::new(),
+            base_velocity: Vec3::ZERO,
+        }
+    }
+
+    pub fn remap_supports(&mut self, map: impl Fn(Id) -> Id) {
+        self.support = self.support.map(&map);
+        for (id, _) in &mut self.previous_faces {
+            *id = map(*id);
+        }
+    }
+
+    pub fn forget_support(&mut self, removed: Id) {
+        if self.support == Some(removed) {
+            self.support = None;
+            self.base_velocity = Vec3::ZERO;
+        }
+        self.previous_faces.retain(|(id, _)| *id != removed);
+    }
+
+    pub fn reset_motion(&mut self, at: Vec3) {
+        self.particle.position = at;
+        self.particle.momentum = Vec3::ZERO;
+        self.support = None;
+        self.flight_time = 0.;
+        self.landing_impulse = 0.;
+        self.palm_impulse = 0.;
+        self.base_velocity = Vec3::ZERO;
+        self.previous_faces.clear();
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        self.capsule.validate()?;
+        self.settings.validate()?;
+        ensure!(
+            self.particle.position.is_finite()
+                && self.particle.momentum.is_finite()
+                && self.particle.mass.is_finite()
+                && self.particle.mass > 0.
+                && self.base_velocity.is_finite()
+                && self.previous_faces.iter().all(|(_, prior)| {
+                    let (p, q) = prior.pose();
+                    p.is_finite() && q.is_finite() && q.is_normalized()
+                })
+                && self.gravity.is_finite()
+                && self.gravity > 0.
+                && self.jump_impulse.is_finite()
+                && self.jump_impulse > 0.,
+            "invalid character dynamics"
+        );
+        Ok(())
+    }
+}
+
+impl World {
+    pub fn character_body(&self, id: Id) -> Result<Option<CharacterBody>> {
+        Ok(self
+            .typed_component::<CharacterBody>(id, CHARACTER_BODY)?
+            .map(|body| body.into_owned()))
+    }
+
+    pub fn set_character_body(&mut self, id: Id, body: CharacterBody) -> Result<()> {
+        body.validate()?;
+        ensure!(
+            self.entities.contains_key(&id),
+            "missing character body entity {id}"
+        );
+        ensure!(
+            !self
+                .entities
+                .has_component(id, crate::movement::linear::LINEAR_BODY),
+            "entity {id} already has a linear body"
+        );
+        self.set_typed_component(id, CHARACTER_BODY, body);
+        Ok(())
+    }
+
+    pub fn resolved_motion(&self, id: Id) -> Result<Option<super::ResolvedMotion>> {
+        Ok(self
+            .typed_component::<super::ResolvedMotion>(id, super::RESOLVED)?
+            .map(|m| m.into_owned()))
+    }
+}
