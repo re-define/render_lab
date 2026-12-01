@@ -322,12 +322,8 @@ impl Effects {
         )?;
         let mesh = &s.scene.meshes[&i.mesh].mesh;
         let (rest, faces) = s.scene.mesh_cache.rigid_streams(i.mesh, mesh, g);
-        let mut surface = SurfaceBuffers {
-            vertices: rest,
-            faces,
-            count: (mesh.indices.len() / 3).try_into()?,
-            model: i.model,
-        };
+        let mut surface =
+            SurfaceBuffers::new(rest, faces, (mesh.indices.len() / 3).try_into()?, i.model);
         let mut mat = t.material(s, i, i.model)?;
         let history = s.surface_history(i)?;
         let previous = history.as_ref().and_then(|h| h.previous);
@@ -369,7 +365,9 @@ impl Effects {
                     i.material
                         .map_or(0, |m| s.scene.routes.material_slots[&m] as u32),
                 ));
-                motion = old_positions.map_or(MotionSource::Unavailable, MotionSource::Skinned);
+                motion = old_positions.map_or(MotionSource::Unavailable, |r| {
+                    MotionSource::Skinned(r.into())
+                });
             }
             Kind::Destruction => mat.params[3] = fracture::dissolve(settings.time),
         }
@@ -379,7 +377,7 @@ impl Effects {
             i,
             mat,
             Geometry {
-                vertices: surface.vertices,
+                vertices: surface.vertex_address(),
                 indices: faces,
                 clusters: None,
                 pages: None,

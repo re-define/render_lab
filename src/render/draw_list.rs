@@ -110,7 +110,7 @@ impl OrdinaryDrawList {
         let mut faces = Vec::with_capacity(batch.len());
         let mut records = Vec::with_capacity(batch.len());
         for draw in batch {
-            vertices.push(draw.surface.vertices);
+            vertices.push(draw.surface.vertex_address());
             faces.push(draw.surface.faces);
             records.push(GpuDraw {
                 clip_from_vertex: (vp * draw.surface.model).to_cols_array(),
@@ -124,7 +124,7 @@ impl OrdinaryDrawList {
                 ],
             });
         }
-        let vertices = g.address_table(vertices);
+        let vertices = g.address_slice_table(vertices);
         let faces = g.address_table(faces);
         let records = g.input(
             "Ordinary draw transforms and bounds",

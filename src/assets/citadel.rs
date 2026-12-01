@@ -84,7 +84,7 @@ fn cook_all_into(dir: &Path) -> Result<Vec<(String, CookedSummary)>> {
 
     let (banyan_wood, banyan_leaves, banyan_bones) = botanical::build_sacred_banyan(0x9a37_5c11);
     let banyan_wood_rig = super::foliage::rig(&banyan_wood, &banyan_bones, None);
-    let banyan_leaf_rig = super::foliage::rig(&banyan_leaves, &banyan_bones, Some(0.56));
+    let banyan_leaf_rig = super::foliage::rig(&banyan_leaves, &banyan_bones, Some(0.32));
     records.push((
         "sacred_banyan_wood.clod".into(),
         archive::cook_and_save(
@@ -106,7 +106,7 @@ fn cook_all_into(dir: &Path) -> Result<Vec<(String, CookedSummary)>> {
 
     let (pine_wood, pine_leaves, pine_bones) = botanical::build_imperial_pine(0x4e81_d207);
     let pine_wood_rig = super::foliage::rig(&pine_wood, &pine_bones, None);
-    let pine_leaf_rig = super::foliage::rig(&pine_leaves, &pine_bones, Some(0.50));
+    let pine_leaf_rig = super::foliage::rig(&pine_leaves, &pine_bones, Some(0.28));
     records.push((
         "imperial_pine_wood.clod".into(),
         archive::cook_and_save(
@@ -127,7 +127,7 @@ fn cook_all_into(dir: &Path) -> Result<Vec<(String, CookedSummary)>> {
     ));
 
     let (fern_mesh, fern_bones) = botanical::build_blossom_fern(0x7c2b_19e3);
-    let fern_rig = super::foliage::rig(&fern_mesh, &fern_bones, Some(0.24));
+    let fern_rig = super::foliage::rig(&fern_mesh, &fern_bones, Some(0.15));
     records.push((
         "blossom_fern.clod".into(),
         archive::cook_and_save(

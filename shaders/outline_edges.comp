@@ -4,8 +4,8 @@ layout(set=0,binding=0,std430) readonly buffer Vertices { vec4 vertices[]; };
 layout(set=0,binding=1,std430) readonly buffer Records { uvec4 records[]; };
 layout(set=0,binding=2,std430) readonly buffer View { mat4 model; vec4 eye; };
 layout(set=0,binding=3,std430) writeonly buffer Faces { uvec4 faces[]; };
-layout(push_constant) uniform Params { layout(offset=16) uint count; } p;
-vec3 position(uint i) { return (model*vec4(vertices[2u*i].xyz,1)).xyz; }
+layout(push_constant) uniform Params { layout(offset=16) uint count; uint vertexOffset; } p;
+vec3 position(uint i) { return (model*vec4(vertices[2u*(p.vertexOffset+i)].xyz,1)).xyz; }
 vec3 faceNormal(uvec3 tri, out bool facing) {
     vec3 a=position(tri.x), b=position(tri.y), c=position(tri.z);
     vec3 n=cross(b-a,c-a);

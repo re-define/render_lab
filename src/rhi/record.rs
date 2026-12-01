@@ -482,7 +482,7 @@ impl Recorder {
                     if build {
                         pending.push((
                             acceleration,
-                            res[b.vertices.0].buffer().address,
+                            res[b.vertices.0].buffer().address + b.vertex_offset,
                             res[b.indices.0].buffer().address,
                         ));
                     }

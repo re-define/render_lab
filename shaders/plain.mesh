@@ -4,7 +4,7 @@ layout(local_size_x=32) in;
 layout(triangles,max_vertices=96,max_primitives=32) out;
 layout(set=0,binding=0,std430) readonly buffer Vertices {vec4 data[];};
 layout(set=0,binding=1,std430) readonly buffer Faces {uvec4 faces[];};
-layout(push_constant) uniform Params {layout(offset=16) mat4 vp;uint object;uint triangles;
+layout(push_constant) uniform Params {layout(offset=16) mat4 vp;uint object;uint triangles;uint vertexOffset;
 #ifdef DISSOLVE
 float progress;
 #endif
@@ -22,7 +22,7 @@ void main(){
     if(lane>=count)return;
     uint tri=first+lane;
     for(uint j=0;j<3;j++){
-        vec3 position=data[2*faces[tri][j]].xyz;
+        vec3 position=data[2u*(p.vertexOffset+faces[tri][j])].xyz;
         gl_MeshVerticesEXT[3*lane+j].gl_Position=p.vp*vec4(position,1);
 #ifdef DISSOLVE
         restPosition[3*lane+j]=position;

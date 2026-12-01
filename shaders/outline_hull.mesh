@@ -3,13 +3,13 @@
 layout(local_size_x=32) in;
 layout(triangles, max_vertices=96, max_primitives=32) out;
 #include "outline.glsl"
-layout(push_constant) uniform Params { layout(offset=16) uint count; } p;
+layout(push_constant) uniform Params { layout(offset=16) uint count; uint vertexOffset; } p;
 void main() {
     uint first = 32u * groupIndex(), n = min(p.count - min(first, p.count), 32u);
     SetMeshOutputsEXT(3u * n, n);
     uint lane = gl_LocalInvocationID.x;
     if (lane >= n) return;
-    uvec3 tri = faces[first + lane].xyz;
+    uvec3 tri = faces[first + lane].xyz + uvec3(p.vertexOffset);
     vec3 a = position(tri.x), b = position(tri.y), c = position(tri.z);
     for (uint i = 0; i < 3; ++i) {
         vec4 clip = vp * vec4(position(tri[i]), 1);

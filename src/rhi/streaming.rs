@@ -352,7 +352,7 @@ mod tests {
             let mut graph = FrameGraph::new([1, 1]);
             let view = manager.bind(&mut graph, None)?;
             let part = view.parts[0].unwrap();
-            let src = graph.addresses[&view.table][part.first_page as usize];
+            let src = graph.addresses[&view.table][part.first_page as usize].resource;
             let atlas = graph.resource(
                 "One pixel",
                 Storage::Image(ImageDesc::new([1, 1], ImageFormat::Rgba8)),

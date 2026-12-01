@@ -131,7 +131,7 @@ impl FacadePages {
                     resident += 1;
                     let first = b.first_page as usize;
                     let entries = &g.addresses[&view.table];
-                    (entries[first], entries[first + 1])
+                    (entries[first].resource, entries[first + 1].resource)
                 })
             })
             .collect();
@@ -197,7 +197,7 @@ impl FacadePages {
                     owner,
                     mat,
                     Geometry {
-                        vertices,
+                        vertices: vertices.into(),
                         indices: faces,
                         clusters: None,
                         pages: None,
@@ -205,12 +205,7 @@ impl FacadePages {
                     history,
                 )?;
                 draws.push(
-                    SurfaceBuffers {
-                        vertices,
-                        faces,
-                        count: meta.triangles,
-                        model,
-                    },
+                    SurfaceBuffers::new(vertices, faces, meta.triangles, model),
                     item,
                     &meta.bounds,
                     false,

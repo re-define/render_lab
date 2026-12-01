@@ -11,7 +11,10 @@ void main() {
     Cluster c=assets[instances[job.x].routing.z].clusters.data[job.y];
     bool voxel=(c.meta.w&VOXEL_CLUSTER)!=0u;
     uint n=voxel?c.span.y:1u, base=voxel?c.span.z:job.y;
+    uint cap=uint(pages.length());
     uint slot=atomicAdd(pageHead.x,n);
-    for(uint i=0u;i<n;i++) pages[slot+i]=uvec2(job.x,base+i);
-    PUBLISH_WORK(args,slot,n,64u);
+    if(slot>=cap) return;
+    uint count=min(n,cap-slot);
+    for(uint i=0u;i<count;i++) pages[slot+i]=uvec2(job.x,base+i);
+    PUBLISH_WORK(args,slot,count,64u);
 }

@@ -374,11 +374,11 @@ pub(super) fn attach_streaming(
     clusters::set_stream_budget(
         w,
         StreamBudgetConfig {
-            requests: 16,
-            upload_pages: 8,
-            in_flight: 32,
-            pool_pages: 72,
-            cache_frames: 10,
+            requests: 64,
+            upload_pages: 48,
+            in_flight: 64,
+            pool_pages: 1024,
+            cache_frames: 30,
         },
     )?;
     Ok(region_placements)

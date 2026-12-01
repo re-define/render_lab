@@ -176,7 +176,26 @@ pub struct SurfaceBuffers {
     pub vertices: Resource,
     pub faces: Resource,
     pub count: u32,
+    pub vertex_offset: u32,
+    pub vertex_count: u32,
     pub model: Mat4,
+}
+
+impl SurfaceBuffers {
+    pub const fn new(vertices: Resource, faces: Resource, count: u32, model: Mat4) -> Self {
+        Self {
+            vertices,
+            faces,
+            count,
+            vertex_offset: 0,
+            vertex_count: 0,
+            model,
+        }
+    }
+
+    pub const fn vertex_address(&self) -> AddressEntry {
+        AddressEntry::new(self.vertices, self.vertex_offset as u64 * 32)
+    }
 }
 
 impl VisibilityRenderer {
@@ -274,9 +293,10 @@ impl SurfaceGeometry<'_> {
         self.mesh.indices[start..start + 3].try_into().unwrap()
     }
 
-    /// GPU vertex stream and model transform for ray-tracing BLAS builds and triangle shadow casters.
+    /// GPU vertex slice and model transform for ray-tracing BLAS builds and triangle shadow casters.
     /// The visibility renderer consumes the meshlet streams from draw().
-    fn current(&self, g: &mut FrameGraph, inputs: MeshInputs) -> Result<(Resource, Mat4)> {
+    fn current(&self, g: &mut FrameGraph, inputs: MeshInputs) -> Result<(skin::SkinSlice, Mat4)> {
+        let vertex_count: u32 = self.mesh.positions.len().try_into()?;
         Ok(if let Some(palette) = self.palette {
             ensure!(
                 inputs
@@ -289,7 +309,14 @@ impl SurfaceGeometry<'_> {
                 Mat4::IDENTITY,
             )
         } else {
-            (inputs.vertices, self.model)
+            (
+                skin::SkinSlice {
+                    buffer: inputs.vertices,
+                    vertex_offset: 0,
+                    vertex_count,
+                },
+                self.model,
+            )
         })
     }
 
@@ -340,13 +367,10 @@ impl SurfaceGeometry<'_> {
                         .last_joint
                         .is_none_or(|joint| usize::from(joint) < palette.len())
                     {
-                        MotionSource::Skinned(self.skin(
-                            g,
-                            inputs,
-                            [prior.model, prior.palette_root],
-                            palette,
-                            true,
-                        )?)
+                        MotionSource::Skinned(
+                            self.skin(g, inputs, [prior.model, prior.palette_root], palette, true)?
+                                .address(16),
+                        )
                     } else {
                         MotionSource::Unavailable
                     }
@@ -364,7 +388,7 @@ impl SurfaceGeometry<'_> {
             instance,
             material,
             Geometry {
-                vertices,
+                vertices: vertices.address(32),
                 indices: faces,
                 clusters: None,
                 pages: None,
@@ -372,9 +396,11 @@ impl SurfaceGeometry<'_> {
             motion,
         )?;
         let surface = SurfaceBuffers {
-            vertices,
+            vertices: vertices.buffer,
             faces,
             count,
+            vertex_offset: vertices.vertex_offset,
+            vertex_count: vertices.vertex_count,
             model,
         };
         if self.palette.is_some() && self.selected.is_none() {
@@ -425,12 +451,12 @@ impl SurfaceGeometry<'_> {
                     .meshes
                     .entry(id)
                     .or_insert_with(|| s.scene.mesh_cache.import(id, mesh, g));
-                ray.shadow_proxy = Some(SurfaceBuffers {
-                    vertices: source.vertices,
-                    faces: source.faces,
-                    count: (mesh.indices.len() / 3).try_into()?,
-                    model: instance.model,
-                });
+                ray.shadow_proxy = Some(SurfaceBuffers::new(
+                    source.vertices,
+                    source.faces,
+                    (mesh.indices.len() / 3).try_into()?,
+                    instance.model,
+                ));
             }
             g.products.ray_surfaces.push(ray);
         }
@@ -452,7 +478,7 @@ impl SurfaceGeometry<'_> {
         transforms: [Mat4; 2],
         palette: &Arc<[Mat4]>,
         previous: bool,
-    ) -> Result<Resource> {
+    ) -> Result<skin::SkinSlice> {
         let count = self.mesh.positions.len().try_into()?;
         if let Some(pose) = g
             .gpu_poses
@@ -471,7 +497,7 @@ impl SurfaceGeometry<'_> {
         &self,
         g: &mut FrameGraph,
         s: &Snapshot,
-        vertices: Resource,
+        vertices: skin::SkinSlice,
         model: Mat4,
         edges: &[Edge],
     ) -> Result<Resource> {
@@ -529,12 +555,12 @@ impl SurfaceGeometry<'_> {
                         "/outline_edges.comp.spv"
                     ))),
                     bindings: vec![
-                        (vertices, Access::ComputeRead),
+                        (vertices.buffer, Access::ComputeRead),
                         (records, Access::ComputeRead),
                         (view, Access::ComputeRead),
                         (output, Access::ComputeWrite),
                     ],
-                    push: count.to_ne_bytes().to_vec(),
+                    push: bytemuck::bytes_of(&[count, vertices.vertex_offset]).to_vec(),
                 },
                 groups: [groups.min(32768), groups.div_ceil(32768), 1],
             },

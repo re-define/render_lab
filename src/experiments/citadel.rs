@@ -100,11 +100,13 @@ pub fn scene_with_npcs(npcs: usize) -> Result<World> {
                 serde_json::to_value(vegetation::Settings {
                     preset: vegetation::Preset::Citadel,
                     wind: 1.15,
+                    pixels: 0.55,
                     coarse_shadows: false,
+                    prefer_mega_shadows: true,
                     ..Default::default()
                 })?,
             ),
-            (clusters::SETTING.into(), 1.25.into()),
+            (clusters::SETTING.into(), 0.35.into()),
             (
                 ibl::SETTING.into(),
                 serde_json::to_value(ibl::Settings {
@@ -183,6 +185,80 @@ mod tests {
             let mut w_arc = Arc::new(w);
             let mut schedule = cfg.schedule;
             schedule.tick(&mut w_arc, 1.0 / 60.0, &pool)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires VK_NV_cluster_acceleration_structure and Vulkan 1.4"]
+    fn citadel_pools_skinned_buffers_and_builds_mega_geometry_clas() -> Result<()> {
+        let mut gpu = crate::rhi::Backend::open()?;
+        let caps = gpu.ray_capabilities();
+        let mut engine = crate::experiments::open(scene_with_npcs(16)?)?;
+        engine.ray_caps = caps;
+        let mut extractor = crate::render::SceneExtractor::default();
+        let mut sequence = crate::render::post::Sequence::default();
+        for step in 0..3 {
+            let mut view = extractor.snapshot(
+                &engine.world,
+                engine.camera,
+                [320, 180],
+                engine.materials.clone(),
+            )?;
+            view.buffer_atomic64 = gpu.buffer_atomic64();
+            view.ray_caps = caps;
+            sequence.assign(Default::default(), &engine.technique, &mut view);
+            let plan = engine.technique.build(&view)?.compile()?;
+            let skin_buffers = plan
+                .commands
+                .graph()
+                .resources
+                .iter()
+                .filter(|(n, _)| {
+                    n == "GPU-skinned vertices" || n == "Previous GPU-skinned positions"
+                })
+                .count();
+            assert!(
+                skin_buffers <= 2,
+                "expected at most 2 pooled skinned RDG buffers, got {skin_buffers}"
+            );
+            assert!(
+                !plan
+                    .commands
+                    .graph()
+                    .passes
+                    .iter()
+                    .any(|p| p.name == "Deform detailed vegetation shadow triangles"),
+                "MegaGeometry must bypass detailed vegetation proxy expansion"
+            );
+            let frame = gpu.execute(plan, &engine.tasks)?;
+            assert!(
+                frame
+                    .passes
+                    .iter()
+                    .any(|p| p.name == "Build selected triangle CLAS")
+                    && frame
+                        .passes
+                        .iter()
+                        .any(|p| p.name == "Build forest cluster BLAS")
+                    && frame
+                        .passes
+                        .iter()
+                        .any(|p| p.name == "Trace Mega Geometry shadow rays")
+                    && frame
+                        .passes
+                        .iter()
+                        .any(|p| p.name == "GI-1.2 trace hardware cluster probe paths")
+            );
+            if step == 2 {
+                assert!(
+                    frame.counters["Reused CLAS"] > 0,
+                    "expected cross-frame CLAS reuse in pooled Citadel scene"
+                );
+            }
+            engine
+                .schedule
+                .tick(&mut engine.world, 0.0, &engine.tasks)?;
         }
         Ok(())
     }

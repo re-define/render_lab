@@ -470,7 +470,7 @@ pub(crate) struct ShadeItem {
 }
 #[derive(Clone, Copy)]
 pub(crate) struct Geometry {
-    pub vertices: Resource,
+    pub vertices: AddressEntry,
     pub indices: Resource,
     pub clusters: Option<Resource>,
     pub pages: Option<Resource>,
@@ -494,7 +494,7 @@ pub(crate) struct Targets {
     pub(crate) full_upload: bool,
     pub(crate) prefix: Option<SurfacePrefix>,
     motion: Option<motion::Table>,
-    addresses: Vec<Resource>,
+    addresses: Vec<AddressEntry>,
     meshes: BTreeMap<MeshId, geometry::MeshInputs>,
 }
 impl Targets {
@@ -593,15 +593,16 @@ impl Targets {
             cluster_word,
         ])
     }
-    pub(crate) fn motion_address(&mut self, r: Resource) -> Result<u32> {
+    pub(crate) fn motion_address(&mut self, r: impl Into<AddressEntry>) -> Result<u32> {
         self.motion.as_mut().expect("temporal geometry").address(r)
     }
-    pub(crate) fn address(&mut self, r: Resource) -> Result<u32> {
-        if let Some(i) = self.addresses.iter().position(|&v| v == r) {
+    pub(crate) fn address(&mut self, r: impl Into<AddressEntry>) -> Result<u32> {
+        let entry = r.into();
+        if let Some(i) = self.addresses.iter().position(|&v| v == entry) {
             return Ok(i.try_into()?);
         }
         let i = self.addresses.len().try_into()?;
-        self.addresses.push(r);
+        self.addresses.push(entry);
         Ok(i)
     }
 }
@@ -641,6 +642,7 @@ pub(crate) fn raster_surface(
     ));
     push.extend(item.to_ne_bytes());
     push.extend(surface.count.to_ne_bytes());
+    push.extend(surface.vertex_offset.to_ne_bytes());
     push.extend_from_slice(parameters);
     let groups = surface.count.div_ceil(32);
     let program = Dispatch {
@@ -758,12 +760,7 @@ pub(crate) fn build_frame_with_lighting(
             &mut g,
             &mut t,
             s,
-            &SurfaceBuffers {
-                vertices: empty,
-                faces: idx,
-                count: 0,
-                model: Mat4::IDENTITY,
-            },
+            &SurfaceBuffers::new(empty, idx, 0, Mat4::IDENTITY),
             0,
         );
     }

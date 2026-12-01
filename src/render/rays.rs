@@ -162,7 +162,12 @@ fn gather(g: &mut FrameGraph, surfaces: &[Surface], count: u32, name: &str) -> R
         let mut push = vec![0; 4]; // mat4 starts at offset 16, after three descriptor indices
         push.extend(bytemuck::bytes_of(&s.model.to_cols_array()));
         push.extend(bytemuck::bytes_of(&source.color));
-        push.extend(bytemuck::bytes_of(&[first, s.count, source.material_slot]));
+        push.extend(bytemuck::bytes_of(&[
+            first,
+            s.count,
+            source.material_slot,
+            s.vertex_offset,
+        ]));
         dispatch(
             g,
             "Gather shared ray triangles",
@@ -238,6 +243,7 @@ pub(crate) fn native_scene(
         let surface = source.geometry;
         let key = (
             surface.vertices,
+            surface.vertex_offset,
             surface.faces,
             source.topology,
             surface.count,
@@ -283,11 +289,16 @@ pub(crate) fn native_scene(
                 g.products.ray_indices.insert(idx_key, indices);
                 indices
             };
+            let vertex_count = if surface.vertex_count != 0 {
+                surface.vertex_count
+            } else {
+                u32::try_from(bytes / 32)?.saturating_sub(surface.vertex_offset)
+            };
             let blas = g.resource(
                 "Mesh BLAS",
                 Storage::Acceleration(AccelerationShape::Triangles {
                     count: surface.count,
-                    vertices: (bytes / 32).try_into()?,
+                    vertices: vertex_count,
                 }),
             );
             if let Some(owner) = source.owner {
@@ -295,6 +306,7 @@ pub(crate) fn native_scene(
             }
             pending_builds.push(crate::rdg::BlasBuild {
                 vertices: surface.vertices,
+                vertex_offset: u64::from(surface.vertex_offset) * 32,
                 indices,
                 topology: source.topology,
                 output: blas,
@@ -326,7 +338,7 @@ pub(crate) fn native_scene(
     }
     if !pending_builds.is_empty() {
         g.pass(
-            "Build triangle BLAS batch",
+            "Build triangle BLAS",
             Op::BuildBlas {
                 builds: pending_builds,
             },

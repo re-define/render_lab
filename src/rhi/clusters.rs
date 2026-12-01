@@ -9,6 +9,7 @@ pub(super) struct Allocation {
     stride: u32,
     layout: Vec<std::sync::Weak<[u8]>>,
     generation: u32,
+    frame_token: u32,
     storage: Buffer,
     scratch: Buffer,
     scratch_address: u64,
@@ -176,10 +177,11 @@ impl Allocation {
             versions,
             layout: Vec::new(),
             generation: 0,
+            frame_token: 0,
         })
     }
     /// A live weak identity prevents address reuse from passing as the same geometry.
-    pub fn cache_parameters(&mut self, sources: &[Arc<[u8]>], force: bool) -> Result<[u32; 4]> {
+    pub fn cache_parameters(&mut self, sources: &[Arc<[u8]>], force: bool) -> Result<[u32; 8]> {
         if force
             || self.generation == 0
             || self.layout.len() != sources.len()
@@ -195,11 +197,24 @@ impl Allocation {
                 .context("CLAS cache generation exhausted")?;
             self.layout = sources.iter().map(Arc::downgrade).collect();
         }
+        let prev_token = self.frame_token;
+        self.frame_token = self.frame_token.wrapping_add(1);
+        if self.frame_token == 0 {
+            self.frame_token = 1;
+            self.generation = self
+                .generation
+                .checked_add(1)
+                .context("CLAS cache generation exhausted")?;
+        }
         Ok([
             self.address as u32,
             (self.address >> 32) as u32,
             self.stride,
             self.generation,
+            self.frame_token,
+            prev_token,
+            0,
+            0,
         ])
     }
 

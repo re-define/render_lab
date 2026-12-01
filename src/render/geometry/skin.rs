@@ -1,8 +1,21 @@
-//! One dispatch poses many instances of a mesh. Each output retains its own RDG identity
-//! so rasterization, ray builds and temporal consumers keep their ordinary dependencies.
+//! One dispatch poses many instances of a mesh into two scene-wide pooled RDG buffers
+//! (current-frame vertices and previous-frame positions), sliced by `(vertex_offset, vertex_count)`.
 use super::*;
 use crate::rdg::Graph;
 use anyhow::Context;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SkinSlice {
+    pub buffer: Resource,
+    pub vertex_offset: u32,
+    pub vertex_count: u32,
+}
+
+impl SkinSlice {
+    pub const fn address(self, stride: u64) -> AddressEntry {
+        AddressEntry::new(self.buffer, self.vertex_offset as u64 * stride)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Source {
@@ -17,13 +30,18 @@ pub(in crate::render) struct SkinBatches {
     palettes: BTreeMap<usize, (Arc<[Mat4]>, usize, u32)>,
     pages: Vec<Vec<[f32; 16]>>,
     batches: Vec<Batch>,
+    current_pool: Option<Resource>,
+    current_vertices: u32,
+    previous_pool: Option<Resource>,
+    previous_vertices: u32,
 }
 
 struct Batch {
     pass: usize,
     page: Source,
+    previous: bool,
+    first_in_pool: bool,
     jobs: Vec<SkinJob>,
-    outputs: Vec<Resource>,
 }
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -31,7 +49,7 @@ struct Batch {
 struct SkinJob {
     model: [f32; 16],
     root: [f32; 16],
-    // The GPU reads the first word as the matrix offset. Pad the std430 array stride.
+    // offset.x = matrix palette offset, offset.y = pooled destination vertex offset.
     offset: [u32; 4],
 }
 
@@ -63,7 +81,7 @@ impl SkinBatches {
         [model, root]: [Mat4; 2],
         palette: &Arc<[Mat4]>,
         previous: bool,
-    ) -> Result<Resource> {
+    ) -> Result<SkinSlice> {
         let (page, offset) = self.palette_slot(palette)?;
         self.add_source(
             g,
@@ -83,7 +101,7 @@ impl SkinBatches {
         transforms: [Mat4; 2],
         pose: Resource,
         previous: bool,
-    ) -> Result<Resource> {
+    ) -> Result<SkinSlice> {
         self.add_source(
             g,
             input,
@@ -102,14 +120,37 @@ impl SkinBatches {
         [model, root]: [Mat4; 2],
         (page, offset): (Source, u32),
         previous: bool,
-    ) -> Result<Resource> {
+    ) -> Result<SkinSlice> {
         let influences = input
             .influences
             .context("skinned mesh lacks joint influences")?;
+        let (pool, vertex_offset, first_pool_alloc) = if previous {
+            let first = self.previous_pool.is_none();
+            let pool = *self
+                .previous_pool
+                .get_or_insert_with(|| g.local_buffer("Previous GPU-skinned positions", 16));
+            let start = self.previous_vertices;
+            self.previous_vertices = self
+                .previous_vertices
+                .checked_add(vertices)
+                .context("previous skinned vertex pool overflow")?;
+            (pool, start, first)
+        } else {
+            let first = self.current_pool.is_none();
+            let pool = *self
+                .current_pool
+                .get_or_insert_with(|| g.local_buffer("GPU-skinned vertices", 16));
+            let start = self.current_vertices;
+            self.current_vertices = self
+                .current_vertices
+                .checked_add(vertices)
+                .context("skinned vertex pool overflow")?;
+            (pool, start, first)
+        };
         let key = (input.vertices, previous, page);
         let max_instances = 65_535;
         let index = match self.active.get(&key).copied() {
-            Some(i) if self.batches[i].outputs.len() < max_instances => i,
+            Some(i) if self.batches[i].jobs.len() < max_instances => i,
             _ => {
                 // Reserve the producer at the first use, before any consumer is registered.
                 let groups = vertices.div_ceil(64);
@@ -140,44 +181,55 @@ impl SkinBatches {
                 self.batches.push(Batch {
                     pass,
                     page,
+                    previous,
+                    first_in_pool: first_pool_alloc,
                     jobs: Vec::new(),
-                    outputs: Vec::new(),
                 });
                 self.active.insert(key, i);
                 i
             }
         };
-        let out = g.local_buffer(
-            if previous {
-                "Previous GPU-skinned positions"
-            } else {
-                "GPU-skinned vertices"
-            },
-            (vertices as usize * if previous { 16 } else { 32 }).max(16),
-        );
         let batch = &mut self.batches[index];
         batch.jobs.push(SkinJob {
             model: model.to_cols_array(),
             root: root.to_cols_array(),
-            offset: [offset, 0, 0, 0],
+            offset: [offset, vertex_offset, 0, 0],
         });
-        batch.outputs.push(out);
-        Ok(out)
+        Ok(SkinSlice {
+            buffer: pool,
+            vertex_offset,
+            vertex_count: vertices,
+        })
     }
 
     pub(in crate::render) fn finish(self, g: &mut Graph) -> Vec<Resource> {
+        if let Some(pool) = self.current_pool {
+            g.grow_local_buffer(pool, (self.current_vertices as usize * 32).max(16));
+        }
+        if let Some(pool) = self.previous_pool {
+            g.grow_local_buffer(pool, (self.previous_vertices as usize * 16).max(16));
+        }
         let pages: Vec<_> = self
             .pages
             .into_iter()
             .map(|records| g.table("Skin pose matrices", &crate::rdg::rows::Rows::new(&records)))
             .collect();
         for batch in self.batches {
-            let instances = batch.outputs.len() as u32;
+            let instances = batch.jobs.len() as u32;
             let jobs = g.input(
                 "Skin part transforms and palette offsets",
                 bytemuck::cast_slice(&batch.jobs).to_vec(),
             );
-            let outputs = g.compute_output_table(batch.outputs);
+            let pool = if batch.previous {
+                self.previous_pool.unwrap()
+            } else {
+                self.current_pool.unwrap()
+            };
+            let access = if batch.first_in_pool {
+                Access::ComputeWrite
+            } else {
+                Access::ComputeReadWrite
+            };
             let Op::Compute { program, groups } = &mut g.passes[batch.pass].op else {
                 unreachable!()
             };
@@ -190,7 +242,7 @@ impl SkinBatches {
                     },
                     Access::ComputeRead,
                 ),
-                (outputs, Access::ComputeRead),
+                (pool, access),
                 (jobs, Access::ComputeRead),
             ]);
         }
@@ -215,12 +267,15 @@ mod tests {
             last_joint: Some(0),
         };
         let readback = g.input("result", vec![0; 48 * 4]);
-        let mut expected = Vec::new();
-        for actor in [0., 100.] {
+        let mut expected_current = Vec::new();
+        let mut expected_previous = Vec::new();
+        let mut current_pool = None;
+        let mut previous_pool = None;
+        for (actor_idx, actor) in [0., 100.].into_iter().enumerate() {
             for previous in [false, true] {
                 let dx = root_shift + actor + if previous { 10. } else { 20. };
                 let translate = |x| Mat4::from_translation(Vec3::new(x, 0., 0.));
-                let out = g.skins.add(
+                let slice = g.skins.add(
                     &mut g.graph,
                     mesh,
                     2,
@@ -228,34 +283,45 @@ mod tests {
                     &Arc::from([translate(3.)]),
                     previous,
                 )?;
-                let offset = expected.len() as u32;
+                assert_eq!(slice.vertex_offset, (actor_idx as u32) * 2);
+                assert_eq!(slice.vertex_count, 2);
                 for position in [dx + 1., dx + 3.] {
                     if previous {
-                        expected.extend([position, 0., 0., 1.]);
+                        previous_pool = Some(slice.buffer);
+                        expected_previous.extend([position, 0., 0., 1.]);
                     } else {
-                        expected.extend([position, 0., 0., 0.25, 0., 1., 0., 0.75]);
+                        current_pool = Some(slice.buffer);
+                        expected_current.extend([position, 0., 0., 0.25, 0., 1., 0., 0.75]);
                     }
                 }
-                g.pass(
-                    "Copy posed vertices",
-                    Op::Compute {
-                        program: Dispatch {
-                            shader: Shader::Compute(include_bytes!(concat!(
-                                env!("OUT_DIR"),
-                                "/surface_tail.comp.spv"
-                            ))),
-                            bindings: vec![
-                                (out, Access::ComputeRead),
-                                (readback, Access::ComputeReadWrite),
-                            ],
-                            push: bytemuck::bytes_of(&[offset, expected.len() as u32 - offset])
-                                .to_vec(),
-                        },
-                        groups: [1; 3],
-                    },
-                );
             }
         }
+        let cur_words = expected_current.len() as u32;
+        let prev_words = expected_previous.len() as u32;
+        for (pool, base, words) in [
+            (current_pool.unwrap(), 0u32, cur_words),
+            (previous_pool.unwrap(), cur_words, prev_words),
+        ] {
+            g.pass(
+                "Copy posed vertices",
+                Op::Compute {
+                    program: Dispatch {
+                        shader: Shader::Compute(include_bytes!(concat!(
+                            env!("OUT_DIR"),
+                            "/surface_tail.comp.spv"
+                        ))),
+                        bindings: vec![
+                            (pool, Access::ComputeRead),
+                            (readback, Access::ComputeReadWrite),
+                        ],
+                        push: bytemuck::bytes_of(&[base, words]).to_vec(),
+                    },
+                    groups: [1; 3],
+                },
+            );
+        }
+        let mut expected = expected_current;
+        expected.extend(expected_previous);
         g.set_output(readback);
         Ok((g.compile()?, expected))
     }
@@ -265,6 +331,7 @@ mod tests {
         let mut skins = SkinBatches::default();
         let p: Arc<[Mat4]> = Arc::from([Mat4::IDENTITY, Mat4::from_scale(Vec3::splat(2.))]);
         let mut g = Graph::new([1, 1]);
+        let mut pools = Vec::new();
         for mesh in 0..2 {
             let inputs = MeshInputs {
                 vertices: g.input("vertices", vec![0; 32]),
@@ -272,7 +339,7 @@ mod tests {
                 influences: Some(g.input("weights", vec![0; 32])),
                 last_joint: Some(1),
             };
-            skins.add(
+            let slice = skins.add(
                 &mut g,
                 inputs,
                 1,
@@ -283,14 +350,19 @@ mod tests {
                 &p,
                 false,
             )?;
+            assert_eq!(slice.vertex_offset, mesh as u32);
+            pools.push(slice.buffer);
         }
+        assert_eq!(pools[0], pools[1]);
         assert_eq!(skins.pages.len(), 1);
         assert_eq!(skins.pages[0].len(), 2);
         assert_eq!(skins.batches.len(), 2);
         assert_eq!(
-            skins.batches[0].jobs[0].offset,
-            skins.batches[1].jobs[0].offset
+            skins.batches[0].jobs[0].offset[0],
+            skins.batches[1].jobs[0].offset[0]
         );
+        assert_eq!(skins.batches[0].jobs[0].offset[1], 0);
+        assert_eq!(skins.batches[1].jobs[0].offset[1], 1);
         assert_ne!(
             skins.batches[0].jobs[0].model,
             skins.batches[1].jobs[0].model
@@ -298,8 +370,15 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn two_actors_share_dispatches_and_keep_output_dependencies() -> Result<()> {
+    fn two_actors_share_dispatches_and_declare_only_two_pooled_buffers() -> Result<()> {
         let (plan, _) = two_actors(0.)?;
+        let skin_pools: Vec<_> = plan
+            .graph
+            .resources
+            .iter()
+            .filter(|(n, _)| n == "GPU-skinned vertices" || n == "Previous GPU-skinned positions")
+            .collect();
+        assert_eq!(skin_pools.len(), 2);
         let producers: Vec<_> = plan
             .graph
             .passes
@@ -320,7 +399,7 @@ mod tests {
                 .iter()
                 .filter(|(_, a)| *a == Access::ComputeWrite)
                 .collect();
-            assert_eq!(writes.len(), 2);
+            assert_eq!(writes.len(), 1);
             for &(out, _) in writes {
                 let consumer = plan
                     .steps

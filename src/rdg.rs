@@ -51,7 +51,7 @@ pub struct Graph {
     pub(crate) resident_inputs: BTreeSet<Resource>,
     pub resources: Vec<(String, Storage)>,
     pub passes: Vec<Pass>,
-    pub(crate) addresses: BTreeMap<Resource, Vec<Resource>>,
+    pub(crate) addresses: BTreeMap<Resource, Vec<AddressEntry>>,
     pub(crate) append_lists: BTreeSet<Resource>,
     pub(crate) histories: BTreeMap<Resource, u64>,
     extent_independent: BTreeSet<Resource>,
@@ -323,17 +323,13 @@ impl Graph {
     }
 
     pub fn address_table(&mut self, refs: Vec<Resource>) -> Resource {
+        self.address_slice_table(refs.into_iter().map(AddressEntry::from).collect())
+    }
+
+    pub fn address_slice_table(&mut self, refs: Vec<AddressEntry>) -> Resource {
         let r = self.input("Geometry addresses", vec![0; 8 * refs.len().max(1)]);
         self.addresses.insert(r, refs);
         r
-    }
-
-    /// The compute shader reads the table but writes each buffer it points at.
-    pub(crate) fn compute_output_table(&mut self, refs: Vec<Resource>) -> Resource {
-        let table = self.address_table(refs);
-        self.address_overrides
-            .insert(table, Some(Access::ComputeWrite));
-        table
     }
 
     /// This pass copies address values into native indirect records. Consumers declare the eventual accesses.
@@ -365,7 +361,7 @@ impl Graph {
                 && let Some(pointee) = self.address_overrides.get(&r).copied().unwrap_or(Some(a))
             {
                 for &src in refs {
-                    append((src, pointee));
+                    append((src.resource, pointee));
                 }
             }
         }

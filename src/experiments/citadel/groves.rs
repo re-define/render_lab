@@ -13,6 +13,14 @@ use crate::{
 use glam::{Mat4, Quat, Vec3};
 use std::{collections::BTreeSet, f32::consts::TAU, sync::Arc};
 
+fn is_arena_structure(x: f32, z: f32) -> bool {
+    let in_parkour = x.abs() > 22.0 && x.abs() < 38.0 && z.abs() < 34.0;
+    let in_ne_chute = x > 13.0 && x < 22.5 && z > -35.5 && z < -12.5;
+    let in_sw_chute = x > -22.5 && x < -13.0 && z > 12.5 && z < 35.5;
+    let in_waterfall = x.abs() < 5.8 && z.abs() > 10.0 && z.abs() < 36.5;
+    in_parkour || in_ne_chute || in_sw_chute || in_waterfall
+}
+
 pub(super) fn spawn_groves(
     w: &mut World,
     protos: &CitadelPrototypes,
@@ -23,7 +31,7 @@ pub(super) fn spawn_groves(
         .map(|variant| {
             let seed = 0xc78a + variant as u32 * 79;
             let (blades, bones) = foliage::river_grass(seed, variant);
-            let rig = foliage::rig(&blades, &bones, Some(0.29));
+            let rig = foliage::rig(&blades, &bones, Some(0.16));
             let m_id = w.spawn(Entity {
                 name: format!("Citadel grass prototype {variant}"),
                 mesh: Some(Arc::new(blades)),
@@ -53,16 +61,16 @@ pub(super) fn spawn_groves(
     let mut banyans = 0usize;
     let mut pines = 0usize;
     for ring in 0..6 {
-        let base_r = [32.5f32, 44.5, 56.0, 68.0, 80.0, 94.0][ring];
+        let base_r = [33.5f32, 44.5, 56.0, 68.0, 80.0, 94.0][ring];
         let slots = [16usize, 24, 28, 30, 32, 34][ring];
         for k in 0..slots {
             let a = TAU * (k as f32 + rng.signed() * 0.22) / slots as f32;
             let r = base_r + rng.signed() * 2.4;
             let (s, c) = a.sin_cos();
             let (x, z) = (c * r, s * r);
-            if (x.abs() > 23.0 && x.abs() < 37.0 && z.abs() < 16.5)
-                || (x.abs() > 16.5 && x.abs() < 24.5 && z.abs() > 9.0 && z.abs() < 28.0)
-            {
+            // Keep Parkour galleries, Kinetic Cascade Chutes, Waterfalls, and the Shot 1->2 camera descent corridor clear.
+            let in_camera_corridor = x > 11.0 && x < 31.5 && z > 18.0 && z < 54.0;
+            if is_arena_structure(x, z) || in_camera_corridor {
                 continue;
             }
             let y = estate_ground_height(x, z) - 0.05;
@@ -107,7 +115,7 @@ pub(super) fn spawn_groves(
         };
         let (s, c) = a.sin_cos();
         let (x, z) = (c * r, s * r);
-        if x.abs() > 23.5 && x.abs() < 36.5 && z.abs() < 16.0 {
+        if is_arena_structure(x, z) {
             continue;
         }
         let y = estate_ground_height(x, z) - 0.02;
@@ -133,7 +141,7 @@ pub(super) fn spawn_groves(
         let a = TAU * rng.next();
         let (s, c) = a.sin_cos();
         let (x, z) = (c * r, s * r);
-        if x.abs() > 24.0 && x.abs() < 36.0 && z.abs() < 15.0 {
+        if is_arena_structure(x, z) {
             continue;
         }
         let y = estate_ground_height(x, z) - 0.03;

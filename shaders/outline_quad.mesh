@@ -5,18 +5,18 @@ layout(triangles, max_vertices=128, max_primitives=64) out;
 #include "outline.glsl"
 layout(set=0, binding=4, std430) readonly buffer Edges { uvec4 edges[]; };
 layout(set=0, binding=5, std430) readonly buffer Incidence { uint faceIds[]; };
-layout(push_constant) uniform Params { layout(offset=24) uint count; } p;
+layout(push_constant) uniform Params { layout(offset=24) uint count; uint vertexOffset; } p;
 void main() {
     uint first = 32u * groupIndex(), n = min(p.count - min(first, p.count), 32u);
     SetMeshOutputsEXT(4u * n, 2u * n);
     uint lane = gl_LocalInvocationID.x;
     if (lane >= n) return;
     uvec4 edge = edges[first + lane];
-    vec4 a = vp * vec4(position(edge.x), 1), b = vp * vec4(position(edge.y), 1);
+    vec4 a = vp * vec4(position(p.vertexOffset + edge.x), 1), b = vp * vec4(position(p.vertexOffset + edge.y), 1);
     bool hasFront = false, hasBack = false;
     vec3 inside = vec3(0);
     for (uint i = 0; i < edge.w; ++i) {
-        uvec3 tri = faces[faceIds[edge.z + i]].xyz;
+        uvec3 tri = faces[faceIds[edge.z + i]].xyz + uvec3(p.vertexOffset);
         vec3 v0 = position(tri.x), v1 = position(tri.y), v2 = position(tri.z);
         bool facing = front(v0,v1,v2);
         if (facing || i == 0u) inside = (v0 + v1 + v2) / 3.0;

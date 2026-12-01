@@ -148,8 +148,9 @@ impl Backend {
         for p in &graph.passes {
             if let Op::BuildBlas { ref builds } = p.op {
                 for b in builds {
-                    if let (Some(v), Some(t)) =
-                        (resident_source(b.vertices), resident_source(b.topology))
+                    if b.vertex_offset == 0
+                        && let (Some(v), Some(t)) =
+                            (resident_source(b.vertices), resident_source(b.topology))
                     {
                         static_inputs.insert(b.output, [v, t]);
                     }
@@ -617,15 +618,15 @@ impl Backend {
                 unreachable!()
             };
             params.mapped(|data| {
-                data[..16].copy_from_slice(bytemuck::bytes_of(&words));
+                data[..32].copy_from_slice(bytemuck::bytes_of(&words));
                 Ok(())
             })?;
-            dynamic_bytes += 16;
+            dynamic_bytes += 32;
         }
         for (table, refs) in &graph.addresses {
             let addresses = refs
                 .iter()
-                .map(|r| slot.resources[r.0].buffer().address)
+                .map(|e| slot.resources[e.resource.0].buffer().address + e.byte_offset)
                 .collect::<Vec<_>>();
             let Physical::Buffer(table) = &mut slot.resources[table.0] else {
                 unreachable!()
@@ -644,7 +645,9 @@ impl Backend {
                     for b in builds {
                         if let Physical::Acceleration(blas) = &mut slot.resources[b.output.0] {
                             blas.prepare_blas(
-                                resident_source(b.vertices),
+                                (b.vertex_offset == 0)
+                                    .then(|| resident_source(b.vertices))
+                                    .flatten(),
                                 resident_source(b.topology),
                             );
                         }

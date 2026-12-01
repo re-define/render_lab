@@ -54,7 +54,8 @@ void main() {
     uint streamUnit = group.level >> 9u;
     if (streamUnit != 0u) {
         float dist = max(view.settings.y, length((obj.model * vec4(group.sphere.xyz, 1.0)).xyz - view.eyeFocal.xyz) - group.sphere.w * obj.params.z);
-        float prio = (group.error * obj.params.z * view.eyeFocal.w) / (max(view.settings.x, 1e-4) * dist);
+        float threshold = max(foliageLod(obj) ? view.foliage.x : view.settings.x, 1e-4);
+        float prio = (group.error * obj.params.z * view.eyeFocal.w) / (threshold * dist);
         requestStreamUnit(streamUnit - 1u, 1u, uint(clamp(prio * 4096.0, 1.0, 16777215.0)));
     }
     if ((group.level & GROUP_RESIDENT) == 0u) return;

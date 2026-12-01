@@ -30,10 +30,10 @@ pub(super) struct Batches {
 }
 
 impl Batches {
-    fn build(
+    fn build<P: Copy + Into<crate::rdg::AddressEntry>>(
         data: &cook::Cooked,
         parts: &[Option<Binding>],
-        pages: &[Resource],
+        pages: &[P],
         root: Resource,
         empty: Resource,
         instances: u32,
@@ -83,11 +83,19 @@ impl Batches {
                     .context("page word offset overflow")?;
                 let slot = binding.first_page as usize + (word / WORDS) as usize;
                 let local = word % WORDS;
-                let first = *pages.get(slot).context("missing first geometry page")?;
+                let first = pages
+                    .get(slot)
+                    .copied()
+                    .context("missing first geometry page")?
+                    .into()
+                    .resource;
                 let next = if words > WORDS - local {
-                    *pages
+                    pages
                         .get(slot + 1)
+                        .copied()
                         .context("missing geometry page continuation")?
+                        .into()
+                        .resource
                 } else {
                     empty
                 };

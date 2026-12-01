@@ -282,7 +282,7 @@ impl TriangleCasters {
                 .as_ref()
                 .map_or(0usize, |p| Arc::as_ptr(p) as *const () as usize);
             let pose_hash = mix_pose_hash(inst.id, inst.mesh, inst.transform_version, palette_ptr);
-            vert_ptrs.push(surf.vertices);
+            vert_ptrs.push(surf.vertex_address());
             face_ptrs.push(surf.faces);
             surface_rows.push([vert_count, surf.count, pose_hash, 0]);
         }
@@ -308,7 +308,7 @@ impl TriangleCasters {
         surface_rows[0][0] = active_count;
 
         let core = VsmCore::prepare(g, s, self.cfg, generation, stats, |_, _| {});
-        let vert_table = g.address_table(vert_ptrs);
+        let vert_table = g.address_slice_table(vert_ptrs);
         let face_table = g.address_table(face_ptrs);
         let surfaces_buf = g.input(
             "Skinned VSM caster descriptors",

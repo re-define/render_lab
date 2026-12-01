@@ -56,6 +56,8 @@ pub struct PlantSettings {
     #[serde(default)]
     pub mega_shadows: bool,
     #[serde(default)]
+    pub prefer_mega_shadows: bool,
+    #[serde(default)]
     pub rebuild_clusters: bool,
     #[serde(default)]
     pub preset: AtmospherePreset,
@@ -72,6 +74,7 @@ impl Default for PlantSettings {
             visualize: false,
             coarse_shadows: false,
             mega_shadows: false,
+            prefer_mega_shadows: false,
             rebuild_clusters: false,
             preset: AtmospherePreset::Meadow,
         }

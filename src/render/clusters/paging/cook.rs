@@ -42,8 +42,13 @@ pub(in crate::render::clusters) fn virtualize_streams(
         }
     }
 
-    let pinned: Vec<bool> = (0..num_groups)
+    let is_root: Vec<bool> = (0..num_groups)
         .map(|g| group_parents[g].is_empty())
+        .collect();
+    let pinned: Vec<bool> = (0..num_groups)
+        .map(|g| {
+            is_root[g] || (num_groups > 6 && group_parents[g].iter().all(|&p| is_root[p as usize]))
+        })
         .collect();
     if pinned.iter().all(|&p| p)
         || streams.vertices.len() + streams.indices.len() < MIN_STREAMABLE_BYTES

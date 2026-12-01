@@ -335,12 +335,12 @@ fn gpu_skinned_vsm_casters_occlude_receivers_cache_poses_and_invalidate_on_motio
             );
             g.products.skinned_surfaces.insert(
                 inst.id,
-                crate::render::SurfaceBuffers {
-                    vertices: v_buf,
-                    faces: f_buf,
-                    count: faces.len() as u32,
-                    model: Mat4::IDENTITY,
-                },
+                crate::render::SurfaceBuffers::new(
+                    v_buf,
+                    f_buf,
+                    faces.len() as u32,
+                    Mat4::IDENTITY,
+                ),
             );
             casters.install(g, &snap, 101, |_| true, (depth, None), Some(stats))
         })

@@ -329,9 +329,12 @@ impl Technique for Modules {
                     .map(restir::decode)
                     .transpose()?
                 {
+                    let traversal =
+                        cfg.selected_rays(s.ray_caps, s.scene.setting(super::vegetation::SETTING))?;
                     g.products.ray_shadow_hints = Some(crate::render::RayShadowHints {
                         indirect: cfg.indirect(),
                         scene_lights: cfg.scene_lights(s),
+                        pipeline_rays: traversal == crate::render::rays::Traversal::Pipeline,
                     });
                 }
                 g.products.instance_visits += visits;

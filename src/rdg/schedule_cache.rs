@@ -73,7 +73,11 @@ impl Compiler {
                 .map(|p| (p.queue, std::mem::discriminant(&p.op), p.after.clone()))
                 .collect(),
             bindings: graph.passes.iter().map(|p| p.op.uses()).collect(),
-            addresses: graph.addresses.clone(),
+            addresses: graph
+                .addresses
+                .iter()
+                .map(|(&table, refs)| (table, refs.iter().map(|e| e.resource).collect()))
+                .collect(),
             address_overrides: graph.address_overrides.clone(),
             children: graph.cluster_children.clone(),
             ranges: graph.subranges.clone(),
@@ -149,7 +153,16 @@ impl Entry {
             && self.resources.len() == g.resources.len()
             && self.ranges == g.subranges
             && self.range_sizes.iter().copied().eq(g.range_sizes())
-            && self.addresses == g.addresses
+            && self.addresses.len() == g.addresses.len()
+            && self
+                .addresses
+                .iter()
+                .zip(&g.addresses)
+                .all(|((ka, va), (kb, vb))| {
+                    ka == kb
+                        && va.len() == vb.len()
+                        && va.iter().zip(vb).all(|(&a, b)| a == b.resource)
+                })
             && self.address_overrides == g.address_overrides
             && self.children == g.cluster_children
             && self.resident == g.resident_inputs

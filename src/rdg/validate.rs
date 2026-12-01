@@ -200,7 +200,10 @@ impl Graph {
                     ensure!(
                         n > 0
                             && count > 0
-                            && fits(b.vertices, u64::from(n) * 32)
+                            && b.vertex_offset.is_multiple_of(32)
+                            && b.vertex_offset
+                                .checked_add(u64::from(n) * 32)
+                                .is_some_and(|end| fits(b.vertices, end))
                             && fits(b.indices, u64::from(count) * 12),
                         "invalid ray geometry streams"
                     );
@@ -472,6 +475,7 @@ mod tests {
             Op::BuildBlas {
                 builds: vec![BlasBuild {
                     vertices,
+                    vertex_offset: 0,
                     indices,
                     topology: Resource(usize::MAX),
                     output,

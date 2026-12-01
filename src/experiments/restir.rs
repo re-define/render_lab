@@ -128,18 +128,24 @@ impl Settings {
         }
     }
 
-    fn selected_rays(
+    pub(super) fn selected_rays(
         self,
         caps: crate::rhi::RayCapabilities,
         vegetation: Option<&serde_json::Value>,
     ) -> Result<Traversal> {
-        self.resolve_rays(
-            caps,
-            vegetation
-                .and_then(|v| v.get("mega_shadows"))
+        let force_mega = vegetation
+            .and_then(|v| v.get("mega_shadows"))
+            .and_then(|v| v.as_bool())
+            == Some(true);
+        let prefer_mega = !force_mega
+            && vegetation
+                .and_then(|v| v.get("prefer_mega_shadows"))
                 .and_then(|v| v.as_bool())
-                == Some(true),
-        )
+                == Some(true)
+            && caps.pipeline
+            && caps.clusters
+            && matches!(self.rays, RayBackend::Auto | RayBackend::Hardware);
+        self.resolve_rays(caps, force_mega || prefer_mega)
     }
     pub(super) fn indirect(self) -> bool {
         self.gi != DiffuseGi::Direct

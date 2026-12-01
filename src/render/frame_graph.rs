@@ -8,6 +8,7 @@ use std::ops::{Deref, DerefMut};
 pub(crate) struct RayShadowHints {
     pub indirect: bool,
     pub scene_lights: bool,
+    pub pipeline_rays: bool,
 }
 
 #[derive(Default)]
@@ -25,7 +26,7 @@ pub struct FrameProducts {
     pub(crate) ray_indices: std::collections::BTreeMap<(Resource, u32), Resource>,
     /// Visual and occlusion TLAS may reference the same BLAS within a frame.
     pub(crate) ray_meshes:
-        std::collections::BTreeMap<(Resource, Resource, Resource, u32), Resource>,
+        std::collections::BTreeMap<(Resource, u32, Resource, Resource, u32), Resource>,
     pub(crate) request_ray_proxies: bool,
     pub(crate) ray_shadow_hints: Option<RayShadowHints>,
     pub(crate) cluster_shadow: Option<rays::ClusterShadow>,

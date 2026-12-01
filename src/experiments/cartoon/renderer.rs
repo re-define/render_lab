@@ -118,7 +118,7 @@ impl Cartoon {
                 program: Dispatch {
                     shader: Shader::Mesh(shader, spirv!("visibility.frag")),
                     bindings,
-                    push: count.to_ne_bytes().to_vec(),
+                    push: bytemuck::bytes_of(&[count, surface.vertex_offset]).to_vec(),
                 },
                 color: t.visibility,
                 depth: t.depth,

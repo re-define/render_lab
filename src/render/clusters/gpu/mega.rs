@@ -5,6 +5,11 @@ use crate::{
     scene::LightKind,
 };
 
+pub(super) const CACHE_WAYS_SLOTS: u32 = 131_072;
+const OVERFLOW_SLOTS: u32 = 32_768;
+const POOLED_TOTAL_SLOTS: u32 = 1 + CACHE_WAYS_SLOTS + OVERFLOW_SLOTS;
+const MAX_BUILD_ELEMENTS: u64 = 5_242_880;
+
 pub(super) fn caster_directions(s: &Snapshot) -> ([[f32; 4]; 2], f32) {
     let mut rays = [[0.; 4]; 2];
     let lights = &s.scene.lights.entries;
@@ -27,8 +32,14 @@ pub(super) fn publish(
     [layout, models]: [Resource; 2],
     force_rebuild: bool,
 ) -> Result<()> {
+    let pooled = s.shadow_capacity >= CACHE_WAYS_SLOTS || s.instance_count > s.persistent_count;
+    let max_clusters = if pooled {
+        POOLED_TOTAL_SLOTS - 1
+    } else {
+        s.shadow_capacity
+    };
     let cut = if s.voxel_capacity != 0 {
-        let pages = Work::new(g, "Selected triangle CLAS pages", s.shadow_capacity, 1);
+        let pages = Work::new(g, "Selected triangle CLAS pages", max_clusters.max(1), 1);
         g.pass_in(
             PassPhase::Culling,
             "Expand selected voxel clusters into CLAS pages",
@@ -52,11 +63,12 @@ pub(super) fn publish(
     } else {
         cut
     };
-    let count = s
-        .shadow_capacity
+    let count = max_clusters
         .checked_add(1)
         .context("shadow list exceeds 32 bits")?;
-    let [vertices, triangles] = s.shadow_elements.map(u32::try_from);
+    let [vertices, triangles] = s
+        .shadow_elements
+        .map(|n| u32::try_from(n.clamp(1, MAX_BUILD_ELEMENTS)));
     let (vertices, triangles) = (vertices?, triangles?);
     ensure!(
         u64::from(vertices) * 12 <= u64::from(u32::MAX)
@@ -72,7 +84,7 @@ pub(super) fn publish(
         }),
     );
     let versions = rays::buffer(g, "CLAS cache versions", count as usize * 32);
-    let parameters = g.input("CLAS cache parameters", vec![0; 16]);
+    let parameters = g.input("CLAS cache parameters", vec![0; 32]);
     g.cluster_caches.insert(
         versions,
         crate::rdg::ClusterCache {
@@ -94,7 +106,7 @@ pub(super) fn publish(
     let destinations = rays::buffer(g, "Changed CLAS destinations", count as usize * 8);
     let changes = g.input(
         "Changed CLAS count and geometry offsets",
-        bytemuck::cast_slice(&[1u32; 4]).to_vec(),
+        bytemuck::cast_slice(&[1u32, 1, 1, 0]).to_vec(),
     );
     let bottom_record = rays::buffer(g, "Cluster BLAS build record", 16);
     let pointers = g.build_addresses(vec![points, faces, addresses]);
@@ -124,11 +136,22 @@ pub(super) fn publish(
         (addresses, W),
         (changes, RW),
     ];
+    let pose_push = [
+        s.persistent_count,
+        u32::from(pooled),
+        max_clusters,
+        vertices,
+        triangles,
+    ];
     g.pass_in(
         PassPhase::Lighting,
         "Pose selected shadow clusters",
         Op::ComputeIndirect {
-            program: compute(spirv!("mega_clusters.comp"), &buffers, vec![]),
+            program: compute(
+                spirv!("mega_clusters.comp"),
+                &buffers,
+                bytemuck::bytes_of(&pose_push).to_vec(),
+            ),
             args: cut.args,
             offset: 0,
         },
@@ -145,7 +168,11 @@ pub(super) fn publish(
         PassPhase::Lighting,
         "Finalize cluster build records",
         Op::Compute {
-            program: compute(spirv!("mega_finalize.comp"), &buffers, vec![]),
+            program: compute(
+                spirv!("mega_finalize.comp"),
+                &buffers,
+                max_clusters.to_ne_bytes().to_vec(),
+            ),
             groups: [1, 1, 1],
         },
     );

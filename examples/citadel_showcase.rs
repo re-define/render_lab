@@ -26,7 +26,7 @@ use std::{
 };
 
 const FPS: u32 = 30;
-const WARMUP_FRAMES: u32 = 36;
+const WARMUP_FRAMES: u32 = 48;
 const EXTENT: [u32; 2] = [1280, 720];
 
 const KEYFRAMES: &[(u32, &str)] = &[

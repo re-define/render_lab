@@ -6,6 +6,7 @@ use std::sync::Mutex;
 /// The GPU reads the exact source vertex skinning attributes alongside these indices.
 pub(in crate::render::clusters) struct Detail {
     triangles: Arc<[u8]>,
+    paged_vertices: Option<Arc<[u8]>>,
     center: Vec3,
     radius: f32,
     near: f32,
@@ -55,7 +56,7 @@ fn spatial_order<T>(items: &mut [(T, Vec3)], leaf_size: usize) {
 }
 
 impl Detail {
-    pub(in crate::render::clusters) fn new(asset: &MeshAsset) -> Self {
+    pub(in crate::render::clusters) fn new(asset: &MeshAsset, paged: bool) -> Self {
         let mesh = &asset.mesh;
         let dag = asset.hierarchy.as_ref().unwrap();
         let clusters = asset.meshlets.as_ref().unwrap();
@@ -96,14 +97,52 @@ impl Detail {
             }
         }
         spatial_order(&mut triangles, 8);
-        let faces: Vec<_> = triangles.into_iter().map(|(tri, _)| tri).collect();
+        let mut faces: Vec<_> = triangles.into_iter().map(|(tri, _)| tri).collect();
+        let paged_vertices = paged.then(|| {
+            let mut remap = std::collections::BTreeMap::<u32, u32>::new();
+            let mut words = Vec::<u32>::new();
+            for tri in &mut faces {
+                for corner in tri {
+                    let old = *corner;
+                    *corner = *remap.entry(old).or_insert_with(|| {
+                        let next = (words.len() / 16) as u32;
+                        let i = old as usize;
+                        let p = mesh.positions[i];
+                        let n = mesh.normals.get(i).copied().unwrap_or_default();
+                        let uv = mesh.uv.get(i).copied().unwrap_or_default();
+                        words.extend(
+                            [p[0], p[1], p[2], uv[0], n[0], n[1], n[2], uv[1]].map(f32::to_bits),
+                        );
+                        words.extend(mesh.joints[i].map(u32::from));
+                        words.extend(mesh.weights[i].map(f32::to_bits));
+                        next
+                    });
+                }
+            }
+            if words.is_empty() {
+                words.resize(16, 0);
+            }
+            bytemuck::cast_slice(&words).into()
+        });
         let wind = asset.plant.as_ref().unwrap().displacement_bound;
         Self {
             triangles: bytemuck::cast_slice(&faces).into(),
+            paged_vertices,
             center: (lo + hi) * 0.5,
             radius: (hi - lo).length() * 0.5 + wind,
-            near: if tree { 32. } else { 22. },
+            near: if tree { 92. } else { 72. },
             selection: Mutex::default(),
+        }
+    }
+
+    pub(in crate::render::clusters::gpu) fn vertices_resource(
+        &self,
+        g: &mut FrameGraph,
+        fallback: Resource,
+    ) -> Resource {
+        match &self.paged_vertices {
+            Some(bytes) => g.resident_input("Plant shadow detail vertices", bytes.clone()),
+            None => fallback,
         }
     }
     pub(in crate::render::clusters::gpu) fn batches(

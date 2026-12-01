@@ -147,7 +147,7 @@ pub fn command(engine: &mut Engine, args: &str) -> Result<String> {
         }
         ["pixels", value] => s.pixels = value.parse()?,
         ["cache", mode @ ("on" | "off")] => s.rebuild_clusters = *mode == "off",
-        ["shadows", mode @ ("mega" | "adaptive" | "coarse")] => {
+        ["shadows", mode @ ("auto" | "mega" | "adaptive" | "coarse")] => {
             s.coarse_shadows = *mode == "coarse";
             if *mode == "mega" {
                 anyhow::ensure!(
@@ -159,6 +159,7 @@ pub fn command(engine: &mut Engine, args: &str) -> Result<String> {
                 }
             }
             s.mega_shadows = *mode == "mega";
+            s.prefer_mega_shadows = *mode == "auto";
         }
         ["wind", value] => s.wind = value.parse()?,
         ["time", value] => s.time = value.parse()?,

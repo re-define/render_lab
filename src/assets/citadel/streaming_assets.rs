@@ -34,8 +34,8 @@ pub fn estate_ground_height(x: f32, z: f32) -> f32 {
 /// Open or deterministically cook the `640m × 640m` regional `WorldIndex` in `assets/citadel/regions/`.
 pub fn open_or_cook_regions(dir: &Path) -> Result<WorldIndex> {
     let mut index = WorldIndex::open_or_cook(dir, cook_citadel_regions)?;
-    index.visual_radius = 156.0;
-    index.prefetch_margin = 32.0;
+    index.visual_radius = 280.0;
+    index.prefetch_margin = 48.0;
     Ok(index)
 }
 

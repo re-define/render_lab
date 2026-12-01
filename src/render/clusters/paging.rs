@@ -48,11 +48,11 @@ fn default_cache_frames() -> u64 {
 impl Default for StreamBudgetConfig {
     fn default() -> Self {
         Self {
-            requests: 16,
-            upload_pages: 8,
-            in_flight: 32,
-            pool_pages: 160,
-            cache_frames: 12,
+            requests: 64,
+            upload_pages: 32,
+            in_flight: 64,
+            pool_pages: 512,
+            cache_frames: 24,
         }
     }
 }
@@ -162,9 +162,18 @@ impl VirtualPaging {
 }
 
 /// Scene-wide GPU 64 KiB page pool shared across all virtual-paged `ClusterLod` assets.
-#[derive(Default)]
 pub(crate) struct ScenePagePool {
+    placeholder: Arc<[u8]>,
     active: Option<ActivePool>,
+}
+
+impl Default for ScenePagePool {
+    fn default() -> Self {
+        Self {
+            placeholder: Arc::from([0u8; 16]),
+            active: None,
+        }
+    }
 }
 
 struct ActivePool {
@@ -218,8 +227,10 @@ impl ScenePagePool {
         s: &Snapshot,
         paged_assets: &[Arc<VirtualPaging>],
     ) -> Result<FramePaging> {
-        let placeholder =
-            g.resident_input("Unpaged virtual cluster placeholder", Arc::from([0u8; 16]));
+        let placeholder = g.resident_input(
+            "Unpaged virtual cluster placeholder",
+            self.placeholder.clone(),
+        );
         if paged_assets.is_empty() {
             self.active = None;
             let dummy_feedback = g.input("Empty stream feedback", vec![0u8; 16]);
@@ -309,7 +320,7 @@ impl ScenePagePool {
                     let first = binding.first_page as usize;
                     let entries = &g.addresses[&view.table];
                     for p_idx in 0..page_count as usize {
-                        page_refs.push(entries[first + p_idx]);
+                        page_refs.push(entries[first + p_idx].resource);
                     }
                 } else {
                     loaded.push(false);

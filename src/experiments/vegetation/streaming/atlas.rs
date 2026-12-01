@@ -129,7 +129,7 @@ impl TilePool {
 }
 fn tile_spans(
     out: &mut Vec<TileCopy>,
-    pages: &[Resource],
+    pages: &[crate::rdg::AddressEntry],
     u: &[u32; 4],
     slot: usize,
     x: u32,
@@ -149,7 +149,7 @@ fn tile_spans(
         };
         out.push(TileCopy {
             slot,
-            source: pages[(u[1] + word / page) as usize],
+            source: pages[(u[1] + word / page) as usize].resource,
             byte_offset: u64::from(word % page) * 4,
             origin: [x + col, y + pos / n],
             extent: [w, h],

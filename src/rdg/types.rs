@@ -4,6 +4,30 @@ use std::{collections::BTreeSet, sync::Arc};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Resource(pub usize);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AddressEntry {
+    pub resource: Resource,
+    pub byte_offset: u64,
+}
+
+impl AddressEntry {
+    pub const fn new(resource: Resource, byte_offset: u64) -> Self {
+        Self {
+            resource,
+            byte_offset,
+        }
+    }
+}
+
+impl From<Resource> for AddressEntry {
+    fn from(resource: Resource) -> Self {
+        Self {
+            resource,
+            byte_offset: 0,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Storage {
     Buffer {
@@ -60,6 +84,7 @@ pub struct RayInstance {
 #[derive(Clone, Copy, Debug)]
 pub struct BlasBuild {
     pub vertices: Resource,
+    pub vertex_offset: u64,
     pub indices: Resource,
     pub topology: Resource,
     pub output: Resource,

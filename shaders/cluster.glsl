@@ -23,15 +23,20 @@ float refinementWeight(float error,vec4 sphere,Instance inst,View view){
     float numerator = error*inst.params.z*view.eyeFocal.w;
     if(!foliageLod(inst)) return float(numerator > view.settings.x*distance);
     float target = view.foliage.x;
-    return smoothstep(0.70*target, 1.30*target, numerator/distance);
+    return smoothstep(0.82*target, 1.18*target, numerator/distance);
 }
 
 // A caster outside a receiver plane cannot cast inside it if every direction
 // away from this emitter remains outside. Keeping extra casters is conservative.
 bool outsideCasterVolume(mat4 model, vec4 sphere, View view) {
     mat4 clip=view.vp*model;
-    if(view.foliage.y==0.) return outsideFrustum(clip,sphere);
-    if(view.foliage.z<0.) return false;
+    if(!outsideFrustum(clip,sphere)) return false;
+    if(view.foliage.y==0.) return true;
+    if(view.foliage.z<0.) {
+        vec3 center=(model*vec4(sphere.xyz,1.)).xyz;
+        float radius=sphere.w*max(max(length(model[0].xyz),length(model[1].xyz)),length(model[2].xyz));
+        return length(center-view.eyeFocal.xyz)-radius > 52.0;
+    }
     mat4 t=transpose(view.vp);
     vec4 planes[6]=vec4[](t[3]+t[0],t[3]-t[0],t[3]+t[1],t[3]-t[1],t[2],t[3]-t[2]);
     uint rejected=0u, lights=uint(view.foliage.z);

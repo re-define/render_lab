@@ -126,7 +126,7 @@ impl Reuse {
             .map(|_| Interval::default())
             .collect();
         let mut forbidden = BTreeSet::from([output]);
-        forbidden.extend(plan.graph.addresses.values().flatten().copied());
+        forbidden.extend(plan.graph.addresses.values().flatten().map(|e| e.resource));
         forbidden.extend(plan.graph.histories.keys().copied());
         forbidden.extend(plan.graph.scratch_owners.keys().copied());
         forbidden.extend(plan.graph.cluster_caches.keys().copied());

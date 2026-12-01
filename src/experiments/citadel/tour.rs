@@ -42,11 +42,17 @@ const KEYFRAMES: &[Keyframe] = &[
         eye: Vec3::new(26.5, 5.2, -16.5),
         target: Vec3::new(14.5, 1.5, -16.0),
     },
-    // 0.82: Shot 5 — Eye-level sweep through the dense Plaza RVO Crowd, UAF Overlays & Rotating Turntable Carousels
+    // 0.80: Shot 5 — Eye-level sweep through the dense Plaza RVO Crowd, UAF Overlays & Rotating Turntable Carousels
     Keyframe {
-        t: 0.82,
+        t: 0.80,
         eye: Vec3::new(9.5, 2.5, -18.5),
         target: Vec3::new(-4.5, 1.5, 2.0),
+    },
+    // 0.90: Ascending orbital arc around the West Moat & Obelisks, keeping the Central Spire & Ferns cleanly framed
+    Keyframe {
+        t: 0.90,
+        eye: Vec3::new(-19.5, 11.5, 7.5),
+        target: Vec3::new(0.0, 4.8, 0.0),
     },
     // 1.00: Shot 6 — Rising past the 16 HDR Emissive Runic Obelisks & Spinning Celestial Rings to Sunset Panorama
     Keyframe {

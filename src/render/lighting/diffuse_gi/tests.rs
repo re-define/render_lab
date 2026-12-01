@@ -201,12 +201,7 @@ fn check_bounces(hardware: bool, inline: bool) -> Result<()> {
                         bytemuck::cast_slice(&[0u32, 1, 2, slot]).to_vec(),
                     );
                     g.products.ray_surfaces.push(RaySurface::new(
-                        SurfaceBuffers {
-                            vertices,
-                            faces,
-                            count: 1,
-                            model,
-                        },
+                        SurfaceBuffers::new(vertices, faces, 1, model),
                         [1.; 4],
                         0.,
                         false,

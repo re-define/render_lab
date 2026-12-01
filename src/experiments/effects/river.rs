@@ -156,9 +156,9 @@ pub(in crate::experiments) fn reflections(
             &water.surface.model.inverse().to_cols_array(),
         ));
         data.extend(bytemuck::bytes_of(&[water.id, 0, 0, 0]));
-        buffers.extend([water.surface.vertices, water.surface.faces]);
+        buffers.extend([water.surface.vertex_address(), water.surface.faces.into()]);
     }
-    let streams = g.address_table(buffers);
+    let streams = g.address_slice_table(buffers);
     let params = g.input("River reflection view and surfaces", data);
     let [w, h] = s.extent;
     g.pass_in(

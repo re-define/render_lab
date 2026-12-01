@@ -41,7 +41,7 @@ impl Snapshot {
 pub(crate) enum MotionSource {
     Camera,
     Rigid(Mat4),
-    Skinned(Resource),
+    Skinned(AddressEntry),
     Wind {
         previous_model: Mat4,
         palette: Resource,
@@ -74,16 +74,17 @@ struct Object {
 pub(super) struct Table {
     objects: Vec<Object>,
     // Previous geometry is only a dependency of the motion pass.
-    addresses: Vec<Resource>,
+    addresses: Vec<AddressEntry>,
 }
 
 impl Table {
-    pub(super) fn address(&mut self, resource: Resource) -> Result<u32> {
-        if let Some(i) = self.addresses.iter().position(|&r| r == resource) {
+    pub(super) fn address(&mut self, entry: impl Into<AddressEntry>) -> Result<u32> {
+        let entry = entry.into();
+        if let Some(i) = self.addresses.iter().position(|&r| r == entry) {
             return Ok(i.try_into()?);
         }
         let i = self.addresses.len().try_into()?;
-        self.addresses.push(resource);
+        self.addresses.push(entry);
         Ok(i)
     }
     pub(super) fn register(
@@ -147,7 +148,7 @@ impl Table {
             &self.objects,
             prefix,
         );
-        let previous_addresses = graph.address_table(self.addresses);
+        let previous_addresses = graph.address_slice_table(self.addresses);
         let [width, height] = snapshot.extent;
         let samples = graph.local_buffer(
             "Visibility motion and history correspondence",

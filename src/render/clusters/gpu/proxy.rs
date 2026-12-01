@@ -36,6 +36,7 @@ pub(super) fn prototype(asset: &MeshAsset) -> Arc<[u8]> {
         hi = hi.max(p);
     }
     let size = (hi - lo).max(Vec3::splat(1e-4));
+    let wide_shrub = size.y <= 1.2 && size.x.max(size.z) > 0.9;
     let mut cells = BTreeMap::<u32, (Vec3, Vec3, BTreeMap<u16, u32>)>::new();
     for (i, &pos) in mesh.positions.iter().enumerate() {
         let p = Vec3::from(pos);
@@ -48,7 +49,7 @@ pub(super) fn prototype(asset: &MeshAsset) -> Arc<[u8]> {
                     .min(glam::UVec3::new(2, 1, 2));
                 c.x + 3 * c.y + 6 * c.z
             }
-            Some(_) if size.y > 1.2 => u32::from(joint),
+            Some(_) if size.y > 1.2 || wide_shrub => u32::from(joint),
             _ => 0,
         };
         let (low, high, hist) = cells.entry(key).or_insert_with(|| (p, p, BTreeMap::new()));
@@ -56,11 +57,12 @@ pub(super) fn prototype(asset: &MeshAsset) -> Arc<[u8]> {
         *high = high.max(p);
         *hist.entry(joint).or_default() += 1;
     }
+    let extent_scale = if wide_shrub { 0.34 } else { 0.49 };
     let mut vertices = vec![];
     for (_, (lo, hi, hist)) in cells {
         let joint = hist.into_iter().max_by_key(|v| v.1).unwrap().0;
         let c = (lo + hi) * 0.5;
-        let r = ((hi - lo) * 0.49).max(Vec3::splat(0.018));
+        let r = ((hi - lo) * extent_scale).max(Vec3::splat(0.018));
         let ring = [Vec3::X, Vec3::Z, Vec3::NEG_X, Vec3::NEG_Z];
         for i in 0..4 {
             let (a, b) = (ring[i], ring[(i + 1) % 4]);
@@ -188,12 +190,7 @@ impl Batch {
             count,
         );
         let mut surface = rays::Surface::new(
-            SurfaceBuffers {
-                vertices,
-                faces,
-                count,
-                model: Mat4::IDENTITY,
-            },
+            SurfaceBuffers::new(vertices, faces, count, Mat4::IDENTITY),
             [0.16, 0.28, 0.09, 1.],
             0.,
             true,

@@ -113,8 +113,8 @@ impl Graph {
         }
         for (table, refs) in graph.addresses.iter().rev() {
             if used[table.0] {
-                for r in refs {
-                    used[r.0] = true;
+                for e in refs {
+                    used[e.resource.0] = true;
                 }
             }
         }

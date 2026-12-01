@@ -106,6 +106,7 @@ struct ClusterScene {
     view: Resource,
     stats: Resource,
     instance_count: u32,
+    persistent_count: u32,
     capacity: u32,
     voxel_capacity: u32,
     brick_draw_capacity: u32,
@@ -145,7 +146,7 @@ fn upload_streams(
         page_table.unwrap_or(placeholder),
     ]);
     Geometry {
-        vertices,
+        vertices: vertices.into(),
         indices,
         clusters: Some(clusters),
         pages: page_table,
@@ -345,10 +346,12 @@ impl ClusterScene {
             }
             if g.products.request_ray_proxies && !view.skip_proxies {
                 let data = packed.proxy.get_or_init(|| proxy::prototype(e)).clone();
-                if e.plant.is_some() && !settings.coarse_shadows && packed.paging.is_none() {
-                    let detail = packed.shadow_detail.get_or_init(|| proxy::Detail::new(e));
-                    let batches =
-                        detail.batches(g, s, objects, first_instance, geometry.vertices, data);
+                if e.plant.is_some() && !settings.coarse_shadows {
+                    let detail = packed
+                        .shadow_detail
+                        .get_or_init(|| proxy::Detail::new(e, packed.paging.is_some()));
+                    let verts_res = detail.vertices_resource(g, geometry.vertices.resource);
+                    let batches = detail.batches(g, s, objects, first_instance, verts_res, data);
                     proxies.extend(batches.into_iter().map(|batch| (*id, batch)));
                 } else {
                     proxies.push((*id, proxy::Batch::coarse(data, first_instance, n)));
@@ -361,23 +364,17 @@ impl ClusterScene {
                 .iter_mut()
                 .zip(packed.streams.shadow_elements)
             {
-                *total = total
-                    .checked_add(per * u64::from(n))
-                    .context("cluster geometry count overflow")?;
+                *total = total.saturating_add(per.saturating_mul(u64::from(n)));
             }
             if view.mega {
                 shadow_ranges.push([
                     shadow_first,
                     shadow_capacity,
                     packed.streams.shadow_count,
-                    0,
+                    (id.0 as u32).wrapping_mul(0x9e37_79b9) | 1,
                 ]);
-                shadow_capacity = packed
-                    .streams
-                    .shadow_count
-                    .checked_mul(n)
-                    .and_then(|v| shadow_capacity.checked_add(v))
-                    .context("shadow page list exceeds 32-bit indexing")?;
+                shadow_capacity =
+                    shadow_capacity.saturating_add(packed.streams.shadow_count.saturating_mul(n));
                 shadow_first = shadow_first
                     .checked_add(n)
                     .context("shadow instance overflow")?;
@@ -573,6 +570,25 @@ impl ClusterScene {
                 raster_instance = raster_instance
                     .checked_add(n)
                     .context("cluster instance overflow")?;
+            }
+            for (total, per) in shadow_elements
+                .iter_mut()
+                .zip(packed.streams.shadow_elements)
+            {
+                *total = total.saturating_add(per.saturating_mul(u64::from(n)));
+            }
+            if view.mega {
+                shadow_ranges.push([
+                    shadow_first,
+                    shadow_capacity,
+                    packed.streams.shadow_count,
+                    (id.0 as u32).wrapping_mul(0x9e37_79b9) | 1,
+                ]);
+                shadow_capacity =
+                    shadow_capacity.saturating_add(packed.streams.shadow_count.saturating_mul(n));
+                shadow_first = shadow_first
+                    .checked_add(n)
+                    .context("shadow instance overflow")?;
             }
             capacity = packed
                 .streams
@@ -788,6 +804,7 @@ impl ClusterScene {
             Self {
                 assets,
                 instance_count,
+                persistent_count,
                 instances,
                 stats,
                 capacity,
@@ -1097,11 +1114,14 @@ impl ClusterLod {
         );
         g.prefer_local_buffer(history);
         let hints = g.products.ray_shadow_hints;
-        let mega = plants.is_some_and(|v| v.mega_shadows)
-            && region_objects.is_empty()
+        let want_mega =
+            plants.is_none_or(|v| v.mega_shadows || (v.prefer_mega_shadows && !v.coarse_shadows));
+        let mega = want_mega
+            && s.ray_caps.clusters
+            && s.ray_caps.pipeline
             && g.products.request_ray_proxies
             && crate::render::rays::view(s).is_none()
-            && hints.is_some();
+            && hints.is_some_and(|h| h.pipeline_rays);
         let indirect = hints.is_some_and(|cfg| cfg.indirect);
         let (caster_rays, light_count) =
             if mega && !indirect && hints.is_some_and(|cfg| cfg.scene_lights) {
@@ -1165,7 +1185,7 @@ impl ClusterLod {
                 visualize_lod: debug,
                 plants,
                 previous_wind,
-                skip_proxies: mega && !indirect,
+                skip_proxies: mega,
                 mega,
             },
             groups,

@@ -63,7 +63,7 @@ pub(crate) fn resolve(
         .ok_or_else(|| anyhow::anyhow!("viewport overflow"))? as usize;
     let ids = t.visibility;
     let objects = t.shading_table(g, s)?;
-    let addresses = g.address_table(t.addresses);
+    let addresses = g.address_slice_table(t.addresses);
     let mut camera = s.view_projection().to_cols_array().to_vec();
     camera.extend(s.camera.eye().extend(1.).to_array());
     let mut view = bytemuck::cast_slice(&camera).to_vec();

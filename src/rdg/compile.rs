@@ -174,9 +174,13 @@ impl Graph {
             defined[r.0] = true;
         }
         for refs in self.addresses.values() {
-            for r in refs {
+            for e in refs {
                 ensure!(
-                    matches!(self.resources.get(r.0), Some((_, Storage::Buffer { .. }))),
+                    matches!(
+                        self.resources.get(e.resource.0),
+                        Some((_, Storage::Buffer { bytes, .. }))
+                            if e.byte_offset.is_multiple_of(4) && e.byte_offset <= *bytes as u64
+                    ),
                     "invalid geometry address"
                 );
             }
