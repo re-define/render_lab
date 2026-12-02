@@ -14,26 +14,23 @@ use std::collections::BTreeMap;
 
 pub const TURNTABLE: &str = "lab.physics.turntable";
 pub const SPRING: &str = "lab.physics.spring_plate";
-pub const PLATE_MASS: f32 = 22.;
-const DEFAULT_STIFFNESS: f32 = 7200.;
-const DEFAULT_DAMPING: f32 = 670.;
-const DEFAULT_MIN_TRAVEL: f32 = -0.075;
-const DEFAULT_MAX_TRAVEL: f32 = 0.01;
+/// Built-in spring preset mass. New plates use the project's physics defaults.
+pub use crate::config::builtin_presets::PLATE_MASS;
 
 fn default_plate_mass() -> f32 {
-    PLATE_MASS
+    crate::config::simulation::physics().spring.mass_kg
 }
 fn default_stiffness() -> f32 {
-    DEFAULT_STIFFNESS
+    crate::config::simulation::physics().spring.stiffness_n_m
 }
 fn default_damping() -> f32 {
-    DEFAULT_DAMPING
+    crate::config::simulation::physics().spring.damping_ns_m
 }
 fn default_min_travel() -> f32 {
-    DEFAULT_MIN_TRAVEL
+    crate::config::simulation::physics().spring.min_travel_m
 }
 fn default_max_travel() -> f32 {
-    DEFAULT_MAX_TRAVEL
+    crate::config::simulation::physics().spring.max_travel_m
 }
 
 /// Vertical spring-damper support plate with per-plate SI mass, stiffness, damping, and travel limits.
@@ -41,19 +38,19 @@ fn default_max_travel() -> f32 {
 pub struct Spring {
     pub rest_y: f32,
     pub velocity: f32,
-    /// Plate mass in kg (defaults to `PLATE_MASS = 22.0`).
+    /// Plate mass in kg.
     #[serde(default = "default_plate_mass")]
     pub mass: f32,
-    /// Spring constant in N/m (defaults to `7200.0`).
+    /// Spring constant in N/m.
     #[serde(default = "default_stiffness")]
     pub stiffness: f32,
-    /// Viscous damping in N·s/m (defaults to `670.0`, ζ ≈ 0.84 at 22 kg).
+    /// Viscous damping in N·s/m.
     #[serde(default = "default_damping")]
     pub damping: f32,
-    /// Minimum vertical travel relative to `rest_y` in metres (default `-0.075`).
+    /// Minimum vertical travel relative to `rest_y` in metres.
     #[serde(default = "default_min_travel")]
     pub min_travel: f32,
-    /// Maximum vertical travel relative to `rest_y` in metres (default `+0.01`).
+    /// Maximum vertical travel relative to `rest_y` in metres.
     #[serde(default = "default_max_travel")]
     pub max_travel: f32,
 }
@@ -66,15 +63,7 @@ impl Default for Spring {
 
 impl Spring {
     pub fn new(rest_y: f32) -> Self {
-        Self {
-            rest_y,
-            velocity: 0.,
-            mass: PLATE_MASS,
-            stiffness: DEFAULT_STIFFNESS,
-            damping: DEFAULT_DAMPING,
-            min_travel: DEFAULT_MIN_TRAVEL,
-            max_travel: DEFAULT_MAX_TRAVEL,
-        }
+        crate::config::simulation::physics().spring.plate(rest_y)
     }
 
     pub fn validate(self) -> Result<()> {

@@ -169,7 +169,10 @@ impl World {
             entities: SavedRows<'a>,
             #[serde(skip_serializing_if = "Option::is_none")]
             regions: Option<&'a super::regions::WorldIndex>,
-            #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+            region_origin: [i64; 2],
+            #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+            region_dirty_cells: &'a std::collections::BTreeSet<[i64; 2]>,
+            #[serde(skip_serializing_if = "super::regions::Changes::is_empty")]
             region_changes: super::regions::Changes,
         }
         Document {
@@ -179,6 +182,8 @@ impl World {
             control_target: self.control_selection(),
             entities: SavedRows(self),
             regions: self.regions.as_deref(),
+            region_origin: self.region_origin,
+            region_dirty_cells: &self.region_dirty_cells,
             region_changes: self
                 .saved_region_changes()
                 .map_err(serde::ser::Error::custom)?,

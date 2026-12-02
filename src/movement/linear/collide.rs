@@ -4,40 +4,47 @@ use crate::{
     physics::{
         BoxCollider, CAPSULE, COLLIDER, Capsule, CollisionWorld, Particle, SpringSet, SupportFace,
         collision::Bounds,
-        kinematic::{SlideQuery, WALKABLE_NORMAL_Y, slide_capsule, support_faces},
+        kinematic::{SlideQuery, slide_capsule, support_faces},
     },
     scene::Id,
 };
 use anyhow::Result;
-use glam::Vec3;
-
-/// Coulomb friction against blocking walls and while resting on supports.
-const WALL_FRICTION: f32 = 0.35;
-const SUPPORT_FRICTION: f32 = 0.45;
+use glam::{Mat4, Quat, Vec3};
 
 #[derive(Clone, Copy)]
 pub(super) struct CapsuleProxy {
     pub shape: Capsule,
     pub sole_offset: Vec3,
+    pub previous_sole_offset: Vec3,
 }
 
 pub(super) struct LinearCollisionEnv<'a> {
     pub query: &'a CollisionWorld,
     pub springs: &'a SpringSet,
-    /// False when another clock owns spring plates: plates then act as kinematic supports.
-    pub reactive_springs: bool,
+    pub mobile_boxes: &'a std::collections::BTreeSet<Id>,
     pub dt: f32,
 }
 
-pub(super) fn body_proxy(id: Id, cx: &SystemContext<'_>) -> Result<Option<CapsuleProxy>> {
+pub(super) fn body_proxy(
+    id: Id,
+    cx: &SystemContext<'_>,
+    local: Mat4,
+    next_rotation: Option<Quat>,
+) -> Result<Option<CapsuleProxy>> {
     if let Some(cap) = cx.component::<Capsule>(id, CAPSULE)? {
         return Ok(Some(CapsuleProxy {
             shape: *cap,
             sole_offset: Vec3::new(0., -0.5 * cap.height, 0.),
+            previous_sole_offset: Vec3::new(0., -0.5 * cap.height, 0.),
         }));
     }
     if let Some(box_col) = cx.component::<BoxCollider>(id, COLLIDER)? {
-        let h = box_col.half_extents;
+        let (scale, rotation, _) = local.to_scale_rotation_translation();
+        let frame = |q| Mat4::from_scale_rotation_translation(scale, q, Vec3::ZERO);
+        let old = Bounds::for_box(box_col.box_transform(frame(rotation)));
+        let new = Bounds::for_box(box_col.box_transform(frame(next_rotation.unwrap_or(rotation))));
+        let h = (new.hi - new.lo) * 0.5;
+        let sole = |bounds: Bounds| ((bounds.hi + bounds.lo) * 0.5).with_y(bounds.lo.y);
         let radius = h.x.min(h.z).min(h.y);
         return Ok(Some(CapsuleProxy {
             shape: Capsule {
@@ -45,7 +52,8 @@ pub(super) fn body_proxy(id: Id, cx: &SystemContext<'_>) -> Result<Option<Capsul
                 height: 2.0 * h.y,
                 mask: box_col.layers,
             },
-            sole_offset: box_col.center - Vec3::Y * h.y,
+            sole_offset: sole(new),
+            previous_sole_offset: sole(old),
         }));
     }
     Ok(None)
@@ -60,17 +68,19 @@ pub(super) fn collide_linear_body(
     env: &LinearCollisionEnv<'_>,
 ) -> (Option<Id>, Option<(Id, f32, f32)>) {
     let shape = proxy.shape;
-    let sole_start = before_pos + proxy.sole_offset;
+    let sole_start = before_pos + proxy.previous_sole_offset;
     let sole_end = particle.position + proxy.sole_offset;
     let margin = Vec3::new(shape.radius.max(0.5), 0.35, shape.radius.max(0.5));
     let area = Bounds {
         lo: sole_start.min(sole_end) - margin,
         hi: sole_start.max(sole_end) + margin + Vec3::Y * shape.height,
     };
-    let candidates = env.query.near(actor, shape, area);
+    let mut candidates = env.query.near(actor, shape, area);
+    candidates.retain(|c| !env.mobile_boxes.contains(&c.id));
     if candidates.is_empty() {
         return (None, None);
     }
+    let cfg = crate::config::simulation::movement();
 
     // 1-2. Overlap recovery and continuous sliding against every non-walkable face.
     let slide = slide_capsule(
@@ -79,8 +89,8 @@ pub(super) fn collide_linear_body(
             start: sole_start,
             end: sole_end,
             dt: env.dt,
-            friction: WALL_FRICTION,
-            walkable_normal_y: WALKABLE_NORMAL_Y,
+            friction: cfg.linear_wall_friction,
+            walkable_normal_y: cfg.walkable_normal_y,
         },
         &candidates,
         |_| true,
@@ -96,7 +106,7 @@ pub(super) fn collide_linear_body(
         env.springs,
         env.query,
         |_| None,
-        WALKABLE_NORMAL_Y,
+        cfg.walkable_normal_y,
         env.dt,
     );
     let was_resting = SupportFace::highest_below(sole_start, &floors, sole_start.y + 0.04)
@@ -131,17 +141,14 @@ pub(super) fn collide_linear_body(
     let mut spring_impulse = None;
     let mut support_id = None;
     if let Some((fraction, surf, at)) = support_hit {
-        let plate_mass = env
-            .reactive_springs
-            .then(|| env.springs.active_mass(surf.id))
-            .flatten();
+        let plate_mass = env.springs.active_mass(surf.id);
         let inv_mass = plate_mass.map_or(0., |m| 1. / m);
         let bounce = if was_resting { 0. } else { restitution };
         let impulse = particle.contact_with_restitution(
             surf.normal,
             surf.velocity_at(at),
             inv_mass,
-            SUPPORT_FRICTION,
+            cfg.linear_support_friction,
             bounce,
         );
         let rebounding =

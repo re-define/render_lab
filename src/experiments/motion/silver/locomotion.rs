@@ -19,13 +19,13 @@ impl Observed {
 
 /// Integrate a critically damped velocity target and its displacement together.
 /// Prediction and real movement use this same step with different time horizons.
-pub(super) fn integrate(
+fn integrate(
     velocity: Vec2,
     acceleration: Vec2,
     target: Vec2,
     time: f32,
+    rate: f32,
 ) -> (Vec2, Vec2, Vec2) {
-    let rate = if target == Vec2::ZERO { 17. } else { 14. };
     let gap = velocity - target;
     let slope = acceleration + rate * gap;
     let decay = (-rate * time).exp();
@@ -55,9 +55,18 @@ pub(super) fn travel(
     target_turn: f32,
     time: f32,
 ) -> Travel {
+    let animation = crate::config::simulation::animation();
+    let rate = if target == Vec2::ZERO {
+        animation.silver_brake_rate_per_s
+    } else {
+        animation.silver_drive_rate_per_s
+    };
+    let turn_rate = animation.silver_turn_rate_per_s;
     let (distance, velocity_end, acceleration_end) =
-        integrate(velocity, acceleration, target, time);
-    let yaw_at = |t: f32| target_turn * t + (yaw_rate - target_turn) * (-(-11. * t).exp_m1() / 11.);
+        integrate(velocity, acceleration, target, time, rate);
+    let yaw_at = |t: f32| {
+        target_turn * t + (yaw_rate - target_turn) * (-(-turn_rate * t).exp_m1() / turn_rate)
+    };
     let turning = target_turn != 0. || yaw_rate.abs() >= 0.001;
     let mut displacement = distance;
     if turning {
@@ -67,7 +76,7 @@ pub(super) fn travel(
         let mut last = Vec2::ZERO;
         for i in 1..=steps {
             let dt = i as f32 * step;
-            let next = integrate(velocity, acceleration, target, dt).0;
+            let next = integrate(velocity, acceleration, target, dt, rate).0;
             let angle = yaw_at(dt - step * 0.5);
             let (sin, cos) = angle.sin_cos();
             let delta = next - last;
@@ -81,7 +90,7 @@ pub(super) fn travel(
         acceleration: acceleration_end,
         turn: if turning { yaw_at(time) } else { 0. },
         yaw_rate: if turning {
-            target_turn + (yaw_rate - target_turn) * (-11. * time).exp()
+            target_turn + (yaw_rate - target_turn) * (-turn_rate * time).exp()
         } else {
             0.
         },

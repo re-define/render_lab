@@ -19,3 +19,5 @@ Thumbs.db
 *.rscene
 /captures/**/*.mp4
 /captures/**/*.gif
+/captures/**/*.jsonl
+/captures/**/profile.json

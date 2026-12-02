@@ -238,6 +238,47 @@ mod tests {
     }
 
     #[test]
+    fn retained_capacity_is_validated_on_each_graph_and_survives_template_hits() -> Result<()> {
+        let mut compiler = Compiler::new(Order::Local, true);
+        for (frame, retain) in [false, true, false].into_iter().enumerate() {
+            let mut graph = dispatch_graph(1, 0, 8, Queue::Compute)?;
+            if retain {
+                graph.retain_buffer_capacity(Resource(1));
+            }
+            let plan = graph.compile_with(Some(&mut compiler))?;
+            assert_eq!(plan.template_hit, frame > 0);
+            assert_eq!(plan.graph.retained_capacity.contains(&Resource(1)), retain);
+        }
+        let mut graph = dispatch_graph(1, 0, 8, Queue::Compute)?;
+        graph.retain_buffer_capacity(Resource(1));
+        graph.scratch_owners.insert(Resource(1), 123);
+        let error = graph.compile_with(Some(&mut compiler)).err().unwrap();
+        assert!(error.to_string().contains("ordinary frame buffer"));
+        Ok(())
+    }
+
+    #[test]
+    fn retained_capacity_rejects_resources_with_dedicated_ownership() {
+        let special: [fn(&mut Graph) -> Resource; 6] = [
+            |g| g.address_table(vec![]),
+            |g| g.resource("image", Storage::Color),
+            |g| g.history_buffer("history", 17, 16),
+            |g| g.resident_input("asset", vec![0; 16].into()),
+            |g| g.table("table", &Rows::new(&[1u32])),
+            |_| Resource(100),
+        ];
+        for declare in special {
+            let mut graph = Graph::new([1, 1]);
+            let output = graph.input("output", vec![0; 4]);
+            graph.pass("read output", Op::HostRead(output));
+            let resource = declare(&mut graph);
+            graph.retain_buffer_capacity(resource);
+            let error = graph.compile().err().unwrap();
+            assert!(error.to_string().contains("ordinary frame buffer"));
+        }
+    }
+
+    #[test]
     fn template_reuses_dependencies_but_checks_current_commands_and_ranges() -> Result<()> {
         let mut compiler = Compiler::new(Order::Local, true);
         let first = dispatch_graph(1, 0, 8, Queue::Compute)?.compile_with(Some(&mut compiler))?;

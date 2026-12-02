@@ -217,6 +217,8 @@ impl Index {
         clips: &[(Range<usize>, String)],
         class: Option<Candidate>,
     ) -> Hit {
+        #[cfg(test)]
+        let _timer = crate::cpu_probe::time("Intent nearest (inside sample)");
         let query = Query {
             features: self.normalize(raw),
             span,

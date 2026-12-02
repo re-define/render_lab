@@ -3,7 +3,7 @@ layout(local_size_x=8,local_size_y=8) in;
 #include "visibility_image.glsl"
 layout(set=0,binding=1) uniform texture2D sceneDepth;
 layout(set=0,binding=2,std430) buffer Shaded { uint pixels[]; };
-layout(push_constant) uniform Params { layout(offset=16) uvec2 size; float width; } p;
+layout(push_constant) uniform Params { layout(offset=16) uvec2 size; float width; float relativeDepthStep; } p;
 const ivec2 offsets[8] = ivec2[](ivec2(-1,0),ivec2(1,0),ivec2(0,-1),ivec2(0,1),
                                   ivec2(-1,-1),ivec2(1,-1),ivec2(-1,1),ivec2(1,1));
 ivec2 renderPixel(ivec2 xy) {
@@ -25,7 +25,7 @@ void main() {
             bool silhouette = current == 0u && neighbor != 0u;
             float nearDepth=texelFetch(sceneDepth,renderPixel(q),0).x;
             bool depthEdge=current != 0u && neighbor != 0u &&
-                nearDepth-depth > 0.023 * max(1e-6, nearDepth);
+                nearDepth-depth > p.relativeDepthStep * max(1e-6, nearDepth);
             if (silhouette || depthEdge)
                 edge = max(edge, clamp(p.width + 1.0 - length(vec2(offsets[j] * r)), 0.0, 1.0));
         }

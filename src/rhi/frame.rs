@@ -37,6 +37,33 @@ pub struct CpuFrameTimes {
     pub present_return: Option<u64>,
     pub retired: u64,
 }
+/// Opt-in CPU diagnostics for a frame's large transient buffer bindings, grouped by name.
+#[derive(Default, Clone, serde::Serialize)]
+pub struct BufferPreparation {
+    pub requests: usize,
+    pub requested_bytes: u64,
+    pub bound_capacity_bytes: u64,
+    pub local_bound_bytes: u64,
+    pub allocations: usize,
+    pub allocated_bytes: u64,
+    pub allocation_ms: f64,
+    pub size_mismatches: usize,
+    pub reuses: usize,
+    pub releases: usize,
+    pub released_bytes: u64,
+    pub release_ms: f64,
+    pub uploaded_bytes: u64,
+    pub zeroed_bytes: u64,
+    pub upload_ms: f64,
+    pub descriptor_writes: usize,
+    pub descriptor_ms: f64,
+    pub vk_create_buffer_ms: f64,
+    pub vk_allocate_memory_ms: f64,
+    pub vk_bind_buffer_memory_ms: f64,
+    pub vk_destroy_buffer_ms: f64,
+    pub vk_free_memory_ms: f64,
+}
+
 #[derive(Default, Clone, serde::Serialize)]
 pub struct FrameProfile {
     pub cpu_times_us: Option<CpuFrameTimes>,
@@ -89,11 +116,29 @@ pub struct FrameProfile {
     pub compile_ms: f64,
     pub rdg_template_hit: bool,
     pub rhi_prepare_ms: f64,
+    /// CPU subsets of RHI preparation; exclude GPU execution and command recording.
+    pub rhi_queue_plan_ms: f64,
+    pub rhi_transient_plan_ms: f64,
+    pub rhi_resources_ms: f64,
+    pub rhi_slot_setup_ms: f64,
+    pub rhi_materialize_ms: f64,
+    pub rhi_addresses_ms: f64,
+    pub rhi_pass_setup_ms: f64,
+    /// Top named resource binding costs, collected only with RENDER_LAB_PROFILE_RESOURCES.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rhi_slow_resources_ms: Vec<(String, f64)>,
+    /// Dedicated and aliased transient buffers of at least 1 MiB. Persistent assets and images
+    /// are excluded. Timed uploads include host mapping and any zeroed tail bytes.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub rhi_buffer_preparation: std::collections::BTreeMap<String, BufferPreparation>,
     pub acquire_ms: f64,
     pub record_ms: f64,
     pub submit_ms: f64,
     pub present_ms: f64,
     pub retire_ms: f64,
+    /// CPU time accessing the mapped output and copying its pixels into the completed frame.
+    /// Zero when the frame does not request output pixels.
+    pub output_readback_ms: f64,
     pub rhi_ms: f64,
     pub gpu_span_ms: Option<f64>,
     pub task_workers: usize,

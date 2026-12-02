@@ -1,0 +1,82 @@
+metric,statistic,unit,exact-before,current,exact-after,current_vs_exact-before,current_vs_exact-after,exact-after_vs_exact-before
+wall_ms,P50,ms,236.9301,67.85225,239.99205,,,
+wall_ms,P95,ms,250.3119,102.7446,253.572,,,
+main_ms,P50,ms,4.65955,4.637,4.6845,,,
+main_ms,P95,ms,4.9438,4.8722,5.1214,,,
+rhi_prepare_ms,P50,ms,180.59205,13.54365,183.57435,,,
+rhi_prepare_ms,P95,ms,193.2067,28.5005,195.8745,,,
+rhi_materialize_ms,P50,ms,179.356,12.37815,182.3035,,,
+rhi_materialize_ms,P95,ms,191.8122,26.7766,194.1044,,,
+rhi_ms,P50,ms,214.0836,45.513,217.3206,,,
+rhi_ms,P95,ms,227.2088,80.3828,229.872,,,
+gpu_span_ms,P50,ms,31.296032,30.79928,31.41,,,
+gpu_span_ms,P95,ms,32.607008,31.741568,33.0104,,,
+all device-local bindings,P50,MiB,1414.214386,1423.5298233,1414.214386,,,
+all device-local bindings,P95,MiB,1492.4996033,1497.1914215,1492.4996033,,,
+seven / requested_bytes,P50,MiB,274.8848419,274.8848419,274.8848419,,,
+seven / requested_bytes,P95,MiB,289.3079758,289.3079758,289.3079758,,,
+seven / bound_capacity_bytes,P50,MiB,274.8848419,284.0,274.8848419,,,
+seven / bound_capacity_bytes,P95,MiB,289.3079758,300.0,289.3079758,,,
+seven / local_bound_bytes,P50,MiB,274.8848419,284.0,274.8848419,,,
+seven / local_bound_bytes,P95,MiB,289.3079758,300.0,289.3079758,,,
+seven / unused VkBuffer capacity,P50,MiB,0.0,9.8705711,0.0,,,
+seven / unused VkBuffer capacity,P95,MiB,0.0,14.0668411,0.0,,,
+seven / unused VkBuffer capacity,max,MiB,0.0,14.7681732,0.0,,,
+seven / allocations,sum,count,645,8,645,,,
+seven / size_mismatches,sum,count,645,8,645,,,
+seven / reuses,sum,count,27,664,27,,,
+seven / releases,sum,count,645,8,645,,,
+seven / descriptor_writes,sum,count,672,672,672,,,
+seven / uploaded_bytes,sum,bytes,7680,7680,7680,,,
+seven / zeroed_bytes,sum,bytes,0,0,0,,,
+GPU-skinned vertices / allocations,sum,count,95,7,95,,,
+GPU-skinned vertices / size_mismatches,sum,count,95,7,95,,,
+Previous GPU-skinned positions / allocations,sum,count,95,1,95,,,
+Previous GPU-skinned positions / size_mismatches,sum,count,95,1,95,,,
+Global cluster candidates / allocations,sum,count,91,0,91,,,
+Global cluster candidates / size_mismatches,sum,count,91,0,91,,,
+LOD selected clusters / allocations,sum,count,91,0,91,,,
+LOD selected clusters / size_mismatches,sum,count,91,0,91,,,
+Main visible clusters / allocations,sum,count,91,0,91,,,
+Main visible clusters / size_mismatches,sum,count,91,0,91,,,
+Deferred clusters / allocations,sum,count,91,0,91,,,
+Deferred clusters / size_mismatches,sum,count,91,0,91,,,
+Recovered clusters / allocations,sum,count,91,0,91,,,
+Recovered clusters / size_mismatches,sum,count,91,0,91,,,
+seven / vkDeviceMemory frees,sum,count,645,8,645,,,
+seven / vkDeviceMemory allocations,sum,count,645,8,645,,,
+Main clusters,sum,count,14126866,14126866,14126866,,,
+Deferred clusters,sum,count,3429325,3429325,3429325,,,
+Recovered clusters,sum,count,576499,576499,576499,,,
+Requested CLAS jobs,sum,count,43301716,43301716,43301716,,,
+Submitted CLAS builds excluding sentinel,sum,count,9543568,9508322,9530495,,,
+PBR pixels,sum,count,27128288,27128287,27128287,,,
+Character cel pixels,sum,count,2944323,2944323,2944323,,,
+all device-local bindings paired difference,P50,MiB,,,,9.8704834,9.8704834,0.0
+all device-local bindings paired difference,P95,MiB,,,,14.0666046,14.0666046,0.0
+all device-local bindings paired difference,max,MiB,,,,14.7680359,14.7680359,0.0
+seven / local_bound_bytes paired difference,P50,MiB,,,,9.8705711,9.8705711,0.0
+seven / local_bound_bytes paired difference,P95,MiB,,,,14.0668411,14.0668411,0.0
+seven / local_bound_bytes paired difference,max,MiB,,,,14.7681732,14.7681732,0.0
+seven / bound_capacity_bytes paired difference,P50,MiB,,,,9.8705711,9.8705711,0.0
+seven / bound_capacity_bytes paired difference,P95,MiB,,,,14.0668411,14.0668411,0.0
+seven / bound_capacity_bytes paired difference,max,MiB,,,,14.7681732,14.7681732,0.0
+GPU-skinned vertices / differing logical byte lengths,frames,count,,,,0,0,0
+Previous GPU-skinned positions / differing logical byte lengths,frames,count,,,,0,0,0
+Global cluster candidates / differing logical byte lengths,frames,count,,,,0,0,0
+LOD selected clusters / differing logical byte lengths,frames,count,,,,0,0,0
+Main visible clusters / differing logical byte lengths,frames,count,,,,0,0,0
+Deferred clusters / differing logical byte lengths,frames,count,,,,0,0,0
+Recovered clusters / differing logical byte lengths,frames,count,,,,0,0,0
+seven / any differing logical byte lengths,frames,count,,,,0,0,0
+GPU counter names compared,count,count,,,,68,68,68
+GPU counter names with at least one differing frame,count,count,,,,16,14,16
+frame-032 RGB absolute difference,mean across pixels and channels,8-bit levels (0-255),,,,0.9701204,1.0597034,0.9618616
+frame-032 pixels with any RGB channel difference >8,fraction,percent,,,,4.4339193,4.6912977,4.0073785
+frame-032 pixels with any RGB channel difference >8,sum,pixels,,,,40863,43235,36932
+frame-080 RGB absolute difference,mean across pixels and channels,8-bit levels (0-255),,,,2.821883,1.9781344,1.8965126
+frame-080 pixels with any RGB channel difference >8,fraction,percent,,,,10.4168837,7.4700521,4.9299045
+frame-080 pixels with any RGB channel difference >8,sum,pixels,,,,96002,68844,45434
+frame-127 RGB absolute difference,mean across pixels and channels,8-bit levels (0-255),,,,1.3398763,1.4610138,1.3821915
+frame-127 pixels with any RGB channel difference >8,fraction,percent,,,,5.5537109,5.741645,5.522895
+frame-127 pixels with any RGB channel difference >8,sum,pixels,,,,51183,52915,50899

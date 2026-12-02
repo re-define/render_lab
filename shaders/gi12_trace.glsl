@@ -128,7 +128,7 @@ vec3 outgoingDirect(Interaction h,uint slot,bool second,inout uint seed,inout Re
     return base+h.albedo*visibleLight(s,r.light,seed,1u,0.004)*normalization(r);
 }
 uint findCell(Interaction h,uint tick) {
-    ivec3 p=ivec3(floor(h.point/0.16));
+    ivec3 p=ivec3(floor(h.point/0.16))+worldVoxelOrigin.xyz;
     uint n=packSnorm4x8(vec4(round(h.normal*4.)/4.,0));
     uint key=max(1u,hash(hash(uint(p.x))^hash(uint(p.y)+89u)^hash(uint(p.z)+197u)^hash(n)^hash(h.material+911u)));
     uint mask=uint(cells.length())-1u;

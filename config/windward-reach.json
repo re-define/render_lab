@@ -1,0 +1,13 @@
+{
+  "origin": [31256, -31248],
+  "length_cells": 384,
+  "half_width_cells": 16,
+  "sector_cells": 32,
+  "startup_refinement_frames": 48,
+  "visual_radius": 320.0,
+  "prefetch_margin": 128.0,
+  "haze": {"start_m": 120.0, "end_m": 540.0, "max_opacity": 0.86},
+  "walk_speed_m_s": 6.0,
+  "tour_seconds": 90.0,
+  "signal_period_seconds": 5.0
+}

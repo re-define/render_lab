@@ -292,6 +292,8 @@ impl PoseProgram {
         phases: &mut LayerPhases,
         ctx: &UpdateContext<'_>,
     ) -> Result<()> {
+        #[cfg(test)]
+        let _timer = crate::cpu_probe::time("Display build evaluation plan");
         plan.tasks.clear();
         if phases.slots.len() > self.phase_slots {
             phases.slots.truncate(self.phase_slots);

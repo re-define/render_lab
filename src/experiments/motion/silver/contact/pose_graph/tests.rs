@@ -2,6 +2,30 @@ use super::*;
 use crate::animation::{BaseTrait, Operation, StackedTrait};
 
 #[test]
+fn missing_host_operator_is_rejected_at_bind_unless_authored_optional() -> Result<()> {
+    let bank = SilverMatcher::load()?;
+    let mut graph = DEFAULT.clone();
+    graph.traits.push(StackedTrait::Procedural {
+        node: "custom_gear".into(),
+        max_lod: Default::default(),
+    });
+    let w = World::default();
+    let check = |g: &PoseGraph| validate_operators(&w, &g.compile(&bank.channels, &bank.clips)?);
+    assert!(
+        check(&graph)
+            .unwrap_err()
+            .to_string()
+            .contains("custom_gear")
+    );
+    graph.traits.pop();
+    graph.traits.push(StackedTrait::OptionalProcedural {
+        node: "custom_gear".into(),
+        max_lod: Default::default(),
+    });
+    check(&graph)
+}
+
+#[test]
 fn graph_links_validate_types_masks_and_state_ownership() -> Result<()> {
     let bank = SilverMatcher::load()?;
     let compile = |g: &PoseGraph| g.compile(&bank.channels, &bank.clips);

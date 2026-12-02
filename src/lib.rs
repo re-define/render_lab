@@ -1,12 +1,16 @@
 pub mod animation;
 pub mod assets;
 pub mod audio;
+pub(crate) mod config;
 pub mod console;
+#[cfg(test)]
+pub(crate) mod cpu_probe;
 pub mod engine;
 pub mod experiments;
 pub mod import;
 pub mod movement;
 pub mod physics;
+pub mod presets;
 pub mod rdg;
 pub mod recording;
 pub mod render;

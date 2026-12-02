@@ -53,6 +53,31 @@ impl InstancePages {
     pub(crate) fn same_layout(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.layout, &other.layout)
     }
+    pub(crate) fn rebased(&self, shift: glam::Vec3) -> Self {
+        let shift4 = shift.extend(0.);
+        let pages = self
+            .pages
+            .iter()
+            .map(|page| {
+                Arc::new(
+                    page.iter()
+                        .map(|inst| {
+                            let mut next = (**inst).clone();
+                            next.model.w_axis -= shift4;
+                            next.palette_root.w_axis -= shift4;
+                            Arc::new(next)
+                        })
+                        .collect(),
+                )
+            })
+            .collect();
+        Self {
+            layout: self.layout.clone(),
+            pages,
+            len: self.len,
+            flat: OnceLock::new(),
+        }
+    }
     pub(crate) fn len(&self) -> usize {
         self.len
     }

@@ -313,6 +313,13 @@ impl Playback {
         Quat::from_rotation_y(self.yaw) * Vec3::Z
     }
 
+    pub(super) fn rebase(&mut self, shift: Vec3) {
+        self.origin -= shift;
+        if let Some(dst) = &mut self.destination {
+            *dst -= shift;
+        }
+    }
+
     pub fn valid(self, section: Section) -> bool {
         self.origin.is_finite()
             && self.destination.is_none_or(Vec3::is_finite)

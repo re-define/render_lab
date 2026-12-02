@@ -55,7 +55,7 @@ void main() {
     }
 #endif
     vec3 origin = obj.model[3].xyz;
-    float time = view.settings.z, phase = dot(origin.xz, vec2(0.27, 0.34));
+    float time = view.settings.z, phase = dot(origin.xz, vec2(0.27, 0.34)) + view.foliage.w;
     for (uint i = 0; i < count; ++i) {
         Bone bone = asset.bones.data[i];
         uint parent = floatBitsToUint(bone.pivotParent.w);

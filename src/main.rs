@@ -1,10 +1,11 @@
 mod cli;
-mod presets;
+mod record_trace;
 mod ui;
 use anyhow::Result;
 use cli::{Options, Output};
 use render_lab::{
     experiments::{self, motion},
+    presets,
     recording::save_capture,
 };
 use std::time::{Duration, Instant};
@@ -21,6 +22,7 @@ fn main() -> Result<()> {
         return Ok(());
     };
     let startup = Instant::now();
+    render_lab::movement::validate_configuration()?;
     let world = presets::load(&experiment, scene.as_deref(), npcs)?;
     let scene_ms = startup.elapsed().as_secs_f64() * 1000.;
     let init = Instant::now();
@@ -43,6 +45,8 @@ fn main() -> Result<()> {
     }
     match output {
         Output::Record {
+            tour,
+            frame_log,
             paths: recordings,
             secondary: secondary_record,
             size: output_size,
@@ -51,6 +55,19 @@ fn main() -> Result<()> {
             fps,
             events,
         } => {
+            let route = if tour {
+                Some(
+                    engine
+                        .camera_route
+                        .ok_or_else(|| anyhow::anyhow!("this scene has no camera tour"))?,
+                )
+            } else {
+                None
+            };
+            let mut trace = frame_log
+                .as_deref()
+                .map(record_trace::Trace::new)
+                .transpose()?;
             let mut encoders = recordings
                 .iter()
                 .map(|p| render_lab::recording::Encoder::open(p, output_size, fps))
@@ -70,6 +87,11 @@ fn main() -> Result<()> {
                         console.execute(&mut engine, &[], &events.next().unwrap().1)?
                     );
                 }
+                if let Some(route) = route {
+                    engine.camera =
+                        engine.route_camera(route, i as f32 / n.saturating_sub(1).max(1) as f32);
+                }
+                let begin = Instant::now();
                 let (frame, secondary) = read_views(
                     &mut engine,
                     output_size,
@@ -80,6 +102,9 @@ fn main() -> Result<()> {
                         1. / fps as f32
                     },
                 )?;
+                if let Some(trace) = trace.as_mut() {
+                    trace.frame(&engine, &frame, i, time, begin.elapsed())?;
+                }
                 if let (Some(encoder), Some(view)) = (&mut second_encoder, secondary) {
                     encoder.write(&view)?;
                 }
@@ -98,6 +123,9 @@ fn main() -> Result<()> {
             }
             for encoder in encoders.into_iter().chain(second_encoder) {
                 encoder.finish()?;
+            }
+            if let Some(trace) = trace {
+                trace.finish()?;
             }
             println!("Recorded {n} frames at {fps} fps");
         }

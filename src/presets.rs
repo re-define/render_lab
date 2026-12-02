@@ -1,17 +1,18 @@
-//! Named experiments and file-backed scenes accepted by the executable.
-use anyhow::{Result, bail, ensure};
-use render_lab::{
-    experiments::{citadel, city, effects, gaussian, hair, motion, texture, vegetation},
+//! Named experiments and file-backed scenes accepted by the executable and runtime map transitions.
+use crate::{
+    experiments::{citadel, city, effects, gaussian, hair, motion, texture, vegetation, windward},
     import,
     render::clusters,
     scene::World,
 };
+use anyhow::{Result, bail, ensure};
 use std::path::Path;
 
-type SceneBuilder = fn() -> Result<World>;
+pub type SceneBuilder = fn() -> Result<World>;
 
-pub(super) const PRESETS: &[(&str, SceneBuilder)] = &[
+pub const PRESETS: &[(&str, SceneBuilder)] = &[
     ("citadel", citadel::scene),
+    ("windward-reach", windward::scene),
     ("city", city::scene),
     ("city-gi", city::gi_scene),
     ("forest-library", vegetation::streaming::woodland),
@@ -23,7 +24,24 @@ pub(super) const PRESETS: &[(&str, SceneBuilder)] = &[
     ("gaussian", || gaussian::scene(None)),
 ];
 
-pub(super) fn load(name: &str, path: Option<&Path>, npcs: Option<usize>) -> Result<World> {
+pub fn load_target(target: &str) -> Result<World> {
+    let target = target.trim();
+    ensure!(!target.is_empty(), "missing map name or scene file path");
+    if target == "demo" {
+        return Ok(World::demo());
+    }
+    if let Some((_, build)) = PRESETS.iter().find(|(key, _)| *key == target) {
+        return build();
+    }
+    let path = Path::new(target);
+    ensure!(
+        path.exists(),
+        "unknown preset or missing scene file {target:?}"
+    );
+    load("", Some(path), None)
+}
+
+pub fn load(name: &str, path: Option<&Path>, npcs: Option<usize>) -> Result<World> {
     if let Some(npcs) = npcs {
         ensure!(
             path.is_none() && matches!(name, "citadel" | "forest-library"),
@@ -32,7 +50,7 @@ pub(super) fn load(name: &str, path: Option<&Path>, npcs: Option<usize>) -> Resu
         return match name {
             "citadel" => citadel::scene_with_npcs(npcs),
             "forest-library" => vegetation::streaming::woodland_population(
-                vegetation::streaming::DEFAULT_PIXEL_ERROR,
+                vegetation::streaming::woodland_defaults()?.0,
                 npcs,
             ),
             _ => unreachable!(),

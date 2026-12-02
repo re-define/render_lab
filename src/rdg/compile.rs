@@ -95,6 +95,7 @@ pub struct Plan {
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ImageUsage {
+    pub color_attachment: bool,
     pub sampled: bool,
     pub copy_source: bool,
     pub copy_destination: bool,
@@ -157,6 +158,16 @@ impl Graph {
                 .all(|r| { matches!(self.resources.get(r.0), Some((_, Storage::Buffer { .. }))) }),
             "only buffers can request device-local placement"
         );
+        for &r in &self.retained_capacity {
+            ensure!(
+                self.host_readable_buffer(r)
+                    && !self.addresses.contains_key(&r)
+                    && !self.stream_roots.contains(&r)
+                    && !self.stream_feedback.contains_key(&r),
+                "retained capacity requires an ordinary frame buffer (resource {})",
+                r.0
+            );
+        }
         let mut defined = self
             .resources
             .iter()
@@ -284,6 +295,8 @@ impl Graph {
                     image_usage[root.0].sampled |=
                         matches!(a, Access::ComputeSample | Access::SdkImageRead);
                     image_usage[root.0].copy_source |= a == Access::CopySrc;
+                    image_usage[root.0].color_attachment |=
+                        matches!(a, Access::ColorClear | Access::ColorLoad);
                     image_usage[root.0].copy_destination |=
                         matches!(a, Access::CopyDst | Access::SdkImageWrite);
                     image_usage[root.0].storage |= a == Access::SdkImageWrite || is_storage_desc;

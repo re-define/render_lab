@@ -61,6 +61,12 @@ struct Mount {
     followers: [Id; 4],
 }
 impl Controls {
+    fn load() -> Result<Self> {
+        let controls: Self =
+            crate::config::module("hair.json", include_str!("../../config/hair.json"))?;
+        controls.validate()?;
+        Ok(controls)
+    }
     fn validate(self) -> Result<()> {
         ensure!(
             (-20. ..=20.).contains(&self.wind) && (0. ..=1.).contains(&self.stiffness),

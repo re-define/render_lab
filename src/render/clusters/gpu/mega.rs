@@ -10,6 +10,175 @@ const OVERFLOW_SLOTS: u32 = 32_768;
 const POOLED_TOTAL_SLOTS: u32 = 1 + CACHE_WAYS_SLOTS + OVERFLOW_SLOTS;
 const MAX_BUILD_ELEMENTS: u64 = 5_242_880;
 
+#[derive(Default)]
+pub(super) struct Roots {
+    ranges: Vec<[[u32; 4]; 4]>,
+    ids: Vec<u32>,
+}
+impl Roots {
+    fn append(&mut self, roots: &bvh::ShadowRoots) -> Result<[[u32; 4]; 2]> {
+        let [pages, vertices, triangles] = roots.cost;
+        let entry = [
+            [
+                self.ids.len().try_into()?,
+                roots.ids.len().try_into()?,
+                0,
+                0,
+            ],
+            [pages, vertices, triangles, 0],
+        ];
+        self.ids.extend_from_slice(&roots.ids);
+        Ok(entry)
+    }
+
+    pub(super) fn add<'a>(&mut self, asset: &'a bvh::Packed) -> Result<&'a bvh::Streams> {
+        let native = asset.native_shadow_roots()?;
+        let (streams, source) = asset.mega_geometry()?;
+        let n = self.append(native)?;
+        let s = if source.ids == native.ids {
+            n
+        } else {
+            self.append(source)?
+        };
+        self.ranges.push([n[0], n[1], s[0], s[1]]);
+        Ok(streams)
+    }
+}
+
+pub(super) fn append_sources(asset: &bvh::Packed, sources: &mut Vec<Arc<[u8]>>) -> Result<()> {
+    let (streams, _) = asset.mega_geometry()?;
+    sources.extend([
+        streams.tree.clone(),
+        streams.clusters.clone(),
+        streams.vertices.clone(),
+        streams.indices.clone(),
+    ]);
+    sources.extend(asset.bones.iter().cloned());
+    Ok(())
+}
+
+fn budget_cut(
+    g: &mut FrameGraph,
+    s: &ClusterScene,
+    desired: Work,
+    counters: Resource,
+    budget: [u32; 3],
+) -> Result<Work> {
+    let n = s.instance_count;
+    let tiles = n.div_ceil(64);
+    let instance_groups = [tiles.min(32768), tiles.div_ceil(32768), 1];
+    let roots = g.input(
+        "Shadow root cut ranges",
+        bytemuck::cast_slice(&s.shadow_roots.ranges).to_vec(),
+    );
+    let root_ids = g.input(
+        "Shadow root cut clusters",
+        bytemuck::cast_slice(&s.shadow_roots.ids).to_vec(),
+    );
+    let costs = g.input("Shadow target cut costs", vec![0; (n as usize + 2) * 16]);
+    g.prefer_local_buffer(costs);
+    let masks = g.local_buffer("Shadow instance priority masks", tiles as usize * 64 * 8);
+    let modes = g.local_buffer("Shadow instance cut choices", n as usize * 4);
+    let pages = Work::new(g, "Selected triangle CLAS pages", budget[0].max(1), 1);
+    g.pass_in(
+        PassPhase::Culling,
+        "Measure complete shadow cuts",
+        Op::ComputeIndirect {
+            program: compute(
+                spirv!("shadow_cut_cost.comp"),
+                &[
+                    (s.assets, R),
+                    (s.instances, R),
+                    (desired.items, R),
+                    (costs, RW),
+                    (counters, RW),
+                ],
+                vec![],
+            ),
+            args: desired.args,
+            offset: 0,
+        },
+    );
+    g.pass_in(
+        PassPhase::Culling,
+        "Prioritize shadow casters",
+        Op::Compute {
+            program: compute(
+                spirv!("shadow_cut_priority.comp"),
+                &[
+                    (s.assets, R),
+                    (s.instances, R),
+                    (s.view, R),
+                    (costs, RW),
+                    (masks, W),
+                    (modes, W),
+                    (roots, R),
+                ],
+                n.to_ne_bytes().to_vec(),
+            ),
+            groups: instance_groups,
+        },
+    );
+    g.pass_in(
+        PassPhase::Culling,
+        "Admit complete shadow cuts",
+        Op::Compute {
+            program: compute(
+                spirv!("shadow_cut_admit.comp"),
+                &[
+                    (s.assets, R),
+                    (s.instances, R),
+                    (roots, R),
+                    (costs, R),
+                    (masks, R),
+                    (modes, RW),
+                    (counters, RW),
+                ],
+                bytemuck::bytes_of(&[budget[0], budget[1], budget[2], tiles]).to_vec(),
+            ),
+            groups: [1, 1, 1],
+        },
+    );
+    for (is_root, label) in [
+        (false, "Expand selected voxel clusters into CLAS pages"),
+        (true, "Emit complete shadow root cuts"),
+    ] {
+        let shader: &'static [u8] = if is_root {
+            spirv!("shadow_cut_roots.comp")
+        } else {
+            spirv!("brick_clas.comp")
+        };
+        let program = compute(
+            shader,
+            &[
+                (s.assets, R),
+                (s.instances, R),
+                (desired.items, R),
+                (pages.items, RW),
+                (pages.args, RW),
+                (modes, R),
+                (roots, R),
+                (root_ids, R),
+            ],
+            n.to_ne_bytes().to_vec(),
+        );
+        let op = if is_root {
+            Op::Compute {
+                program,
+                groups: instance_groups,
+            }
+        } else {
+            Op::ComputeIndirect {
+                program,
+                args: desired.args,
+                offset: 0,
+            }
+        };
+        g.pass_in(PassPhase::Culling, label, op);
+    }
+    Ok(pages)
+}
+
 pub(super) fn caster_directions(s: &Snapshot) -> ([[f32; 4]; 2], f32) {
     let mut rays = [[0.; 4]; 2];
     let lights = &s.scene.lights.entries;
@@ -31,6 +200,7 @@ pub(super) fn publish(
     proxy_start: usize,
     [layout, models]: [Resource; 2],
     force_rebuild: bool,
+    page_budget: u32,
 ) -> Result<()> {
     let pooled = s.shadow_capacity >= CACHE_WAYS_SLOTS || s.instance_count > s.persistent_count;
     let max_clusters = if pooled {
@@ -38,37 +208,16 @@ pub(super) fn publish(
     } else {
         s.shadow_capacity
     };
-    let cut = if s.voxel_capacity != 0 {
-        let pages = Work::new(g, "Selected triangle CLAS pages", max_clusters.max(1), 1);
-        g.pass_in(
-            PassPhase::Culling,
-            "Expand selected voxel clusters into CLAS pages",
-            Op::ComputeIndirect {
-                program: compute(
-                    spirv!("brick_clas.comp"),
-                    &[
-                        (s.assets, R),
-                        (s.instances, R),
-                        (cut.items, R),
-                        (pages.items, RW),
-                        (pages.args, RW),
-                    ],
-                    vec![],
-                ),
-                args: cut.args,
-                offset: 0,
-            },
-        );
-        pages
-    } else {
-        cut
-    };
     let count = max_clusters
         .checked_add(1)
         .context("shadow list exceeds 32 bits")?;
+    // The cache retains stable destination addresses. The per-frame build streams
+    // only need the sentinel and 64 vertices/triangles per admitted physical CLAS page.
+    let page_limit = page_budget.min(max_clusters);
+    let build_limit = MAX_BUILD_ELEMENTS.min(1 + 64 * u64::from(page_limit));
     let [vertices, triangles] = s
         .shadow_elements
-        .map(|n| u32::try_from(n.clamp(1, MAX_BUILD_ELEMENTS)));
+        .map(|n| u32::try_from(n.clamp(1, build_limit)));
     let (vertices, triangles) = (vertices?, triangles?);
     ensure!(
         u64::from(vertices) * 12 <= u64::from(u32::MAX)
@@ -110,11 +259,25 @@ pub(super) fn publish(
     );
     let bottom_record = rays::buffer(g, "Cluster BLAS build record", 16);
     let pointers = g.build_addresses(vec![points, faces, addresses]);
+    let mut initial_counts = [0u32; 24];
+    initial_counts[1..=2].fill(1); // The empty sentinel uses one vertex and one triangle.
     let counters = g.input(
         "Mega Geometry counters",
-        bytemuck::cast_slice(&[0u32, 1, 1, 0, 0, 0, 0, 0, 0, 0]).to_vec(),
+        bytemuck::cast_slice(&initial_counts).to_vec(),
     );
-    let palette = s.palette.unwrap_or(s.view);
+    let cut = budget_cut(
+        g,
+        s,
+        cut,
+        counters,
+        [max_clusters.min(page_budget), vertices - 1, triangles - 1],
+    )?;
+    let palette = s.palette.unwrap_or_else(|| {
+        g.input(
+            "Static CLAS identity palette",
+            bytemuck::bytes_of(&Mat4::IDENTITY.to_cols_array()).to_vec(),
+        )
+    });
     let mut buffers = vec![
         (s.assets, R),
         (s.instances, R),
@@ -217,6 +380,20 @@ pub(super) fn publish(
                 "New CLAS",
                 "Transform invalidated CLAS",
                 "Pose invalidated CLAS",
+                "Requested CLAS jobs",
+                "Submitted CLAS builds excluding sentinel",
+                "CLAS overflow slot misses",
+                "Requested CLAS build vertices",
+                "Requested CLAS build triangles",
+                "Logical triangle shadow clusters",
+                "Logical voxel shadow clusters",
+                "Requested voxel CLAS pages",
+                "Retained voxel CLAS pages",
+                "Shadow root instances omitted",
+                "Shadow coarse instances",
+                "Shadow full detail instances",
+                "Shadow admitted CLAS pages",
+                "Shadow source triangle fallback instances",
             ],
         },
     );

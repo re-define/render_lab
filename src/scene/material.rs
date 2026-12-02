@@ -21,11 +21,25 @@ impl PbrMap {
         *id = lookup(*id);
     }
 }
+/// Coverage of the visible surface. Alpha is the product of the factor and texture alpha.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlphaMode {
+    #[default]
+    Opaque,
+    Mask {
+        cutoff: f32,
+    },
+    Blend,
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Material {
     #[serde(default)]
     pub shading: Shading,
     pub base_color: [f32; 4],
+    #[serde(default)]
+    pub alpha_mode: AlphaMode,
     pub metallic: f32,
     pub roughness: f32,
     pub texture: Option<Id>,
@@ -41,6 +55,7 @@ impl Default for Material {
         Self {
             shading: Shading::Pbr,
             base_color: [0.75, 0.76, 0.8, 1.0],
+            alpha_mode: AlphaMode::Opaque,
             metallic: 0.0,
             roughness: 0.55,
             pbr_map: None,
@@ -58,7 +73,22 @@ pub enum Shading {
 }
 
 impl Material {
+    /// Shadow backends currently accept solid triangle casters. Preserve solid masks
+    /// and omit fractional coverage to avoid casting the full silhouette of glass.
+    pub(crate) fn solid_caster(&self) -> bool {
+        match self.alpha_mode {
+            AlphaMode::Opaque => true,
+            AlphaMode::Mask { cutoff } => {
+                cutoff == 0. || (self.texture.is_none() && self.base_color[3] >= cutoff)
+            }
+            AlphaMode::Blend => false,
+        }
+    }
+
     pub(super) fn validate(&self, world: &World) -> Result<()> {
+        if let AlphaMode::Mask { cutoff } = self.alpha_mode {
+            ensure!(cutoff.is_finite() && cutoff >= 0., "invalid alpha cutoff");
+        }
         ensure!(
             self.base_color.iter().all(|v| v.is_finite() && *v >= 0.)
                 && [self.metallic, self.roughness]

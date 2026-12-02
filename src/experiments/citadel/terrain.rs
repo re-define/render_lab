@@ -53,23 +53,17 @@ pub(super) fn spawn_terrain_and_water(
     spawn_cascade_waterfalls(w, mats.monument_pbr)
 }
 
-pub(super) fn spawn_lighting(w: &mut World, sun_toward_sky: Vec3) -> Result<()> {
+pub(super) fn spawn_lighting(w: &mut World, cfg: crate::config::citadel::Lights) -> Result<()> {
     w.spawn(Entity {
-        name: "Citadel golden sun".into(),
-        local: Light::aiming(-sun_toward_sky.normalize())?,
-        light: Some(Light {
-            angular_radius_degrees: 0.30,
-            ..Light::directional([1.0, 0.88, 0.68], 2.15)
-        }),
+        name: crate::config::citadel::SUN_NAME.into(),
+        local: Light::aiming(-cfg.sun_toward_sky.normalize())?,
+        light: Some(cfg.sun),
         ..Default::default()
     });
     w.spawn(Entity {
         name: "Citadel zenith sky fill".into(),
-        local: Light::aiming(Vec3::new(0.35, -0.86, -0.28))?,
-        light: Some(Light {
-            sky_fraction: 0.80,
-            ..Light::directional([0.52, 0.70, 1.0], 0.44)
-        }),
+        local: Light::aiming(cfg.sky_direction)?,
+        light: Some(cfg.sky),
         ..Default::default()
     });
     for k in 0..4 {
@@ -77,7 +71,7 @@ pub(super) fn spawn_lighting(w: &mut World, sun_toward_sky: Vec3) -> Result<()> 
         w.spawn(Entity {
             name: format!("Central spire uplight {k}"),
             local: Mat4::from_translation(Vec3::new(a.cos() * 4.8, 3.8, a.sin() * 4.8)),
-            light: Some(Light::point([1.0, 0.76, 0.36], 34.0, 26.0)),
+            light: Some(cfg.uplight),
             ..Default::default()
         });
     }

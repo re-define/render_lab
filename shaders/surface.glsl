@@ -4,7 +4,9 @@
 #define ADDRESS_BINDING 14
 #define CAMERA_BINDING 15
 #else
+#ifndef TRANSPARENT_SURFACE
 #include "visibility_image.glsl"
+#endif
 #define OBJECT_BINDING 1
 #define ADDRESS_BINDING 3
 #define CAMERA_BINDING 4

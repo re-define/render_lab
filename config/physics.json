@@ -1,0 +1,16 @@
+{
+  "gravity_m_s2": 9.81,
+  "capsule_radius_m": 0.18,
+  "capsule_height_m": 1.45,
+  "limb_substep_hz": 120,
+  "limb_solver_iterations": 8,
+  "rotating_sweep_iterations": 96,
+  "triangle_sweep_iterations": 32,
+  "spring": {
+    "mass_kg": 22.0,
+    "stiffness_n_m": 7200.0,
+    "damping_ns_m": 670.0,
+    "min_travel_m": -0.075,
+    "max_travel_m": 0.01
+  }
+}

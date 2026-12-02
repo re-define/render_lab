@@ -365,7 +365,10 @@ impl Backend {
                 .iter()
                 .any(|p| matches!(p.op, Op::HostRead(r) if r == output))
         {
-            buffer.mapped(|p| Ok(p[..pixels].to_vec()))?
+            let readback_start = Instant::now();
+            let output_pixels = buffer.mapped(|p| Ok(p[..pixels].to_vec()))?;
+            profile.output_readback_ms = readback_start.elapsed().as_secs_f64() * 1000.;
+            output_pixels
         } else {
             vec![]
         };

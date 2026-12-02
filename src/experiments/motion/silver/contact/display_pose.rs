@@ -46,6 +46,7 @@ impl SimulationSystem for DisplayPose {
         SystemAccess {
             name: "Character display pose graph",
             reads: &[
+                Component(crate::animation::playback::ragdoll::OWNER),
                 Component(SETTING),
                 Component(PLAYER),
                 Component(CHARACTER_BODY),
@@ -85,7 +86,16 @@ impl SimulationSystem for DisplayPose {
         cx.for_each_parallel_init(
             &self.actors,
             pose_graph::Scratch::default,
-            |scratch, s, cx| evaluate_pose(s, cx, dt, &env, scratch),
+            |scratch, s, cx| {
+                if !cx.region_contact_ready(s.actor)
+                    || cx
+                        .component::<Id>(s.actor, crate::animation::playback::ragdoll::OWNER)?
+                        .is_some()
+                {
+                    return Ok(());
+                }
+                evaluate_pose(s, cx, dt, &env, scratch)
+            },
         )
     }
 }
@@ -97,6 +107,8 @@ fn evaluate_pose(
     env: &EvalEnv<'_>,
     scratch: &mut pose_graph::Scratch,
 ) -> Result<()> {
+    #[cfg(test)]
+    let _timer = crate::cpu_probe::time("Display evaluate_pose");
     let bank = env.bank;
     let r = &s.rig;
     let mut c = s.state(cx)?;
@@ -288,15 +300,21 @@ fn evaluate_pose(
                     reach_hand(r, &mut c, &mut pose, rail_contact, target, dt);
                 }
                 custom => {
-                    if let Some(registry) = env.operators {
+                    let applied = if let Some(registry) = env.operators {
                         let pctx = ProceduralContext {
                             dt,
                             mover: &mover,
                             params: &c.parameters,
                             defaults: s.program.defaults(),
                         };
-                        registry.apply(custom, &mut pose, &pctx)?;
-                    }
+                        registry.apply(custom, &mut pose, &pctx)?
+                    } else {
+                        false
+                    };
+                    anyhow::ensure!(
+                        applied || s.program.optional_node(*node),
+                        "missing required procedural animation node '{custom}'"
+                    );
                 }
             },
         }

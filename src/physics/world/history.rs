@@ -15,6 +15,7 @@ struct Samples {
     remap: Option<Remap>,
 }
 
+#[derive(Clone)]
 struct Remap {
     boxes: Vec<Option<usize>>,
     nodes: Vec<Option<usize>>,
@@ -101,5 +102,36 @@ impl History {
             None => i,
         };
         samples.nodes.get(old).copied()
+    }
+
+    pub(crate) fn rebased(&self, shift: glam::Vec3) -> Self {
+        let shift4 = shift.extend(0.);
+        Self(self.0.as_ref().map(|samples| {
+            Samples {
+                boxes: Arc::new(
+                    samples
+                        .boxes
+                        .iter()
+                        .map(|p| {
+                            let mut p = *p;
+                            p.world.w_axis -= shift4;
+                            p
+                        })
+                        .collect(),
+                ),
+                nodes: Arc::new(
+                    samples
+                        .nodes
+                        .iter()
+                        .map(|&m| {
+                            let mut m = m;
+                            m.w_axis -= shift4;
+                            m
+                        })
+                        .collect(),
+                ),
+                remap: samples.remap.clone(),
+            }
+        }))
     }
 }

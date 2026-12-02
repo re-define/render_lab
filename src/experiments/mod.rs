@@ -12,7 +12,16 @@ use assembly::SceneConfiguration;
 pub mod motion;
 pub mod restir;
 pub mod texture;
+pub mod transition;
 pub mod vegetation;
+pub mod windward;
+pub use transition::{
+    MAP_PORTAL, MapPortal, TransitionDestination, TransitionOutcome, TransitionPhase,
+    TransitionStatus, begin_switch, begin_world_switch, preload, spawn_portal,
+};
+#[cfg(test)]
+#[path = "windward/streaming_acceptance.rs"]
+mod windward_acceptance;
 use crate::{
     engine::{Engine, Schedule},
     rdg::Resource,
@@ -71,11 +80,16 @@ pub(super) fn draw_visibility_overlays(
 /// Register scene-wide render settings and experiment-owned derived data.
 pub(crate) fn snapshot_components() -> impl Iterator<Item = SnapshotComponent> {
     [
+        crate::render::SkinnedLodSettings::COMPONENT,
         SnapshotComponent::setting(crate::render::rays::VIEW),
         cartoon::SNAPSHOT,
         SnapshotComponent::setting(effects::SETTING),
         SnapshotComponent::setting(composition::SETTING),
+        SnapshotComponent::setting(windward::FAR_DISTRICTS),
         clusters::SNAPSHOT,
+        SnapshotComponent::setting(clusters::REGION_BINDINGS_SETTING),
+        SnapshotComponent::setting(clusters::COUNTED_REGION_TAGS),
+        SnapshotComponent::setting(clusters::STREAM_BUDGET_SETTING),
         SnapshotComponent::setting(vegetation::SETTING),
     ]
     .into_iter()
@@ -90,10 +104,13 @@ pub(crate) fn snapshot_components() -> impl Iterator<Item = SnapshotComponent> {
 
 /// Saved experiment settings restore all scene-bound systems and render programs.
 pub fn configure(engine: &mut Engine) -> Result<()> {
-    let mut candidate = (*engine.world).clone();
+    configure_candidate(engine, (*engine.world).clone())
+}
+
+pub(crate) fn configure_candidate(engine: &mut Engine, mut candidate: World) -> Result<()> {
     candidate.clocks = engine.schedule.checkpoints(&candidate);
     candidate.install_motion_providers(&assembly::ROOT_PROVIDERS)?;
-    let prepared = SceneConfiguration::prepare(&candidate, &engine.tasks, engine.ray_caps)?;
+    let prepared = SceneConfiguration::for_engine(&candidate, engine)?;
     engine.world = Arc::new(candidate);
     prepared.apply(engine);
     Ok(())
@@ -103,18 +120,28 @@ pub fn configure(engine: &mut Engine) -> Result<()> {
 pub fn replace(engine: &mut Engine, mut world: World) -> Result<()> {
     world.validate()?;
     SceneConfiguration::restore(&mut world)?;
-    let prepared = SceneConfiguration::prepare(&world, &engine.tasks, engine.ray_caps)?;
+    let prepared = SceneConfiguration::for_engine(&world, engine)?;
     let residency = crate::scene::regions::Residency::open(&world)?;
-    engine.audio.stop_all();
-    engine.residency = residency;
-    engine.world = Arc::new(world);
-    prepared.apply(engine);
-    Ok(())
+    engine.cancel_transition();
+    transition::commit_prepared(
+        engine,
+        transition::PreparedScene {
+            world,
+            residency,
+            config: prepared,
+        },
+    )
+}
+
+pub fn replace_target(engine: &mut Engine, target: &str) -> Result<()> {
+    let world = crate::presets::load_target(target)?;
+    replace(engine, world)
 }
 
 pub fn open(mut world: World) -> Result<Engine> {
     SceneConfiguration::restore(&mut world)?;
     let mut engine = Engine::start_workers(world, Arc::new(Forward::default()))?;
-    SceneConfiguration::prepare(&engine.world, &engine.tasks, engine.ray_caps)?.apply(&mut engine);
+    let prepared = SceneConfiguration::for_engine(&engine.world, &engine)?;
+    prepared.apply(&mut engine);
     Ok(engine)
 }

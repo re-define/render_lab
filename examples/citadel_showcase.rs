@@ -108,10 +108,13 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let output = PathBuf::from(
         args.next()
-            .context("usage: citadel_showcase OUTPUT_DIR [--npcs N] [--sweep]")?,
+            .context("usage: citadel_showcase OUTPUT_DIR [--npcs N] [--sweep | --profile-only] [--profile-images] [--command COMMAND]")?,
     );
-    let mut npcs = citadel::DEFAULT_NPCS;
+    let mut npcs = citadel::default_npcs()?;
     let mut run_sweep = false;
+    let mut profile_only = false;
+    let mut profile_images = false;
+    let mut commands = vec![];
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--npcs" => {
@@ -121,11 +124,23 @@ fn main() -> Result<()> {
                     .parse()?;
             }
             "--sweep" => run_sweep = true,
-            other => anyhow::bail!("unknown option {other:?}; expected --npcs N or --sweep"),
+            "--profile-only" => profile_only = true,
+            "--profile-images" => profile_images = true,
+            "--command" => commands.push(args.next().context("--command needs a console command")?),
+            other => anyhow::bail!("unknown option {other:?}"),
         }
     }
 
     std::fs::create_dir_all(&output)?;
+    if profile_only {
+        ensure!(!run_sweep, "--profile-only and --sweep are separate runs");
+        return profile(&output, npcs, &commands, profile_images);
+    }
+    ensure!(!profile_images, "--profile-images requires --profile-only");
+    ensure!(
+        commands.is_empty(),
+        "--command is available in --profile-only mode"
+    );
     let world = citadel::scene_with_npcs(npcs)?;
     let inventory = world
         .first_raw_component(citadel::SETTING)
@@ -530,4 +545,104 @@ fn step_frame(engine: &mut render_lab::engine::Engine, extent: [u32; 2]) -> Resu
         Instant::now() + Duration::from_secs(90),
         Duration::from_micros(200),
     )
+}
+
+/// A deterministic, single-in-flight sample without image encoding or a swapchain.
+fn profile(
+    output: &std::path::Path,
+    npcs: usize,
+    commands: &[String],
+    save_images: bool,
+) -> Result<()> {
+    use serde_json::json;
+    const WARM: usize = 32;
+    const SAMPLES: usize = 96;
+    let start = Instant::now();
+    let world = citadel::scene_with_npcs(npcs)?;
+    let scene_ms = start.elapsed().as_secs_f64() * 1000.;
+    let inventory = world
+        .first_raw_component(citadel::SETTING)
+        .context("no Citadel inventory")?
+        .1
+        .clone();
+    let start = Instant::now();
+    let mut engine = experiments::open(world)?;
+    let open_ms = start.elapsed().as_secs_f64() * 1000.;
+    engine.set_ordered_completions(true);
+    engine.select_post(Mode::Taa)?;
+    engine.schedule.set_profiling(true);
+    let mut console = Console::default();
+    for cmd in commands {
+        console.execute(&mut engine, &[], cmd)?;
+    }
+    let mut rows = Vec::with_capacity(WARM + SAMPLES);
+    let mut images = Vec::new();
+    let mut last_gpu = String::new();
+    for i in 0..WARM + SAMPLES {
+        engine.camera =
+            citadel::camera(0.74 + 0.10 * i.saturating_sub(WARM) as f32 / (SAMPLES - 1) as f32);
+        let start = Instant::now();
+        let f = step_frame(&mut engine, EXTENT)?;
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.;
+        let schedule = engine
+            .schedule
+            .tick_profile()
+            .context("CPU profile missing")?;
+        let systems: BTreeMap<_, _> = engine
+            .schedule
+            .system_profile()
+            .unwrap()
+            .iter()
+            .map(|(&name, t)| (name, t.as_secs_f64() * 1000.))
+            .collect();
+        let mut passes = BTreeMap::<&str, f64>::new();
+        for pass in &f.passes {
+            *passes.entry(&pass.name).or_default() += pass.ms;
+        }
+        let purposes: Vec<_> = f
+            .memory
+            .managed
+            .purposes
+            .iter()
+            .filter(|p| {
+                f.profile
+                    .rhi_buffer_preparation
+                    .contains_key(p.name.as_ref())
+                    && (!p.frame_driver.is_empty() || !p.frame_bindings.is_empty())
+            })
+            .map(|p| {
+                json!({"name":p.name, "slot":p.slot, "heap":p.heap_index,
+                "capacity_bytes":p.capacity_bytes, "used_bytes":p.used_bytes,
+                "driver":p.frame_driver, "bindings":p.frame_bindings})
+            })
+            .collect();
+        rows.push(json!({
+            "index": i, "wall_ms": elapsed_ms, "profile": f.profile, "counters": &*f.counters,
+            "gpu_pass_ms": passes, "system_ms": systems,
+            "schedule_evaluate_ms": schedule.evaluate.as_secs_f64() * 1000.,
+            "schedule_commit_ms": schedule.commit.as_secs_f64() * 1000.,
+            "pose_bytes": schedule.counts.pose_bytes,
+            "device_local_bytes": f.memory.device_local_bytes,
+            "nonlocal_bytes": f.memory.nonlocal_bytes, "buffer_memory_activity": purposes,
+        }));
+        last_gpu = f.gpu;
+        if save_images && [WARM, WARM + SAMPLES / 2, WARM + SAMPLES - 1].contains(&i) {
+            images.push((i, f.pixels));
+        }
+    }
+    for (i, pixels) in images {
+        recording::save_capture(output.join(format!("frame-{i:03}.png")), EXTENT, pixels)?;
+    }
+    let result = json!({"gpu": last_gpu, "extent": EXTENT, "npcs": npcs, "dt": 1./f64::from(FPS),
+        "warmup_frames": WARM, "sample_frames": SAMPLES, "scene_ms": scene_ms, "open_ms": open_ms,
+        "inventory": inventory, "commands": commands, "frames": rows});
+    let mut file = BufWriter::new(File::create(output.join("profile.json"))?);
+    serde_json::to_writer(&mut file, &result)?;
+    file.flush()?;
+    println!(
+        "{}-NPC profile: {}",
+        npcs,
+        output.join("profile.json").display()
+    );
+    Ok(())
 }

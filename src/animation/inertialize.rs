@@ -3,8 +3,8 @@ use super::pose::TransformTRS;
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_DECAY_RATE: f32 = 24.0;
-pub const DEFAULT_HORIZON_SECONDS: f32 = 0.4;
+/// Built-in values for callers that need compile-time constants. Runtime transitions use the project defaults.
+pub use crate::config::builtin_presets::{DEFAULT_DECAY_RATE, DEFAULT_HORIZON_SECONDS};
 
 /// Critically damped spring offset preserving position and first-derivative velocity across a pose cut.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -16,7 +16,10 @@ pub struct InertialOffset {
 impl InertialOffset {
     #[inline]
     pub fn at(self, elapsed: f32) -> Vec3 {
-        self.at_with_rate(elapsed, DEFAULT_DECAY_RATE)
+        self.at_with_rate(
+            elapsed,
+            crate::config::simulation::animation().inertial_decay_per_s,
+        )
     }
 
     #[inline]
@@ -43,7 +46,8 @@ pub struct InertialState {
 impl InertialState {
     pub fn advance(&mut self, dt: f32, expected_joints: usize) -> bool {
         self.elapsed += dt;
-        self.elapsed < DEFAULT_HORIZON_SECONDS && self.joints.len() == expected_joints
+        self.elapsed < crate::config::simulation::animation().inertial_horizon_s
+            && self.joints.len() == expected_joints
     }
 
     /// Capture a pose discontinuity with zero initial velocity (C0-continuous when no prior
@@ -121,13 +125,14 @@ impl InertialState {
         if self.joints.len() != pose.len() {
             return;
         }
+        let rate = crate::config::simulation::animation().inertial_decay_per_s;
         for (i, joint) in pose.iter_mut().enumerate() {
-            let offset = self.joints[i].at(self.elapsed);
+            let offset = self.joints[i].at_with_rate(self.elapsed, rate);
             if offset != Vec3::ZERO {
                 joint.rotation = (Quat::from_scaled_axis(offset) * joint.rotation).normalize();
             }
             if i == pelvis {
-                joint.translation += self.hip.at(self.elapsed);
+                joint.translation += self.hip.at_with_rate(self.elapsed, rate);
             }
         }
     }

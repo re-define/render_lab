@@ -313,7 +313,7 @@ pub(super) fn build() -> Result<World> {
             followers,
         },
     );
-    w.set_typed_component(owner, CONTROL, Controls::default());
+    w.set_typed_component(owner, CONTROL, Controls::load()?);
     w.set_typed_component(owner, STATE, Dynamics::default());
     w.validate()?;
     Ok(w)

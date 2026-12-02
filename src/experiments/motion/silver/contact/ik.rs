@@ -13,6 +13,8 @@ pub(super) fn place_feet(
     mover: &MoverDataInterface,
     dt: f32,
 ) {
+    #[cfg(test)]
+    let _timer = crate::cpu_probe::time("Display place feet");
     c.foot_residual = Default::default();
     let mut state = FootPlacement {
         feet: &mut c.feet,
@@ -38,6 +40,8 @@ pub(super) fn reach_hand(
     target: Vec3,
     dt: f32,
 ) {
+    #[cfg(test)]
+    let _timer = crate::cpu_probe::time("Display reach hand");
     if c.hand_ik
         && let Some((play, rail)) = rail_contact
     {

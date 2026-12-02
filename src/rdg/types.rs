@@ -257,6 +257,8 @@ pub enum Access {
     ComputeRead,
     ComputeSample,
     ComputeWrite,
+    /// The dispatch initializes each location before it reads it. No prior contents are consumed.
+    ComputeWriteThenRead,
     ComputeReadWrite,
     ImageRead,
     ImageWrite,
@@ -268,6 +270,8 @@ pub enum Access {
     ColorLoad,
     DepthClear,
     DepthLoad,
+    /// Test against an existing depth attachment while preserving its contents.
+    DepthRead,
     CopySrc,
     CopyDst,
     HostRead,
@@ -287,6 +291,7 @@ impl Access {
         matches!(
             self,
             Self::ComputeWrite
+                | Self::ComputeWriteThenRead
                 | Self::ComputeReadWrite
                 | Self::ImageWrite
                 | Self::ImageReadWrite
@@ -306,6 +311,7 @@ impl Access {
         !matches!(
             self,
             Self::ComputeWrite
+                | Self::ComputeWriteThenRead
                 | Self::ImageWrite
                 | Self::SdkImageWrite
                 | Self::ColorClear
@@ -317,10 +323,57 @@ impl Access {
     }
 }
 
+/// Color attachment formats supported by a programmable mesh raster pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RasterColor {
+    #[default]
+    Rgba8,
+    Rgba32Float,
+}
+
+impl From<RasterColor> for ImageFormat {
+    fn from(color: RasterColor) -> Self {
+        match color {
+            RasterColor::Rgba8 => Self::Rgba8,
+            RasterColor::Rgba32Float => Self::Rgba32Float,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RasterBlend {
+    #[default]
+    Replace,
+    /// Straight-alpha source over destination, including the destination alpha.
+    SourceOver,
+    /// Add source and destination component-wise (ONE, ONE).
+    Additive,
+}
+
+/// Single-color, single-sample rasterization with a D32 reverse-Z depth test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RasterState {
+    pub color: RasterColor,
+    pub blend: RasterBlend,
+    pub depth_write: bool,
+}
+
+impl Default for RasterState {
+    fn default() -> Self {
+        Self {
+            color: RasterColor::Rgba8,
+            blend: RasterBlend::Replace,
+            depth_write: true,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Shader {
     Compute(&'static [u8]),
     Mesh(&'static [u8], &'static [u8]),
+    /// Mesh / fragment stages producing a floating-point color at location zero.
+    MeshRaster(&'static [u8], &'static [u8], RasterState),
     ClusterShadows(&'static [u8], &'static [u8], &'static [u8]),
     /// Generation, miss, cluster coverage any-hit, and material closest-hit.
     ClusterRays(&'static [u8], &'static [u8], &'static [u8], &'static [u8]),
@@ -328,6 +381,20 @@ pub enum Shader {
 }
 
 impl Shader {
+    pub(crate) fn depth_writes(self) -> bool {
+        !matches!(
+            self,
+            Self::MeshRaster(
+                _,
+                _,
+                RasterState {
+                    depth_write: false,
+                    ..
+                }
+            )
+        )
+    }
+
     pub(crate) fn supports_clusters(self) -> bool {
         matches!(self, Self::ClusterShadows(..) | Self::ClusterRays(..))
     }
@@ -473,6 +540,7 @@ impl Op {
         let mut out = self.program().map_or_else(Vec::new, |p| p.bindings.clone());
         match *self {
             Self::Draw {
+                ref program,
                 color,
                 depth,
                 clear,
@@ -491,8 +559,10 @@ impl Op {
                     depth,
                     if clear {
                         Access::DepthClear
-                    } else {
+                    } else if program.shader.depth_writes() {
                         Access::DepthLoad
+                    } else {
+                        Access::DepthRead
                     },
                 ));
                 if let DrawCount::MeshIndirect { args: r, .. } = count {

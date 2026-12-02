@@ -1,0 +1,15 @@
+{
+  "fixed_step_hz": 60,
+  "max_fixed_steps": 8,
+  "character_mass_kg": 48.0,
+  "jump_impulse_ns": 137.34,
+  "max_step_m": 0.16,
+  "traction": 1.4,
+  "air_control": 0.0,
+  "landing_friction": 0.38,
+  "wall_friction": 0.0,
+  "walkable_normal_y": 0.65,
+  "linear_wall_friction": 0.35,
+  "linear_support_friction": 0.45,
+  "crowd_neighbor_radius_m": 2.6
+}

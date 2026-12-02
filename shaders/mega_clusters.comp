@@ -76,11 +76,19 @@ void main(){
     selected[0]=addressFor(0u);
     metadata[0]=uvec4(0xffff0000u,0u,0u,0u);
     counters[0]=activeCount+1u;
+    // The selection and cache counters precede the scratch-space check. Record the
+    // indirect build count separately so telemetry can distinguish completed work.
+    counters[11]=builds-1u;
+    counters[13]=vertexHead-1u;
+    counters[14]=faceHead-1u;
+    counters[18]=head.w;
     bottom=uvec4(activeCount+1u,8u,ptr[2]);
 #else
     uint i=workIndex();
     if(i>=min(head.x,p.maxClusters))return;
     uvec2 job=jobs[i];
+    bool forceCoverage=(job.y&0x80000000u)!=0u;
+    job.y&=0x7fffffffu;
     Instance obj=instances[job.x]; Asset asset=assets[obj.routing.z];
     Cluster cluster=asset.clusters.data[job.y];
     uvec4 span=cluster.span;
@@ -99,6 +107,7 @@ void main(){
         ownerKey=0x80000000u|(mix32(h0^h1^h2)&0x7fffffffu);
     }
     uint uniqueTag=max(1u,mix32(ownerKey^mix32(job.y+1u)^(range.w*0x9e3779b9u)));
+    uint pageKey=job.y | (((obj.tex.w&WIND_DEFORM)!=0u)?0x80000000u:0u);
     uint id=0u;
     bool cacheSlotHit=false;
     if(p.pooled==0u){
@@ -107,8 +116,10 @@ void main(){
     }else{
         for(uint probe=0u;probe<8u;++probe){
             uint cand=1u+((uniqueTag+probe)&POOL_MASK);
-            if(stamps[cand].epoch.x==generation && stamps[cand].epoch.w==uniqueTag){
-                uint prev=stamps[cand].epoch.z;
+            if(atomicAdd(stamps[cand].epoch.x,0u)==generation &&
+               atomicAdd(stamps[cand].epoch.w,0u)==ownerKey &&
+               (atomicAdd(stamps[cand].epoch.y,0u)&0x7fffffffu)==job.y){
+                uint prev=atomicAdd(stamps[cand].epoch.z,0u);
                 if(prev!=frameToken && atomicCompSwap(stamps[cand].epoch.z,prev,frameToken)==prev){
                     id=cand;
                     cacheSlotHit=true;
@@ -119,7 +130,7 @@ void main(){
         if(id==0u){
             for(uint probe=0u;probe<8u;++probe){
                 uint cand=1u+((uniqueTag+probe)&POOL_MASK);
-                uint prev=stamps[cand].epoch.z;
+                uint prev=atomicAdd(stamps[cand].epoch.z,0u);
                 if(prev!=frameToken && prev!=prevFrameToken
                    && atomicCompSwap(stamps[cand].epoch.z,prev,frameToken)==prev){
                     id=cand;
@@ -130,7 +141,7 @@ void main(){
         if(id==0u){
             for(uint probe=0u;probe<8u;++probe){
                 uint cand=1u+((uniqueTag+probe)&POOL_MASK);
-                uint prev=stamps[cand].epoch.z;
+                uint prev=atomicAdd(stamps[cand].epoch.z,0u);
                 if(prev!=frameToken && atomicCompSwap(stamps[cand].epoch.z,prev,frameToken)==prev){
                     id=cand;
                     break;
@@ -139,15 +150,23 @@ void main(){
         }
         if(id==0u){
             uint over=atomicAdd(overflowHead,1u);
-            if(over>=OVERFLOW_CAP){
-                selected[i+1u]=addressFor(0u);
-                return;
+            if(over<OVERFLOW_CAP){
+                id=OVERFLOW_BASE+over;
+                atomicExchange(stamps[id].epoch.z,frameToken);
+            }else{
+                // Admission bounds all referenced pages, including cold builds. Partition
+                // the fallback scan by thread index so concurrent misses spread across L2.
+                uint start=(uniqueTag+i*257u)&POOL_MASK;
+                for(uint j=0u;j<=POOL_MASK;j++){
+                    uint cand=1u+((start+j)&POOL_MASK);
+                    uint prev=atomicAdd(stamps[cand].epoch.z,0u);
+                    if(prev!=frameToken && atomicCompSwap(stamps[cand].epoch.z,prev,frameToken)==prev){id=cand;break;}
+                }
+                if(id==0u){atomicAdd(counters[12],1u);selected[i+1u]=addressFor(0u);return;}
             }
-            id=OVERFLOW_BASE+over;
-            stamps[id].epoch.z=frameToken;
         }
     }
-    uvec2 transition=clusterFade(asset,obj,cluster,view);
+    uvec2 transition=forceCoverage?uvec2(0xffff0000u,obj.routing.y):clusterFade(asset,obj,cluster,view);
     metadata[id]=uvec4(transition,job.y,obj.mr.w);
     selected[i+1u]=addressFor(id);
     atomicAdd(counters[1],span.y);
@@ -158,36 +177,28 @@ void main(){
     float wind=0.;
     uint windPhase=0u;
     if((obj.tex.w&WIND_DEFORM)!=0u){
-        float dist=distance(obj.model[3].xyz,view.eyeFocal.xyz);
-        if(p.pooled==0u || dist<=56.0){
-            wind=plantWindWeight(obj,asset.tree.data[0].geometry,view);
-            if(wind>0.){
-                if(p.pooled!=0u && (voxel || dist>28.0)){
-                    wind=round(wind*8.)/8.;
-                    float phase=fract(float(ownerKey&4095u)*0.61803398875);
-                    windPhase=uint(floor(view.settings.z*6.0+phase))+1u;
-                }else{
-                    windPhase=floatBitsToUint(view.settings.z);
-                }
-            }
+        wind=plantWindWeight(obj,asset.tree.data[0].geometry,view);
+        if(wind>0.){
+            windPhase=floatBitsToUint(view.settings.z);
         }
     }
     uvec4 version=uvec4(transform,floatBitsToUint(wind),windPhase);
-    Stamp old=stamps[id];
-    bool valid=cacheSlotHit && old.epoch.x==generation && (p.pooled==0u || old.epoch.w==uniqueTag);
-    uint deform=obj.tex.w&WIND_DEFORM;
-    if(valid && version==old.geometry && old.epoch.y==deform){atomicAdd(counters[6],1u);return;}
-    atomicAdd(counters[!valid?7u:(old.geometry.xy!=transform?8u:9u)],1u);
+    uvec4 oldGeometry=stamps[id].geometry;
+    uint oldPageKey=atomicAdd(stamps[id].epoch.y,0u);
+    bool valid=cacheSlotHit && atomicAdd(stamps[id].epoch.x,0u)==generation &&
+               atomicAdd(stamps[id].epoch.w,0u)==ownerKey && (oldPageKey&0x7fffffffu)==job.y;
+    if(valid && version==oldGeometry && oldPageKey==pageKey){atomicAdd(counters[6],1u);return;}
+    atomicAdd(counters[!valid?7u:(oldGeometry.xy!=transform?8u:9u)],1u);
     uint v=atomicAdd(vertexHead,span.y), f=atomicAdd(faceHead,span.w);
     if(v+span.y>p.maxVertices || f+span.w>p.maxTriangles){
-        stamps[id].epoch.x=0u;
+        atomicExchange(stamps[id].epoch.x,0u);
         selected[i+1u]=addressFor(0u);
         return;
     }
     stamps[id].geometry=version;
-    stamps[id].epoch.x=generation;
-    stamps[id].epoch.y=deform;
-    stamps[id].epoch.w=uniqueTag;
+    atomicExchange(stamps[id].epoch.y,pageKey);
+    atomicExchange(stamps[id].epoch.w,ownerKey);
+    atomicExchange(stamps[id].epoch.x,generation);
     uint dstRecord=atomicAdd(builds,1u);
     record(dstRecord,id,span.w,span.y,f,v);
     for(uint j=0u;j<span.y;j++){

@@ -10,11 +10,25 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     fs::File,
     io::{Read, Write},
-    path::Path,
-    sync::Arc,
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex, Weak},
 };
+
+type CachedArchiveEntry = (
+    Weak<Mesh>,
+    Weak<Vec<Meshlet>>,
+    Weak<Vec<ClusterNode>>,
+    Option<Weak<PlantGeometry>>,
+    CookedSummary,
+);
+
+type ArchiveCacheKey = ([u8; 32], PathBuf);
+type ArchiveCacheMap = HashMap<ArchiveCacheKey, CachedArchiveEntry>;
+
+static ARCHIVE_CACHE: LazyLock<Mutex<ArchiveCacheMap>> = LazyLock::new(Default::default);
 use tempfile::NamedTempFile;
 
 const MAGIC: &[u8; 4] = b"CLOD";
@@ -166,14 +180,52 @@ pub fn load(path: &Path) -> Result<CookedAsset> {
         "unsupported .clod version {version} in {}",
         path.display()
     );
-    let expected_hash = &bytes[8..40];
+    let expected_hash: [u8; 32] = bytes[8..40].try_into().unwrap();
     let payload = &bytes[40..];
     ensure!(
-        Sha256::digest(payload)[..] == *expected_hash,
+        Sha256::digest(payload)[..] == expected_hash,
         "checksum mismatch in {}",
         path.display()
     );
-    decode_payload(path, payload)
+    let pages_path = path.with_extension("pages");
+    let flags = *payload.first().context("empty .clod payload")?;
+    if flags & FLAG_PAGED == 0
+        || (pages_path.is_file() && pages_path.with_extension("index").is_file())
+    {
+        let mut cache = ARCHIVE_CACHE.lock().unwrap();
+        cache.retain(|_, (m, ..)| m.strong_count() > 0);
+        if let Some((mesh, meshlets, hierarchy, plant, summary)) =
+            cache.get(&(expected_hash, pages_path.clone()))
+            && let (Some(mesh), Some(meshlets), Some(hierarchy)) =
+                (mesh.upgrade(), meshlets.upgrade(), hierarchy.upgrade())
+        {
+            let plant_upgraded = match plant {
+                Some(w) => w.upgrade().map(Some),
+                None => Some(None),
+            };
+            if let Some(plant) = plant_upgraded {
+                return Ok(CookedAsset {
+                    mesh,
+                    meshlets,
+                    hierarchy,
+                    plant,
+                    summary: summary.clone(),
+                });
+            }
+        }
+    }
+    let cooked = decode_payload(path, payload)?;
+    ARCHIVE_CACHE.lock().unwrap().insert(
+        (expected_hash, pages_path),
+        (
+            Arc::downgrade(&cooked.mesh),
+            Arc::downgrade(&cooked.meshlets),
+            Arc::downgrade(&cooked.hierarchy),
+            cooked.plant.as_ref().map(Arc::downgrade),
+            cooked.summary.clone(),
+        ),
+    );
+    Ok(cooked)
 }
 
 fn write_u32(out: &mut Vec<u8>, v: u32) {

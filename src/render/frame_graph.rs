@@ -13,6 +13,10 @@ pub(crate) struct RayShadowHints {
 
 #[derive(Default)]
 pub struct FrameProducts {
+    pub(crate) stream_reads: usize,
+    pub(crate) stream_copies: usize,
+    pub(crate) shadow_updates_reserved: u32,
+    pub(crate) counted_region_surfaces: Option<super::clusters::count_visible::CountedSurfaces>,
     pub final_color: Option<Resource>,
     pub visibility: Option<Resource>,
     pub depth: Option<Resource>,
@@ -22,6 +26,9 @@ pub struct FrameProducts {
     /// Already-posed GPU-skinned `SurfaceBuffers` keyed by `RenderInstance::id` for GPU VSM shadow casters.
     pub(crate) skinned_surfaces:
         std::collections::BTreeMap<crate::scene::Id, super::SurfaceBuffers>,
+    /// None preserves current poses for callers that have not declared shadow coverage.
+    pub(crate) skinned_shadow_views: Option<Vec<super::vsm::VsmConfig>>,
+    pub(crate) culled_skinned: std::collections::BTreeSet<crate::scene::Id>,
     /// Shared packed `[u32; 3]` ray index buffers within a frame keyed by `(faces_resource, tri_count)`.
     pub(crate) ray_indices: std::collections::BTreeMap<(Resource, u32), Resource>,
     /// Visual and occlusion TLAS may reference the same BLAS within a frame.
@@ -36,7 +43,7 @@ pub struct FrameProducts {
 }
 
 pub struct FrameGraph {
-    pub(super) graph: Graph,
+    pub(crate) graph: Graph,
     pub(super) skins: SkinBatches,
     pub(crate) products: FrameProducts,
     pub(crate) gpu_poses: std::collections::BTreeMap<crate::scene::Id, [Option<Resource>; 2]>,
@@ -117,6 +124,7 @@ impl FrameGraph {
         }
         Ok(FramePlan {
             stamp: Default::default(),
+            pipeline_warmup: None,
             commands: self.graph.compile_frame_with(compiler)?,
             output,
             skin_pages,
@@ -157,6 +165,7 @@ pub(crate) struct FrameStamp {
 }
 pub struct FramePlan {
     pub(crate) stamp: FrameStamp,
+    pub(crate) pipeline_warmup: Option<crate::rhi::PipelineWarmup>,
     pub(crate) commands: Plan,
     pub(crate) output: Resource,
     pub(crate) skin_pages: Vec<Resource>,

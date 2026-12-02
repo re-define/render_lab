@@ -15,6 +15,29 @@ use std::{
 };
 
 mod pipeline;
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EngineSettings {
+    min_workers: usize,
+    max_workers: usize,
+    pending_frame_poll_ms: u64,
+    stream_idle_poll_ms: u64,
+}
+impl EngineSettings {
+    fn load() -> Result<Self> {
+        let cfg: Self =
+            crate::config::module("engine.json", include_str!("../config/engine.json"))?;
+        anyhow::ensure!(
+            cfg.min_workers > 0 && cfg.max_workers >= cfg.min_workers,
+            "engine.json requires 0 < min_workers <= max_workers"
+        );
+        anyhow::ensure!(
+            cfg.pending_frame_poll_ms > 0 && cfg.stream_idle_poll_ms > 0,
+            "engine.json polling intervals must be positive"
+        );
+        Ok(cfg)
+    }
+}
 pub use crate::movement::{MoveIntent, MovementControls, MovementDriver};
 use pipeline::Pipeline;
 mod schedule;
@@ -46,7 +69,15 @@ pub struct OffscreenView {
     pub extent: [u32; 2],
     pub post: post::Settings,
 }
+#[derive(Clone, Copy, Default, serde::Serialize)]
+pub struct InitialView {
+    pub preparation_ms: f64,
+    pub frames: u16,
+    pub settled: bool,
+}
 struct Input {
+    world_epoch: u64,
+    region_origin: [i64; 2],
     secondary: Option<OffscreenView>,
     admission: Admission,
     stamp: crate::render::FrameStamp,
@@ -59,8 +90,15 @@ struct Input {
     post: post::Settings,
 }
 pub struct Engine {
+    pub initial_view: Option<InitialView>,
+    opening_settled: bool,
+    pub world_epoch: u64,
+    pub auto_rebase_cells: u32,
+    pub(crate) transition: crate::experiments::transition::MapTransition,
     // Stop the workers before releasing scene, technique and device-facing state.
     pipeline: Pipeline,
+    pub(crate) pipelines: Arc<crate::rhi::PipelineLibrary>,
+    pub(crate) cluster_pager: crate::render::clusters::SharedPagePool,
     pub capture_viewport: bool,
     pub materials: Arc<crate::render::MaterialPrograms>,
     pub(crate) window: Option<isize>,
@@ -69,6 +107,7 @@ pub struct Engine {
     pub camera: Camera,
     pub camera_control: crate::render::CameraControl,
     pub camera_route: Option<crate::render::CameraRoute>,
+    route_origin: [i64; 2],
     pub post: post::Settings,
     dlss_unavailable: Option<String>,
     pub ray_caps: crate::rhi::RayCapabilities,
@@ -89,12 +128,16 @@ impl Engine {
     pub fn new(world: World, technique: Arc<dyn Technique>) -> Result<Self> {
         let mut engine = Self::start_workers(world, technique)?;
         engine.camera = Camera::fit(&engine.world)?;
+        engine.prewarm_technique(engine.technique.as_ref(), &engine.materials)?;
         Ok(engine)
     }
 
     /// Start the pipeline before the caller applies its scene-specific camera and systems.
     pub(crate) fn start_workers(world: World, technique: Arc<dyn Technique>) -> Result<Self> {
         world.validate()?;
+        crate::movement::validate_configuration()?;
+        let settings = EngineSettings::load()?;
+        let audio = crate::audio::Audio::configured()?;
         let workers = match std::env::var("RENDER_LAB_WORKERS") {
             Ok(s) => {
                 let n = s.parse::<usize>()?;
@@ -102,8 +145,8 @@ impl Engine {
                 n
             }
             Err(_) => thread::available_parallelism()
-                .map_or(2, usize::from)
-                .clamp(2, 16),
+                .map_or(settings.min_workers, usize::from)
+                .clamp(settings.min_workers, settings.max_workers),
         };
         let tasks = Arc::new(
             ThreadPoolBuilder::new()
@@ -111,13 +154,20 @@ impl Engine {
                 .thread_name(|i| format!("lab-task-{i}"))
                 .build()?,
         );
-        let (pipeline, device) = Pipeline::start(&tasks)?;
+        let (pipeline, device) = Pipeline::start(&tasks, settings)?;
+        let cluster_pager = crate::render::clusters::new_shared_page_pool()?;
         let extraction = SceneExtractor::default().with_pose_workers(tasks.clone());
         Ok(Self {
             capture_viewport: false,
+            initial_view: None,
+            opening_settled: false,
+            world_epoch: 1,
+            auto_rebase_cells: 32,
+            transition: Default::default(),
             window: None,
             materials: Default::default(),
             residency: crate::scene::regions::Residency::open(&world)?,
+            route_origin: world.region_origin,
             world: Arc::new(world),
             camera: Camera::default(),
             camera_control: Default::default(),
@@ -125,13 +175,15 @@ impl Engine {
             post: Default::default(),
             dlss_unavailable: device.dlss_unavailable,
             ray_caps: device.ray_caps,
-            audio: Default::default(),
+            audio,
             schedule: Schedule::default(),
             movement: Default::default(),
             sim_lod: Default::default(),
             technique,
             tasks,
             pipeline,
+            pipelines: device.pipelines,
+            cluster_pager,
             admission: Default::default(),
             origin: Instant::now(),
             tick_id: 0,
@@ -140,10 +192,36 @@ impl Engine {
             extraction,
         })
     }
+    pub(crate) fn reset_for_new_world(&mut self) {
+        self.extraction.reset();
+        self.post.reset();
+        self.sim_lod = Default::default();
+        self.camera_control = Default::default();
+        self.initial_view = None;
+        self.opening_settled = false;
+        self.world_epoch = self.world_epoch.wrapping_add(1).max(1);
+    }
+    pub fn transition_status(&self) -> Option<crate::experiments::transition::TransitionStatus> {
+        self.transition.status()
+    }
+    pub fn cancel_transition(&mut self) {
+        self.transition.cancel();
+    }
     /// Save committed component state and the clock phase needed to resume at the next substep.
     pub fn save_scene(&self, path: &std::path::Path) -> Result<()> {
         self.world
             .save_with_clocks(path, &self.schedule.checkpoints(&self.world))
+    }
+    /// Prepare known GPU pipelines during loading, before publishing a new technique.
+    pub fn prewarm_technique(
+        &self,
+        technique: &dyn Technique,
+        materials: &crate::render::MaterialPrograms,
+    ) -> Result<crate::rhi::PipelineWarmup> {
+        let mut shaders = Vec::new();
+        technique.prewarm_shaders(&mut shaders);
+        materials.prewarm_shaders(&mut shaders);
+        self.pipelines.warm_shaders(&shaders, &self.tasks)
     }
 
     pub fn dlss_unavailable(&self) -> Option<&str> {
@@ -159,8 +237,42 @@ impl Engine {
         self.post.select(mode);
         Ok(())
     }
+    /// Shift the simulation and the primary camera into a nearby integer cell frame.
+    /// External cameras should subtract the returned vector from their target on this boundary.
+    pub fn rebase_regions(&mut self, origin: [i64; 2]) -> Result<glam::Vec3> {
+        let shift = Arc::make_mut(&mut self.world).rebase_regions(origin)?;
+        self.camera.target -= shift;
+        self.sim_lod.camera_eye -= shift;
+        if let Some(residency) = &mut self.residency {
+            residency.rebase(origin);
+        }
+        Ok(shift)
+    }
+    pub fn set_camera_route(&mut self, route: Option<crate::render::CameraRoute>) {
+        self.route_origin = self.world.region_origin;
+        self.camera_route = route;
+    }
+    pub fn route_camera(&self, route: crate::render::CameraRoute, progress: f32) -> Camera {
+        let mut camera = (route.sample)(progress);
+        camera.target -=
+            crate::scene::regions::cell_offset(self.world.region_origin, self.route_origin);
+        camera
+    }
     /// Advance residency, audio and simulation together, including ticks with no render request.
     pub fn advance_world(&mut self, dt: f32, secondary_camera: Option<Camera>) -> Result<()> {
+        let _ = self.advance_world_step(dt, secondary_camera)?;
+        Ok(())
+    }
+
+    fn advance_world_step(
+        &mut self,
+        dt: f32,
+        mut secondary_camera: Option<Camera>,
+    ) -> Result<glam::Vec3> {
+        let mut total_shift = glam::Vec3::ZERO;
+        if crate::experiments::transition::poll_and_commit(self)? {
+            secondary_camera = None;
+        }
         self.audio.update();
         if let Some(residency) = &mut self.residency {
             let mut views = Vec::new();
@@ -168,18 +280,12 @@ impl Engine {
             if let Some(camera) = secondary_camera {
                 self.technique.residency_views(camera, &mut views);
             }
-            let mut actors = Vec::new();
-            for mut id in self.movement.candidates(&self.world) {
-                let mut pos = glam::Mat4::IDENTITY;
-                loop {
-                    let e = &self.world.entities[&id];
-                    pos = e.local * pos;
-                    let Some(parent) = e.parent else { break };
-                    id = parent;
-                }
-                actors.push(pos.w_axis.truncate());
-            }
-            residency.advance(Arc::make_mut(&mut self.world), &views, &actors)?;
+            residency.advance_drivers(
+                Arc::make_mut(&mut self.world),
+                &views,
+                &self.movement,
+                dt,
+            )?;
         }
         self.sim_lod.camera_eye = self.camera.eye();
         self.sim_lod.focused_actor = self.movement.target(&self.world);
@@ -195,8 +301,29 @@ impl Engine {
                 .insert(crate::animation::SIM_LOD_CONFIG, Arc::new(self.sim_lod));
         }
         self.schedule.tick(&mut self.world, dt, &self.tasks)?;
+        if let Some(rt) = &mut self.residency {
+            rt.complete_actor_step(Arc::make_mut(&mut self.world));
+        }
         self.tick_id += 1;
-        Ok(())
+        if !crate::experiments::transition::step_portals(self)?
+            && self.auto_rebase_cells > 0
+            && self.world.regions.is_some()
+        {
+            let anchor = self
+                .movement
+                .target(&self.world)
+                .and_then(|id| self.world.entities.get(&id))
+                .filter(|e| e.parent.is_none())
+                .map_or(self.camera.target, |e| e.local.w_axis.truncate());
+            let threshold = self.auto_rebase_cells as f32 * crate::scene::regions::CELL;
+            if anchor.x.abs() >= threshold || anchor.z.abs() >= threshold {
+                let next_origin = self.world.region_cell_at(anchor);
+                if next_origin != self.world.region_origin {
+                    total_shift += self.rebase_regions(next_origin)?;
+                }
+            }
+        }
+        Ok(total_shift)
     }
 
     pub fn tick(&mut self, dt: f32, extent: [u32; 2]) -> Result<bool> {
@@ -207,6 +334,92 @@ impl Engine {
         dt: f32,
         extent: [u32; 2],
         secondary: Option<OffscreenView>,
+    ) -> Result<bool> {
+        if self.window.is_none() {
+            self.prepare_initial_view(extent)?;
+        } else {
+            self.opening_settled = true;
+        }
+        self.submit_view(dt, extent, secondary)
+    }
+    /// Refine only the opening view before showing its first frame. Simulation time stays at zero.
+    /// Call explicitly before starting a real-time tour clock to report startup separately.
+    pub fn prepare_initial_view(&mut self, extent: [u32; 2]) -> Result<()> {
+        let limit = self
+            .world
+            .regions
+            .as_ref()
+            .map_or(0, |index| index.startup_refinement_frames);
+        if limit == 0 || self.opening_settled || self.initial_view.is_some() || extent.contains(&0)
+        {
+            if !extent.contains(&0) {
+                self.opening_settled = true;
+            }
+            return Ok(());
+        }
+        self.opening_settled = true;
+        let start = Instant::now();
+        let window = self.window.take();
+        let result = self.refine_view(extent, limit);
+        self.window = window;
+        let mut initial = result?;
+        initial.preparation_ms = start.elapsed().as_secs_f64() * 1000.;
+        self.initial_view = Some(initial);
+        Ok(())
+    }
+    fn refine_view(&mut self, extent: [u32; 2], limit: u16) -> Result<InitialView> {
+        let mut initial = InitialView::default();
+        let mut quiet = 0;
+        for _ in 0..limit {
+            anyhow::ensure!(
+                self.submit_view(0., extent, None)?,
+                "opening view submission rejected"
+            );
+            let start = Instant::now();
+            let frame = loop {
+                if let Some(result) = self.take_frame() {
+                    break result.map_err(anyhow::Error::msg)?;
+                }
+                anyhow::ensure!(
+                    start.elapsed() < std::time::Duration::from_secs(120),
+                    "opening view timed out"
+                );
+                thread::sleep(std::time::Duration::from_millis(1));
+            };
+            initial.frames += 1;
+            let pages_ready = self.residency.as_ref().is_none_or(|r| {
+                let c = r.counts();
+                c.missing_visual == 0
+                    && c.uncovered_cells == 0
+                    && c.blocked_actors == 0
+                    && c.pending == 0
+            });
+            let uploads_idle = [
+                "Virtual cluster deferred units",
+                "Virtual cluster page uploads",
+                "Sun shadow uncovered interior pixels",
+                "Sun shadow deferred pages",
+            ]
+            .iter()
+            .all(|key| frame.counters.get(key).copied().unwrap_or(0) == 0);
+            quiet = if pages_ready && uploads_idle {
+                quiet + 1
+            } else {
+                0
+            };
+            // Feedback from the previous GPU frame reaches the streamer on the next submission.
+            if quiet >= 3 {
+                initial.settled = true;
+                break;
+            }
+        }
+        Ok(initial)
+    }
+    fn submit_view(
+        &mut self,
+        dt: f32,
+        extent: [u32; 2],
+        mut secondary: Option<OffscreenView>,
     ) -> Result<bool> {
         if let Some(view) = secondary {
             anyhow::ensure!(
@@ -219,7 +432,14 @@ impl Engine {
             );
         }
         let started = std::time::Instant::now();
-        self.advance_world(dt, secondary.map(|view| view.camera))?;
+        let epoch_before = self.world_epoch;
+        let shift = self.advance_world_step(dt, secondary.map(|view| view.camera))?;
+        if self.world_epoch == epoch_before
+            && shift != glam::Vec3::ZERO
+            && let Some(view) = &mut secondary
+        {
+            view.camera.target -= shift;
+        }
         let pending_reports = self.pipeline.completions().full(false)
             || (secondary.is_some() && self.pipeline.completions().full(true));
         let Some(admission) = (!pending_reports)
@@ -241,6 +461,8 @@ impl Engine {
         }
         self.snapshot_id += 1;
         let frame = Input {
+            world_epoch: self.world_epoch,
+            region_origin: self.world.region_origin,
             secondary,
             admission,
             stamp: crate::render::FrameStamp {

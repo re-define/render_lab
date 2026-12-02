@@ -1,0 +1,14 @@
+{
+  "inspector_start_m": [249.0, 0.08, 14.0],
+  "patrol_bounds_m": [-6.0, 24.0],
+  "walk_speed_m_s": 1.9,
+  "stride_m": 1.35,
+  "cargo_start_m": [258.0, 0.84, 14.28],
+  "cargo_mass_kg": 5.5,
+  "crowd": {
+    "residents_per_cell": 8,
+    "lane_centres_m": [2.8, 5.0, 18.5, 21.3],
+    "speed_range_m_s": [0.85, 1.65],
+    "patrol_half_span_m": 23.0
+  }
+}

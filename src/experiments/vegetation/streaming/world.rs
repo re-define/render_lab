@@ -1,12 +1,19 @@
 use super::*;
 
-pub const DEFAULT_PIXEL_ERROR: f32 = 1.25;
-pub const DEFAULT_NPCS: usize = 8;
+/// Built-in preset values retained for existing callers; new launchers should use `woodland_defaults`.
+pub use crate::config::builtin_presets::{
+    FOREST_NPCS as DEFAULT_NPCS, FOREST_PIXEL_ERROR as DEFAULT_PIXEL_ERROR,
+};
 pub const MAX_NPCS: usize = 128;
-pub(super) const TREE_DISTANCE: f32 = 160.;
+/// Resolved (pixel error, NPC count) for UI and headless launchers.
+pub fn woodland_defaults() -> Result<(f32, usize)> {
+    let forest = crate::streaming::settings::Settings::load()?.woodland;
+    Ok((forest.pixel_error, forest.default_npcs))
+}
 
 pub fn woodland() -> Result<World> {
-    woodland_population(DEFAULT_PIXEL_ERROR, DEFAULT_NPCS)
+    let (pixels, npcs) = woodland_defaults()?;
+    woodland_population(pixels, npcs)
 }
 
 pub fn woodland_population(pixel_error: f32, npcs: usize) -> Result<World> {
@@ -37,6 +44,7 @@ fn patrol_frame(i: usize) -> Mat4 {
 }
 
 fn build_woodland(mut w: World, pixel_error: f32) -> Result<World> {
+    let policy = crate::streaming::settings::Settings::load()?.woodland;
     let oak = 1;
     w.spawn(Entity {
         name: "Forest residency".into(),
@@ -44,7 +52,7 @@ fn build_woodland(mut w: World, pixel_error: f32) -> Result<World> {
             KEY.into(),
             serde_json::json!({
                 "prototype": oak,
-                "cache_frames": 75,
+                "cache_frames": policy.cache_frames,
                 "woodland": true,
                 "pixel_error": pixel_error,
             }),
@@ -52,15 +60,13 @@ fn build_woodland(mut w: World, pixel_error: f32) -> Result<World> {
         .into(),
         ..Default::default()
     });
-    let dir = crate::assets::cache_dir().join("region-woodland-v1");
-    w.regions = Some(Arc::new(WorldIndex::open_or_cook(&dir, |dir| {
-        cook_placements(dir, oak)
-    })?));
-    {
-        let index = Arc::make_mut(w.regions.as_mut().unwrap());
-        index.visual_radius = 192.;
-        index.prefetch_margin = 32.;
-    }
+    let dir = crate::assets::cache_dir().join("region-woodland-v2");
+    w.regions = Some(Arc::new(WorldIndex::open_or_cook_with_interest(
+        &dir,
+        policy.visual_radius,
+        policy.prefetch_margin,
+        |dir| cook_placements(dir, oak),
+    )?));
     if w.first_raw_component(crate::experiments::motion::silver::contact::SETTING)
         .is_some()
     {
@@ -144,7 +150,8 @@ fn woodland_placements() -> Vec<Placement> {
                     glam::Quat::from_rotation_y(std::f32::consts::TAU * rng.next()),
                     p,
                 );
-                rows.push(Placement::new(u32::from(grass), m));
+                let key = (((row + 16) * 64 + col + 32) * 144 + i) as u64;
+                rows.push(Placement::identified(key, u32::from(grass), m));
             }
         }
     }

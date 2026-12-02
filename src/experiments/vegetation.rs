@@ -10,7 +10,7 @@ pub(super) const MODULE: SceneModule = SceneModule {
         configure(world, &mut a.materials)?;
         a.camera = Some(initial_camera(world)?);
         if super::composition::enabled(world, "forest") {
-            a.visibility.clustered();
+            a.visibility.clustered()?;
             if !matches!(read(world)?.1.preset, Preset::City) {
                 a.visibility.layers.scene.push((
                     super::composition::SceneStage::Atmosphere,
@@ -190,6 +190,7 @@ fn material(
     world.spawn(Entity {
         name: name.into(),
         material: Some(Material {
+            alpha_mode: Default::default(),
             shading: Shading::Custom(shader.into()),
             base_color: Vec3::from(color).extend(1.).into(),
             roughness: 0.93,

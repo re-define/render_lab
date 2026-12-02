@@ -40,25 +40,6 @@ pub(in crate::experiments) fn enable_city(world: &mut World) -> Result<()> {
     world.validate()
 }
 
-pub(in crate::experiments) fn enable_citadel(world: &mut World) -> Result<()> {
-    world.spawn(Entity {
-        name: "Citadel ReSTIR DI + GI-1.2 radiance cache".into(),
-        components: [(
-            SETTING.into(),
-            serde_json::to_value(Settings {
-                gi: DiffuseGi::Multi,
-                rays: RayBackend::Auto,
-                light_source: super::LightSource::Scene,
-                candidates: 6,
-                ..Settings::default()
-            })?,
-        )]
-        .into(),
-        ..Default::default()
-    });
-    world.validate()
-}
-
 pub fn forest_study() -> Result<World> {
     shade_forest(vegetation::scene()?, RayBackend::Auto)
 }

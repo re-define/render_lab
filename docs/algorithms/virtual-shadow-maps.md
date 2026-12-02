@@ -1,24 +1,29 @@
-# 通用虚拟阴影图（Virtual Shadow Maps）
+# 方向光虚拟阴影图
 
-[src/render/vsm.rs](../../src/render/vsm.rs) 提供全引擎共享的太阳方向光 **5 级 8×8 Clipmap 虚拟阴影图（VSM）**，同时支持核外流式森林的**代理包络投射物（`ProxyCasters`）**与城市/角色场景的**刚体及动态蒙皮三角形投射物（`TriangleCasters`）**。
+虚拟阴影图将光源空间划成跟随相机移动的多级平面网格。每级页宽是前一级的两倍。相机以整页为单位移动网格原点，仍在覆盖范围内的静态阴影页可跨帧复用。Citadel 使用该路径补充蒙皮角色的太阳投影，森林专题用同一页分配器画树木代理。[光空间与历史资源](../../src/render/vsm.rs) · [场景装配](../../src/experiments/composition.rs)
 
-## Clipmap 结构与四步 GPU 流水线
+## 一页怎样变成阴影
 
-5 级正交级联围绕主相机视线中心对齐到世界空间阴影页网格（每级 $8 \times 8$ 逻辑页，共 $5 \times 64 = 320$ 逻辑页，物理池固定槽位单页 $128 \times 128$ 32 位深度）：
+1. **请求。** 接收面标记 pass 由主视图深度反投影得到世界位置，标记其滤波足迹需要的页。每页同时有潜在投影体的分箱信息与版本。[接收面标记](../../shaders/vsm_mark.comp)
+2. **分配。** 分配器优先覆盖粗层。没有投影体的页直接标为全亮；已有相同光空间坐标、层与投影体版本的物理页复用。其余请求受物理槽和更新预算限制，得到槽位的脏页进入间接工作列表。[页分配](../../shaders/vsm_allocate.comp)
+3. **绘制。** 清理脏页，再写入投影体深度。森林使用代理包络；三角形路径处理刚体或读取已经变形的 GPU 蒙皮顶点。蒙皮路径计算光空间边界和页版本，生成以 64 面为一项的工作，再将三角形并行光栅到脏页。相机视锥外的物体仍可能向屏内投影。[蒙皮投影体](../../src/render/vsm/triangles.rs) · [作业生成](../../shaders/vsm_skin_jobs.comp) · [光栅化](../../shaders/vsm_raster_skinned.comp)
+4. **采样。** 每级检查覆盖像素的四个深度样本，通过四次比较与双线性权重得出可见性。足迹缺页时尝试更粗一级，全都无覆盖时返回全亮。Citadel 仅选蒙皮实例为这张图的投影体，在世界高度 −3 至 18 米的可见接收面上，将阴影因子乘入已经着色的场景颜色。ReSTIR 的灯光遮挡另有射线查询。[跨页采样](../../shaders/vsm_sample.glsl) · [角色阴影合成](../../shaders/city_vsm_resolve.comp)
 
-1. **接收面按需标记**（[vsm_mark.comp](../../shaders/vsm_mark.comp)，含演员掩码变体 `vsm_actor_mark`）：读取主视图 Reverse-Z 深度缓冲反投影至太阳光空间，仅将屏幕可见接收面实际落入的逻辑阴影页置位请求掩码。
-2. **物理页哈希复用与脏页分配**（[vsm_allocate.comp](../../shaders/vsm_allocate.comp)）：对比物理槽位中缓存的页坐标 `(level, page_x, page_y)` 与该页投射物集合版本号 `revision`。若页坐标与 `revision` 均未变化，直接命中缓存（静态相机与静止投射物下脏页更新数为 **0**）；否则分配空闲或最旧槽位并写入间接调度参数。
-3. **脏页清理与间接光栅**（[vsm_clear.comp](../../shaders/vsm_clear.comp) + [vsm_raster.comp](../../shaders/vsm_raster.comp)）：仅对本帧新分配或内容失效的脏页清零并光栅化深度：
-   - `ProxyCasters`：面向 `forest-library` 的流式橡树代理，即使树冠位于主相机视锥外，只要其光空间包围盒穿过活跃阴影页即纳入页版本追踪。
-   - `TriangleCasters`：同时支持全 GPU 蒙皮流直读路径与刚体回退路径。当 `SkinBatches` 已在显存中生成 `device_local` 蒙皮顶点（如 `citadel` 160+ 名 NPC、`city` 与 `city-gi`）时，`install_gpu_skinned` 通过 64 位设备地址表直接读取蒙皮缓冲而无需 CPU 重蒙皮或跨 PCIe 顶点上传，依次调度 [vsm_skin_bounds.comp](../../shaders/vsm_skin_bounds.comp)（光空间包围盒归约与顺序无关 `pose_hash` 页版本累加）、`vsm_allocate.comp` / `vsm_clear.comp`、[vsm_skin_jobs.comp](../../shaders/vsm_skin_jobs.comp)（脏页 64 面作业紧凑化）与 [vsm_raster_skinned.comp](../../shaders/vsm_raster_skinned.comp)（逐面原子深度光栅）；未经过 `SkinBatches` 的刚体/独立测试则使用 `vsm_raster_triangles` 增量分箱路径。
-4. **4-Tap PCF 采样解析**：照明阶段查询页表获取物理槽位并执行跨纹素滤波。
+## 覆盖、预算和布局
 
-## 验证命令
+| 参数 | 内置值 | 作用域 |
+| --- | --- | --- |
+| `actor_vsm_base_metres` | 1.4 米 | Citadel 最细层一页在世界中的宽度，太阳方向与场景主光共用。生成世界会保存这组参数。旧存档缺少视图参数时，由其中保留的太阳实体及其父变换恢复光向。 |
+| `vsm_updates` | 80 页/帧 | 通用运行策略，范围 1 至物理槽数。较小预算限制冷启动和运动后的每帧光栅工作，可能使细层较晚有效。 |
+| 层、逻辑网格、物理槽 | 5 层，每层 8×8 页，128 槽 | 着色器共享数组与 CPU 分配尺寸共同约束，合计 320 个逻辑页。 |
+| 页分辨率 | 64×64，32 位深度 | 与深度池尺寸和寻址对应；128 表示槽位数。 |
 
-```powershell
-# CPU 分箱版本追踪与页面失效单元测试
-cargo test --release --locked --lib render::vsm::tests
+预设和运行预算分别见 [Citadel 配置](../../config/citadel.json) 与 [流送配置](../../config/streaming.json)。改变层和网格容量须同步修改帧布局及分配器，重新编译着色器。[Rust 常量](../../src/render/vsm.rs) · [GPU 帧布局](../../shaders/vsm_frame.glsl)
 
-# Vulkan GPU 硬件测试：验证代理投射物与动态三角形投射物的遮挡精度及零脏页缓存命中
-cargo test --release --locked --lib render::vsm::tests -- --include-ignored --test-threads=1
-```
+可用 `cargo test --release --locked --lib render::vsm::tests` 检查分箱与版本。加入 `-- --include-ignored --test-threads=1` 会运行需要兼容 Vulkan 设备的实际深度与缓存验证。
+
+## 大世界中的连续太阳投影
+
+Windward 从场景方向光取得光源坐标系，为区域建筑、船、树、居民和活动角色装配一张太阳 VSM。每种网格在初始化时生成简化投影轮廓并共享其顶点。区域外观细页的到达不会替换这份轮廓。页版本由投影几何与变换决定，区域代理 ID 或摆放行次序改变时仍可复用相同的深度。普通人群使用相应姿势的网格，带骨骼的活动角色按当前已解算的调色板计算轮廓。树冠的投影使用固定轮廓，叶片的逐叶风摆没有进入阴影图。[区域投影与分箱](../../src/render/vsm/regional.rs) · [场景装配](../../src/experiments/windward/shadows.rs)
+
+物理页网格按整页移动，接收面使用未取整的视点计算跨级混合和最外圈淡出。默认最细页宽 6 米，最粗页宽 96 米。在光平面上按两个坐标偏移的最大值计，最外圈从 192 米到 288 米逐渐过渡到全亮。预算不足的细页可以采样父级。录像的 `Sun shadow deferred pages` 统计缺失的逻辑页请求，`Sun shadow uncovered interior pixels` 则统计进入阴影范围、所有级别都无法提供深度的实际接收像素。[分辨率配置](../../config/windward-shadows.json) · [连续滤波](../../shaders/vsm_sample.glsl) · [接收面计数](../../shaders/regional_vsm_resolve.comp)

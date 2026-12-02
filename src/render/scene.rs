@@ -31,6 +31,7 @@ pub struct MaterialId(pub Id);
 
 pub struct MeshAsset {
     ordinary: bool,
+    pub(super) skinned_lods: std::sync::OnceLock<Option<super::geometry::SkinnedLods>>,
     draw_template: std::sync::OnceLock<super::draw_list::MeshTemplate>,
     pub mesh: Arc<Mesh>,
     pub meshlets: Option<Arc<Vec<Meshlet>>>,
@@ -79,6 +80,7 @@ impl MeshAsset {
         let mesh = entity.mesh.clone()?;
         Some(Self {
             ordinary: Self::ordinary(entity),
+            skinned_lods: Default::default(),
             draw_template: Default::default(),
             mesh,
             meshlets: entity.meshlets.clone(),
@@ -230,9 +232,22 @@ impl RenderScene {
     pub fn lights(&self) -> &[RenderLight] {
         &self.lights.entries
     }
+
+    pub(crate) fn rebased(&self, shift: glam::Vec3) -> Arc<Self> {
+        let instances = Arc::new(self.instances.rebased(shift));
+        let mut model_records = vec![[0; 20]; self.routes.model_capacity];
+        for i in instances.iter() {
+            model_records[self.routes.model_slots[&i.id]] = i.gpu_model();
+        }
+        let mut next = self.clone();
+        next.instances = instances;
+        next.models = crate::rdg::rows::Rows::new(&model_records);
+        Arc::new(next)
+    }
 }
 
 pub struct SceneExtractor {
+    stream_limits: Option<crate::streaming::settings::SharedLimits>,
     pose_tasks: Option<Arc<rayon::ThreadPool>>,
     registry: BTreeMap<&'static str, SnapshotComponent>,
     transforms: TransformCache,
@@ -276,6 +291,19 @@ impl SceneExtractor {
     pub fn substep_interpolation(&self) -> bool {
         self.substep_interpolation
     }
+    /// Clear cached scene/entity/pose tables when replacing the world with an unrelated map.
+    pub(crate) fn reset(&mut self) {
+        self.transforms = TransformCache::default();
+        self.palettes.clear();
+        self.pose_budget = None;
+        self.focused_actor = None;
+        self.pending_visual = false;
+        self.last_interpolated.clear();
+        self.last_clock_alpha.clear();
+        self.previous = None;
+        self.cursor = None;
+        self.dependencies = Dependencies::default();
+    }
     pub fn snapshot(
         &mut self,
         world: &World,
@@ -283,6 +311,7 @@ impl SceneExtractor {
         extent: [u32; 2],
         materials: Arc<MaterialPrograms>,
     ) -> Result<Snapshot> {
+        super::SkinnedLodSettings::configured()?;
         // Take the cursor before trying an edit. A failed extraction is reconciled in full on retry.
         let cursor = self.cursor.take();
         let edits = cursor
@@ -298,10 +327,21 @@ impl SceneExtractor {
         };
         self.cursor = Some(world.entities.cursor());
         self.previous = Some(scene.clone());
+        let stream_limits = match self.stream_limits {
+            Some(limits) => limits,
+            None => {
+                let limits = crate::streaming::settings::Settings::load()?.shared;
+                self.stream_limits = Some(limits);
+                limits
+            }
+        };
         Ok(Snapshot {
+            region_origin: world.region_origin,
+            stream_limits,
             secondary_view: false,
             stream_adapter: None,
             region_proxies: Default::default(),
+            region_visual_radius: world.regions.as_ref().map(|index| index.visual_radius),
             buffer_atomic64: false,
             reference_draws: std::env::var_os("RENDER_LAB_REFERENCE_DRAWS").is_some(),
             ray_caps: Default::default(),
@@ -490,10 +530,16 @@ impl SceneExtractor {
         for (key, owner) in &mut dependencies.components {
             owner.refresh(self.registry[key], world, &self.transforms, &mut components)?;
         }
+        let region_bindings: Vec<crate::render::clusters::RegionClusterBinding> = world
+            .first_raw_component(crate::render::clusters::REGION_BINDINGS_SETTING)
+            .map(|(_, v)| serde_json::from_value(v.clone()))
+            .transpose()?
+            .unwrap_or_default();
         let routes = Arc::new(GeometryRoutes::new(
             &instances,
             &meshes,
             &render_materials,
+            &region_bindings,
             previous.map(|p| p.routes.as_ref()),
         )?);
         let mut model_records = vec![[0; 20]; routes.model_capacity];

@@ -84,6 +84,17 @@ impl Work {
             args: arguments(g, &format!("{name} indirect arguments"), commands),
         }
     }
+
+    fn with_retained_capacity(
+        g: &mut FrameGraph,
+        name: &str,
+        capacity: u32,
+        commands: u32,
+    ) -> Self {
+        let work = Self::new(g, name, capacity, commands);
+        g.retain_buffer_capacity(work.items);
+        work
+    }
 }
 fn compute(shader: &'static [u8], bindings: &[(Resource, Access)], push: Vec<u8>) -> Dispatch {
     Dispatch {
@@ -114,6 +125,7 @@ struct ClusterScene {
     shadow_capacity: u32,
     shadow_elements: [u64; 2],
     shadow_ranges: Vec<[u32; 4]>,
+    shadow_roots: mega::Roots,
     shadow_sources: Vec<Arc<[u8]>>,
     level_widths: Vec<u32>,
     palette: Option<Resource>,
@@ -153,49 +165,80 @@ fn upload_streams(
     }
 }
 
-type RegionGroupMap = BTreeMap<MeshId, Vec<(usize, MaterialId, Mat4)>>;
+type RegionGroupMap = BTreeMap<MeshId, Vec<(crate::scene::regions::Proxy, MaterialId)>>;
 
-fn collect_region_objects(s: &Snapshot) -> Result<RegionGroupMap> {
+/// Keep a placement's source row when other cells enter or leave. The dense view order is
+/// separate because cluster traversal still groups instances by mesh.
+#[derive(Default)]
+pub(super) struct RegionTables {
+    ids: Vec<Id>,
+    order: Arc<[u32]>,
+    order_rows: Option<crate::rdg::rows::Rows>,
+    slots: BTreeMap<Id, usize>,
+    rows: Option<crate::rdg::rows::Rows>,
+    wind: Option<crate::rdg::rows::Rows>,
+}
+impl RegionTables {
+    fn assign(&mut self, ids: &[Id]) -> Result<Arc<[u32]>> {
+        if self.ids == ids {
+            return Ok(self.order.clone());
+        }
+        let visible: std::collections::BTreeSet<_> = ids.iter().copied().collect();
+        self.slots.retain(|id, _| visible.contains(id));
+        // Only slots below this bound are preserved. This compacts sparse outgoing regions.
+        let bound = ids.len().saturating_mul(2).max(64);
+        self.slots.retain(|_, slot| *slot < bound);
+        let occupied: std::collections::BTreeSet<_> = self.slots.values().copied().collect();
+        let mut free = (0..).filter(|n| !occupied.contains(n));
+        self.order = ids
+            .iter()
+            .map(|id| {
+                u32::try_from(
+                    *self
+                        .slots
+                        .entry(*id)
+                        .or_insert_with(|| free.next().unwrap()),
+                )
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .into();
+        self.ids.clear();
+        self.ids.extend_from_slice(ids);
+        self.order_rows = Some(crate::rdg::rows::Rows::new(&self.order));
+        Ok(self.order.clone())
+    }
+    fn update<T: Pod>(
+        cache: &mut Option<crate::rdg::rows::Rows>,
+        slots: &[u32],
+        values: &[T],
+    ) -> crate::rdg::rows::Rows {
+        let rows = cache.get_or_insert_with(|| crate::rdg::rows::Rows::new::<T>(&[]));
+        rows.resize_records(slots.iter().max().map_or(0, |n| *n as usize + 1));
+        for (&slot, value) in slots.iter().zip(values) {
+            rows.set(slot as usize, value);
+        }
+        rows.clone()
+    }
+}
+
+fn collect_region_objects(s: &Snapshot) -> RegionGroupMap {
     let mut out = RegionGroupMap::new();
-    let Some(raw) = s.scene.setting(super::paging::REGION_BINDINGS_SETTING) else {
-        return Ok(out);
-    };
-    if s.region_proxies.is_empty() || s.scene.instances.len() == 0 {
-        return Ok(out);
-    }
-    let bindings: Vec<super::paging::RegionClusterBinding> = serde_json::from_value(raw.clone())?;
-    if bindings.is_empty() {
-        return Ok(out);
-    }
-    let mut material_anchors = BTreeMap::<MaterialId, usize>::new();
-    for (idx, inst) in s.scene.instances.iter().enumerate() {
-        if let Some(m) = inst.material {
-            material_anchors.entry(m).or_insert(idx);
-        }
-    }
-    let mut by_tag = BTreeMap::new();
-    for b in bindings {
-        let mesh_id = MeshId(b.mesh);
-        let mat_id = MaterialId(b.material);
-        if s.scene.meshes.contains_key(&mesh_id) && s.scene.materials.contains_key(&mat_id) {
-            let anchor = material_anchors.get(&mat_id).copied().unwrap_or(0);
-            by_tag.insert(b.tag, (mesh_id, anchor, mat_id));
-        }
+    let by_tag = &s.scene.routes.region_assets;
+    if s.region_proxies.is_empty() || by_tag.is_empty() {
+        return out;
     }
     let eye = s.camera.eye();
     for page in s.region_proxies.iter() {
         for proxy in page.iter() {
-            if let Some(&(mesh_id, anchor, mat_id)) = by_tag.get(&proxy.mesh) {
-                // Distance cull far outer-estate placements beyond 185 m before instance expansion.
-                if eye.distance_squared(proxy.model.w_axis.truncate()) <= 185.0 * 185.0 {
-                    out.entry(mesh_id)
-                        .or_default()
-                        .push((anchor, mat_id, proxy.model));
-                }
+            if let Some(&(mesh_id, mat_id)) = by_tag.get(&proxy.mesh)
+                && s.region_visual_radius
+                    .is_none_or(|radius| proxy.visible_from(eye, radius))
+            {
+                out.entry(mesh_id).or_default().push((*proxy, mat_id));
             }
         }
     }
-    Ok(out)
+    out
 }
 
 impl ClusterScene {
@@ -210,6 +253,7 @@ impl ClusterScene {
         resident_slots: bool,
         cache: &mut BTreeMap<MeshId, Arc<bvh::Packed>>,
         pager: &mut super::paging::ScenePagePool,
+        regional: &mut RegionTables,
     ) -> Result<(Self, super::paging::FramePaging)> {
         let mut addresses = Vec::new();
         let mut instances = Vec::<SurfaceInstance>::new();
@@ -222,6 +266,7 @@ impl ClusterScene {
         let mut raster_instance = 0u32;
         let mut shadow_capacity = 0u32;
         let mut shadow_ranges = Vec::new();
+        let mut shadow_roots = mega::Roots::default();
         let mut shadow_sources = Vec::new();
         let mut shadow_first = 0u32;
         if view.mega {
@@ -231,11 +276,30 @@ impl ClusterScene {
         let settings = view.plants.unwrap_or_default();
         let mut voxel_replacements = 0u32;
 
-        // Ensure all active persistent and regional ClusterLod prototypes are acquired in `cache`,
-        // then open/bind the unified GPU 64 KiB `ScenePagePool` across all virtual-paged `.clod` assets.
-        cache.retain(|id, _| objects.contains_key(id) || region_objects.contains_key(id));
+        // Ensure all scene ClusterLod prototypes (including sparse regional landmarks that may
+        // temporarily leave `region_visual_radius`) stay acquired in `cache` and keep a stable
+        // `shadow_sources` layout so GPU CLAS pools never flush on camera movement.
+        let all_cluster_ids: std::collections::BTreeSet<MeshId> = objects
+            .keys()
+            .chain(region_objects.keys())
+            .copied()
+            .chain(
+                s.scene
+                    .routes
+                    .region_assets
+                    .values()
+                    .map(|&(m, _)| m)
+                    .filter(|id| {
+                        s.scene
+                            .meshes
+                            .get(id)
+                            .is_some_and(|e| e.hierarchy.is_some())
+                    }),
+            )
+            .collect();
+        cache.retain(|id, _| s.scene.meshes.contains_key(id));
         let mut paged_assets = Vec::new();
-        for id in objects.keys().chain(region_objects.keys()) {
+        for id in &all_cluster_ids {
             let e = &s.scene.meshes[id];
             let mixed = !matches!(settings.mode, FoliageMode::Triangles)
                 && e.plant
@@ -246,6 +310,9 @@ impl ClusterScene {
             }
             if let Some(vp) = &cache[id].paging {
                 paged_assets.push(vp.clone());
+            }
+            if view.mega {
+                mega::append_sources(&cache[id], &mut shadow_sources)?;
             }
         }
         let frame_paging = pager.begin_frame(g, s, &paged_assets)?;
@@ -305,6 +372,11 @@ impl ClusterScene {
         for (id, objects) in objects {
             let e = &s.scene.meshes[id];
             let packed = &cache[id];
+            let streams = if view.mega {
+                shadow_roots.add(packed)?
+            } else {
+                &packed.streams
+            };
             voxel_replacements = voxel_replacements
                 .checked_add(packed.voxel_replacements)
                 .context("DAG replacement counter overflow")?;
@@ -320,7 +392,7 @@ impl ClusterScene {
                 .map_or((None, None), |(pt, gb)| (Some(pt), Some(gb)));
             let geometry = upload_streams(
                 g,
-                &packed.streams,
+                streams,
                 groups_override,
                 page_table,
                 frame_paging.placeholder,
@@ -360,31 +432,21 @@ impl ClusterScene {
                     .checked_add(n)
                     .context("ray instance overflow")?;
             }
-            for (total, per) in shadow_elements
-                .iter_mut()
-                .zip(packed.streams.shadow_elements)
-            {
+            for (total, per) in shadow_elements.iter_mut().zip(streams.shadow_elements) {
                 *total = total.saturating_add(per.saturating_mul(u64::from(n)));
             }
             if view.mega {
                 shadow_ranges.push([
                     shadow_first,
                     shadow_capacity,
-                    packed.streams.shadow_count,
+                    streams.shadow_count,
                     (id.0 as u32).wrapping_mul(0x9e37_79b9) | 1,
                 ]);
                 shadow_capacity =
-                    shadow_capacity.saturating_add(packed.streams.shadow_count.saturating_mul(n));
+                    shadow_capacity.saturating_add(streams.shadow_count.saturating_mul(n));
                 shadow_first = shadow_first
                     .checked_add(n)
                     .context("shadow instance overflow")?;
-                shadow_sources.extend([
-                    packed.streams.tree.clone(),
-                    packed.streams.clusters.clone(),
-                    packed.streams.vertices.clone(),
-                    packed.streams.indices.clone(),
-                ]);
-                shadow_sources.extend(packed.bones.iter().cloned());
             }
             capacity = packed
                 .streams
@@ -467,9 +529,9 @@ impl ClusterScene {
                     );
                 }
                 let history = s.surface_history(i)?;
-                let prior = history.as_ref().and_then(|h| h.previous);
+                let prior_model = history.as_ref().and_then(|h| h.previous_model);
                 if previous_palette.is_some() {
-                    let old = prior.map_or(model, |i| i.model);
+                    let old = prior_model.unwrap_or(model);
                     let scale = if old == model {
                         obj.params[2]
                     } else {
@@ -483,14 +545,14 @@ impl ClusterScene {
                     });
                 }
                 let motion = history.map(|history| {
-                    let source = match (prior, previous_palette) {
-                        (Some(previous), Some((_, palette))) if e.plant.is_some() => {
+                    let source = match (prior_model, previous_palette) {
+                        (Some(previous_model), Some((_, palette))) if e.plant.is_some() => {
                             MotionSource::Wind {
-                                previous_model: previous.model,
+                                previous_model,
                                 palette,
                             }
                         }
-                        (Some(previous), _) => MotionSource::rigid(model, previous.model),
+                        (Some(previous_model), _) => MotionSource::rigid(model, previous_model),
                         (None, _) => MotionSource::Unavailable,
                     };
                     (history, source)
@@ -539,6 +601,11 @@ impl ClusterScene {
             let e = &s.scene.meshes[id];
             let packed = &cache[id];
             let asset_index = (addresses.len() / 7).try_into()?;
+            let streams = if view.mega {
+                shadow_roots.add(packed)?
+            } else {
+                &packed.streams
+            };
             let bones = packed
                 .bones
                 .as_ref()
@@ -550,7 +617,7 @@ impl ClusterScene {
                 .map_or((None, None), |(pt, gb)| (Some(pt), Some(gb)));
             let geometry = upload_streams(
                 g,
-                &packed.streams,
+                streams,
                 groups_override,
                 page_table,
                 frame_paging.placeholder,
@@ -571,21 +638,18 @@ impl ClusterScene {
                     .checked_add(n)
                     .context("cluster instance overflow")?;
             }
-            for (total, per) in shadow_elements
-                .iter_mut()
-                .zip(packed.streams.shadow_elements)
-            {
+            for (total, per) in shadow_elements.iter_mut().zip(streams.shadow_elements) {
                 *total = total.saturating_add(per.saturating_mul(u64::from(n)));
             }
             if view.mega {
                 shadow_ranges.push([
                     shadow_first,
                     shadow_capacity,
-                    packed.streams.shadow_count,
+                    streams.shadow_count,
                     (id.0 as u32).wrapping_mul(0x9e37_79b9) | 1,
                 ]);
                 shadow_capacity =
-                    shadow_capacity.saturating_add(packed.streams.shadow_count.saturating_mul(n));
+                    shadow_capacity.saturating_add(streams.shadow_count.saturating_mul(n));
                 shadow_first = shadow_first
                     .checked_add(n)
                     .context("shadow instance overflow")?;
@@ -614,8 +678,14 @@ impl ClusterScene {
                     .context("global BVH frontier exceeds 32-bit indexing")?;
             }
             g.products.instance_visits += placements.len();
-            for &(anchor_slot, mat_id, model) in placements {
-                let anchor = &s.scene.instances[anchor_slot];
+            for &(proxy, mat_id) in placements {
+                let model = proxy.model;
+                let history = s
+                    .temporal
+                    .as_ref()
+                    .map(|frame| frame.region_history(proxy.id, proxy.mesh))
+                    .transpose()?;
+                let previous_model = history.as_ref().and_then(|(_, m)| *m).unwrap_or(model);
                 let slot_idx = s.scene.routes.material_slots[&mat_id];
                 let mut obj = t.material_value(s, &s.scene.materials[&mat_id], slot_idx)?;
                 obj.model = model.to_cols_array();
@@ -635,8 +705,17 @@ impl ClusterScene {
                 }
                 if previous_palette.is_some() {
                     let record = PreviousPlant {
-                        model: model.to_cols_array(),
-                        scale: [obj.params[2], 0., 0., 0.],
+                        model: previous_model.to_cols_array(),
+                        scale: [
+                            cl::cut::max_scale(
+                                glam::Mat3::from_mat4(previous_model)
+                                    .transpose()
+                                    .to_cols_array_2d(),
+                            ),
+                            0.,
+                            0.,
+                            0.,
+                        ],
                     };
                     if resident_slots {
                         region_prev_models.push(record);
@@ -644,13 +723,13 @@ impl ClusterScene {
                         previous_models.push(record);
                     }
                 }
-                let motion = s.surface_history(anchor)?.map(|h| {
+                let motion = history.map(|(h, _)| {
                     let source = match previous_palette {
                         Some((_, palette)) if e.plant.is_some() => MotionSource::Wind {
-                            previous_model: model,
+                            previous_model,
                             palette,
                         },
-                        _ => MotionSource::rigid(model, model),
+                        _ => MotionSource::rigid(model, previous_model),
                     };
                     (h, source)
                 });
@@ -658,7 +737,10 @@ impl ClusterScene {
                 if obj.tex[3] & PLANT != 0 {
                     resolve.routing[2] = palette_address.unwrap();
                 }
-                obj.routing[1] = t.register_scene(s, anchor, resolve, geometry, motion)?;
+                obj.routing[1] = t.register_region(s, mat_id, resolve, geometry, motion)?;
+                if let Some(counted) = &mut g.products.counted_region_surfaces {
+                    counted.register(proxy.mesh, obj.routing[1]);
+                }
                 if resident_slots {
                     region_instances.push(obj);
                 } else {
@@ -670,26 +752,38 @@ impl ClusterScene {
         if resident_slots && !region_instances.is_empty() {
             let cull = instances_res.unwrap();
             let words_per_inst = (size_of::<SurfaceInstance>() / 4) as u32;
+            let ids: Vec<_> = region_objects
+                .values()
+                .flatten()
+                .map(|(p, _)| p.id)
+                .collect();
+            let slots = regional.assign(&ids)?;
+            let order = g.table(
+                "Regional placement slots",
+                regional.order_rows.as_ref().unwrap(),
+            );
+            let rows = RegionTables::update(&mut regional.rows, &slots, &region_instances);
+            let source = g.table("Regional cluster instances", &rows);
             append_surface_tail(
                 g,
-                "Regional cluster instances",
                 "Append regional cluster instances",
-                bytemuck::cast_slice(&region_instances).to_vec(),
+                source,
+                order,
                 cull,
-                persistent_count * words_per_inst,
-                region_count * words_per_inst,
+                [persistent_count, region_count, words_per_inst],
             );
             if let Some(old_plants_buf) = gpu_previous
                 && !region_prev_models.is_empty()
             {
+                let rows = RegionTables::update(&mut regional.wind, &slots, &region_prev_models);
+                let source = g.table("Regional previous plant transforms", &rows);
                 append_surface_tail(
                     g,
-                    "Regional previous plant transforms",
                     "Append regional previous plant transforms",
-                    bytemuck::cast_slice(&region_prev_models).to_vec(),
+                    source,
+                    order,
                     old_plants_buf,
-                    persistent_count * 20,
-                    region_count * 20,
+                    [persistent_count, region_count, 20],
                 );
             }
         }
@@ -729,7 +823,7 @@ impl ClusterScene {
                                 (assets, R),
                                 (instances, R),
                                 (view.uniform, R),
-                                (palette, W),
+                                (palette, Access::ComputeWriteThenRead),
                                 (wind_stats, RW),
                             ],
                             bytemuck::bytes_of(&[instance_count, animate_shadows]).to_vec(),
@@ -772,7 +866,7 @@ impl ClusterScene {
                             (assets, R),
                             (instances, R),
                             (camera, R),
-                            (palette, W),
+                            (palette, Access::ComputeWriteThenRead),
                             (models, R),
                         ],
                         instance_count.to_ne_bytes().to_vec(),
@@ -814,6 +908,7 @@ impl ClusterScene {
                 shadow_capacity,
                 shadow_elements,
                 shadow_ranges,
+                shadow_roots,
                 shadow_sources,
                 level_widths,
                 view: view.uniform,
@@ -861,7 +956,8 @@ impl ClusterScene {
                 groups: [root_groups.min(32768), root_groups.div_ceil(32768), 1],
             },
         );
-        let clusters = Work::new(g, "Global cluster candidates", self.capacity, 1);
+        let clusters =
+            Work::with_retained_capacity(g, "Global cluster candidates", self.capacity, 1);
         let bases = [0, widths[0]];
         for (level, &args) in dispatches.iter().enumerate() {
             let next = dispatches.get(level + 1);
@@ -894,7 +990,7 @@ impl ClusterScene {
                 },
             );
         }
-        let selected = Work::new(g, "LOD selected clusters", self.capacity, 1);
+        let selected = Work::with_retained_capacity(g, "LOD selected clusters", self.capacity, 1);
         g.pass_in(
             PassPhase::Culling,
             "GPU cluster cull",
@@ -920,6 +1016,7 @@ impl ClusterScene {
         Ok(selected)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn visibility(
         &self,
         g: &mut FrameGraph,
@@ -928,6 +1025,7 @@ impl ClusterScene {
         out: Work,
         deferred: Option<Work>,
         bricks: Option<&bricks::BrickJobs>,
+        hiz_shift: Vec3,
     ) {
         let mut bindings = vec![
             (self.assets, R),
@@ -946,11 +1044,15 @@ impl ClusterScene {
                 spirv!("occlusion_bricks_post.comp"),
             ),
         };
-        let (name, shader) = if let Some(defer) = deferred {
+        let (name, shader, push) = if let Some(defer) = deferred {
             bindings.extend([(defer.items, RW), (defer.args, RW)]);
-            ("Main Hi-Z cull", variants.0)
+            (
+                "Main Hi-Z cull",
+                variants.0,
+                bytemuck::bytes_of(&hiz_shift.to_array()).to_vec(),
+            )
         } else {
-            ("Post Hi-Z retest", variants.1)
+            ("Post Hi-Z retest", variants.1, vec![])
         };
         if let Some(jobs) = bricks {
             bindings.extend(jobs.outputs());
@@ -959,7 +1061,7 @@ impl ClusterScene {
             PassPhase::Culling,
             name,
             Op::ComputeIndirect {
-                program: compute(shader, &bindings, vec![]),
+                program: compute(shader, &bindings, push),
                 args: input.args,
                 offset: 0,
             },
@@ -1033,23 +1135,22 @@ fn apply_plant_flags(
 
 fn append_surface_tail(
     g: &mut FrameGraph,
-    src_name: &str,
     pass_name: &str,
-    bytes: Vec<u8>,
+    src: Resource,
+    order: Resource,
     dst: Resource,
-    base_words: u32,
-    count_words: u32,
+    [base, count, stride]: [u32; 3],
 ) {
-    let src = g.input(src_name, bytes);
+    let count_words = count * stride;
     let groups = count_words.div_ceil(64);
     g.pass_in(
         PassPhase::Raster,
         pass_name,
         Op::Compute {
             program: compute(
-                spirv!("surface_tail.comp"),
-                &[(src, R), (dst, RW)],
-                bytemuck::bytes_of(&[base_words, count_words]).to_vec(),
+                spirv!("regional_surface_tail.comp"),
+                &[(src, R), (dst, RW), (order, R)],
+                bytemuck::bytes_of(&[base * stride, count_words, stride]).to_vec(),
             ),
             groups: [groups.min(32768), groups.div_ceil(32768), 1],
         },
@@ -1064,6 +1165,11 @@ impl ClusterLod {
         s: &Snapshot,
         ordinary: impl FnOnce(&mut FrameGraph, &mut Targets) -> Result<()>,
     ) -> Result<()> {
+        g.products.counted_region_surfaces = s
+            .scene
+            .setting(super::COUNTED_REGION_TAGS)
+            .map(super::count_visible::CountedSurfaces::decode)
+            .transpose()?;
         let debug = s
             .scene
             .setting(VISUALIZE)
@@ -1074,15 +1180,7 @@ impl ClusterLod {
             .setting(PLANT_SETTING)
             .map(PlantSettings::decode)
             .transpose()?;
-        let pixel_error = s
-            .scene
-            .setting(SETTING)
-            .and_then(|value| value.as_f64())
-            .unwrap_or(1.) as f32;
-        ensure!(
-            pixel_error.is_finite() && pixel_error >= 0.,
-            "invalid pixel error"
-        );
+        let pixel_error = self.pixel_error(s)?;
         let prior_layout_ok = s
             .temporal
             .as_ref()
@@ -1102,8 +1200,9 @@ impl ClusterLod {
             }
             &full
         };
-        let region_objects = collect_region_objects(s)?;
+        let region_objects = collect_region_objects(s);
         if groups.is_empty() && region_objects.is_empty() {
+            self.pager.lock().unwrap().idle(s.secondary_view);
             return ordinary(g, t);
         }
         let pyramid = Pyramid::new(s.extent)?;
@@ -1129,6 +1228,17 @@ impl ClusterLod {
             } else {
                 ([[0.; 4]; 2], -1.)
             };
+        let origin_wind_phase = ((s.region_origin[0] as f64 * 32.0 * 0.27
+            + s.region_origin[1] as f64 * 32.0 * 0.34)
+            .rem_euclid(20.0 * std::f64::consts::TAU)) as f32;
+        let hiz_shift = {
+            let mut slot = self.hiz_origin[usize::from(s.secondary_view)]
+                .lock()
+                .unwrap();
+            slot.replace(s.region_origin).map_or(Vec3::ZERO, |old| {
+                crate::scene::regions::cell_offset(s.region_origin, old)
+            })
+        };
         let camera = View {
             caster_rays,
             vp: s.view_projection().to_cols_array(),
@@ -1153,7 +1263,7 @@ impl ClusterLod {
                 }),
                 u32::from(mega) as f32,
                 light_count,
-                0.,
+                origin_wind_phase,
             ],
         };
         let view = g.input("Cluster camera", bytemuck::bytes_of(&camera).to_vec());
@@ -1193,6 +1303,9 @@ impl ClusterLod {
             fast,
             &mut self.cache.lock().unwrap(),
             &mut pager,
+            &mut self.region_tables[usize::from(s.secondary_view)]
+                .lock()
+                .unwrap(),
         )?;
         let selected = scene.cull(g, frame_paging.feedback)?;
         frame_paging.finish(&mut pager, g, s.secondary_view);
@@ -1208,23 +1321,41 @@ impl ClusterLod {
                 proxy_start,
                 [layout, models],
                 plants.is_some_and(|v| v.rebuild_clusters),
+                self.shadow_budget.pages(&s.scene)?,
             )?;
         }
         let triangle_capacity = scene.capacity - scene.voxel_capacity;
         let pages = triangle_capacity.div_ceil(DRAW_PAGE_SIZE);
-        let main = Work::new(g, "Main visible clusters", triangle_capacity, pages);
-        let deferred = Work::new(g, "Deferred clusters", scene.capacity, 1);
-        let post = Work::new(g, "Recovered clusters", triangle_capacity, pages);
+        let main =
+            Work::with_retained_capacity(g, "Main visible clusters", triangle_capacity, pages);
+        let deferred = Work::with_retained_capacity(g, "Deferred clusters", scene.capacity, 1);
+        let post = Work::with_retained_capacity(g, "Recovered clusters", triangle_capacity, pages);
         let compare = plants.is_some_and(|p| p.raster == BrickRaster::Compare);
         let bricks = bricks::BrickJobs::new(g, scene.brick_draw_capacity);
-        scene.visibility(g, history, selected, main, Some(deferred), bricks.as_ref());
+        scene.visibility(
+            g,
+            history,
+            selected,
+            main,
+            Some(deferred),
+            bricks.as_ref(),
+            hiz_shift,
+        );
         scene.draw(g, t, main, "Main mesh visibility");
         ordinary(g, t)?;
 
         // A triangle-only intermediate pyramid is conservative. Main and
         // recovered brick jobs wait for the final opaque triangle depth.
         pyramid.build(g, t.depth, history, view, "Current Hi-Z")?;
-        scene.visibility(g, history, deferred, post, None, bricks.as_ref());
+        scene.visibility(
+            g,
+            history,
+            deferred,
+            post,
+            None,
+            bricks.as_ref(),
+            Vec3::ZERO,
+        );
         scene.draw(g, t, post, "Post mesh visibility");
         if let Some(jobs) = &bricks {
             if let Some(ranges) = scene.voxel_hit_ranges {
@@ -1251,7 +1382,8 @@ impl ClusterLod {
         Ok(())
     }
     pub(crate) fn owns(s: &Snapshot, i: &RenderInstance) -> bool {
-        i.geometry_path(&s.scene.meshes[&i.mesh], true) == GeometryPath::ClusterLod
+        !i.requires_alpha_coverage(&s.scene.materials)
+            && i.geometry_path(&s.scene.meshes[&i.mesh], true) == GeometryPath::ClusterLod
     }
     pub(crate) fn atmosphere(
         g: &mut FrameGraph,
@@ -1269,12 +1401,50 @@ impl ClusterLod {
             .map(PlantSettings::decode)
             .transpose()?;
         if let Some(plants) = plants {
-            plant::render_atmosphere(g, s, inputs, debug || plants.visualize);
+            plant::render_atmosphere(g, s, inputs, debug || plants.visualize, plants);
         }
         Ok(())
     }
 }
 impl Technique for ClusterLod {
+    fn prewarm_shaders(&self, shaders: &mut Vec<Shader>) {
+        Forward::prewarm_visibility_shaders(shaders);
+        shaders.extend([
+            Shader::Compute(spirv!("bvh.comp")),
+            Shader::Compute(spirv!("bvh_last.comp")),
+            Shader::Compute(spirv!("cluster_cull.comp")),
+            Shader::Compute(spirv!("cluster_tables.comp")),
+            Shader::Compute(spirv!("instances.comp")),
+            Shader::Compute(spirv!("occlusion.comp")),
+            Shader::Compute(spirv!("occlusion_post.comp")),
+            Shader::Compute(spirv!("occlusion_bricks.comp")),
+            Shader::Compute(spirv!("occlusion_bricks_post.comp")),
+            Shader::Compute(spirv!("hiz_depth.comp")),
+            Shader::Compute(spirv!("hiz.comp")),
+            Shader::Mesh(spirv!("cluster.mesh"), spirv!("visibility.frag")),
+            Shader::Mesh(
+                spirv!("cluster_plant.mesh"),
+                spirv!("visibility_plant.frag"),
+            ),
+            Shader::Mesh(spirv!("brick.mesh"), spirv!("brick.frag")),
+            Shader::Compute(spirv!("brick_seed.comp")),
+            Shader::Compute(spirv!("brick_raster.comp")),
+            Shader::Compute(spirv!("brick_raster_measure.comp")),
+            Shader::Compute(spirv!("brick_resolve.comp")),
+            Shader::Compute(spirv!("brick_compare.comp")),
+            Shader::Compute(spirv!("plants.comp")),
+            Shader::Compute(spirv!("plants_previous.comp")),
+            Shader::Compute(spirv!("vegetation_sky.comp")),
+            Shader::Compute(spirv!("vegetation_sky_hdr.comp")),
+            Shader::Compute(spirv!("shadow_cut_cost.comp")),
+            Shader::Compute(spirv!("shadow_cut_priority.comp")),
+            Shader::Compute(spirv!("shadow_cut_admit.comp")),
+            Shader::Compute(spirv!("shadow_cut_roots.comp")),
+            Shader::Compute(spirv!("brick_clas.comp")),
+            Shader::Compute(spirv!("mega_clusters.comp")),
+            Shader::Compute(spirv!("mega_finalize.comp")),
+        ]);
+    }
     fn build(&self, s: &Snapshot) -> Result<FrameGraph> {
         build_frame_with_post(
             s,
@@ -1298,5 +1468,120 @@ impl Technique for ClusterLod {
             |g, inputs| Self::atmosphere(g, s, inputs),
             |_, _| Ok(()),
         )
+    }
+}
+
+#[cfg(test)]
+mod region_tests {
+    use super::*;
+    use crate::scene::regions::{Proxy, WorldIndex};
+
+    #[test]
+    fn only_visibility_work_lists_request_retained_capacity() -> Result<()> {
+        let mut world = World::demo();
+        crate::render::clusters::prepare(&mut world)?;
+        let s = Snapshot::new(&world, Camera::default(), [96, 96], Default::default())?;
+        let mut frame = ClusterLod::default().build(&s)?;
+        let other = Work::new(&mut frame, "other cluster work", 4, 1);
+        assert!(!frame.retained_capacity.contains(&other.items));
+        assert!(!frame.retained_capacity.contains(&other.args));
+        let plan = frame.compile()?;
+        let graph = plan.graph();
+        let mut retained = Vec::new();
+        for &resource in &graph.retained_capacity {
+            assert!(graph.append_lists.contains(&resource));
+            assert!(graph.local_buffers.contains(&resource));
+            let (name, storage) = &graph.resources[resource.0];
+            assert!(
+                matches!(storage, Storage::Buffer { initial: Some(header), .. } if header.as_ref() == [0; 16])
+            );
+            retained.push(name.as_str());
+        }
+        retained.sort_unstable();
+        assert_eq!(
+            retained,
+            [
+                "Deferred clusters",
+                "Global cluster candidates",
+                "LOD selected clusters",
+                "Main visible clusters",
+                "Recovered clusters"
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn region_draws_obey_the_world_radius_for_each_camera() -> Result<()> {
+        let mut world = World::demo();
+        let temp = tempfile::tempdir()?;
+        let mut index = WorldIndex::cook(temp.path(), vec![], [])?;
+        index.visual_radius = 250.;
+        index.prefetch_margin = 80.;
+        world.regions = Some(Arc::new(index));
+        let inst = world
+            .entities
+            .values()
+            .find_map(|e| e.instance.as_ref())
+            .unwrap();
+        let mesh = inst.mesh;
+        let material = inst.material.unwrap();
+        let instance_ids: Vec<_> = world
+            .entities
+            .iter()
+            .filter_map(|(&id, e)| e.instance.as_ref().map(|_| id))
+            .collect();
+        for id in instance_ids {
+            world.entities.get_mut(&id).unwrap().instance = None;
+        }
+        set_region_bindings(
+            &mut world,
+            &[RegionClusterBinding {
+                tag: 4,
+                mesh,
+                material,
+            }],
+        )?;
+        let camera = Camera::default();
+        let mut snap = Snapshot::new(&world, camera, [96, 96], Default::default())?;
+        assert_eq!(snap.scene.instances.len(), 0);
+        assert_eq!(
+            snap.scene.routes.materials[snap.scene.routes.material_slots[&MaterialId(material)]],
+            Some(MaterialId(material))
+        );
+        let proxy = |x| Proxy {
+            interest_cell: None,
+            id: 1,
+            mesh: 4,
+            model: Mat4::from_translation(camera.eye() + Vec3::X * x),
+        };
+        snap.region_proxies = Arc::new(vec![Arc::from([proxy(220.), proxy(290.)])]);
+        let primary = collect_region_objects(&snap);
+        assert_eq!(primary[&MeshId(mesh)].len(), 1);
+        assert_eq!(primary[&MeshId(mesh)][0].0.model, proxy(220.).model);
+        let secondary = snap.for_camera(
+            Camera {
+                target: camera.target + Vec3::X * 50.,
+                ..camera
+            },
+            snap.extent,
+        );
+        assert_eq!(collect_region_objects(&secondary)[&MeshId(mesh)].len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn regional_rows_reuse_shared_placements_and_keep_old_frames_immutable() -> Result<()> {
+        let mut tables = RegionTables::default();
+        let first = tables.assign(&[1, 2, 3])?;
+        let previous = RegionTables::update(&mut tables.rows, &first, &[10u32, 20, 30]);
+        let next = tables.assign(&[3, 2, 4])?;
+        assert_eq!([next[0], next[1]], [first[2], first[1]]);
+        let current = RegionTables::update(&mut tables.rows, &next, &[30u32, 20, 40]);
+        let mut bytes = vec![0; previous.bytes()];
+        previous.upload(None, &mut bytes);
+        assert_eq!(current.upload(Some(&previous), &mut bytes), 4);
+        assert_eq!(previous.record(first[0] as usize), &10u32.to_ne_bytes());
+        Ok(())
     }
 }

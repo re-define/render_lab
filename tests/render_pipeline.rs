@@ -22,6 +22,84 @@ use std::{
 
 const SIZE: [u32; 2] = [160, 100];
 
+#[test]
+#[ignore = "requires Vulkan 1.4 and VK_EXT_descriptor_heap"]
+fn prewarming_a_live_plan_avoids_first_use_pipeline_creation() -> Result<()> {
+    let world = World::demo();
+    let scene = Snapshot::new(&world, Camera::fit(&world)?, SIZE, Default::default())?;
+    let plan = Forward::default().build(&scene)?.compile()?;
+    let mut gpu = Backend::open()?;
+    let tasks = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
+    assert!(gpu.prewarm_plan(&plan, &tasks)?.created > 0);
+    assert_eq!(gpu.prewarm_plan(&plan, &tasks)?.created, 0);
+    let frame = gpu.execute(plan, &tasks)?;
+    assert_eq!(frame.profile.pipeline_creations, 0);
+    assert!(frame.counters["PBR pixels"] > 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan 1.4 and VK_EXT_descriptor_heap"]
+fn gltf_alpha_modes_respect_texture_opacity_and_opaque_depth() -> Result<()> {
+    use serde_json::json;
+    let dir = tempfile::tempdir()?;
+    let dir = dir.path();
+    let positions: [f32; 9] = [-1., -1., 0., 1., -1., 0., 0., 1., 0.];
+    let uv = [0.5_f32; 6];
+    fs::write(
+        dir.join("triangle.bin"),
+        [bytemuck::bytes_of(&positions), bytemuck::bytes_of(&uv)].concat(),
+    )?;
+    image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 255, 255, 128]))
+        .save(dir.join("alpha.png"))?;
+    let render = |mode: &str, opacity: f32, front_z: f32| -> Result<[u8; 4]> {
+        let document = json!({
+            "asset": {"version":"2.0"}, "scene":0, "scenes":[{"nodes":[0,1]}],
+            "nodes":[{"mesh":0},{"mesh":1,"translation":[0,0,front_z]}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0},"material":0}]},
+                      {"primitives":[{"attributes":{"POSITION":0,"TEXCOORD_0":1},"material":1}]}],
+            "materials":[{"pbrMetallicRoughness":{"baseColorFactor":[0,1,0,1],"metallicFactor":0}},
+                         {"alphaMode":mode,"alphaCutoff":0.4,"pbrMetallicRoughness":{
+                             "baseColorFactor":[1,0,0,opacity],"baseColorTexture":{"index":0},"metallicFactor":0}}],
+            "textures":[{"source":0}], "images":[{"uri":"alpha.png"}],
+            "buffers":[{"uri":"triangle.bin","byteLength":60}],
+            "bufferViews":[{"buffer":0,"byteLength":36,"target":34962},{"buffer":0,"byteOffset":36,"byteLength":24,"target":34962}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[-1,-1,0],"max":[1,1,0]},
+                         {"bufferView":1,"componentType":5126,"count":3,"type":"VEC2"}]
+        });
+        let scene = dir.join("scene.gltf");
+        let output = dir.join("frame.png");
+        fs::write(&scene, serde_json::to_vec(&document)?)?;
+        let run = Command::new(env!("CARGO_BIN_EXE_render-lab"))
+            .arg("--scene")
+            .arg(&scene)
+            .arg("--capture")
+            .arg(&output)
+            .args(["--size", "64x64", "--warmup", "0", "--command", "post off"])
+            .output()?;
+        ensure!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        Ok(image::open(output)?.into_rgba8().get_pixel(32, 32).0)
+    };
+    let red = render("OPAQUE", 0.5, 0.2)?;
+    let green = render("MASK", 0.5, 0.2)?;
+    assert!(
+        red[0] > red[1] && green[1] > green[0],
+        "{red:?} / {green:?}"
+    );
+    assert_eq!(render("MASK", 1., 0.2)?, red);
+    let blend = render("BLEND", 0.5, 0.2)?;
+    assert!(
+        green[0] < blend[0] && blend[0] < red[0] && red[1] < blend[1] && blend[1] < green[1],
+        "background {green:?}, blended {blend:?}, opaque {red:?}"
+    );
+    assert_eq!(render("BLEND", 1., -0.2)?, green);
+    Ok(())
+}
+
 fn add_diagnostic(frame: &mut FrameGraph) -> Resource {
     let resource = frame.input("Debug probe", vec![0x55; 16]);
     frame.pass("Read debug probe", Op::HostRead(resource));

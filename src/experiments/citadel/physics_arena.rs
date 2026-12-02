@@ -183,7 +183,7 @@ pub(super) fn build_physics_arena(w: &mut World, mats: &PhysicsMaterials) -> Res
                 instance: Some(Instance::new(cube, Some(mats.pbr_porphyry))),
                 ..Default::default()
             });
-            w.set_motion_policy(ramp, MotionPolicy::STATIC)?;
+            w.set_motion_policy(ramp, MotionPolicy::FIXED_COLLIDER)?;
             w.set_box_collider(ramp, BoxCollider::default())?;
 
             for side in [-1.0f32, 1.0f32] {
@@ -197,7 +197,7 @@ pub(super) fn build_physics_arena(w: &mut World, mats: &PhysicsMaterials) -> Res
                     instance: Some(Instance::new(cube, Some(mats.pbr_bronze))),
                     ..Default::default()
                 });
-                w.set_motion_policy(wall, MotionPolicy::STATIC)?;
+                w.set_motion_policy(wall, MotionPolicy::FIXED_COLLIDER)?;
                 w.set_box_collider(wall, BoxCollider::default())?;
             }
         }
@@ -214,7 +214,7 @@ pub(super) fn build_physics_arena(w: &mut World, mats: &PhysicsMaterials) -> Res
             instance: Some(Instance::new(cube, Some(mats.pbr_porphyry))),
             ..Default::default()
         });
-        w.set_motion_policy(basin, MotionPolicy::STATIC)?;
+        w.set_motion_policy(basin, MotionPolicy::FIXED_COLLIDER)?;
         w.set_box_collider(basin, BoxCollider::default())?;
 
         let end_wall = w.spawn(Entity {
@@ -227,7 +227,7 @@ pub(super) fn build_physics_arena(w: &mut World, mats: &PhysicsMaterials) -> Res
             instance: Some(Instance::new(cube, Some(mats.pbr_bronze))),
             ..Default::default()
         });
-        w.set_motion_policy(end_wall, MotionPolicy::STATIC)?;
+        w.set_motion_policy(end_wall, MotionPolicy::FIXED_COLLIDER)?;
         w.set_box_collider(end_wall, BoxCollider::default())?;
 
         for pad in 0..4 {
@@ -324,7 +324,7 @@ pub(super) fn build_physics_arena(w: &mut World, mats: &PhysicsMaterials) -> Res
                     mass,
                     momentum: mass * v0,
                     target_velocity: Vec3::ZERO,
-                    acceleration: -9.81 * Vec3::Y,
+                    acceleration: Vec3::NEG_Y * crate::config::simulation::physics().gravity_m_s2,
                     restitution: 0.72 + 0.03 * (k % 4) as f32,
                     support: None,
                 },

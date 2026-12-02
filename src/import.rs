@@ -97,6 +97,13 @@ pub fn import(target: &mut World, path: &Path) -> Result<Vec<Id>> {
                     shading: Shading::Pbr,
                     gi_hit: imported_hit_material(&m, &textures),
                     base_color: p.base_color_factor(),
+                    alpha_mode: match m.alpha_mode() {
+                        gltf::material::AlphaMode::Opaque => AlphaMode::Opaque,
+                        gltf::material::AlphaMode::Mask => AlphaMode::Mask {
+                            cutoff: m.alpha_cutoff().unwrap_or(0.5),
+                        },
+                        gltf::material::AlphaMode::Blend => AlphaMode::Blend,
+                    },
                     pbr_map: p
                         .metallic_roughness_texture()
                         .filter(|t| t.tex_coord() == material_uv(&m))
@@ -166,18 +173,44 @@ pub fn import(target: &mut World, path: &Path) -> Result<Vec<Id>> {
                 ..Default::default()
             });
             meshes.insert((mesh.index(), p.index()), id);
+            let targets = r
+                .read_morph_targets()
+                .map(
+                    |(positions, normals, _)| crate::animation::playback::morph::Delta {
+                        positions: positions.map(Iterator::collect).unwrap_or_default(),
+                        normals: normals.map(Iterator::collect).unwrap_or_default(),
+                    },
+                )
+                .collect();
+            crate::animation::playback::morph::store(&mut w, id, targets)?;
         }
     }
     let nodes = doc
         .nodes()
         .map(|n| {
-            w.spawn(Entity {
+            let id = w.spawn(Entity {
                 name: n.name().unwrap_or("Node").into(),
                 local: Mat4::from_cols_array_2d(&n.transform().matrix()),
                 ..Default::default()
-            })
+            });
+            if let gltf::scene::Transform::Decomposed {
+                translation,
+                rotation,
+                scale,
+            } = n.transform()
+            {
+                crate::animation::playback::store_singular_rest(
+                    &mut w,
+                    id,
+                    translation,
+                    rotation,
+                    scale,
+                );
+            }
+            id
         })
         .collect::<Vec<_>>();
+    let mut clips = Vec::new();
     for animation in doc.animations() {
         use gltf::animation::util::ReadOutputs;
         let tracks = animation
@@ -209,11 +242,11 @@ pub fn import(target: &mut World, path: &Path) -> Result<Vec<Id>> {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        w.spawn(Entity {
+        clips.push(w.spawn(Entity {
             name: animation.name().unwrap_or("Animation").into(),
             animation: Some(Arc::new(tracks)),
             ..Default::default()
-        });
+        }));
     }
     let skins = doc
         .skins()
@@ -254,18 +287,27 @@ pub fn import(target: &mut World, path: &Path) -> Result<Vec<Id>> {
         }
         if let Some(m) = n.mesh() {
             for p in m.primitives() {
+                let mesh = crate::animation::playback::morph::instantiate(
+                    &mut w,
+                    nodes[n.index()],
+                    meshes[&(m.index(), p.index())],
+                    n.weights().or_else(|| m.weights()),
+                )?;
                 w.spawn(Entity {
                     name: format!("{} / {}", m.name().unwrap_or("Mesh"), p.index()),
                     parent: Some(nodes[n.index()]),
                     skin_binding: n.skin().map(|s| skins[s.index()]),
                     instance: Some(Instance::new(
-                        meshes[&(m.index(), p.index())],
+                        mesh,
                         p.material().index().map(|i| materials[i]),
                     )),
                     ..Default::default()
                 });
             }
         }
+    }
+    if !clips.is_empty() {
+        crate::animation::playback::attach(&mut w, &clips)?;
     }
     w.validate()?;
     *target = w;

@@ -124,6 +124,7 @@ pub struct PoseProgram {
     pub(super) defaults: BTreeMap<String, ParamValue>,
     pub(super) uses_clips: bool,
     pub(super) procedural: Vec<String>,
+    optional_nodes: Vec<bool>,
     pub(super) phase_slots: usize,
     blend_op_indices: Vec<usize>,
 }
@@ -140,6 +141,20 @@ impl PoseProgram {
     /// Procedural operator names referenced by this program, indexed by `EvalTask::Procedural`.
     pub fn procedural_nodes(&self) -> &[String] {
         &self.procedural
+    }
+
+    pub fn optional_node(&self, node: usize) -> bool {
+        self.optional_nodes[node]
+    }
+
+    pub fn validate_procedural(&self, available: impl Fn(&str) -> bool) -> Result<()> {
+        for (index, name) in self.procedural.iter().enumerate() {
+            ensure!(
+                self.optional_node(index) || available(name),
+                "missing required procedural animation node '{name}'"
+            );
+        }
+        Ok(())
     }
 
     /// Compiled layers for a fused `EvalTask::BlendRun { blend_slot, .. }` in O(1) without allocation.
@@ -262,6 +277,7 @@ impl PoseGraph {
         let mut uses_clips = false;
         let mut has_inertialize = false;
         let mut procedural_nodes: Vec<String> = Vec::new();
+        let mut optional_nodes = Vec::new();
         let mut phase_slots = 0usize;
         let mut next_phase_slot = || {
             phase_slots += 1;
@@ -436,6 +452,10 @@ impl PoseGraph {
                         "procedural node {node} has two writers"
                     );
                     procedural_nodes.push(node.to_owned());
+                    optional_nodes.push(matches!(
+                        procedural,
+                        StackedTrait::OptionalProcedural { .. }
+                    ));
                     push_op(
                         &mut ops,
                         Operation::Procedural {
@@ -458,6 +478,7 @@ impl PoseGraph {
             defaults: self.parameters.clone(),
             uses_clips,
             procedural: procedural_nodes,
+            optional_nodes,
             phase_slots,
             blend_op_indices,
         })

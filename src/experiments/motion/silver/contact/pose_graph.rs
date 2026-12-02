@@ -36,6 +36,20 @@ pub(super) struct Programs {
     version: Option<(Arc<()>, u64, u64)>,
 }
 
+fn validate_operators(w: &World, program: &PoseProgram) -> Result<()> {
+    use crate::animation::{
+        FOOT_PLACEMENT, HAND_IK, PHYSICAL_LIMBS, PROCEDURAL_REGISTRY, ProceduralRegistry,
+    };
+    let registry = w
+        .simulation_resources
+        .get(PROCEDURAL_REGISTRY)
+        .and_then(|r| r.downcast_ref::<ProceduralRegistry>());
+    program.validate_procedural(|name| {
+        matches!(name, FOOT_PLACEMENT | HAND_IK | PHYSICAL_LIMBS)
+            || registry.is_some_and(|r| r.get(name).is_some())
+    })
+}
+
 impl Programs {
     pub fn new(bank: &SilverMatcher) -> Result<Self> {
         Ok(Self {
@@ -76,6 +90,7 @@ impl Programs {
                 .compile(&bank.channels, &bank.clips)
                 .with_context(|| format!("bind pose graph asset {id}"))?,
         );
+        validate_operators(w, &p)?;
         self.assets.insert(id, p.clone());
         Ok(p)
     }
@@ -131,7 +146,7 @@ pub(super) fn command(w: &mut World, id: Id, arg: &str) -> Result<String> {
                 )?
             };
             let index: Index = serde_json::from_str(INDEX)?;
-            graph.compile(&index.bones, &index.clip_ranges()?)?;
+            validate_operators(w, &graph.compile(&index.bones, &index.clip_ranges()?)?)?;
             if graph == *DEFAULT {
                 None
             } else {

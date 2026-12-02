@@ -145,6 +145,7 @@ pub(super) fn bind_program(
 pub fn duo_scene() -> Result<World> {
     let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build()?;
     let mut world = population::populated_world(2, &pool, true)?;
+    world.register_region_rebase(super::rebase_contact);
     let second = world.entities.component_owners(PLAYER)[1];
     population::alternate_rig(&mut world, second)?;
     world.validate()?;
@@ -152,7 +153,9 @@ pub fn duo_scene() -> Result<World> {
 }
 
 pub fn scene() -> Result<World> {
+    crate::movement::validate_configuration()?;
     let mut w = super::super::scene()?;
+    w.register_region_rebase(super::rebase_contact);
     let actor = actor(&w).context("missing Silver Wolf")?;
     w.entities.get_mut(&actor).unwrap().local = Mat4::from_translation(Vec3::new(0., 0., -3.89));
     w.set_typed_component(

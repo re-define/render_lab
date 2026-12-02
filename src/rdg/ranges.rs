@@ -60,7 +60,10 @@ impl Graph {
         ensure!(
             matches!(
                 binding,
-                Access::ComputeRead | Access::ComputeWrite | Access::ComputeReadWrite
+                Access::ComputeRead
+                    | Access::ComputeWrite
+                    | Access::ComputeWriteThenRead
+                    | Access::ComputeReadWrite
             ),
             "unsupported range binding"
         );
@@ -74,8 +77,14 @@ impl Graph {
             );
             ensure!(
                 *a == binding
+                    || binding == Access::ComputeWriteThenRead && *a == Access::ComputeWrite
                     || binding == Access::ComputeReadWrite
-                        && matches!(a, Access::ComputeRead | Access::ComputeWrite),
+                        && matches!(
+                            a,
+                            Access::ComputeRead
+                                | Access::ComputeWrite
+                                | Access::ComputeWriteThenRead
+                        ),
                 "incompatible range access"
             );
             end = r.end;

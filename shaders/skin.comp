@@ -3,7 +3,7 @@ layout(local_size_x=64) in;
 layout(set=0,binding=0,std430) readonly buffer BindVertices { vec4 inputVertices[]; };
 struct Influence { uvec4 joints; vec4 weights; };
 layout(set=0,binding=1,std430) readonly buffer Weights { Influence influences[]; };
-layout(set=0,binding=2,std430) readonly buffer Pose { mat4 matrices[]; };
+layout(set=0,binding=2,std430) readonly buffer Pose { vec4 poseWords[]; };
 layout(set=0,binding=3,std430) writeonly buffer PosedVertices { vec4 values[]; } outputVertices;
 struct SkinJob { mat4 model; mat4 root; uvec4 offset; };
 layout(set=0,binding=4,std430) readonly buffer Jobs { SkinJob jobs[]; };
@@ -20,7 +20,11 @@ void main() {
     float total=0.0;
     for(int j=0;j<4;++j){
         if(skin.weights[j]!=0.0){
-            blend+=matrices[base+skin.joints[j]]*skin.weights[j];
+            uint at=base+skin.joints[j]*job.offset.z;
+            mat4 joint = job.offset.z == 3u
+                ? transpose(mat4(poseWords[at], poseWords[at+1u], poseWords[at+2u], vec4(0,0,0,1)))
+                : mat4(poseWords[at], poseWords[at+1u], poseWords[at+2u], poseWords[at+3u]);
+            blend+=joint*skin.weights[j];
             total+=skin.weights[j];
         }
     }

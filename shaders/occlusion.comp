@@ -26,8 +26,24 @@ const uint RECOVERED_JOB=0u;
 #endif
 #endif
 
+#ifndef POST
+#ifdef BRICKS
+#define REBASE_OFFSET 48
+#else
+#define REBASE_OFFSET 40
+#endif
+layout(push_constant) uniform Rebase {
+    layout(offset=REBASE_OFFSET) float shiftX;
+    float shiftY;
+    float shiftZ;
+} hizRebase;
+#endif
+
 bool hidden(vec4 sphere,mat4 model){
     if(z[view.screen.z+16]!=1.0)return false;
+#ifndef POST
+    model[3].xyz += vec3(hizRebase.shiftX, hizRebase.shiftY, hizRebase.shiftZ);
+#endif
     mat4 clip;
     for(uint i=0;i<16;i++)clip[i/4][i%4]=z[view.screen.z+i];
     clip*=model;

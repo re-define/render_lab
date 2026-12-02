@@ -8,6 +8,7 @@ pub(crate) struct GeometryRoutes {
     material_uses: Vec<usize>,
     pub model_slots: ModelSlots,
     pub(crate) material_slots: BTreeMap<MaterialId, usize>,
+    pub(crate) region_assets: BTreeMap<Id, (MeshId, MaterialId)>,
     pub ordinary: Vec<usize>,
     pub groups: Arc<BTreeMap<MeshId, Vec<usize>>>,
     pub bindings: Arc<[u8]>,
@@ -57,6 +58,14 @@ impl std::ops::Index<&Id> for ModelSlots {
     }
 }
 impl RenderInstance {
+    pub(crate) fn requires_alpha_coverage(
+        &self,
+        materials: &BTreeMap<MaterialId, Arc<Material>>,
+    ) -> bool {
+        self.material
+            .and_then(|id| materials.get(&id))
+            .is_some_and(|m| m.alpha_mode != AlphaMode::Opaque)
+    }
     pub(crate) fn surface_flags(&self) -> u32 {
         u32::from(self.outline)
             | if self.emitter {
@@ -135,12 +144,15 @@ impl GeometryRoutes {
         instances: &[Arc<RenderInstance>],
         meshes: &BTreeMap<MeshId, Arc<MeshAsset>>,
         materials: &BTreeMap<MaterialId, Arc<Material>>,
+        region_bindings: &[crate::render::clusters::RegionClusterBinding],
         prior: Option<&Self>,
     ) -> Result<Self> {
         let mut ordinary = vec![];
         let mut groups = BTreeMap::<MeshId, Vec<usize>>::new();
         for (slot, i) in instances.iter().enumerate() {
-            if i.geometry_path(&meshes[&i.mesh], true) == GeometryPath::ClusterLod {
+            if !i.requires_alpha_coverage(materials)
+                && i.geometry_path(&meshes[&i.mesh], true) == GeometryPath::ClusterLod
+            {
                 groups.entry(i.mesh).or_default().push(slot);
             } else {
                 ordinary.push(slot);
@@ -158,6 +170,18 @@ impl GeometryRoutes {
         );
         let mut materials = vec![None; 1 + material_slots.values().max().copied().unwrap_or(0)];
         let mut material_uses = vec![0; materials.len()];
+        let mut region_assets = BTreeMap::new();
+        for binding in region_bindings {
+            let id = MaterialId(binding.material);
+            let mesh = MeshId(binding.mesh);
+            if let Some(&slot) = material_slots.get(&id)
+                && meshes.contains_key(&mesh)
+            {
+                material_uses[slot] += 1;
+                materials[slot] = Some(id);
+                region_assets.insert(binding.tag, (mesh, id));
+            }
+        }
         for i in instances {
             if let Some(id) = i.material {
                 material_uses[material_slots[&id]] += 1;
@@ -209,6 +233,7 @@ impl GeometryRoutes {
             free_models,
             model_capacity,
             material_uses,
+            region_assets,
             model_slots,
             material_slots,
             ordinary,

@@ -1,0 +1,28 @@
+{
+  "default_npcs": 160,
+  "tour_seconds": 30.0,
+  "cluster_pixel_error": 0.35,
+  "actor_vsm_base_metres": 1.4,
+  "visual_radius": 280.0,
+  "prefetch_margin": 48.0,
+  "cluster_pages": { "requests": 64, "upload_pages": 48, "in_flight": 64, "pool_pages": 1024, "cache_frames": 30 },
+  "layers": { "forest": true, "water": true, "actor": true, "ibl": true, "restir": true },
+  "vegetation": {
+    "preset": "citadel", "mode": "auto", "raster": "auto", "time": 0.0, "wind": 1.15, "pixels": 0.55,
+    "visualize": false, "coarse_shadows": false, "mega_shadows": false, "prefer_mega_shadows": true
+  },
+  "ibl": { "exposure": -0.35, "yaw": 26.0, "sky": false, "view": "combined" },
+  "restir": {
+    "gi": "multi", "rays": "auto", "light_source": "scene", "candidates": 6,
+    "lights": 16384, "reference_samples": 256, "ev": 0.0, "sampling": "restir", "denoise": "svgf"
+  },
+  "lighting": {
+    "sun_toward_sky": [-0.52, 0.76, 0.39],
+    "sun": { "kind": "directional", "color": [1.0, 0.88, 0.68], "intensity": 2.15, "angular_radius_degrees": 0.30 },
+    "sky_direction": [0.35, -0.86, -0.28],
+    "sky": { "kind": "directional", "color": [0.52, 0.70, 1.0], "intensity": 0.44, "sky_fraction": 0.80 },
+    "uplight": { "kind": { "point": { "range": 26.0 } }, "color": [1.0, 0.76, 0.36], "intensity": 34.0 },
+    "beacon_amber": { "kind": { "point": { "range": 22.0 } }, "color": [1.0, 0.64, 0.22], "intensity": 26.0 },
+    "beacon_cyan": { "kind": { "point": { "range": 22.0 } }, "color": [0.24, 0.82, 1.0], "intensity": 24.0 }
+  }
+}

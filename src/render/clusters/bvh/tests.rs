@@ -57,6 +57,195 @@ fn test_ridged_terrain() -> Result<World> {
 }
 
 #[test]
+fn shadow_root_cut_uses_every_root_cluster_and_counts_physical_pages_once() -> Result<()> {
+    let groups = vec![Group::zeroed(); 4];
+    // Groups 2 and 3 jointly replace group 0. Group 1 is an independent root.
+    let cluster = |owner, child, kind, span| Cluster {
+        meta: [owner, child, 0, kind],
+        sphere: [0.; 4],
+        span,
+    };
+    let mut entries = vec![
+        cluster(0, NONE, 0, [0, 3, 0, 1]),
+        cluster(1, NONE, 0, [0, 4, 0, 2]),
+        cluster(2, 0, 0, [0, 5, 0, 3]),
+        cluster(3, 0, 1, [0, 2, 4, 0]),
+        cluster(3, 0, 1, [0, 8, 0, 6]),
+        cluster(3, 0, 1, [0, 16, 0, 12]),
+    ];
+    let mut streams = Streams {
+        groups: bytes(&groups),
+        clusters: bytes(&entries),
+        count: 4,
+        tree: bytes::<u8>(&[]),
+        vertices: bytes::<u8>(&[]),
+        indices: bytes::<u8>(&[]),
+        level_widths: vec![],
+        shadow_elements: [0; 2],
+        voxel_count: 1,
+        brick_draws: 0,
+        shadow_count: 6,
+    };
+    let roots = streams.shadow_roots()?;
+    assert_eq!(roots.ids, [1, 2, 3]);
+    assert_eq!(roots.cost, [4, 33, 23]);
+    entries[3].span[2] = 12;
+    streams.clusters = bytes(&entries);
+    assert!(streams.shadow_roots().is_err());
+    Ok(())
+}
+
+fn check_source_triangles(packed: &Packed) -> Result<[u32; 3]> {
+    let old = &packed.streams;
+    let (rt, roots) = packed.mega_geometry()?;
+    assert!(rt.shadow_count > old.shadow_count);
+    assert_eq!(rt.count, old.count);
+    assert_eq!(rt.voxel_count, old.voxel_count);
+    assert_eq!(rt.brick_draws, old.brick_draws);
+    assert!(Arc::ptr_eq(&old.groups, &rt.groups) && Arc::ptr_eq(&old.tree, &rt.tree));
+    assert!(
+        rt.clusters.starts_with(&old.clusters)
+            && rt.vertices.starts_with(&old.vertices)
+            && rt.indices.starts_with(&old.indices)
+    );
+    assert_eq!(
+        roots.ids,
+        (old.shadow_count..rt.shadow_count).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        rt.shadow_elements,
+        [
+            old.shadow_elements[0] + u64::from(roots.cost[1]),
+            old.shadow_elements[1] + u64::from(roots.cost[2])
+        ]
+    );
+    let child: BTreeSet<_> = packed
+        .meshlets
+        .iter()
+        .filter_map(|m| m.refined_group)
+        .collect();
+    let mut expected = packed
+        .dag
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !child.contains(&(*i as u32)))
+        .flat_map(|(_, g)| &g.meshlets)
+        .flat_map(|&id| &packed.meshlets[id as usize].triangles)
+        .flat_map(|&face| &packed.mesh.indices[face as usize * 3..][..3]);
+    let records: &[Cluster] = bytemuck::cast_slice(&rt.clusters);
+    let indices: &[u32] = bytemuck::cast_slice(&rt.indices);
+    let vertices: &[u32] = bytemuck::cast_slice(&rt.vertices);
+    for &id in &roots.ids {
+        let page = &records[id as usize];
+        assert_eq!(page.meta[2..], [0, 0]); // Resident triangle addressing with no stream slot.
+        assert!((1..=64).contains(&page.span[1]) && (1..=64).contains(&page.span[3]));
+        for tri in &indices[page.span[2] as usize..][..page.span[3] as usize] {
+            for corner in 0..3 {
+                let local = (tri >> (8 * corner)) & 255;
+                assert!(local < page.span[1]);
+                let v = indices[(page.span[0] + local) as usize] as usize * 16;
+                let i = *expected.next().expect("more RT corners than source") as usize;
+                let mesh = &packed.mesh;
+                let [x, y, z] = mesh.positions[i];
+                let [u, vv] = mesh.uv.get(i).copied().unwrap_or_default();
+                let [nx, ny, nz] = mesh.normals.get(i).copied().unwrap_or_default();
+                assert_eq!(
+                    vertices[v..v + 8],
+                    [x, y, z, u, nx, ny, nz, vv].map(f32::to_bits)
+                );
+                assert_eq!(vertices[v + 8..v + 12], mesh.joints[i].map(u32::from));
+                assert_eq!(vertices[v + 12..v + 16], mesh.weights[i].map(f32::to_bits));
+            }
+        }
+    }
+    assert!(expected.next().is_none());
+    assert!(std::ptr::eq(rt, packed.mega_geometry()?.0));
+    Ok(roots.cost)
+}
+
+#[test]
+fn source_shadow_roots_extend_real_v2_streams_without_moving_raster_hits() -> Result<()> {
+    for (stem, triangles) in [
+        ("imperial_pine_canopy", 21),
+        ("sacred_banyan_canopy", 19),
+        ("blossom_fern", 17),
+    ] {
+        let loaded = super::super::archive::load(
+            &std::path::Path::new("assets/citadel").join(format!("{stem}.clod")),
+        )?;
+        let asset = MeshAsset::from_entity(&loaded.into_entity(stem)).unwrap();
+        let packed = Packed::acquire(&asset, true)?;
+        assert!(packed.paging.is_some());
+        let cost = check_source_triangles(&packed)?;
+        assert_eq!([cost[0], cost[2]], [1, triangles]);
+    }
+    Ok(())
+}
+
+#[test]
+fn source_shadow_roots_reuse_nonpaged_vertices_and_triangle_only_streams() -> Result<()> {
+    let world = test_spruce_canopy()?;
+    let e = world
+        .entities
+        .values()
+        .find(|e| e.name == "Spruce canopy")
+        .unwrap();
+    let asset = MeshAsset::from_entity(e).unwrap();
+    let mixed = Packed::build(&asset, true)?;
+    let cost = check_source_triangles(&mixed)?;
+    eprintln!(
+        "Spruce source root cost {cost:?}; native {:?}",
+        mixed.native_shadow_roots()?.cost
+    );
+    assert_eq!(cost[0], 1);
+    assert!(Arc::ptr_eq(
+        &mixed.streams.vertices,
+        &mixed.mega_geometry()?.0.vertices
+    ));
+    let standard = Packed::build(&asset, false)?;
+    let (rt, root) = standard.mega_geometry()?;
+    assert!(
+        std::ptr::eq(rt, &standard.streams) && std::ptr::eq(root, standard.native_shadow_roots()?)
+    );
+    Ok(())
+}
+
+#[test]
+fn source_shadow_roots_split_at_native_vertex_and_triangle_limits() -> Result<()> {
+    let mesh = Mesh {
+        positions: (0..66).map(|i| [i as f32, 0., 0.]).collect(),
+        indices: (0..66).collect(),
+        normals: vec![],
+        uv: vec![],
+        joints: vec![],
+        weights: vec![],
+    };
+    for (faces, expected) in [
+        ((0..22).collect::<Vec<_>>(), vec![[63, 21], [3, 1]]),
+        (vec![0; 65], vec![[3, 64], [3, 1]]),
+    ] {
+        let mut clusters = vec![];
+        let mut indices = vec![];
+        pack_triangles(
+            &mesh,
+            &faces,
+            [0, NONE, 0, 0],
+            0.,
+            &mut indices,
+            &mut clusters,
+        )?;
+        assert_eq!(
+            clusters
+                .iter()
+                .map(|c| [c.span[1], c.span[3]])
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn canopy_stores_voxel_replacements_at_multiple_dag_levels() -> Result<()> {
     let world = test_spruce_canopy()?;
     let canopy = world

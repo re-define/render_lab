@@ -3,7 +3,7 @@ use super::{Camera, RenderInstance, RenderScene, Snapshot, Technique};
 use crate::render::FrameGraph;
 use crate::{rdg::Resource, scene::Id};
 use anyhow::Result;
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 mod ngx;
 mod taa;
 use ngx::Nvidia;
@@ -109,6 +109,9 @@ pub(crate) fn resolve(
 }
 
 pub(crate) struct TemporalFrame {
+    regions: Arc<RegionHistory>,
+    previous_regions: Option<Arc<RegionHistory>>,
+    changed_region_assets: std::collections::BTreeSet<Id>,
     key: u64,
     color_key: u64,
     pub jitter: [f32; 2],
@@ -124,6 +127,66 @@ pub(crate) struct TemporalFrame {
 }
 
 impl TemporalFrame {
+    pub(super) fn region_history(
+        &self,
+        id: Id,
+        tag: Id,
+    ) -> Result<(super::motion::SurfaceHistory<'_>, Option<glam::Mat4>)> {
+        let current = &self.regions.rows[&(id, tag)];
+        let prior = self
+            .previous_regions
+            .as_ref()
+            .filter(|_| !self.changed_region_assets.contains(&tag))
+            .and_then(|r| r.rows.get(&(id, tag)).copied())
+            .or_else(|| {
+                if self.changed_region_assets.contains(&tag) {
+                    return None;
+                }
+                let scene = self.previous_scene.as_ref()?;
+                let &(expected_mesh, _) = scene.routes.region_assets.get(&tag)?;
+                let idx = scene
+                    .instances
+                    .binary_search_by_key(&id, |inst| inst.id)
+                    .ok()?;
+                let inst = &scene.instances[idx];
+                (!inst.is_skinned() && inst.mesh == expected_mesh).then_some((idx, inst.model))
+            });
+        Ok((
+            super::motion::SurfaceHistory {
+                previous: None,
+                previous_model: prior.map(|v| v.1),
+                tokens: [
+                    super::motion::token(current.0)?,
+                    prior
+                        .map(|v| super::motion::token(v.0))
+                        .transpose()?
+                        .unwrap_or(0),
+                ],
+            },
+            prior.map(|v| v.1),
+        ))
+    }
+
+    pub(super) fn previous_proxy_for_instance(
+        &self,
+        current: &RenderScene,
+        instance: &RenderInstance,
+    ) -> Option<(usize, glam::Mat4)> {
+        if instance.is_skinned() || instance.palette.is_some() {
+            return None;
+        }
+        let regions = self.previous_regions.as_ref()?;
+        let &(tag, slot, model) = regions.by_id.get(&instance.id)?;
+        if self.changed_region_assets.contains(&tag) {
+            return None;
+        }
+        let prior_scene = self.previous_scene.as_ref()?;
+        let &(mesh, _) = prior_scene.routes.region_assets.get(&tag)?;
+        let prior_asset = prior_scene.meshes.get(&mesh)?;
+        current.meshes[&instance.mesh]
+            .same_motion_geometry(prior_asset)
+            .then_some((slot, model))
+    }
     pub(crate) fn generation_key(&self) -> u64 {
         self.key
     }
@@ -158,12 +221,75 @@ impl TemporalFrame {
 }
 
 struct Previous {
+    regions: Arc<RegionHistory>,
     jitter: [f32; 2],
     technique: Arc<dyn Technique>,
     scene: Arc<RenderScene>,
     camera: Camera,
     extent: [u32; 2],
     revision: u64,
+}
+
+struct RegionHistory {
+    owners: crate::scene::regions::ProxySet,
+    base: usize,
+    rows: BTreeMap<(Id, Id), (usize, glam::Mat4)>,
+    by_id: BTreeMap<Id, (Id, usize, glam::Mat4)>,
+}
+impl RegionHistory {
+    fn capture(view: &Snapshot, prior: Option<&Previous>) -> Arc<Self> {
+        let base = view.scene.instances.len();
+        if let Some(p) = prior
+            && p.regions.base == base
+            && Arc::ptr_eq(&view.region_proxies, &p.regions.owners)
+        {
+            return p.regions.clone();
+        }
+        let mut rows = BTreeMap::new();
+        let mut by_id = BTreeMap::new();
+        for (i, p) in view
+            .region_proxies
+            .iter()
+            .flat_map(|p| p.iter())
+            .enumerate()
+        {
+            let slot = base + i;
+            rows.insert((p.id, p.mesh), (slot, p.model));
+            by_id.insert(p.id, (p.mesh, slot, p.model));
+        }
+        Arc::new(Self {
+            owners: view.region_proxies.clone(),
+            base,
+            rows,
+            by_id,
+        })
+    }
+
+    fn rebased(&self, shift: glam::Vec3) -> Arc<Self> {
+        let shift4 = shift.extend(0.);
+        let rows = self
+            .rows
+            .iter()
+            .map(|(&k, &(slot, mut m))| {
+                m.w_axis -= shift4;
+                (k, (slot, m))
+            })
+            .collect();
+        let by_id = self
+            .by_id
+            .iter()
+            .map(|(&id, &(tag, slot, mut m))| {
+                m.w_axis -= shift4;
+                (id, (tag, slot, m))
+            })
+            .collect();
+        Arc::new(Self {
+            owners: Default::default(),
+            base: self.base,
+            rows,
+            by_id,
+        })
+    }
 }
 
 struct PreviousDeformation {
@@ -297,7 +423,28 @@ impl Sequence {
             previous.is_none_or(|prior| technique.color_revision(&prior.scene) != color_revision);
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         std::hash::Hash::hash(&(key, color_revision), &mut hash);
+        let regions = RegionHistory::capture(view, previous);
+        let mut changed_region_assets = std::collections::BTreeSet::new();
+        if let Some(old) = previous
+            && (!Arc::ptr_eq(&view.scene.routes, &old.scene.routes)
+                || !Arc::ptr_eq(&view.scene.meshes, &old.scene.meshes))
+        {
+            for (&tag, &(mesh, material)) in &view.scene.routes.region_assets {
+                if old.scene.routes.region_assets.get(&tag) != Some(&(mesh, material))
+                    || old
+                        .scene
+                        .meshes
+                        .get(&mesh)
+                        .is_none_or(|prior| !view.scene.meshes[&mesh].same_motion_geometry(prior))
+                {
+                    changed_region_assets.insert(tag);
+                }
+            }
+        }
         view.temporal = Some(TemporalFrame {
+            changed_region_assets,
+            regions: regions.clone(),
+            previous_regions: previous.map(|p| p.regions.clone()),
             key,
             color_key: std::hash::Hasher::finish(&hash),
             jitter,
@@ -315,6 +462,7 @@ impl Sequence {
         });
         self.sample = (self.sample + 1) % if mode == Mode::Dlss { 18 } else { 8 };
         self.previous = Some(Previous {
+            regions,
             jitter,
             technique: technique.clone(),
             scene: view.scene.clone(),
@@ -328,12 +476,59 @@ impl Sequence {
         self.previous = None;
         self.deformation = None;
     }
+
+    /// Translate cached temporal history into a new regional origin frame so intra-map
+    /// floating-origin rebasing preserves TAA/DLSS, ReSTIR, GI-1.2, and GPU Hair XPBD state.
+    pub fn rebase(&mut self, shift: glam::Vec3) {
+        if shift == glam::Vec3::ZERO {
+            return;
+        }
+        if let Some(prev) = &mut self.previous {
+            prev.camera.target -= shift;
+            prev.scene = prev.scene.rebased(shift);
+            prev.regions = prev.regions.rebased(shift);
+        }
+        if let Some(def) = &mut self.deformation {
+            def.scene = def.scene.rebased(shift);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{rdg::Op, render::Forward, scene::World};
+
+    #[test]
+    fn regional_history_follows_identity_across_reordering_and_drops_absent_surfaces() -> Result<()>
+    {
+        use crate::scene::regions::Proxy;
+        use glam::{Mat4, Vec3};
+        let world = World::demo();
+        let technique: Arc<dyn Technique> = Arc::new(Forward::default());
+        let mut sequence = Sequence::default();
+        let mut settings = Settings::default();
+        settings.select(Mode::Taa);
+        let mut snapshot = Snapshot::new(&world, Camera::default(), [96, 96], Default::default())?;
+        let proxy = |id, x| Proxy {
+            interest_cell: None,
+            id,
+            mesh: 7,
+            model: Mat4::from_translation(Vec3::X * x),
+        };
+        snapshot.region_proxies = Arc::new(vec![Arc::from([proxy(1, 1.), proxy(2, 2.)])]);
+        sequence.assign(settings, &technique, &mut snapshot);
+        let (first, _) = snapshot.temporal.as_ref().unwrap().region_history(2, 7)?;
+        let prev_token = first.tokens[0];
+        snapshot.region_proxies = Arc::new(vec![Arc::from([proxy(2, 3.), proxy(3, 1.)])]);
+        sequence.assign(settings, &technique, &mut snapshot);
+        let history = snapshot.temporal.as_ref().unwrap();
+        let (kept, matrix) = history.region_history(2, 7)?;
+        assert_eq!(kept.tokens[1], prev_token);
+        assert_eq!(matrix, Some(proxy(2, 2.).model));
+        assert_eq!(history.region_history(3, 7)?.0.tokens[1], 0);
+        Ok(())
+    }
 
     #[test]
     fn frontend_resets_jitter_on_a_cut_and_exposes_resolved_output() -> Result<()> {
@@ -565,6 +760,7 @@ mod tests {
                 graph.passes.truncate(index);
                 graph.resources.truncate(output.0);
                 graph.local_buffers.retain(|r| r.0 < output.0);
+                graph.retained_capacity.retain(|r| r.0 < output.0);
                 let readback = graph.resource(
                     "NGX motion image readback",
                     crate::rdg::Storage::Buffer {
@@ -678,6 +874,111 @@ mod tests {
                 .contains(&eval.index)
         );
         assert_eq!(plan.graph().resources[output.0].0, "DLSS resolved color");
+        Ok(())
+    }
+
+    #[test]
+    fn floating_origin_rebase_preserves_temporal_generation_key_and_correspondence() -> Result<()> {
+        use crate::scene::{Entity, Instance, Material, World, regions::Proxy};
+        use glam::{Mat4, Vec3};
+
+        let mut world = World::default();
+        let mesh = world.spawn(Entity {
+            mesh: Some(Arc::new(crate::assets::primitives::cube())),
+            ..Default::default()
+        });
+        let mat = world.spawn(Entity {
+            material: Some(Material::default()),
+            ..Default::default()
+        });
+        let landmark = world.spawn(Entity {
+            local: Mat4::from_translation(Vec3::new(1030., 1., -510.)),
+            instance: Some(Instance::new(mesh, Some(mat))),
+            ..Default::default()
+        });
+        let technique: Arc<dyn Technique> = Arc::new(Forward::default());
+        let mut settings = Settings::default();
+        settings.select(Mode::Taa);
+        let mut sequence = Sequence::default();
+
+        let cam_before = Camera {
+            target: Vec3::new(1030., 1., -510.),
+            distance: 8.,
+            pitch: 0.2,
+            yaw: 0.4,
+            near_floor: 0.1,
+        };
+        let mut snap1 = Snapshot::new(&world, cam_before, [128, 72], Default::default())?;
+        snap1.region_origin = [0, 0];
+        snap1.region_proxies = Arc::new(vec![
+            vec![Proxy {
+                interest_cell: Some([1024., -512.]),
+                id: (1u64 << 48) + 42,
+                mesh: 1,
+                model: Mat4::from_translation(Vec3::new(1028., 0., -508.)),
+            }]
+            .into(),
+        ]);
+        sequence.assign(settings, &technique, &mut snap1);
+        let key_frame1 = snap1.temporal.as_ref().unwrap().generation_key();
+
+        // Advance one stationary frame before rebasing so history is populated.
+        let mut snap2 = Snapshot::new(&world, cam_before, [128, 72], Default::default())?;
+        snap2.region_origin = [0, 0];
+        snap2.region_proxies = snap1.region_proxies.clone();
+        sequence.assign(settings, &technique, &mut snap2);
+        assert_eq!(
+            snap2.temporal.as_ref().unwrap().generation_key(),
+            key_frame1
+        );
+        assert!(snap2.temporal.as_ref().unwrap().previous_scene.is_some());
+
+        // Rebase floating origin by [32, -16] cells => shift = (1024, 0, -512).
+        let shift = Vec3::new(1024., 0., -512.);
+        sequence.rebase(shift);
+        world.set_local(landmark, Mat4::from_translation(Vec3::new(6., 1., 2.)))?;
+        let mut cam_after = cam_before;
+        cam_after.target -= shift;
+        let mut snap3 = Snapshot::new(&world, cam_after, [128, 72], Default::default())?;
+        snap3.region_origin = [32, -16];
+        snap3.region_proxies = Arc::new(vec![
+            vec![Proxy {
+                interest_cell: Some([0., 0.]),
+                id: (1u64 << 48) + 42,
+                mesh: 1,
+                model: Mat4::from_translation(Vec3::new(4., 0., 4.)),
+            }]
+            .into(),
+        ]);
+        sequence.assign(settings, &technique, &mut snap3);
+        let temporal = snap3.temporal.as_ref().unwrap();
+        assert_eq!(
+            temporal.generation_key(),
+            key_frame1,
+            "floating-origin rebase must preserve temporal generation_key so TAA/DLSS/ReSTIR/GI-1.2/Hair never flush"
+        );
+        let prior_scene = temporal.previous_scene.as_ref().unwrap();
+        let idx = prior_scene
+            .instances
+            .binary_search_by_key(&landmark, |i| i.id)
+            .expect("rebased landmark history");
+        assert!(
+            prior_scene.instances[idx]
+                .model
+                .w_axis
+                .truncate()
+                .abs_diff_eq(Vec3::new(6., 1., 2.), 1e-5),
+            "previous instance transform must sit in the rebased frame"
+        );
+        let (_, prev_proxy) = temporal.region_history((1u64 << 48) + 42, 1)?;
+        assert!(
+            prev_proxy
+                .expect("rebased proxy history")
+                .w_axis
+                .truncate()
+                .abs_diff_eq(Vec3::new(4., 0., 4.), 1e-5),
+            "previous regional proxy transform must sit in the rebased frame"
+        );
         Ok(())
     }
 

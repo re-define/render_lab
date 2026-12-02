@@ -10,17 +10,8 @@
 #endif
 #include "resolve.glsl"
 #ifdef SCENE_LIGHTING
+#include "materials/pbr_scene.glsl"
 vec3 shadeLighting(uint pixel,vec3 albedo,vec3 position,vec3 N,vec3 V,Instance obj) {
-    vec3 result = albedo * 0.14;
-    for (uint i=0u; i<lightHeader.x; ++i) {
-        vec3 L;
-        float distanceToLight;
-        vec3 energy=lightAt(lights[i],position,L,distanceToLight);
-        result+=albedo*(1.-obj.params.x)*skyEnergy(lights[i])*(0.48+0.52*max(N.y,0.));
-        if (dot(N,L)>0.0 && any(greaterThan(energy,vec3(0.0)))) {
-            result += energy * pbrDirect(albedo,N,V,L,obj.params.xy);
-        }
-    }
-    return result;
+    return shadeScenePbr(albedo,position,N,V,obj.params.xy);
 }
 #endif

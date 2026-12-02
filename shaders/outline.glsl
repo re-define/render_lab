@@ -5,6 +5,7 @@ layout(set=0, binding=2, std430) readonly buffer Camera {
     vec4 eye;
     vec2 screen;
     float width;
+    float depthBiasNdc;
 };
 layout(set=0, binding=3, std430) readonly buffer InstanceTransform { mat4 model; };
 layout(location=0) perprimitiveEXT flat out uvec2 id[];
@@ -14,6 +15,6 @@ vec2 unitOrZero(vec2 v) { return v * inversesqrt(max(dot(v, v), 1e-18)); }
 bool front(vec3 a, vec3 b, vec3 c) { return dot(cross(b - a, c - a), eye.xyz - a) > 0.0; }
 vec4 expandPixel(vec4 clip, vec2 unitPixel) {
     clip.xy += unitPixel * (2.0 * width / screen) * clip.w;
-    clip.z -= 0.000002 * clip.w;
+    clip.z -= depthBiasNdc * clip.w;
     return clip;
 }

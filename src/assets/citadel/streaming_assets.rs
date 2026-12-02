@@ -33,10 +33,29 @@ pub fn estate_ground_height(x: f32, z: f32) -> f32 {
 
 /// Open or deterministically cook the `640m × 640m` regional `WorldIndex` in `assets/citadel/regions/`.
 pub fn open_or_cook_regions(dir: &Path) -> Result<WorldIndex> {
-    let mut index = WorldIndex::open_or_cook(dir, cook_citadel_regions)?;
-    index.visual_radius = 280.0;
-    index.prefetch_margin = 48.0;
-    Ok(index)
+    let cfg = crate::config::citadel::Settings::load()?;
+    regions_with_range(dir, cfg.visual_radius, cfg.prefetch_margin)
+}
+
+pub(crate) fn regions_with_range(
+    dir: &Path,
+    visual_radius: f32,
+    prefetch_margin: f32,
+) -> Result<WorldIndex> {
+    // Packaged v1 pages are immutable; build the v2 range packs in the asset cache.
+    let cache;
+    let dir = if dir == Path::new(REGIONS_DIR) {
+        cache = crate::assets::cache_dir().join("citadel-regions-v2");
+        cache.as_path()
+    } else {
+        dir
+    };
+    WorldIndex::open_or_cook_with_interest(
+        dir,
+        visual_radius,
+        prefetch_margin,
+        cook_citadel_regions,
+    )
 }
 
 fn cook_citadel_regions(dir: &Path) -> Result<WorldIndex> {
@@ -112,7 +131,7 @@ fn cook_citadel_regions(dir: &Path) -> Result<WorldIndex> {
                 Quat::from_rotation_y(-a + std::f32::consts::FRAC_PI_2),
                 Vec3::new(x, 0.0, z),
             );
-            placements.push(Placement::new(proto, xf));
+            placements.push(Placement::identified((ring_idx * 64 + k) as u64, proto, xf));
         }
     }
 
@@ -151,7 +170,11 @@ fn cook_citadel_regions(dir: &Path) -> Result<WorldIndex> {
                     Quat::from_rotation_y(TAU * rng.next()),
                     Vec3::new(px, py, pz),
                 );
-                placements.push(Placement::new(proto, xf));
+                placements.push(Placement::identified(
+                    1024 + (((tile_z + 10) * 20 + tile_x + 10) * 18) as u64 + sub as u64,
+                    proto,
+                    xf,
+                ));
             }
         }
     }

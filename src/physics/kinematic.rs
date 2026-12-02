@@ -2,13 +2,13 @@
 //! support-face sampling with platform motion, overlap recovery and continuous sliding.
 use super::{
     BoxSurface, Capsule, ColliderCandidate, CollisionWorld, Particle, SpringSet, SupportFace,
-    depenetrate_capsule, sweep_capsule,
+    depenetrate_capsule, sweep::sweep_moving,
 };
 use crate::scene::Id;
 use glam::{Quat, Vec3};
 
-/// Default minimum world-up component of a walkable support normal (≈ 49.5° slope).
-pub const WALKABLE_NORMAL_Y: f32 = 0.65;
+/// Built-in walkability preset. New movers use the project's threshold.
+pub use crate::config::builtin_presets::WALKABLE_NORMAL_Y;
 
 /// Walkable faces among `candidates` in the actor's parent frame, with linear and angular
 /// platform velocities from swept history, turntable drives and predicted spring plates.
@@ -22,6 +22,8 @@ pub fn support_faces(
     walkable_normal_y: f32,
     dt: f32,
 ) -> Vec<SupportFace> {
+    #[cfg(test)]
+    let _timer = crate::cpu_probe::time("support faces (all systems)");
     let mut floors = Vec::with_capacity(candidates.len());
     for candidate in candidates {
         let id = candidate.id;
@@ -84,6 +86,30 @@ pub fn slide_capsule(
     blocks: impl Fn(&ColliderCandidate) -> bool,
     particle: &mut Particle,
 ) -> Slide {
+    slide_with_contacts(spec, candidates, blocks, particle, |_, p, _, n, v| {
+        p.contact(n, v, 0., spec.friction);
+    })
+}
+
+pub(crate) fn slide_with_contacts(
+    spec: SlideQuery,
+    candidates: &[ColliderCandidate],
+    blocks: impl Fn(&ColliderCandidate) -> bool,
+    particle: &mut Particle,
+    mut response: impl FnMut(Id, &mut Particle, Vec3, Vec3, Vec3),
+) -> Slide {
+    let witness = |at: Vec3, n: Vec3| {
+        let y = if n.y > 1e-5 {
+            spec.shape.radius
+        } else if n.y < -1e-5 {
+            spec.shape.height - spec.shape.radius
+        } else {
+            0.5 * spec.shape.height
+        };
+        at + Vec3::Y * y - n * spec.shape.radius
+    };
+    #[cfg(test)]
+    let _timer = crate::cpu_probe::time("slide capsule (all systems)");
     let blocking_face = |b: &ColliderCandidate, n: Vec3| {
         n.y < spec.walkable_normal_y || n.dot(b.face.normal) < 0.9999
     };
@@ -95,12 +121,19 @@ pub fn slide_capsule(
     let (mut at, mut end) = (spec.start, spec.end);
     let mut blocking = None;
     for b in candidates.iter().filter(|b| blocks(b)) {
-        if let Some((n, depth)) = depenetrate_capsule(spec.shape, at, b.transform)
+        let overlap = match b.triangle {
+            Some(tri) => {
+                let (gap, n, _) = super::heightfield::capsule_contact(spec.shape, at, tri);
+                (gap < -1e-5).then_some((n, -gap))
+            }
+            None => depenetrate_capsule(spec.shape, at, b.previous.unwrap_or(b.transform)),
+        };
+        if let Some((n, depth)) = overlap
             && blocking_face(b, n)
         {
             at += n * depth;
             end += n * depth;
-            particle.contact(n, carried(b) / spec.dt, 0., spec.friction);
+            response(b.id, particle, witness(at, n), n, carried(b) / spec.dt);
             blocking = Some(n);
         }
     }
@@ -110,19 +143,31 @@ pub fn slide_capsule(
             .iter()
             .filter(|b| blocks(b))
             .filter_map(|b| {
-                let delta = carried(b);
-                let (t, n) =
-                    sweep_capsule(spec.shape, at, end, b.transform, delta * (1. - elapsed))?;
-                blocking_face(b, n).then_some((t, n, delta))
+                let (t, n, delta) = match b.triangle {
+                    Some(tri) => super::heightfield::sweep_triangle(spec.shape, at, end, tri)
+                        .map(|(t, n, _, _)| (t, n, Vec3::ZERO)),
+                    None => sweep_moving(
+                        spec.shape,
+                        at,
+                        end,
+                        b.previous.unwrap_or(b.transform),
+                        b.transform,
+                        b.pivot_local,
+                        elapsed,
+                    ),
+                }?;
+                blocking_face(b, n).then_some((t, n, delta, b.id))
             })
             .min_by(|a, b| a.0.total_cmp(&b.0));
-        let Some((time, n, delta)) = hit else { break };
+        let Some((time, n, delta, id)) = hit else {
+            break;
+        };
         at = at.lerp(end, time);
         elapsed += (1. - elapsed) * time;
         let remaining = end - at;
         let inward = (remaining - delta * (1. - elapsed)).dot(n).min(0.);
         end = at + remaining - inward * n;
-        particle.contact(n, delta / spec.dt, 0., spec.friction);
+        response(id, particle, witness(at, n), n, delta / spec.dt);
         blocking = Some(n);
         if time >= 1. {
             break;

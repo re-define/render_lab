@@ -111,6 +111,14 @@ impl Default for MaterialPrograms {
     }
 }
 impl MaterialPrograms {
+    pub(crate) fn prewarm_shaders(&self, shaders: &mut Vec<Shader>) {
+        for kernel in &self.kernels {
+            for code in std::iter::once(kernel.shader).chain(kernel.scene_lit) {
+                shaders.push(Shader::Compute(code.display));
+                shaders.extend(code.linear.map(Shader::Compute));
+            }
+        }
+    }
     pub(crate) fn replace_builtin(&mut self, pbr: MaterialCode, toon: MaterialCode) {
         for (kernel, code) in self.kernels.iter_mut().zip([pbr, toon]) {
             kernel.shader = code;

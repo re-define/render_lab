@@ -145,10 +145,16 @@ impl SceneExtractor {
                         .unwrap();
                 }
             }
+            let regional: Vec<crate::render::clusters::RegionClusterBinding> = scene
+                .setting(crate::render::clusters::REGION_BINDINGS_SETTING)
+                .map(|v| serde_json::from_value(v.clone()))
+                .transpose()?
+                .unwrap_or_default();
             scene.routes = Arc::new(GeometryRoutes::new(
                 &sorted,
                 &scene.meshes,
                 &scene.materials,
+                &regional,
                 Some(&scene.routes),
             )?);
             scene.instances = Arc::new(InstancePages::new(sorted));

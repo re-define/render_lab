@@ -10,6 +10,7 @@ layout(set=0,binding=3,std430) readonly buffer View {
     vec4 sun;
     uvec4 params;
     mat4 vp;
+    vec4 haze;
 };
 
 // Contact shadows resolve thin nearby blades against the bank and neighbouring leaves.
@@ -54,7 +55,9 @@ void main() {
     }else if((params.z & 1u)==0u){
         vec3 color=loadSceneColor(index);
         color*=mix(vec3(1.),vec3(.67,.74,.82),contact(p.xyz/p.w,length(delta)));
-        float mist=0.65*(1.0-exp(-(valley ? 0.0029 : 0.0045)*max(0.0,length(delta)-12.0)));
+        float distanceM=length(delta);
+        float mist=haze.w>0.0 ? haze.z*smoothstep(haze.x,haze.y,distanceM)
+                              : 0.65*(1.0-exp(-(valley ? 0.0029 : 0.0045)*max(0.0,distanceM-12.0)));
         storeSceneColor(index, mix(color,authoredColor(horizon+vec3(0.035,0.018,0.0)*glow),mist));
     }
 }

@@ -112,12 +112,13 @@ impl WorkingArena {
 impl Reuse {
     #[cfg(test)]
     pub fn plan(plan: &mut FramePlan, queues: usize) -> Self {
-        Self::plan_with(plan, queues, |_, _| None)
+        Self::plan_with(plan, queues, true, |_, _| None)
     }
 
     pub fn plan_with(
         plan: &mut FramePlan,
         queues: usize,
+        retain_capacity: bool,
         mut image_req: impl FnMut(ImageDesc, ImageUsage) -> Option<ImageAliasReq>,
     ) -> Self {
         let output = plan.output;
@@ -136,6 +137,9 @@ impl Reuse {
             }
         }
         let mut buffer_forbidden = forbidden.clone();
+        if retain_capacity {
+            buffer_forbidden.extend(&plan.graph.retained_capacity);
+        }
         let mut queue_clocks = [[0usize; 3]; 3];
         let mut clocks = vec![[0usize; 3]; plan.steps.len()];
         for (rank, step) in plan.steps.iter().enumerate() {
@@ -155,6 +159,7 @@ impl Reuse {
                     && !matches!(
                         access,
                         Access::ComputeWrite
+                            | Access::ComputeWriteThenRead
                             | Access::ComputeRead
                             | Access::ComputeReadWrite
                             | Access::Mesh
@@ -187,7 +192,10 @@ impl Reuse {
             } = storage
                 && let Some((
                     start,
-                    access @ (Access::ComputeWrite | Access::CopyDst | Access::RayWrite),
+                    access @ (Access::ComputeWrite
+                    | Access::ComputeWriteThenRead
+                    | Access::CopyDst
+                    | Access::RayWrite),
                 )) = intervals[index].first
                 && !buffer_forbidden.contains(&r)
             {
@@ -435,6 +443,19 @@ mod tests {
     }
 
     #[test]
+    fn retention_excludes_both_alias_leaders_and_successors_only_when_enabled() -> Result<()> {
+        for marker in [Resource(0), Resource(1)] {
+            for enabled in [false, true] {
+                let mut plan = graph(Queue::Compute, false, false)?;
+                plan.commands.graph.retain_buffer_capacity(marker);
+                let reuse = Reuse::plan_with(&mut plan, 1, enabled, |_, _| None);
+                assert_eq!(reuse.groups.is_empty(), enabled);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn smaller_successor_reuses_capacity_only_after_all_readers() -> Result<()> {
         for (ordered, expected) in [(true, true), (false, false)] {
             let mut p = graph(Queue::Graphics, ordered, false)?;
@@ -620,7 +641,7 @@ mod tests {
         g.set_output(output);
 
         let mut plan = g.compile()?;
-        let reuse = Reuse::plan_with(&mut plan, 1, |desc, _| {
+        let reuse = Reuse::plan_with(&mut plan, 1, true, |desc, _| {
             let bpp = match desc.format {
                 ImageFormat::Rgba32Float => 16u64,
                 ImageFormat::Rgba8 => 4u64,

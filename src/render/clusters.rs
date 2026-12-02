@@ -1,6 +1,6 @@
 //! Resident cluster LOD with GPU spatial traversal, hybrid 4x4x4 voxel bricks, and two-phase Hi-Z rasterization.
 use crate::render::*;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Vec3};
 use meshoptimizer_rs::{Workspace, clusterlod as cl};
 use std::{
@@ -12,25 +12,31 @@ use std::{
 };
 pub mod archive;
 mod bvh;
+pub(crate) mod count_visible;
 pub(crate) use bvh::MixedHierarchy;
 mod foliage;
 mod gpu;
 pub mod paging;
 pub mod plant;
+mod shadow_budget;
 pub use crate::scene::ORDINARY;
 pub use paging::{
     REGION_BINDINGS_SETTING, RegionClusterBinding, STREAM_BUDGET_SETTING, StreamBudgetConfig,
     set_region_bindings, set_stream_budget,
 };
 pub const VISUALIZE: &str = "lab.cluster_lod.visualize";
+/// Optional per-scene override for the ray geometry page budget.
+pub const SHADOW_PAGE_BUDGET: &str = "lab.cluster_lod.shadow_page_budget";
 /// RGB colors of the meshlet generation shown in the viewport legend.
 pub const LOD_COLORS: [u32; 10] = [
     0x39d49b, 0x4ea5ff, 0xffce4b, 0xfa7645, 0xcc6ff6, 0x20cfd9, 0xf46ea5, 0x8ad24a, 0xaa91fa,
     0xf9eed5,
 ];
 pub const SETTING: &str = "lab.cluster_lod.pixel_error";
+/// Half-open [first, end) range of regional mesh tags whose final opaque pixels are counted.
+pub const COUNTED_REGION_TAGS: &str = "engine.clusters.counted_region_tags";
 pub(crate) const SNAPSHOT: crate::render::SnapshotComponent = crate::render::SnapshotComponent {
-    related_settings: &[VISUALIZE, STREAM_BUDGET_SETTING, REGION_BINDINGS_SETTING],
+    related_settings: &[VISUALIZE, SHADOW_PAGE_BUDGET],
     ..crate::render::SnapshotComponent::setting(SETTING)
 };
 
@@ -40,7 +46,7 @@ pub fn prepare(world: &mut World) -> Result<()> {
 
 pub fn prepare_selected(world: &mut World, select: impl Fn(Id, &Entity) -> bool) -> Result<()> {
     let mut staged = world.clone();
-    let palette_meshes: std::collections::BTreeSet<Id> = staged
+    let mut palette_meshes: std::collections::BTreeSet<Id> = staged
         .entities
         .values()
         .filter_map(|e| e.instance.as_ref())
@@ -52,6 +58,20 @@ pub fn prepare_selected(world: &mut World, select: impl Fn(Id, &Entity) -> bool)
         })
         .map(|inst| inst.mesh)
         .collect();
+    // A streamed prototype might have no ordinary Instance at cook time. Its integer
+    // surface tags must survive simplification just like those of directly placed meshes.
+    if let Some((_, bindings)) = staged.first_raw_component(REGION_BINDINGS_SETTING) {
+        for binding in serde_json::from_value::<Vec<RegionClusterBinding>>(bindings.clone())? {
+            if staged
+                .entities
+                .get(&binding.material)
+                .and_then(|e| e.material.as_ref())
+                .is_some_and(|m| matches!(m.pbr_map, Some(PbrMap::SurfacePalette(_))))
+            {
+                palette_meshes.insert(binding.mesh);
+            }
+        }
+    }
     for (id, e) in staged.entities.iter_mut().filter(|(id, e)| {
         e.mesh.is_some()
             && select(**id, e)
@@ -175,24 +195,89 @@ pub fn prepare_selected(world: &mut World, select: impl Fn(Id, &Entity) -> bool)
             name: "Cluster LOD".into(),
             ..Default::default()
         };
-        settings.components.insert(SETTING.into(), 1.0.into());
+        settings.components.insert(
+            SETTING.into(),
+            crate::streaming::settings::Settings::load()?
+                .cluster_pixel_error
+                .into(),
+        );
         staged.spawn(settings);
     }
     staged.validate()?;
     *world = staged;
     Ok(())
 }
+pub(crate) type SharedPagePool = Arc<Mutex<paging::ScenePagePool>>;
+
+pub(crate) fn new_shared_page_pool() -> Result<SharedPagePool> {
+    Ok(Arc::new(Mutex::new(paging::ScenePagePool::new(
+        crate::streaming::settings::Settings::load()?,
+    ))))
+}
+
 pub struct ClusterLod {
+    default_pixel_error: f32,
+    shadow_budget: shadow_budget::Settings,
     cache: Mutex<BTreeMap<MeshId, Arc<bvh::Packed>>>,
-    pager: Mutex<paging::ScenePagePool>,
+    pager: SharedPagePool,
+    region_tables: [Mutex<gpu::RegionTables>; 2],
+    hiz_origin: [Mutex<Option<[i64; 2]>>; 2],
     history: u64,
 }
 impl Default for ClusterLod {
     fn default() -> Self {
+        Self::configured().unwrap_or_else(|_| {
+            let policy = *crate::streaming::settings::EMBEDDED;
+            Self::with_policy_and_pager(
+                policy,
+                shadow_budget::Settings::embedded(),
+                Arc::new(Mutex::new(paging::ScenePagePool::new(policy))),
+            )
+        })
+    }
+}
+impl ClusterLod {
+    fn pixel_error(&self, s: &Snapshot) -> Result<f32> {
+        let threshold = s
+            .scene
+            .setting(SETTING)
+            .map(|v| v.as_f64().context("cluster pixel error must be numeric"))
+            .transpose()?
+            .map_or(self.default_pixel_error, |v| v as f32);
+        ensure!(
+            threshold.is_finite() && threshold >= 0.,
+            "pixel error must be finite and non-negative"
+        );
+        Ok(threshold)
+    }
+    pub fn configured() -> Result<Self> {
+        let policy = crate::streaming::settings::Settings::load()?;
+        Ok(Self::with_policy_and_pager(
+            policy,
+            shadow_budget::Settings::load()?,
+            Arc::new(Mutex::new(paging::ScenePagePool::new(policy))),
+        ))
+    }
+    pub(crate) fn configured_with_pager(pager: SharedPagePool) -> Result<Self> {
+        Ok(Self::with_policy_and_pager(
+            crate::streaming::settings::Settings::load()?,
+            shadow_budget::Settings::load()?,
+            pager,
+        ))
+    }
+    fn with_policy_and_pager(
+        policy: crate::streaming::settings::Settings,
+        shadow_budget: shadow_budget::Settings,
+        pager: SharedPagePool,
+    ) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Self {
             cache: Mutex::default(),
-            pager: Mutex::default(),
+            region_tables: Default::default(),
+            hiz_origin: Default::default(),
+            pager,
+            default_pixel_error: policy.cluster_pixel_error,
+            shadow_budget,
             history: NEXT.fetch_add(1, Ordering::Relaxed),
         }
     }
@@ -202,15 +287,7 @@ impl GeometrySelection for ClusterLod {
         let (Some(groups), Some(clusters)) = (&e.hierarchy, &e.meshlets) else {
             return AllTriangles.triangles(e, model, s);
         };
-        let threshold = s
-            .scene
-            .setting(SETTING)
-            .and_then(|x| x.as_f64())
-            .unwrap_or(1.) as f32;
-        ensure!(
-            threshold.is_finite() && threshold >= 0.,
-            "pixel error must be finite and non-negative"
-        );
+        let threshold = self.pixel_error(s)?;
         let scale = cl::cut::max_scale(glam::Mat3::from_mat4(model).transpose().to_cols_array_2d());
         let focal = s.extent[1] as f32 * 0.5 / 25f32.to_radians().tan();
         let mut refine = vec![true; groups.len()];

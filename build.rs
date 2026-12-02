@@ -10,6 +10,7 @@ use std::{
     },
 };
 fn main() {
+    export_builtin_presets();
     build_storage();
     build_ngx();
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
@@ -32,6 +33,7 @@ fn main() {
         "vsm_skin_jobs.comp",
         "vsm_raster_skinned.comp",
         "city_vsm_resolve.comp",
+        "regional_vsm_resolve.comp",
         "forest_stream_cut.comp",
         "forest_stream_bvh.comp",
         "forest_stream_requests.comp",
@@ -45,6 +47,11 @@ fn main() {
         "forest_stream.frag",
         "forest_stream_resolve.comp",
         "plain.mesh",
+        "alpha_mask.frag",
+        "raster_color.frag",
+        "retained_buffer_probe.comp",
+        "blend_bins.comp",
+        "blend_resolve.comp",
         "ordinary_cull.comp",
         "ordinary_work.comp",
         "ordinary.mesh",
@@ -54,6 +61,7 @@ fn main() {
         "outline_edges.comp",
         "visibility.frag",
         "classify.comp",
+        "count_region_visibility.comp",
         "tone_map.comp",
         "taa.comp",
         "allocate.comp",
@@ -80,6 +88,8 @@ fn main() {
         "mega_shadow.rgen",
         "mega_shadow.rahit",
         "mega_probe.rgen",
+        "mega_budget_probe.rgen",
+        "mega_budget_probe.rahit",
         "gi12_mega.rgen",
         "gi12_hit.rmiss",
         "gi12_hit.rchit",
@@ -116,6 +126,9 @@ fn main() {
         "brick_resolve.comp",
         "brick_compare.comp",
         "brick_clas.comp",
+        "shadow_cut_cost.comp",
+        "shadow_cut_priority.comp",
+        "shadow_cut_admit.comp",
         "plants.comp",
         "surface_motion.comp",
         "motion_view.comp",
@@ -129,6 +142,16 @@ fn main() {
         "dissolve.frag",
     ];
     let variants: &[(&str, &str, &[&str])] = &[
+        (
+            "regional_surface_tail.comp",
+            "surface_tail.comp",
+            &["-DREGIONAL_SLOTS"],
+        ),
+        (
+            "retained_buffer_append.comp",
+            "retained_buffer_probe.comp",
+            &["-DAPPEND_PROBE"],
+        ),
         ("city_gi.comp", "city.comp", &["-DCITY_GI"]),
         (
             "character_gi.comp",
@@ -137,6 +160,16 @@ fn main() {
         ),
         ("ordinary_placed.comp", "ordinary_slots.comp", &["-DPLACED"]),
         ("vsm_actor_mark.comp", "vsm_mark.comp", &["-DACTOR_DEPTH"]),
+        (
+            "vsm_raster_region.comp",
+            "vsm_raster.comp",
+            &["-DVSM_REGIONAL"],
+        ),
+        (
+            "regional_vsm_resolve_hdr.comp",
+            "regional_vsm_resolve.comp",
+            &["-DHDR"],
+        ),
         (
             "vsm_raster_triangles.comp",
             "vsm_raster.comp",
@@ -189,6 +222,23 @@ fn main() {
             &["-DGI_STUDY", "-DGROUND"],
         ),
         ("dissolve.mesh", "plain.mesh", &["-DDISSOLVE"]),
+        ("alpha_mask.mesh", "plain.mesh", &["-DALPHA_MASK"]),
+        ("district.mesh", "plain.mesh", &["-DDISTRICT_HLOD"]),
+        (
+            "blend_resolve_hdr.comp",
+            "blend_resolve.comp",
+            &["-DHDR_OUTPUT"],
+        ),
+        (
+            "blend_resolve_motion.comp",
+            "blend_resolve.comp",
+            &["-DMOTION_OUTPUT"],
+        ),
+        (
+            "blend_resolve_hdr_motion.comp",
+            "blend_resolve.comp",
+            &["-DHDR_OUTPUT", "-DMOTION_OUTPUT"],
+        ),
         ("river_previous.comp", "river_surface.comp", &["-DPREVIOUS"]),
         (
             "river_ground.comp",
@@ -287,6 +337,7 @@ fn main() {
         ),
         ("toon_scene.comp", "toon.comp", &["-DSCENE_LIGHTING"]),
         ("mega_finalize.comp", "mega_clusters.comp", &["-DFINALIZE"]),
+        ("shadow_cut_roots.comp", "brick_clas.comp", &["-DROOT_CUT"]),
         (
             "mega_barycentric.comp",
             "restir_surface.comp",
@@ -403,6 +454,54 @@ fn main() {
         }
     }
     compile_shaders_parallel(&compiler, &compiler_id, &out_dir, &shader_sources, &jobs);
+}
+
+// Preserve the public compile-time preset constants without keeping another copy of their values.
+fn export_builtin_presets() {
+    fn module(name: &str) -> serde_json::Value {
+        let path = Path::new("config").join(name);
+        println!("cargo:rerun-if-changed={}", path.display());
+        let bytes = fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        serde_json::from_slice(&bytes).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()))
+    }
+    let city = module("citadel.json");
+    let streaming = module("streaming.json");
+    let movement = module("movement.json");
+    let animation = module("animation.json");
+    let physics = module("physics.json");
+    let forest = &streaming["woodland"];
+    let constants = format!(
+        "pub const CITADEL_NPCS: usize = {city_npcs};\n\
+         pub const CITADEL_SECONDS: f32 = {seconds}f32;\n\
+         pub const FOREST_NPCS: usize = {forest_npcs};\n\
+         pub const FOREST_PIXEL_ERROR: f32 = {pixels}f32;\n\
+         pub const WALKABLE_NORMAL_Y: f32 = {slope}f32;\n\
+         pub const DEFAULT_DECAY_RATE: f32 = {decay}f32;\n\
+         pub const DEFAULT_HORIZON_SECONDS: f32 = {horizon}f32;\n\
+         pub const PLATE_MASS: f32 = {plate_mass}f32;\n",
+        slope = movement["walkable_normal_y"]
+            .as_f64()
+            .expect("movement.walkable_normal_y"),
+        decay = animation["inertial_decay_per_s"]
+            .as_f64()
+            .expect("animation.inertial_decay_per_s"),
+        horizon = animation["inertial_horizon_s"]
+            .as_f64()
+            .expect("animation.inertial_horizon_s"),
+        plate_mass = physics["spring"]["mass_kg"]
+            .as_f64()
+            .expect("physics.spring.mass_kg"),
+        city_npcs = city["default_npcs"].as_u64().expect("citadel.default_npcs"),
+        seconds = city["tour_seconds"].as_f64().expect("citadel.tour_seconds"),
+        forest_npcs = forest["default_npcs"]
+            .as_u64()
+            .expect("woodland.default_npcs"),
+        pixels = forest["pixel_error"]
+            .as_f64()
+            .expect("woodland.pixel_error"),
+    );
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    fs::write(out.join("builtin_presets.rs"), constants).expect("write built-in preset constants");
 }
 
 struct ShaderJob<'a> {

@@ -109,6 +109,8 @@ impl SilverMatcher {
         dt: f32,
         mut previous_local: impl FnMut(usize, Id) -> Result<TransformTRS>,
     ) -> Result<(Mat4, Vec<TransformTRS>)> {
+        #[cfg(test)]
+        let _timer = crate::cpu_probe::time("Intent sample_pose_trs");
         ensure!(
             p.sample < self.poses.len()
                 && (0. ..1.).contains(&p.fraction)
@@ -192,6 +194,7 @@ impl SilverMatcher {
         }
         let target_hip = p.hip_origin + rig.hip_offset(pose.hip.lerp(after.hip, p.fraction));
         let mut joints = Vec::with_capacity(p.bones.len());
+        let decay_rate = crate::config::simulation::animation().inertial_decay_per_s;
         for (i, &bone) in p.bones.iter().enumerate() {
             let prev_trs = previous_local(i, bone)?;
             let previous = prev_trs.rotation;
@@ -210,7 +213,8 @@ impl SilverMatcher {
                 });
                 previous
             } else if let Some(blend) = &p.transition {
-                Quat::from_scaled_axis(blend.joints[i].at(blend.elapsed)) * target
+                Quat::from_scaled_axis(blend.joints[i].at_with_rate(blend.elapsed, decay_rate))
+                    * target
             } else {
                 target
             };
@@ -219,9 +223,9 @@ impl SilverMatcher {
                     blend.hip.value = translation - target_hip;
                 } else {
                     translation = target_hip
-                        + p.transition
-                            .as_ref()
-                            .map_or(Vec3::ZERO, |blend| blend.hip.at(blend.elapsed));
+                        + p.transition.as_ref().map_or(Vec3::ZERO, |blend| {
+                            blend.hip.at_with_rate(blend.elapsed, decay_rate)
+                        });
                 }
             }
             joints.push(TransformTRS::new(translation, rotation, prev_trs.scale));

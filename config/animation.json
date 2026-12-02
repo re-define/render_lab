@@ -1,0 +1,10 @@
+{
+  "simulation_lod_enabled": true,
+  "full_distance_m": 28.0,
+  "medium_distance_m": 65.0,
+  "silver_drive_rate_per_s": 14.0,
+  "silver_brake_rate_per_s": 17.0,
+  "silver_turn_rate_per_s": 11.0,
+  "inertial_decay_per_s": 24.0,
+  "inertial_horizon_s": 0.4
+}

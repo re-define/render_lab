@@ -250,6 +250,17 @@ impl SceneExtractor {
             match kind {
                 EntityWrite::Structure => unreachable!(),
                 EntityWrite::Inspect => {
+                    let key = crate::render::clusters::REGION_BINDINGS_SETTING;
+                    if (entity.components.contains_key(key)
+                        || self
+                            .dependencies
+                            .components
+                            .get(key)
+                            .is_some_and(|v| v.id == id))
+                        && world.first_raw_component(key).map(|(_, v)| v) != scene.setting(key)
+                    {
+                        return Ok(None);
+                    }
                     if !Entities::inspectable(entity)
                         || entity.parent != self.transforms.get(id).unwrap().parent
                         || !scene.same_bindings(id, entity)
@@ -260,6 +271,9 @@ impl SceneExtractor {
                 EntityWrite::Component(key)
                 | EntityWrite::TypedMembership(key)
                 | EntityWrite::TypedValue(key) => {
+                    if key == crate::render::clusters::REGION_BINDINGS_SETTING {
+                        return Ok(None);
+                    }
                     dirty_components.extend(self.dependencies.settings_readers(key));
                     let Some(spec) = self.registry.get(key) else {
                         // Existing typed state preserves entity membership and raw render settings.
@@ -327,6 +341,13 @@ impl SceneExtractor {
                 && let Some(material) = &entity.material
                 && scene.materials[&MaterialId(id)].as_ref() != material
             {
+                // Cluster visibility only handles opaque geometry. A coverage mode change
+                // can move every instance using this material between geometry routes.
+                if (scene.materials[&MaterialId(id)].alpha_mode == AlphaMode::Opaque)
+                    != (material.alpha_mode == AlphaMode::Opaque)
+                {
+                    return Ok(None);
+                }
                 Arc::make_mut(&mut scene.materials)
                     .insert(MaterialId(id), Arc::new(material.clone()));
             }

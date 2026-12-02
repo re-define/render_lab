@@ -211,9 +211,7 @@ pub(in crate::experiments) fn citadel_population(roles: &[CitadelRole]) -> Resul
                 }
                 if let Some(old) = seed.typed_component::<ProposedMotion>(actor, PROPOSED)? {
                     let mut proposed = *old;
-                    if let Some(grip) = &mut proposed.grip {
-                        grip.support = map(grip.support);
-                    }
+                    proposed.remap_attachments(map);
                     w.set_typed_component(actor_id, PROPOSED, proposed);
                 }
                 c.finger.iter_mut().for_each(|m| m.joint = map(m.joint));
@@ -612,9 +610,7 @@ fn populate(
         }
         if let Some(old) = seed.typed_component::<ProposedMotion>(actor, PROPOSED)? {
             let mut proposed = *old;
-            if let Some(grip) = &mut proposed.grip {
-                grip.support = map(grip.support);
-            }
+            proposed.remap_attachments(map);
             w.set_typed_component(map(actor), PROPOSED, proposed);
         }
         c.finger.iter_mut().for_each(|m| m.joint = map(m.joint));

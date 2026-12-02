@@ -1,19 +1,13 @@
-# 与 Unreal Engine 5.8 / UE6 的架构对照
+# Unreal 术语与 Render Lab 实现对照
 
-本文对照 Unreal Engine 5.8（含实验性 Mover 2.0、UAF / AnimNext、Nanite Foliage 与 MegaLights / Lumen 路线）梳理 Render Lab 在同类问题上的架构取舍与代码入口。
+当需求用 Mover、Motion Matching 或 RDG 描述时，可以用下表定位本仓库的调用链与验证入口。Epic 文档解释术语，本仓库的源码和测试决定可依赖的行为。
 
-## 子系统逐项对照
-
-| 领域 | Unreal Engine 5.8 / UE6 方案 | Render Lab 当前实现 | 代码入口 |
-| --- | --- | --- | --- |
-| **运动框架（Mover）** | Mover 2.0：输入生产 `FMoverInputCmdContext` → 模式模拟生成 `FProposedMove` → 后端提交 `FMoverSyncState`，支持相机相对与重力方向任意化。 | `MovementControls`（`InputSpace::CameraRelative` + `FacingMode::{OrientToMovement, Strafe}`）→ 60 Hz `Prepare` 产出带单调步号的 `ProposedMotion`（含零跨步延迟扶手 `GripSupport`）→ 物理求解器提交 `ResolvedMotion`；`MotionPolicy` + `RootWriter` 编译/装配期静态杜绝双源写根冲突。 | [src/movement.rs](../../src/movement.rs) · [movement/character.rs](../../src/movement/character.rs) |
-| **动画系统（UAF / AnimNext）** | UAF：以可组合 `TraitStack`（`Base` / `Additive` / `Override`）取代传统状态机蓝图，经 `IUpdate` 遍历生成任务计划再在 `TransformArray` 上执行 `IEvaluate`，通过 `MoverDataInterface`、`SyncGroup` 与 `InjectionSite` 通信。 | `src/animation/` 原生实现声明式 `PoseGraph { parameters, base, traits }`，编译融合相邻旋转层；运行期 `PoseProgram::update` 读取 `MoverDataInterface`、`ParameterBag`、`SyncGroupTable`、`InjectedPose` 与三级 `SimLod` 输出字节码 `EvaluationPlan`，在 `TransformTRS` 空间执行稀疏子树 FK、1D BlendSpace、局部叠加与 C1 惯性化。 | [src/animation/graph.rs](../../src/animation/graph.rs) · [src/animation/vm.rs](../../src/animation/vm.rs) |
-| **物理、人群与次级肢体** | Chaos 刚体/角色约束、MassCrowd 避障、Chaos Cloth / RigidBody AnimNode（RBAN）次级物理骨骼。 | 共享 `CollisionWorld` 扫掠盒体 BVH、任意六面 `SupportFace`、`SpringSet` 多占据者确定性踏板归约、`AngularBody` 李群中点陀螺积分、`CrowdSnapshot` RVO 避障 + 胶囊体分离，以及含 `TorsoCapsule` 自碰撞与保扭转回写的 120 Hz XPBD `LimbIsland`。 | [src/physics.rs](../../src/physics.rs) · [physics/articulation.rs](../../src/physics/articulation.rs) |
-| **层级簇、体素植被与流式** | Nanite 网格簇 DAG + Nanite Foliage 远景体素立体表示 + 虚拟纹理流式池。 | 近景 `VK_EXT_mesh_shader` 三角形簇 + 远景保叶面积法线分布的 4³ 稀疏体素砖块 Compute DDA 光栅；三级区域/碰撞/GPU 页流式驻留确保角色在未就绪区块前自动挂起时钟而不穿地。 | [render/clusters.rs](../../src/render/clusters.rs) · [src/streaming.rs](../../src/streaming.rs) |
-| **全局光照与虚拟阴影** | Lumen（屏幕空间追踪 + 表面缓存 / 硬件光追）+ 16×16 Clipmap VSM（静态与动态页分离缓存）。 | Reverse-Z 64 位可见性缓冲 + ReSTIR DI + GI-1.2（7 步 `intersectScreen` 屏幕深度预追踪 + 硬件光追世界哈希辐射度缓存）+ 共享 5 级 Clipmap VSM（同时支持森林代理与动态蒙皮角色脏页增量光栅）。 | [render/lighting.rs](../../src/render/lighting.rs) · [render/vsm.rs](../../src/render/vsm.rs) |
-| **ECS、RDG 与 Groom** | MassEntity 原型块存储、UE RDG 子资源屏障与瞬态别名、Niagara Groom XPBD Cosserat 杆发丝。 | `TypedPool` CoW 稀疏集稠密列 + 高刷 `clock_alpha` 子步渲染插值；RDG 字节区间与 `(mip, layer)` 子资源追踪、`ImageArena` 瞬态图像别名、SPIR-V 反射与基于实测 GPU 时间戳的异步计算分流；120 Hz GPU XPBD 引导发丝模拟。 | [scene/pool.rs](../../src/scene/pool.rs) · [src/rdg.rs](../../src/rdg.rs) · [experiments/hair.rs](../../src/experiments/hair.rs) |
-
-## 核心设计取舍总结
-
-- **确定性与可回滚优先**：相比通用商业引擎允许脚本在任意回调中直接改写 Actor 变换，Render Lab 通过 `SystemContext` 暂存写入、固定时钟截止时间排序与单子步失败原子回滚，使多线程调度、存档续跑与离线录制在单 worker 与 16 worker 下保持严格可复现。
-- **按实验复杂度裁剪抽象**：保留 UAF `TraitStack` 两阶段 VM、Mover 请求/决议契约、RDG 子资源别名与通用 VSM 等决定扩展上限的核心机制，同时避免引入重量级编辑器反射或复杂凸多面体 GJK/EPA 求解器，保持全栈代码精炼可验证。
+| 要解决的问题 | Render Lab 中实际运行的路径 | 对接时需要验证的边界 |
+| --- | --- | --- |
+| 角色移动与反馈 | 意图生产者写 `ProposedMotion`，`CharacterMover` 在固定子步求解支撑、位移和动量，动画读取 `ResolvedMotion`。本地调度器支持子步事务和时钟状态恢复。 | Epic 的 Mover 文档还讨论网络回滚。需要做联机预测时，应单独设计输入序号、远端状态校正与重放测试。[Epic Mover](https://dev.epicgames.com/documentation/unreal-engine/mover-in-unreal-engine?lang=en-US) · [本地角色契约](../../src/movement/character.rs) |
+| 动作匹配与组合姿态 | Silver Wolf 的查询在已烘焙特征库中选帧，场景把结果交给本地 JSON 姿态图。图可叠加动作、按权重与 LOD 选择 IK 或程序化节点。 | 移植内容需要骨骼语义映射、匹配特征连续性和动作相位对齐。文件格式与数据校验由本仓库定义。[Epic Pose Search 调试](https://dev.epicgames.com/documentation/unreal-engine/motion-matching-debugging-in-unreal-engine) · [本地查询](../../src/experiments/motion/silver/search.rs) · [求值器](../../src/animation/vm.rs) |
+| 角色、刚体与人群接触 | 胶囊对场景盒进行扫掠；网格处理角色水平分离；可选二连杆岛处理肢体的次级摆动。 | 普通物体间的接触流形、堆叠和基于接触力臂的角冲量仍需实现。广场使用预设航点和局部避让。[物理查询](../../src/physics/world.rs) · [人群分离](../../src/physics/crowd.rs) · [行为边界](../architecture/character-motion.md) |
+| 虚拟几何、纹理与区域驻留 | 簇层级选取细节，页池处理 GPU 几何数据；CPU 的世界索引与驻留器处理相机、角色周围的区域文件。 | 城市与森林采用不同数据产品。比较时应记录实际请求、驻留页与回退几何，避免把源三角数当作每帧绘制量。[Epic 图形专题](https://dev.epicgames.com/documentation/en-us/unreal-engine/designing-visuals-rendering-and-graphics-with-unreal-engine) · [本地虚拟资源](../algorithms/virtual-resources.md) · [区域驻留](../architecture/entity-resource-streaming.md) |
+| 动态照明与虚拟阴影 | 本地可见性路径可组合 IBL、ReSTIR 与 VSM，Citadel 中的蒙皮几何还可参与阴影与光追。 | 比较输出时记录相机、阴影范围、遮挡物和光追设备能力，分别验证历史页与姿态的更新。[Epic 阴影](https://dev.epicgames.com/documentation/unreal-engine/shadowing-in-unreal-engine?lang=en-US) · [本地可见性与照明](../algorithms/visibility-lighting.md) |
+| 渲染图与执行 | 本地 RDG 收集资源访问和 Pass，编译依赖、资源生命期与同步，再由 Vulkan 后端录制命令。 | 跨队列、瞬态复用与着色器资源访问需要以实际图和设备测试验证。[Epic RDG](https://dev.epicgames.com/documentation/unreal-engine/render-dependency-graph-in-unreal-engine) · [本地 RDG](../architecture/render-graph.md) |
+| 实体与发丝 | 世界维护类型化组件和增量快照；发丝实验单独发布引导发丝模拟与渲染任务。 | 角色发布的骨骼布局、渲染快照和发丝资源有各自的寿命。移植新效果时应先声明各自的生产者、时钟和渲染图读写。[组件池](../../src/scene/pool.rs) · [发丝实验](../../src/experiments/hair.rs) |

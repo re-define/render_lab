@@ -1,0 +1,72 @@
+{
+  "simulation_hz": 30,
+  "route_seconds": 90.0,
+  "origin": [
+    31248,
+    -31248
+  ],
+  "rounds": [
+    {
+      "frames": 2701,
+      "dispatched": 456,
+      "published": 456,
+      "bytes": 271296,
+      "max_pending": 8,
+      "max_failed": 0,
+      "max_uncovered": 0,
+      "max_partial": 0,
+      "max_coarse": 55,
+      "max_terrain_holes": 0,
+      "max_unbound_proxies": 0,
+      "max_detail": 38,
+      "coldest_frame_missing_pages": 44,
+      "actor_migrations": 2,
+      "peak_actors": 2
+    },
+    {
+      "frames": 2701,
+      "dispatched": 386,
+      "published": 386,
+      "bytes": 230880,
+      "max_pending": 4,
+      "max_failed": 0,
+      "max_uncovered": 0,
+      "max_partial": 0,
+      "max_coarse": 25,
+      "max_terrain_holes": 0,
+      "max_unbound_proxies": 0,
+      "max_detail": 38,
+      "coldest_frame_missing_pages": 0,
+      "actor_migrations": 2,
+      "peak_actors": 2
+    }
+  ],
+  "actors": {
+    "281475976710666": {
+      "crossings": 4,
+      "sector_crossings": 4,
+      "sleeps": 2,
+      "wakes": 2,
+      "max_restore_shift_m": 0.0,
+      "max_restore_phase_change": 0.0,
+      "max_restore_progress_change_m": 0.0
+    },
+    "281475976710667": {
+      "crossings": 0,
+      "sector_crossings": 0,
+      "sleeps": 2,
+      "wakes": 2,
+      "max_restore_shift_m": 0.0,
+      "max_restore_phase_change": 0.0,
+      "max_restore_progress_change_m": 0.0
+    }
+  },
+  "observed_actor_ids": [
+    281475976710666,
+    281475976710667
+  ],
+  "restored_actor_ids": [
+    281475976710666,
+    281475976710667
+  ]
+}

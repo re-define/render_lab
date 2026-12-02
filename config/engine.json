@@ -1,0 +1,6 @@
+{
+  "min_workers": 2,
+  "max_workers": 16,
+  "pending_frame_poll_ms": 1,
+  "stream_idle_poll_ms": 100
+}

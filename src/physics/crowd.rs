@@ -58,9 +58,6 @@ impl PlanarGrid {
     }
 }
 
-/// Neighbor search radius used by crowd steering; also the grid cell size.
-const NEIGHBOR_CELL: f32 = 2.6;
-
 /// One participant in horizontal capsule-vs-capsule separation (world space).
 #[derive(Clone, Copy, Debug)]
 pub struct SeparationBody {
@@ -129,7 +126,10 @@ pub struct CrowdSnapshot {
 
 impl CrowdSnapshot {
     pub fn new(proxies: Vec<CharacterProxy>) -> Self {
-        let grid = PlanarGrid::build(NEIGHBOR_CELL, proxies.iter().map(|p| p.world_pos));
+        let grid = PlanarGrid::build(
+            crate::config::simulation::movement().crowd_neighbor_radius_m,
+            proxies.iter().map(|p| p.world_pos),
+        );
         Self {
             proxies: Arc::new(proxies),
             grid: Arc::new(grid),
@@ -138,6 +138,18 @@ impl CrowdSnapshot {
 
     pub fn proxies(&self) -> &[CharacterProxy] {
         &self.proxies
+    }
+
+    pub(crate) fn rebased(&self, shift: Vec3) -> Self {
+        Self::new(
+            self.proxies
+                .iter()
+                .map(|p| CharacterProxy {
+                    world_pos: p.world_pos - shift,
+                    ..*p
+                })
+                .collect(),
+        )
     }
 
     /// Characters within `max_dist` (XZ) and a similar height band, in ascending snapshot order.

@@ -35,12 +35,13 @@ fn main() -> Result<()> {
         .map(|v| v.parse::<u32>())
         .transpose()?
         .unwrap_or(1280);
+    let (default_pixels, default_npcs) = streaming::woodland_defaults()?;
     let pixel_error = args.next().map(|v| v.parse::<f32>()).transpose()?;
     let npcs = args
         .next()
         .map(|v| v.parse::<usize>())
         .transpose()?
-        .unwrap_or(streaming::DEFAULT_NPCS);
+        .unwrap_or(default_npcs);
     ensure!(
         (1..=1800).contains(&frames) && (32..=1920).contains(&width) && args.next().is_none(),
         "usage: world_residency {{library|library-paging|library-bench}} DIR [FRAMES] [WIDTH] [LIBRARY_PIXEL_ERROR] [NPC_COUNT]"
@@ -53,10 +54,7 @@ fn main() -> Result<()> {
             "MP4 needs even dimensions"
         );
     }
-    let world = streaming::woodland_population(
-        pixel_error.unwrap_or(streaming::DEFAULT_PIXEL_ERROR),
-        npcs,
-    )?;
+    let world = streaming::woodland_population(pixel_error.unwrap_or(default_pixels), npcs)?;
     let total = world.regions.as_ref().unwrap().placements();
     let mut engine = experiments::open(world)?;
     engine.set_ordered_completions(true);

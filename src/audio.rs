@@ -11,7 +11,13 @@ use std::{
     },
 };
 
-const MAX_VOICES: usize = 16;
+const AUDIO_FILE: &str = include_str!("../config/audio.json");
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MixerSettings {
+    max_voices: usize,
+    initial_volume: f32,
+}
 pub type VoiceId = u64;
 
 enum Output {
@@ -44,6 +50,7 @@ impl Output {
 }
 
 pub struct Audio {
+    max_voices: usize,
     voices: BTreeMap<VoiceId, Sink>,
     output: Option<Output>,
     next_id: VoiceId,
@@ -54,18 +61,31 @@ pub struct Audio {
 }
 impl Default for Audio {
     fn default() -> Self {
+        Self::from_settings(serde_json::from_str(AUDIO_FILE).expect("built-in audio.json"))
+    }
+}
+impl Audio {
+    /// Apply deployment settings without opening an output device.
+    pub fn configured() -> Result<Self> {
+        let cfg: MixerSettings = crate::config::module("audio.json", AUDIO_FILE)?;
+        ensure!(
+            cfg.max_voices > 0 && (0.0..=1.0).contains(&cfg.initial_volume),
+            "audio.json needs positive max_voices and initial_volume in 0..=1"
+        );
+        Ok(Self::from_settings(cfg))
+    }
+    fn from_settings(cfg: MixerSettings) -> Self {
         Self {
+            max_voices: cfg.max_voices,
             voices: BTreeMap::new(),
             output: None,
             next_id: 1,
-            volume: 0.35,
+            volume: cfg.initial_volume,
             paused: false,
             scene_cues: false,
             last_error: None,
         }
     }
-}
-impl Audio {
     pub fn set_scene_cues(&mut self, enabled: bool) {
         self.scene_cues = enabled;
     }
@@ -83,8 +103,9 @@ impl Audio {
     pub fn play(&mut self, clip: &AudioClip) -> Result<VoiceId> {
         self.update();
         ensure!(
-            self.voices.len() < MAX_VOICES,
-            "all {MAX_VOICES} audio voices are in use"
+            self.voices.len() < self.max_voices,
+            "all {} audio voices are in use",
+            self.max_voices
         );
         let output = match &self.output {
             Some(output) => output,
@@ -158,8 +179,9 @@ impl Audio {
         };
         let ids: Vec<_> = self.voices.keys().copied().collect();
         let mut status = format!(
-            "Audio {device} · voices {}/{MAX_VOICES} {ids:?} · volume {:.2} · {} · scene cues {}",
+            "Audio {device} · voices {}/{} {ids:?} · volume {:.2} · {} · scene cues {}",
             ids.len(),
+            self.max_voices,
             self.volume,
             if self.paused { "paused" } else { "playing" },
             if self.scene_cues { "on" } else { "off" }

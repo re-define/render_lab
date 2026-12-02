@@ -7,18 +7,13 @@ layout(binding=2,std430) readonly buffer Directory {uvec4 bins[];};
 layout(binding=3,std430) readonly buffer Members {uint casters[];};
 layout(binding=4,std430) readonly buffer Geometry {vec4 positions[];};
 layout(binding=5,std430) buffer Pool {uint depths[];};
-float cross2(vec2 a,vec2 b){return a.x*b.y-a.y*b.x;}
-void rasterCaster(uvec2 job,uint index){
-#ifdef VSM_TRIANGLES
-    uint vertex=(8u*casters[index]+(gl_LocalInvocationIndex/8u))*3u;
-    vec3 a=positions[vertex].xyz;
-    vec3 b=positions[vertex+1u].xyz,c=positions[vertex+2u].xyz;
-#else
-    uint vertex=6u*casters[index];
-    uint tri=gl_LocalInvocationIndex/8u, edge=tri%4u+1u, next=edge%4u+1u;
-    vec3 a=positions[vertex+(tri<4u?0u:5u)].xyz;
-    vec3 b=positions[vertex+edge].xyz,c=positions[vertex+next].xyz;
+#ifdef VSM_REGIONAL
+struct Caster { mat4 toSun; uvec4 range; };
+layout(binding=6,std430) readonly buffer Instances {Caster instances[];};
+layout(binding=7,std430) readonly buffer PosedGeometry {vec4 posed[];};
 #endif
+float cross2(vec2 a,vec2 b){return a.x*b.y-a.y*b.x;}
+void rasterTriangle(uvec2 job,vec3 a,vec3 b,vec3 c){
     uint n=light.limits.x,side=light.limits.y,l=job.x/(n*n);
     vec2 origin=vec2(light.levels[l].xy+ivec2(job.x%n,(job.x/n)%n));
     float width=pageWidth(l);
@@ -39,6 +34,30 @@ void rasterCaster(uvec2 job,uint index){
             atomicMax(depths[at],orderedDepth(a.z+u*ab.z+v*ac.z));
         }
     }
+}
+void rasterCaster(uvec2 job,uint index){
+#ifdef VSM_REGIONAL
+    Caster inst=instances[casters[index]];
+    for(uint tri=gl_LocalInvocationIndex/8u;tri<inst.range.y;tri+=8u){
+        uint v=inst.range.x+tri*3u;
+        vec4 a,b,c;
+        if(inst.range.z!=0u){a=posed[v];b=posed[v+1u];c=posed[v+2u];}
+        else{a=positions[v];b=positions[v+1u];c=positions[v+2u];}
+        rasterTriangle(job,(inst.toSun*a).xyz,(inst.toSun*b).xyz,(inst.toSun*c).xyz);
+    }
+#else
+#ifdef VSM_TRIANGLES
+    uint vertex=(8u*casters[index]+(gl_LocalInvocationIndex/8u))*3u;
+    vec3 a=positions[vertex].xyz;
+    vec3 b=positions[vertex+1u].xyz,c=positions[vertex+2u].xyz;
+#else
+    uint vertex=6u*casters[index];
+    uint tri=gl_LocalInvocationIndex/8u, edge=tri%4u+1u, next=edge%4u+1u;
+    vec3 a=positions[vertex+(tri<4u?0u:5u)].xyz;
+    vec3 b=positions[vertex+edge].xyz,c=positions[vertex+next].xyz;
+#endif
+    rasterTriangle(job,a,b,c);
+#endif
 }
 void main(){
     uvec2 job=dirty[gl_WorkGroupID.y];

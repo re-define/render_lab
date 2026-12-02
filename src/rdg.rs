@@ -13,7 +13,7 @@ pub(crate) use compile::ImageUsage;
 pub use compile::Plan;
 use rows::Rows;
 pub(crate) use schedule_cache::Compiler;
-pub(crate) use spirv::{validate_dispatch, validate_material_spirv};
+pub(crate) use spirv::validate_material_spirv;
 pub use types::*;
 
 use anyhow::{Context, Result, ensure};
@@ -40,6 +40,8 @@ pub struct Graph {
     pub extent: [u32; 2],
     pub(crate) display_extent: Option<[u32; 2]>,
     pub(crate) local_buffers: BTreeSet<Resource>,
+    /// Ordinary frame buffers whose private physical allocation may outlive their logical size.
+    pub(crate) retained_capacity: BTreeSet<Resource>,
     /// A frame-local work buffer keeps its allocation by name and owner across retired frames.
     pub(crate) scratch_owners: BTreeMap<Resource, u64>,
     pub(crate) stream_roots: BTreeSet<Resource>,
@@ -96,6 +98,7 @@ impl Graph {
             asset_tables: Default::default(),
             display_extent: None,
             local_buffers: Default::default(),
+            retained_capacity: Default::default(),
             scratch_owners: Default::default(),
             stream_roots: Default::default(),
             physical_pages: Default::default(),
@@ -300,6 +303,14 @@ impl Graph {
     /// Prefer mapped device-local memory for buffers that receive many GPU accesses.
     pub(crate) fn prefer_local_buffer(&mut self, buffer: Resource) {
         self.local_buffers.insert(buffer);
+    }
+
+    /// Allow a frame slot to keep a private allocation when the logical buffer shrinks.
+    /// Bindings, initialization and host reads still use this frame's declared byte range.
+    /// Contents do not become history. Dedicated resources such as histories, resident
+    /// inputs, address tables and owner-scoped scratch cannot use this policy.
+    pub fn retain_buffer_capacity(&mut self, buffer: Resource) {
+        self.retained_capacity.insert(buffer);
     }
 
     pub(crate) fn resident_input(&mut self, name: &str, data: Arc<[u8]>) -> Resource {

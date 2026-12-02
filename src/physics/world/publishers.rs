@@ -1,5 +1,5 @@
 //! Bound and dynamic `CollisionWorld` snapshot publishers for fixed-clock domains.
-use super::{COLLIDER, CollisionBinding, CollisionWorld, publish_snapshot};
+use super::{COLLIDER, CollisionBinding, publish_snapshot};
 use crate::{
     engine::{
         BoundSystems, FixedDomain, Schedule, SimulationData, SimulationSystem, SystemAccess,
@@ -69,12 +69,18 @@ pub fn register_bound(
     systems.install(schedule, spec.domain, w, COLLIDER, move |w| {
         let binding = Arc::new(CollisionBinding::new(w, actor_component)?);
         let owners: Vec<_> = binding.parents.keys().copied().collect();
-        let shape_version = w.binding_version(COLLIDER);
+        let shape_version = [
+            w.binding_version(COLLIDER),
+            w.binding_version(crate::physics::HEIGHTFIELD),
+        ];
         Ok((
             binding,
             Box::new(move |world| {
                 Ok(world.entities.component_owners(actor_component) == owners
-                    && world.binding_version(COLLIDER) == shape_version)
+                    && [
+                        world.binding_version(COLLIDER),
+                        world.binding_version(crate::physics::HEIGHTFIELD),
+                    ] == shape_version)
             }),
         ))
     })
@@ -83,7 +89,7 @@ pub fn register_bound(
 struct CachedDynamic {
     hierarchy_source: Arc<()>,
     hierarchy_revision: u64,
-    collider_version: u64,
+    collider_version: [u64; 2],
     actor_owners: Vec<Id>,
     binding: Arc<CollisionBinding>,
 }
@@ -95,12 +101,12 @@ struct DynamicPublisher {
 
 impl DynamicPublisher {
     fn resolve_binding(&self, w: &World) -> Result<Arc<CollisionBinding>> {
-        if w.entities.component_owners(COLLIDER).is_empty() {
-            return Ok(CollisionBinding::empty());
-        }
         let rev = w.entities.hierarchy_revision();
         let src = w.entities.hierarchy_source();
-        let col_ver = w.binding_version(COLLIDER);
+        let col_ver = [
+            w.binding_version(COLLIDER),
+            w.binding_version(crate::physics::HEIGHTFIELD),
+        ];
         let actors = w.entities.component_owners(self.spec.actor_component);
         let mut guard = self.cache.lock().expect("dynamic collision binding cache");
         if let Some(cached) = guard.as_ref()
@@ -141,6 +147,7 @@ impl SimulationSystem for DynamicPublisher {
 
     fn transform_targets(&self, bindings: &TransformBindings<'_>) -> Result<TransformTargets> {
         let _ = bindings.component_owners(COLLIDER)?;
+        let _ = bindings.component_owners(crate::physics::HEIGHTFIELD)?;
         let _ = bindings.component_owners(self.spec.actor_component)?;
         let binding = self.resolve_binding(bindings.world())?;
         Ok(TransformTargets {
@@ -150,13 +157,6 @@ impl SimulationSystem for DynamicPublisher {
     }
 
     fn run(&self, cx: &mut SystemContext<'_>, _: f32) -> Result<()> {
-        if cx.component_owners(COLLIDER)?.is_empty() {
-            let snapshot = cx.resource::<CollisionWorld>(self.spec.resource_key)?;
-            if snapshot.is_some_and(|q| !q.is_empty()) {
-                cx.set_resource(self.spec.resource_key, CollisionWorld::empty())?;
-            }
-            return Ok(());
-        }
         let guard = self.cache.lock().expect("dynamic collision binding cache");
         let Some(cached) = guard.as_ref() else {
             return Ok(());

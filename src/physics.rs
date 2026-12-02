@@ -4,6 +4,8 @@ mod angular;
 pub mod articulation;
 pub(crate) mod collision;
 mod crowd;
+mod heightfield;
+pub use heightfield::{HEIGHTFIELD, HeightField};
 pub mod kinematic;
 mod platforms;
 mod support;
@@ -22,6 +24,7 @@ pub use platforms::{
 use serde::{Deserialize, Serialize};
 pub use support::SupportFace;
 pub(crate) use sweep::{depenetrate_capsule, sweep_capsule};
+pub use world::queries::{Hit, QueryFilter, SensorEvent, SensorPhase, SensorTracker};
 pub use world::{
     CHARACTER_COLLISION, ColliderCandidate, CollisionPublisherSpec, CollisionWorld,
     LINEAR_COLLISION,
@@ -33,6 +36,11 @@ impl crate::scene::World {
         for &id in self.entities.component_owners(COLLIDER) {
             self.typed_component::<BoxCollider>(id, COLLIDER)?
                 .context("missing box shape")?
+                .validate()?;
+        }
+        for &id in self.entities.component_owners(HEIGHTFIELD) {
+            self.typed_component::<HeightField>(id, HEIGHTFIELD)?
+                .context("missing heightfield")?
                 .validate()?;
         }
         for &id in self.entities.component_owners(CAPSULE) {

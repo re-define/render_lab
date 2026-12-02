@@ -55,7 +55,7 @@ fn pause_freezes_new_and_existing_voices_and_finished_slots_are_reused() -> Resu
     let clip = AudioClip(SamplesBuffer::new(1, 8000, vec![0.25; 800]));
     audio.set_volume(1.)?;
     audio.set_paused(true);
-    for _ in 0..MAX_VOICES {
+    for _ in 0..audio.max_voices {
         audio.play(&clip)?;
     }
     assert!(audio.play(&clip).is_err());
@@ -70,7 +70,7 @@ fn pause_freezes_new_and_existing_voices_and_finished_slots_are_reused() -> Resu
     assert_eq!(output.iter().filter(|v| **v > 0.).count(), 800);
     audio.update();
     assert!(audio.voices.is_empty());
-    assert!(audio.play(&clip)? > MAX_VOICES as u64);
+    assert!(audio.play(&clip)? > audio.max_voices as u64);
     Ok(())
 }
 

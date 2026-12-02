@@ -316,6 +316,7 @@ pub struct Schedule {
     profile: TickProfile,
     system_profile: SystemProfile,
     phases: Vec<Phase>,
+    fixed_owners: std::collections::BTreeSet<&'static str>,
     compiled: OnceLock<std::result::Result<Plan, String>>,
 }
 #[derive(Default)]
@@ -480,6 +481,11 @@ impl Schedule {
         );
         Ok(())
     }
+    /// Only the first clock installing this shared integrator advances its free dynamics.
+    pub(crate) fn claim_shared_integrator(&mut self, key: &'static str) -> bool {
+        self.fixed_owners.insert(key)
+    }
+
     /// Plugins can register independently, in any order within a named clock. Its position
     /// relative to other phases is determined by its first registration.
     pub fn add_fixed_system(&mut self, domain: FixedDomain, system: Arc<dyn System>) -> Result<()> {

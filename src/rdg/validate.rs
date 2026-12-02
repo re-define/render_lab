@@ -13,7 +13,7 @@ impl Graph {
             ensure!(
                 matches!(
                     (&p.op, d.shader),
-                    (Op::Draw { .. }, Shader::Mesh(..))
+                    (Op::Draw { .. }, Shader::Mesh(..) | Shader::MeshRaster(..))
                         | (
                             Op::Compute { .. } | Op::ComputeIndirect { .. } | Op::RayQuery { .. },
                             Shader::Compute(_)
@@ -39,6 +39,7 @@ impl Graph {
                         Access::ComputeRead
                             | Access::ComputeSample
                             | Access::ComputeWrite
+                            | Access::ComputeWriteThenRead
                             | Access::ComputeReadWrite
                             | Access::ImageRead
                             | Access::ImageWrite
@@ -52,7 +53,8 @@ impl Graph {
             } else {
                 0
             };
-            super::spirv::validate_dispatch(d, ray_bytes)?;
+            super::spirv::validate_bindings(d, ray_bytes, self)
+                .with_context(|| format!("pass '{}'", p.name))?;
         }
         let acceleration = |r: Resource| match self.resources.get(r.0) {
             Some((_, Storage::Acceleration(shape))) => Some(*shape),
@@ -295,9 +297,19 @@ impl Graph {
                 "invalid indirect argument range"
             );
         }
-        if let Op::Draw { color, depth, .. } = p.op {
+        if let Op::Draw {
+            ref program,
+            color,
+            depth,
+            ..
+        } = p.op
+        {
             let color = self.image_desc(color).context("draw needs a color image")?;
             let depth = self.image_desc(depth).context("draw needs a depth image")?;
+            let format = match program.shader {
+                Shader::MeshRaster(_, _, state) => ImageFormat::from(state.color),
+                _ => ImageFormat::Visibility,
+            };
             ensure!(
                 color.extent == depth.extent
                     && color.mip_levels == 1
@@ -305,7 +317,7 @@ impl Graph {
                     && depth.mip_levels == 1
                     && depth.array_layers == 1
                     && color.extent.iter().all(|&n| n > 0)
-                    && color.format == ImageFormat::Visibility
+                    && color.format == format
                     && depth.format == ImageFormat::Depth,
                 "incompatible draw attachments"
             );
@@ -372,11 +384,16 @@ impl Storage {
                 a,
                 Access::DepthClear
                     | Access::DepthLoad
+                    | Access::DepthRead
                     | Access::CopySrc
                     | Access::CopyDst
                     | Access::ComputeSample
                     | Access::SdkImageRead
             ),
+            Storage::Image(ImageDesc {
+                format: ImageFormat::Rgba8 | ImageFormat::Rgba32Float,
+                ..
+            }) if matches!(a, Access::ColorClear | Access::ColorLoad) => true,
             Storage::Image(ImageDesc {
                 format: ImageFormat::Rgba8 | ImageFormat::Rgba32Float | ImageFormat::Rg16Float,
                 ..
@@ -397,6 +414,7 @@ impl Storage {
                 Access::ColorLoad
                     | Access::ColorClear
                     | Access::DepthLoad
+                    | Access::DepthRead
                     | Access::DepthClear
                     | Access::AccelerationWrite
                     | Access::AccelerationRead

@@ -1,11 +1,12 @@
 //! Shared BVH collision world and swept transform history.
 pub(crate) mod history;
 mod publishers;
+pub mod queries;
 
 pub use publishers::{CollisionPublisherSpec, register_bound, register_dynamic};
 
 use super::{
-    BoxCollider, BoxSurface, COLLIDER, Capsule, SupportFace, TURNTABLE,
+    BoxCollider, BoxSurface, COLLIDER, Capsule, HEIGHTFIELD, HeightField, SupportFace, TURNTABLE,
     collision::{Bounds, BoxIndex},
 };
 use crate::{
@@ -29,23 +30,22 @@ pub(crate) struct Shape {
     pub collider: BoxCollider,
 }
 
+pub(crate) struct TerrainShape {
+    pub id: Id,
+    pub node: usize,
+    pub field: HeightField,
+    pub local_bounds: Bounds,
+}
+
 pub(crate) struct CollisionBinding {
     pub nodes: Vec<(Id, Option<usize>)>,
     pub boxes: Vec<Shape>,
+    pub terrain: Vec<TerrainShape>,
     pub incarnations: BTreeMap<Id, u64>,
     pub parents: BTreeMap<Id, Option<usize>>,
 }
 
 impl CollisionBinding {
-    pub fn empty() -> Arc<Self> {
-        Arc::new(Self {
-            nodes: Vec::new(),
-            boxes: Vec::new(),
-            incarnations: BTreeMap::new(),
-            parents: BTreeMap::new(),
-        })
-    }
-
     pub fn new(w: &World, actor_component: &'static str) -> Result<Self> {
         fn collect(
             id: Id,
@@ -83,6 +83,21 @@ impl CollisionBinding {
                 collider: shape,
             });
         }
+        let mut terrain = Vec::new();
+        for &id in w.entities.component_owners(HEIGHTFIELD) {
+            let h = w
+                .typed_component::<HeightField>(id, HEIGHTFIELD)?
+                .context("missing terrain")?
+                .into_owned();
+            h.validate()?;
+            let local_bounds = h.local_bounds();
+            terrain.push(TerrainShape {
+                id,
+                node: collect(id, w, &mut nodes, &mut lookup, BTreeSet::new())?,
+                field: h,
+                local_bounds,
+            });
+        }
         for &id in w.entities.component_owners(actor_component) {
             let index = w.entities[&id]
                 .parent
@@ -100,6 +115,7 @@ impl CollisionBinding {
         Ok(Self {
             nodes,
             boxes,
+            terrain,
             incarnations,
             parents,
         })
@@ -118,6 +134,8 @@ pub(crate) struct Placement {
 pub struct ColliderCandidate {
     pub id: Id,
     pub surface: BoxSurface,
+    pub(crate) pivot_local: Vec3,
+    pub(crate) triangle: Option<[Vec3; 3]>,
     pub transform: Mat4,
     pub previous: Option<Mat4>,
     pub drive: Option<(f32, Vec3, Option<Vec3>)>,
@@ -135,27 +153,12 @@ pub struct CollisionWorld {
     swept: bool,
     pub restore_history: bool,
     hierarchy: Arc<BoxIndex>,
+    terrain_active: Vec<bool>,
 }
 
 impl CollisionWorld {
-    pub(crate) fn empty() -> Self {
-        let binding = CollisionBinding::empty();
-        let previous = history::History::new(None, &binding);
-        Self {
-            binding,
-            boxes: Arc::default(),
-            previous,
-            transforms: Arc::default(),
-            locals: Vec::new(),
-            settings_version: [0; 2],
-            swept: false,
-            restore_history: false,
-            hierarchy: Arc::default(),
-        }
-    }
-
     pub fn is_empty(&self) -> bool {
-        self.binding.boxes.is_empty()
+        self.binding.boxes.is_empty() && self.binding.terrain.is_empty()
     }
 
     pub fn has_actors(&self) -> bool {
@@ -171,6 +174,32 @@ impl CollisionWorld {
             .map_or(Mat4::IDENTITY, |i| self.transforms[i])
     }
 
+    /// Current collider frame in the requested actor's simulation coordinates, including anchors.
+    pub fn attachment_frame(&self, actor: Id, id: Id, mask: u32) -> Option<Mat4> {
+        let i = self
+            .binding
+            .boxes
+            .binary_search_by_key(&id, |row| row.id)
+            .ok()?;
+        let p = self.boxes.get(i)?;
+        (p.active && self.binding.boxes[i].collider.layers & mask != 0)
+            .then(|| self.parent_world(actor).inverse() * p.world)
+    }
+
+    pub(crate) fn body_frames(&self, actor: Id, id: Id) -> Option<(Mat4, Mat4)> {
+        let index = self
+            .binding
+            .boxes
+            .binary_search_by_key(&id, |s| s.id)
+            .ok()?;
+        let node = self.binding.boxes[index].node;
+        let inv = self.parent_world(actor).inverse();
+        let parent = self.binding.nodes[node]
+            .1
+            .map_or(Mat4::IDENTITY, |n| self.transforms[n]);
+        Some((inv * parent, inv * self.transforms[node]))
+    }
+
     pub fn walkable_shape(&self, id: Id) -> Option<BoxCollider> {
         let i = self
             .binding
@@ -178,7 +207,7 @@ impl CollisionWorld {
             .binary_search_by_key(&id, |row| row.id)
             .ok()?;
         let shape = self.binding.boxes[i].collider;
-        (self.boxes[i].active && shape.surface != BoxSurface::Anchor).then_some(shape)
+        (self.boxes[i].active && shape.surface.physical()).then_some(shape)
     }
 
     /// Evaluate a spring plate's `SupportFace` expressed in `actor`'s parent frame.
@@ -195,7 +224,7 @@ impl CollisionWorld {
             .binary_search_by_key(&plate_id, |row| row.id)
             .ok()?;
         let shape = self.binding.boxes[i];
-        if !self.boxes[i].active || shape.collider.surface == BoxSurface::Anchor {
+        if !self.boxes[i].active || !shape.collider.surface.physical() {
             return None;
         }
         let plate_parent = self.binding.nodes[shape.node].1;
@@ -220,7 +249,29 @@ impl CollisionWorld {
             })
     }
 
+    fn visit_terrain(
+        &self,
+        inverse: Mat4,
+        area: Bounds,
+        mask: u32,
+        exclude: Option<Id>,
+        mut callback: impl FnMut(Id, Mat4, [Vec3; 3]),
+    ) {
+        for (t, active) in self.binding.terrain.iter().zip(&self.terrain_active) {
+            if *active && t.field.layers & mask != 0 && Some(t.id) != exclude {
+                let to_actor = inverse * self.transforms[t.node];
+                if t.local_bounds.transformed(to_actor).overlaps(area) {
+                    t.field.visit(to_actor, area, |tri| {
+                        callback(t.id, to_actor, tri);
+                    });
+                }
+            }
+        }
+    }
+
     pub(crate) fn near(&self, actor: Id, shape: Capsule, area: Bounds) -> Vec<ColliderCandidate> {
+        #[cfg(test)]
+        let _timer = crate::cpu_probe::time("CollisionWorld near (all systems)");
         let Some(&parent) = self.binding.parents.get(&actor) else {
             return Vec::new();
         };
@@ -239,7 +290,7 @@ impl CollisionWorld {
             let p = self.boxes[i];
             if !p.active
                 || collider.layers & shape.mask == 0
-                || collider.surface == BoxSurface::Anchor
+                || !collider.surface.physical()
                 || id == actor
             {
                 return;
@@ -249,7 +300,11 @@ impl CollisionWorld {
             let Some(face) = (if sibling {
                 p.local_face
             } else {
-                SupportFace::from_box(id, transform, 0.65)
+                SupportFace::from_box(
+                    id,
+                    transform,
+                    crate::config::simulation::movement().walkable_normal_y,
+                )
             }) else {
                 return;
             };
@@ -259,6 +314,8 @@ impl CollisionWorld {
             found.push(ColliderCandidate {
                 id,
                 surface: collider.surface,
+                pivot_local: collider.pivot_local(),
+                triangle: None,
                 transform,
                 previous: old_transform,
                 face,
@@ -272,8 +329,95 @@ impl CollisionWorld {
                 }),
             });
         });
+        self.visit_terrain(
+            inverse,
+            area,
+            shape.mask,
+            Some(actor),
+            |id, terrain_frame, tri| {
+                if let Some(face) = SupportFace::from_triangle(
+                    id,
+                    terrain_frame,
+                    tri,
+                    crate::config::simulation::movement().walkable_normal_y,
+                ) {
+                    found.push(ColliderCandidate {
+                        id,
+                        surface: BoxSurface::Solid,
+                        pivot_local: Vec3::ZERO,
+                        triangle: Some(tri),
+                        transform: face.world,
+                        previous: Some(face.world),
+                        drive: None,
+                        face,
+                        prior_face: Some((face.center, face.rotation)),
+                    });
+                }
+            },
+        );
         found.sort_unstable_by_key(|c| c.id);
         found
+    }
+
+    pub(crate) fn rebased(&self, shift: Vec3) -> Self {
+        let shift4 = shift.extend(0.);
+        let boxes = self
+            .boxes
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let mut p = *p;
+                p.world.w_axis -= shift4;
+                let node = self.binding.boxes[i].node;
+                if self.binding.nodes[node].1.is_none() {
+                    p.local.w_axis -= shift4;
+                    if let Some(face) = &mut p.local_face {
+                        face.rebase(shift);
+                    }
+                    if let Some((_, pivot)) = &mut p.angular_drive {
+                        *pivot -= shift;
+                    }
+                }
+                p
+            })
+            .collect();
+        let transforms = self
+            .transforms
+            .iter()
+            .map(|&m| {
+                let mut m = m;
+                m.w_axis -= shift4;
+                m
+            })
+            .collect();
+        let locals = self
+            .locals
+            .iter()
+            .zip(&self.binding.nodes)
+            .map(|(&m, &(_, parent))| {
+                if parent.is_none() {
+                    let mut m = m;
+                    m.w_axis -= shift4;
+                    m
+                } else {
+                    m
+                }
+            })
+            .collect();
+        let mut tree = (*self.hierarchy).clone();
+        tree.translate(-shift);
+        Self {
+            binding: self.binding.clone(),
+            boxes: Arc::new(boxes),
+            previous: self.previous.rebased(shift),
+            transforms: Arc::new(transforms),
+            locals,
+            settings_version: self.settings_version,
+            swept: self.swept,
+            restore_history: self.restore_history,
+            hierarchy: Arc::new(tree),
+            terrain_active: self.terrain_active.clone(),
+        }
     }
 }
 
@@ -283,28 +427,10 @@ pub(super) fn publish_snapshot(
     cx: &mut SystemContext<'_>,
 ) -> Result<()> {
     let snapshot = cx.resource::<CollisionWorld>(resource_key)?;
-    if binding.parents.is_empty() {
-        if snapshot.is_some_and(CollisionWorld::has_actors) {
-            cx.set_resource(
-                resource_key,
-                CollisionWorld {
-                    binding: binding.clone(),
-                    boxes: Arc::default(),
-                    previous: history::History::new(None, binding),
-                    transforms: Arc::default(),
-                    locals: Vec::new(),
-                    settings_version: [0; 2],
-                    swept: false,
-                    restore_history: false,
-                    hierarchy: Arc::default(),
-                },
-            )?;
-        }
-        return Ok(());
-    }
     let restore_history = snapshot.is_none();
-    let snapshot = snapshot.filter(|q| q.has_actors());
-    let history = history::History::new(snapshot, binding);
+    // An empty actor clock has no continuous sampling contract when an actor rejoins.
+    let continuous = snapshot.filter(|q| q.has_actors() || binding.parents.is_empty());
+    let history = history::History::new(continuous, binding);
     let last = snapshot.filter(|q| Arc::ptr_eq(binding, &q.binding));
     let settings_version = [
         cx.component_binding_version(MOTION_POLICY)?,
@@ -366,13 +492,19 @@ pub(super) fn publish_snapshot(
             "degenerate collider {id}"
         );
         let bound = Bounds::for_box(world);
-        bounds.push(prior.map_or(bound, |p| bound.union(Bounds::for_box(p.world))));
+        bounds.push(prior.map_or(bound, |p| {
+            super::sweep::swept_bounds(p.world, world, shape.pivot_local())
+        }));
         let local = shape.box_transform(locals[node]);
-        let local_face = if active && shape.surface != BoxSurface::Anchor {
+        let local_face = if active && shape.surface.physical() {
             if let Some(p) = prior.filter(|p| p.active && p.local == local) {
                 p.local_face
             } else {
-                SupportFace::from_box(id, local, 0.65)
+                SupportFace::from_box(
+                    id,
+                    local,
+                    crate::config::simulation::movement().walkable_normal_y,
+                )
             }
         } else {
             None
@@ -390,6 +522,19 @@ pub(super) fn publish_snapshot(
             transforms[*i].determinant().abs() > 1e-12,
             "singular actor parent"
         );
+    }
+    let mut terrain_active = Vec::with_capacity(binding.terrain.len());
+    for t in &binding.terrain {
+        let active = cx
+            .motion_policy(t.id, MotionPolicy::FIXED_COLLIDER)?
+            .physics
+            != PhysicsParticipation::Off;
+        ensure!(
+            !active || transforms[t.node].determinant().abs() > 1e-12,
+            "singular heightfield transform {}",
+            t.id
+        );
+        terrain_active.push(active);
     }
     let hierarchy = match last {
         None => Arc::new(BoxIndex::build(&bounds)),
@@ -412,6 +557,7 @@ pub(super) fn publish_snapshot(
             swept: moved,
             restore_history,
             hierarchy,
+            terrain_active,
         },
     )
 }

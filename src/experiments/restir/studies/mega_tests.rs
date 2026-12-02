@@ -9,6 +9,7 @@ use crate::{
 };
 use glam::{Mat4, Vec3};
 use std::sync::Arc;
+mod budget;
 fn render(
     engine: &Engine,
     extractor: &mut SceneExtractor,
@@ -65,7 +66,7 @@ fn render(
         use crate::render::rays::{RayHits, native_scene};
         let (tlas, blases, _) =
             native_scene(&mut g, &[], Some(cluster.blas), RayHits::InstanceGeometry)?;
-        use Access::{RayRead as R, RayWrite as W};
+        use Access::{RayRead as R, RayReadWrite as RW};
         let extent = g.extent;
         g.pass(
             "Verify exact raster triangle in hardware",
@@ -84,7 +85,7 @@ fn render(
                         (surfaces, R),
                         (cluster.metadata, R),
                         (cluster.view, R),
-                        (output, W),
+                        (output, RW),
                     ],
                     push: vec![],
                 },
@@ -104,7 +105,35 @@ fn render(
             },
         );
     }
-    gpu.execute(g.compile()?, &engine.tasks)
+    let uses_clas = g.products.cluster_shadow.is_some();
+    let frame = gpu.execute(g.compile()?, &engine.tasks)?;
+    if !uses_clas {
+        assert!(!frame.counters.contains_key("Requested CLAS jobs"));
+        return Ok(frame);
+    }
+    let stats = &frame.counters;
+    let triangle_inputs = stats["Logical triangle shadow clusters"];
+    let voxel_inputs = stats["Logical voxel shadow clusters"];
+    let requested_voxel = stats["Requested voxel CLAS pages"];
+    let retained_voxel = stats["Retained voxel CLAS pages"];
+    let admitted = stats["CLAS including empty sentinel"] - 1;
+    assert_eq!(
+        triangle_inputs + requested_voxel,
+        stats["Requested CLAS jobs"]
+    );
+    assert!(voxel_inputs <= requested_voxel && retained_voxel <= admitted);
+    assert_eq!(admitted, stats["Shadow admitted CLAS pages"]);
+    assert_eq!(
+        admitted,
+        stats["Reused CLAS"] + stats["Submitted CLAS builds excluding sentinel"]
+    );
+    if stats["Shadow coarse instances"] == 0 {
+        assert!(retained_voxel <= requested_voxel && admitted - retained_voxel <= triangle_inputs);
+    }
+    // This older counter observes voxel pages only after a cache slot is secured.
+    assert!(stats["Voxel shadow clusters"] <= retained_voxel);
+    assert!(retained_voxel - stats["Voxel shadow clusters"] <= stats["CLAS overflow slot misses"]);
+    Ok(frame)
 }
 #[test]
 #[ignore = "requires VK_NV_cluster_acceleration_structure"]
@@ -333,8 +362,14 @@ fn mega_offscreen_wind_casts_into_a_visible_ground_receiver() -> Result<()> {
                 warm.counters["Reused CLAS"],
                 warm.counters["CLAS including empty sentinel"] - 1
             );
+            assert_eq!(warm.counters["Submitted CLAS builds excluding sentinel"], 0);
+            assert_eq!(warm.counters["CLAS overflow slot misses"], 0);
             console.execute(&mut engine, &[], "vegetation cache off")?;
             let forced = render(&engine, &mut extractor, &mut gpu, false)?;
+            assert_eq!(
+                forced.counters["Submitted CLAS builds excluding sentinel"],
+                forced.counters["Requested CLAS jobs"]
+            );
             let forced_again = render(&engine, &mut extractor, &mut gpu, false)?;
             assert!(
                 forced.pixels == forced_again.pixels,

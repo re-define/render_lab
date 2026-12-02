@@ -1,40 +1,31 @@
-# 修改与验证规范
+# 代码与文档规范
 
-在仓库根目录工作，使用 Rust 2024 与仓库锁定的 `Cargo.lock`。交互窗口、CLI 离线捕获与集成测试共用同一套场景装配、模拟调度和渲染图入口。修改公开接口或序列化结构时，一并检查存档重绑、跨时钟回滚与控制台命令。[运行说明](README.md) · [源码架构](docs/architecture/README.md)
+## 代码
 
-## 子系统不变量与验证矩阵
+- **所有权和入口。** 世界与序列化类型放在 `scene`，模拟规则归属 `animation`、`movement`、`physics`，帧产品归属 `render`，资源依赖归属 `rdg`，设备对象归属 `rhi`。新场景在 `experiments` 装配。共享算法通过输入参数或模块接口取得场景数据。新增 CLI 预设时同步更新 [预设注册表](src/presets.rs) 和 [实验目录](docs/experiment-catalog.md)。
+- **参数与单位。** 可由场景作者或运行者调整的默认值随所属模块放在 `config/*.json`。配置字段用蛇形命名，距离、角度、时间和屏幕尺度要在字段名或对应文档标明单位。用强类型结构在初始化时解析并校验范围、有限性与字段间约束。每个默认值有一个数据来源；已保存的组件值和显式调用参数有清晰的优先级。每帧、每实体、每像素的路径只接收解析后的值。[读取规则](docs/configuration.md)
+- **固定约定。** 着色器绑定、缓冲布局、持久化格式版本与页大小由读写双方共享。修改这些值时一起更新生产者、消费者、兼容策略和回归。几何公式、数学恒等量和由资源布局推导的值就近命名，注释解释用途或推导。
+- **增量与失败处理。** 实体编辑走世界 API 或 `SystemContext`，让变更日志、回滚和提取都能看见。组件注册时声明读写集与时钟。场景替换先验证和装配候选世界，再切换运行状态。资源错误通过 `Result` 携带模块、文件或 pass 名称。[调度器](src/engine/schedule.rs) · [场景装配](src/experiments/assembly.rs)
+- **GPU 代码。** Rust 的缓冲顺序、着色器阶段、图像格式、读写方向和 push 数据必须与 GLSL 一致。当前帧、历史帧和多视图资源的生命周期要在图中体现。[绑定校验](src/rdg/spirv.rs) · [着色器构建](build.rs)
+- **清理。** 删除或合并实现前，检查库接口、预设注册、着色器变体、示例、测试、序列化键和旧存档。合并后的高层入口保留原来的错误传播、预热和发布顺序。
 
-| 修改范围 | 必须保持的不变量 | 对应测试套件 |
-| --- | --- | --- |
-| ECS、类型化组件池与多频调度 | 显式声明组件、模拟资源与局部变换读写集；`TypedPool` 与 JSON 组件双向一致；1 与多 worker 结果一致，单子步报错原子回滚且保留其余时钟相位。 | `--lib` · [tests/simulation_schedule.rs](tests/simulation_schedule.rs) |
-| Mover、UAF 动画与共享物理 | 单一根运动所有权（`MotionPolicy` + `RootWriter`）；`ProposedMotion -> ResolvedMotion` 同频 60 Hz 交接；`TraitStack` 编译期校验单写入者与掩码；`SpringSet` 多占据者确定性归约。 | `--lib` · [tests/movement_runtime.rs](tests/movement_runtime.rs) · [tests/uaf_mover_physics.rs](tests/uaf_mover_physics.rs) |
-| 场景提取、蒙皮空间与子步插值 | 增量提取与冷启动提取矩阵/调色板一致；角色空间调色板在纯根位移时不重算；高刷子步插值在 `clock_alpha` 推进时平滑更新，瞬移 `set_local` 立即清空历史。 | `--lib` · [tests/ecs_extraction.rs](tests/ecs_extraction.rs) · [tests/uaf_mover_physics.rs](tests/uaf_mover_physics.rs) |
-| RDG、Vulkan RHI、簇 LOD 与着色器 | 明确缓冲字节区间与图像 `(mip, layer)` 子资源范围；SPIR-V 反射校验绑定集与 Push Constants；验证帧槽复用、瞬态图像别名、异步计算同步与多视图时域历史隔离。 | `--lib` · [tests/cluster_lod.rs](tests/cluster_lod.rs) · [tests/render_pipeline.rs](tests/render_pipeline.rs) |
-| 实验预设与离线工具 | 新预设需在 [src/presets.rs](src/presets.rs) 与 [docs/experiment-catalog.md](docs/experiment-catalog.md) 同步登记（由单元测试强校验）；第三方资产保留原始署名与许可。 | `--lib` · `examples/` |
+## 文档
 
-## 标准检查与测试命令
+- README 负责构建与首次运行，文档索引负责导航，子系统文档解释实际调用链、输入输出、默认启用条件与限制。每项行为链接到仓库相对路径下的实现或回归测试。
+- 模块配置文件是默认数值的依据。正文仅在单位、边界条件或复现实验需要时引用具体数值，并说明场景、显式覆盖和生效时机。示例命令从仓库根运行，须与实际参数解析一致。
+- 将已实现行为、实测结果和建议分别写清。性能记录注明构建、设备、分辨率、视角或路线、人群规模、开关、预热、样本数及统计口径。驱动缓存、读回、采样或窗口呈现会影响比较时一并记录；跨线程耗时与重叠 GPU pass 不直接相加。
+- 修改行为时同批更新对应说明。资产原作者署名及许可位于 [资产目录](assets/README.md) 和各模型随附资料；架构、算法和基准文档引用这些资料。
+
+## 验证
+
+从仓库根执行下列检查。Python 资产工具需要 NumPy 与 plyfile。渲染 GPU 套件在支持的设备上串行运行，报告实际执行和跳过的范围。
 
 ```powershell
-# 代码格式与零警告静态检查
 cargo fmt --all -- --check
 cargo clippy --release --locked --all-targets -- -D warnings
-
-# 全量 CPU 单元与集成测试
 cargo test --release --locked --tests
-
-# Python 资产烘焙与纹理工具单元测试（需 NumPy 与 plyfile）
 python -m unittest discover -s tools -p "test_*.py"
+cargo test --release --locked --test render_pipeline --test cluster_lod -- --include-ignored --test-threads=1
 ```
 
-需要真实 Vulkan 1.4 设备、硬件光追、音频输出或 FFmpeg 编码器的测试在源码中标记为 `#[ignore]`，建议按单线程串行执行以避免多实例争用显卡显存：
-
-```powershell
-cargo test --release --locked --test render_pipeline -- --include-ignored --test-threads=1
-cargo test --release --locked --test cluster_lod -- --include-ignored --test-threads=1
-cargo test --release --locked --lib experiments::motion::silver::contact::tests::frozen_crowd_draws_match_ids_depth_and_motion -- --ignored --exact --nocapture
-```
-
-## 着色器构建与基准复现约定
-
-- **SPIR-V 增量编译**：[build.rs](build.rs) 通过编译器 `-MD -MF` 依赖文件追踪所有 `#include` 头文件，并在 `.spv.meta` 中记录编译器版本、宏定义与 HDR 配置哈希，无需手工清理旧 `.spv`；对比不同提交时仍建议分开 `CARGO_TARGET_DIR` 以免反复触发重编。
-- **文档与基准记录**：已完成的历史迁移由 Git 记录，现行文档只描述当前代码行为，并使用仓库相对链接指向源码与测试。记录性能数据时需注明硬件、分辨率、渲染模式、预热帧数，并区分模拟耗时、提取耗时、RDG/RHI GPU 时间跨度（`timeline FILE.json` 或 `--benchmark`）与帧间提交间隔。[文档索引](docs/README.md) · [实验目录](docs/experiment-catalog.md) · [资产署名](assets/README.md)
+修改根运动、动画发布或碰撞求解时，覆盖 [运动](tests/movement_runtime.rs)、[物理与姿态](tests/uaf_mover_physics.rs)、[提取](tests/ecs_extraction.rs) 与 [时钟调度](tests/simulation_schedule.rs)。配置变更至少验证默认、覆盖、错误输入与旧数据的行为。

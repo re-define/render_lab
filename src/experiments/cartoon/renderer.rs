@@ -143,7 +143,7 @@ impl Cartoon {
                 .setting(SETTING)
                 .context("open the toon experiment first")?,
         )?;
-        let azimuth = cfg.azimuth.to_radians();
+        let azimuth = cfg.style.azimuth.to_radians();
         let light = Vec3::new(azimuth.sin(), 0.45, azimuth.cos()).normalize();
         let bin = s.materials.bin(&Shading::Custom(PROGRAM.into()))?;
         let head = s
@@ -161,18 +161,23 @@ impl Cartoon {
         );
         let mut outlines = vec![];
         let mut draws = crate::render::OrdinaryDrawList::default();
-        for surface in surfaces {
+        for mut surface in surfaces {
             let i = surface.instance;
             let mut obj = t.material(s, i, Mat4::IDENTITY)?;
             let cartoon = obj.routing[0] == bin;
+            if cartoon && cfg.style.outline == Outline::Quad {
+                surface.keep_source_topology();
+            }
             if cartoon {
-                obj.params[2..].copy_from_slice(&[azimuth, cfg.threshold]);
-                if cfg.face_shadow && i.material == Some(MaterialId(cfg.face_material)) {
+                obj.params[2..].copy_from_slice(&[azimuth, cfg.style.threshold]);
+                if cfg.style.face_shadow && i.material == Some(MaterialId(cfg.face_material)) {
                     obj.routing[1..].copy_from_slice(&[sdf[0], signed_angle.to_bits(), sdf[2]]);
                 }
             }
-            let surface = surface.draw(g, t, s, obj, &mut draws)?;
-            if cartoon && matches!(cfg.outline, Outline::Hull | Outline::Quad) {
+            if let Some(surface) = surface.draw(g, t, s, obj, &mut draws)?
+                && cartoon
+                && matches!(cfg.style.outline, Outline::Hull | Outline::Quad)
+            {
                 outlines.push((i.mesh, surface));
             }
         }
@@ -180,10 +185,15 @@ impl Cartoon {
         if !outlines.is_empty() {
             let mut camera = s.view_projection().to_cols_array().to_vec();
             camera.extend(s.camera.eye().extend(1.).to_array());
-            camera.extend([s.extent[0] as f32, s.extent[1] as f32, cfg.width, 0.]);
+            camera.extend([
+                s.extent[0] as f32,
+                s.extent[1] as f32,
+                cfg.style.width,
+                cfg.style.outline_depth.geometry_bias_ndc,
+            ]);
             let view = g.input("Outline view", bytemuck::cast_slice(&camera).to_vec());
             for surface in outlines {
-                self.draw_outline(g, t, view, s, surface, cfg.outline)?;
+                self.draw_outline(g, t, view, s, surface, cfg.style.outline)?;
             }
         }
         Ok(())
@@ -198,10 +208,17 @@ impl Cartoon {
                 .setting(SETTING)
                 .context("open the toon experiment first")?,
         )?;
-        if cfg.outline == Outline::Image {
+        if cfg.style.outline == Outline::Image {
             let [w, h] = g.output_extent();
             // Descriptor indices take 12 bytes. The following uvec2 is 8-byte aligned.
-            let push = bytemuck::bytes_of(&[0u32, w, h, cfg.width.to_bits()]).to_vec();
+            let push = bytemuck::bytes_of(&[
+                0u32,
+                w,
+                h,
+                cfg.style.width.to_bits(),
+                cfg.style.outline_depth.image_relative_step.to_bits(),
+            ])
+            .to_vec();
             g.pass_in(
                 PassPhase::Overlay,
                 "Image-space outlines",
@@ -223,6 +240,14 @@ impl Cartoon {
     }
 }
 impl Technique for Cartoon {
+    fn prewarm_shaders(&self, shaders: &mut Vec<Shader>) {
+        Forward::prewarm_visibility_shaders(shaders);
+        shaders.extend([
+            Shader::Compute(spirv!("outline_image.comp")),
+            Shader::Mesh(spirv!("outline_hull.mesh"), spirv!("visibility.frag")),
+            Shader::Mesh(spirv!("outline_quad.mesh"), spirv!("visibility.frag")),
+        ]);
+    }
     fn build(&self, s: &Snapshot) -> Result<FrameGraph> {
         build_frame_with_post(
             s,

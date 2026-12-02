@@ -8,7 +8,7 @@ use crate::{
             SACRED_BANYAN_CANOPY_CLOD, SACRED_BANYAN_WOOD_CLOD, SANCTUARY_SHRINE_CLOD,
             build_stepped_pedestal, load_or_cook,
             streaming_assets::{
-                REGIONS_DIR, STREAM_MESH_TAG_BASE, estate_ground_height, open_or_cook_regions,
+                REGIONS_DIR, STREAM_MESH_TAG_BASE, estate_ground_height, regions_with_range,
             },
         },
         library::dragon_mesh,
@@ -16,8 +16,8 @@ use crate::{
     },
     experiments::motion::silver::contact,
     physics::BoxCollider,
-    render::clusters::{self, RegionClusterBinding, StreamBudgetConfig},
-    scene::{EMITTER, Entity, Id, Instance, Light, MotionPolicy, ORDINARY, World},
+    render::clusters::{self, RegionClusterBinding},
+    scene::{EMITTER, Entity, Id, Instance, MotionPolicy, ORDINARY, World},
 };
 use anyhow::Result;
 use glam::{Mat4, Quat, Vec3};
@@ -58,6 +58,7 @@ pub(super) fn spawn_monuments(
     protos: &CitadelPrototypes,
     mats: &CitadelMaterials,
     meshes_to_cluster: &mut BTreeSet<Id>,
+    lights: crate::config::citadel::Lights,
 ) -> Result<()> {
     w.spawn(Entity {
         name: "Central Astral Armillary Spire".into(),
@@ -196,10 +197,10 @@ pub(super) fn spawn_monuments(
 
             let tip = pos + Vec3::Y * 7.78;
             let warm = (k + ring).is_multiple_of(2);
-            let (emit_mat, light_rgb, intensity) = if warm {
-                (mats.emitter_amber, [1.0, 0.64, 0.22], 26.0)
+            let (emit_mat, light) = if warm {
+                (mats.emitter_amber, lights.beacon_amber)
             } else {
-                (mats.emitter_cyan, [0.24, 0.82, 1.0], 24.0)
+                (mats.emitter_cyan, lights.beacon_cyan)
             };
             w.spawn(Entity {
                 name: format!("Obelisk beacon crystal {ring}-{k}"),
@@ -215,7 +216,7 @@ pub(super) fn spawn_monuments(
             w.spawn(Entity {
                 name: format!("Obelisk point light {ring}-{k}"),
                 local: Mat4::from_translation(tip + Vec3::Y * 0.35),
-                light: Some(Light::point(light_rgb, intensity, 22.0)),
+                light: Some(light),
                 ..Default::default()
             });
         }
@@ -291,8 +292,13 @@ pub(super) fn attach_streaming(
     npcs: usize,
     protos: &CitadelPrototypes,
     mats: &CitadelMaterials,
+    cfg: &crate::config::citadel::Settings,
 ) -> Result<usize> {
-    let mut regions = open_or_cook_regions(Path::new(REGIONS_DIR))?;
+    let mut regions = regions_with_range(
+        Path::new(REGIONS_DIR),
+        cfg.visual_radius,
+        cfg.prefetch_margin,
+    )?;
     if npcs > 0 {
         regions
             .contact_clocks
@@ -326,61 +332,28 @@ pub(super) fn attach_streaming(
         )?;
     }
 
-    clusters::set_region_bindings(
-        w,
-        &[
-            RegionClusterBinding {
-                tag: STREAM_MESH_TAG_BASE,
-                mesh: protos.shrine,
-                material: mats.monument_pbr,
-            },
-            RegionClusterBinding {
-                tag: STREAM_MESH_TAG_BASE + 1,
-                mesh: protos.obelisk,
-                material: mats.monument_pbr,
-            },
-            RegionClusterBinding {
-                tag: STREAM_MESH_TAG_BASE + 2,
-                mesh: protos.shrine,
-                material: mats.monument_toon,
-            },
-            RegionClusterBinding {
-                tag: STREAM_MESH_TAG_BASE + 3,
-                mesh: protos.obelisk,
-                material: mats.monument_toon,
-            },
-            RegionClusterBinding {
-                tag: STREAM_MESH_TAG_BASE + 4,
-                mesh: protos.spire,
-                material: mats.monument_pbr,
-            },
-            RegionClusterBinding {
-                tag: STREAM_MESH_TAG_BASE + 5,
-                mesh: protos.banyan_canopy,
-                material: mats.banyan_foliage,
-            },
-            RegionClusterBinding {
-                tag: STREAM_MESH_TAG_BASE + 6,
-                mesh: protos.pine_canopy,
-                material: mats.pine_foliage,
-            },
-            RegionClusterBinding {
-                tag: STREAM_MESH_TAG_BASE + 7,
-                mesh: protos.fern,
-                material: mats.fern_foliage,
-            },
-        ],
-    )?;
-    clusters::set_stream_budget(
-        w,
-        StreamBudgetConfig {
-            requests: 64,
-            upload_pages: 48,
-            in_flight: 64,
-            pool_pages: 1024,
-            cache_frames: 30,
-        },
-    )?;
+    // Prototype indices are stored in the regional directory and form the tag order on disk.
+    let prototypes = [
+        (protos.shrine, mats.monument_pbr),
+        (protos.obelisk, mats.monument_pbr),
+        (protos.shrine, mats.monument_toon),
+        (protos.obelisk, mats.monument_toon),
+        (protos.spire, mats.monument_pbr),
+        (protos.banyan_canopy, mats.banyan_foliage),
+        (protos.pine_canopy, mats.pine_foliage),
+        (protos.fern, mats.fern_foliage),
+    ];
+    let bindings: Vec<_> = prototypes
+        .into_iter()
+        .enumerate()
+        .map(|(index, (mesh, material))| RegionClusterBinding {
+            tag: STREAM_MESH_TAG_BASE + index as u64,
+            mesh,
+            material,
+        })
+        .collect();
+    clusters::set_region_bindings(w, &bindings)?;
+    clusters::set_stream_budget(w, cfg.cluster_pages)?;
     Ok(region_placements)
 }
 
@@ -395,7 +368,7 @@ pub(super) fn spawn_static_box(
         local: Mat4::from_translation(center),
         ..Default::default()
     });
-    w.set_motion_policy(id, MotionPolicy::STATIC)?;
+    w.set_motion_policy(id, MotionPolicy::FIXED_COLLIDER)?;
     w.set_box_collider(
         id,
         BoxCollider {

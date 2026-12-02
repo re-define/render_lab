@@ -30,6 +30,7 @@ use std::{
 #[derive(Clone, Copy)]
 pub struct CharacterPhysics {
     pub domain: FixedDomain,
+    pub modes: &'static [super::modes::ModeDefinition],
     /// Component marking active actors on this clock (defaults to `CHARACTER_BODY`).
     /// Scenes that support detaching an actor to another clock can pass a scene-specific marker.
     pub actor_component: &'static str,
@@ -41,6 +42,7 @@ impl CharacterPhysics {
     pub const fn new(domain: FixedDomain, producers: &'static [&'static str]) -> Self {
         Self {
             domain,
+            modes: &[],
             actor_component: CHARACTER_BODY,
             producers,
         }
@@ -53,6 +55,9 @@ impl CharacterPhysics {
 }
 
 const DEFAULT_READS: &[SimulationData] = &[
+    Component(crate::movement::linear::LINEAR_BODY),
+    Component(crate::physics::ANGULAR_BODY),
+    Component(crate::animation::playback::ragdoll::OWNER),
     Component(MOTION_POLICY),
     Component(CHARACTER_BODY),
     Component(PROPOSED),
@@ -93,12 +98,16 @@ fn intern_reads(actor_component: &'static str) -> &'static [SimulationData] {
 /// `spec.domain`. Any entity owning `spec.actor_component` (and `CharacterBody`) with a
 /// `ProposedMotion` is simulated.
 pub fn install(world: &World, schedule: &mut Schedule, spec: CharacterPhysics) -> Result<()> {
+    super::modes::validate_registry(spec.modes)?;
     schedule.add_fixed_system(spec.domain, Arc::new(Turntables))?;
     register_collision(world, schedule, spec.domain, spec.actor_component)?;
+    let advance_springs = schedule.claim_shared_integrator(SPRING);
     schedule.add_fixed_system(
         spec.domain,
         Arc::new(CharacterMover {
             actor_component: spec.actor_component,
+            modes: spec.modes,
+            advance_springs,
             after: intern_after(spec.producers),
             reads: intern_reads(spec.actor_component),
         }),
@@ -122,6 +131,8 @@ pub fn register_collision(
             after: &[TURNTABLE],
             reads: &[
                 LocalTransformsById,
+                Component(crate::physics::COLLIDER),
+                Component(crate::physics::HEIGHTFIELD),
                 Component(MOTION_POLICY),
                 Component(TURNTABLE),
                 SimResource(CHARACTER_COLLISION),
@@ -132,6 +143,8 @@ pub fn register_collision(
 }
 
 struct CharacterMover {
+    advance_springs: bool,
+    modes: &'static [super::modes::ModeDefinition],
     actor_component: &'static str,
     after: &'static [&'static str],
     reads: &'static [SimulationData],
@@ -151,6 +164,8 @@ impl SimulationSystem for CharacterMover {
             reads: self.reads,
             writes: &[
                 Component(RESOLVED),
+                Component(crate::movement::linear::LINEAR_BODY),
+                Component(crate::physics::ANGULAR_BODY),
                 Component(CHARACTER_BODY),
                 Component(SPRING),
                 SimResource(CROWD_SNAPSHOT),
@@ -170,20 +185,33 @@ impl SimulationSystem for CharacterMover {
 
     fn run(&self, cx: &mut SystemContext<'_>, dt: f32) -> Result<()> {
         let actors = cx.component_owners(self.actor_component)?;
-        if actors.is_empty() || dt == 0. {
+        if dt == 0. {
             return Ok(());
+        }
+        if actors.is_empty() {
+            return SpringSet::predict(cx, dt, self.advance_springs)?.commit(cx);
         }
         let query = cx
             .resource::<CollisionWorld>(CHARACTER_COLLISION)?
             .context("missing character collision snapshot")?;
 
         // 1. Predict every spring plate once per substep.
-        let mut springs = SpringSet::predict(cx, dt, true)?;
+        let mut springs = SpringSet::predict(cx, dt, self.advance_springs)?;
 
         // 2. Solve all roots in parallel against the immutable snapshot.
         let solved = std::sync::Mutex::new(Vec::with_capacity(actors.len()));
         cx.for_each_parallel(actors, |&actor, cx| {
-            if let Some(result) = solve(actor, cx, dt, &springs, query)? {
+            if !cx.region_contact_ready(actor)
+                || cx
+                    .component::<crate::scene::Id>(
+                        actor,
+                        crate::animation::playback::ragdoll::OWNER,
+                    )?
+                    .is_some()
+            {
+                return Ok(());
+            }
+            if let Some(result) = solve(actor, cx, dt, &springs, query, self.modes)? {
                 solved.lock().expect("character solved").push(result);
             }
             Ok(())
@@ -197,6 +225,8 @@ impl SimulationSystem for CharacterMover {
                 springs.apply_impulse(plate_id, dv, dy);
             }
         }
+
+        super::contact::commit(cx, solved.iter().flat_map(|r| r.reactions.iter().copied()))?;
 
         // 4. Horizontal capsule separation in world space between simulated characters.
         separate_crowd(&mut solved, query);
@@ -212,6 +242,8 @@ impl SimulationSystem for CharacterMover {
 }
 
 fn separate_crowd(solved: &mut [Solved], query: &CollisionWorld) {
+    #[cfg(test)]
+    let _timer = crate::cpu_probe::time("Mover separate crowd");
     if solved.len() < 2 {
         return;
     }
@@ -253,6 +285,8 @@ fn commit(
     crowd: &mut Vec<CharacterProxy>,
     cx: &mut SystemContext<'_>,
 ) -> Result<()> {
+    #[cfg(test)]
+    let _timer = crate::cpu_probe::time("Mover stage one root");
     let simulated = result.policy.physics == PhysicsParticipation::Simulated;
     if simulated && let Some((_, dy)) = springs.snap_delta(result.body.support) {
         result.body.particle.position.y += dy;
@@ -290,6 +324,12 @@ fn commit(
         result.before,
         simulated.then_some(result.body.particle.position),
     )?;
+    if let Some(sensors) = &mut result.body.sensors {
+        let sole = query
+            .parent_world(result.actor)
+            .transform_point3(root.w_axis.truncate());
+        sensors.update(query, result.actor, result.body.capsule, sole);
+    }
     if root != result.before {
         cx.set_pose([(result.actor, root)])?;
     }

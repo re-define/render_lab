@@ -1,0 +1,49 @@
+#version 460
+#include "cluster_scene.glsl"
+layout(local_size_x=64) in;
+layout(binding=2,std430) readonly buffer Desired { uvec4 head; uvec2 jobs[]; };
+layout(binding=3,std430) buffer Costs { uvec4 costs[]; };
+layout(binding=4,std430) buffer Statistics { uint stats[]; };
+shared uint pages, triangleClusters, voxelClusters, voxelPages, vertices, triangles, activeInstances;
+void main() {
+    if(gl_LocalInvocationIndex==0u) {
+        pages=0u;triangleClusters=0u;voxelClusters=0u;voxelPages=0u;
+        vertices=0u;triangles=0u;activeInstances=0u;
+    }
+    barrier();
+    uint i=workIndex();
+    if(i<head.x) {
+        uvec2 job=jobs[i];
+        Asset asset=assets[instances[job.x].routing.z];
+        Cluster c=asset.clusters.data[job.y];
+        bool voxel=(c.meta.w&VOXEL_CLUSTER)!=0u;
+        uvec3 cost=uvec3(1,c.span.y,c.span.w);
+        if(voxel) {
+            cost=uvec3(c.span.y,0,0);
+            for(uint p=0u;p<c.span.y;p++) cost.yz+=asset.clusters.data[c.span.z+p].span.yw;
+            atomicAdd(voxelClusters,1u);
+            atomicAdd(voxelPages,cost.x);
+        } else atomicAdd(triangleClusters,1u);
+        atomicAdd(pages,cost.x);
+        // An oversized asset cannot become admissible through uint wraparound.
+        uint v=atomicAdd(costs[job.x].y,cost.y), t=atomicAdd(costs[job.x].z,cost.z);
+        if(v>0xffffffffu-cost.y || t>0xffffffffu-cost.z) atomicOr(costs[job.x].w,1u);
+        if(atomicAdd(costs[job.x].x,cost.x)==0u) atomicAdd(activeInstances,1u);
+        atomicAdd(vertices,cost.y);
+        atomicAdd(triangles,cost.z);
+    }
+    barrier();
+    if(gl_LocalInvocationIndex==0u) {
+        atomicAdd(stats[10],pages);
+        atomicAdd(stats[15],triangleClusters);
+        atomicAdd(stats[16],voxelClusters);
+        atomicAdd(stats[17],voxelPages);
+        atomicAdd(stats[21],activeInstances);
+        uint total=uint(costs.length())-2u;
+        uint pp=atomicAdd(costs[total].x,pages);
+        uint vv=atomicAdd(costs[total].y,vertices);
+        uint tt=atomicAdd(costs[total].z,triangles);
+        if(pp>0xffffffffu-pages || vv>0xffffffffu-vertices || tt>0xffffffffu-triangles)
+            atomicOr(costs[total].w,1u);
+    }
+}

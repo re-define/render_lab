@@ -4,13 +4,14 @@ pub(crate) mod directstorage;
 mod disk;
 mod feedback;
 mod policy;
+pub(crate) mod settings;
 pub(crate) use feedback::FeedbackSink;
 use feedback::{PRIORITY_MASK, Reports};
 pub use policy::StreamStats;
-use policy::{Admission, Metrics};
+use policy::{Admission, Metrics, RefinementDependencies};
 mod package;
 use crate::rdg::{Graph, Op, Resource};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 pub(crate) use disk::Upload;
 pub use package::{Level, Package, Part};
 use std::{
@@ -25,7 +26,9 @@ use std::{
 };
 
 pub const PAGE_BYTES: usize = 64 * 1024;
-#[derive(Clone, Copy, Debug)]
+pub(crate) use feedback::MAX_UNITS;
+#[derive(Clone, Copy, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Budget {
     pub requests: usize,
     pub upload_pages: usize,
@@ -34,12 +37,25 @@ pub struct Budget {
 }
 impl Default for Budget {
     fn default() -> Self {
-        Self {
-            requests: 8,
-            upload_pages: 4,
-            in_flight: 16,
-            pool_pages: 32,
-        }
+        settings::Settings::load()
+            .unwrap_or(*settings::EMBEDDED)
+            .pages
+    }
+}
+impl Budget {
+    pub(crate) fn validate(self) -> Result<()> {
+        ensure!(
+            self.requests > 0 && self.upload_pages > 0 && self.pool_pages > 0,
+            "invalid stream budget"
+        );
+        self.validate_refinement()
+    }
+    pub(crate) fn validate_refinement(self) -> Result<()> {
+        ensure!(
+            self.in_flight > 0 && self.pool_pages <= 16384,
+            "invalid stream budget"
+        );
+        Ok(())
     }
 }
 type Key = (usize, usize, usize); // part, detail level, page within level
@@ -111,6 +127,10 @@ pub struct View {
 /// atomically (e.g. one texture tile or all payload pages for one cluster group).
 pub struct Streamer {
     parts: Vec<Option<Part>>,
+    // Disk results keep their original identifiers while GPU feedback uses a compact per-view table.
+    sources: Vec<(Arc<disk::Source>, usize)>,
+    io_rows: BTreeMap<usize, usize>,
+    next_io: usize,
     pool: u64,
     budget: Budget,
     slots: Vec<Weak<Lease>>,
@@ -118,12 +138,13 @@ pub struct Streamer {
     pending: std::collections::BTreeSet<Key>,
     cache_frames: u64,
     frame_budget_ms: f64,
+    retry_frames: u64,
     metrics: Metrics,
     waiting: BTreeMap<usize, (usize, u64, Instant)>,
     last_visible: Vec<usize>,
     minimum: BTreeMap<usize, u32>,
     permits: Arc<()>,
-    jobs: mpsc::SyncSender<Vec<ReadJob>>,
+    jobs: mpsc::SyncSender<disk::Batch>,
     results: mpsc::Receiver<(Key, Result<Staged, String>)>,
     host_only: bool,
     retry_after: BTreeMap<Key, u64>,
@@ -131,16 +152,56 @@ pub struct Streamer {
     cancelled: Arc<AtomicBool>,
     feedback: Arc<Mutex<Reports>>,
     admission: Option<(BTreeMap<usize, u32>, Admission)>,
+    dependencies: Option<RefinementDependencies>,
+    next_balance_frame: u64,
     pub last_error: Option<String>,
 }
 impl Streamer {
+    #[cfg(test)]
     pub fn new(package: Package, budget: Budget) -> Result<Self> {
         Self::from_packages(vec![package], budget)
     }
     /// A scene admits all registered packages against one pool and per-frame budget.
+    #[cfg(test)]
     pub fn from_packages(packages: Vec<Package>, budget: Budget) -> Result<Self> {
-        let mut paths = Vec::new();
-        let mut files = Vec::new();
+        Self::with_policy(packages, budget, settings::Settings::load()?)
+    }
+    pub(crate) fn with_policy(
+        packages: Vec<Package>,
+        budget: Budget,
+        policy: settings::Settings,
+    ) -> Result<Self> {
+        budget.validate()?;
+        Self::open(packages, budget, policy, None)
+    }
+    pub(crate) fn for_refinements(
+        packages: Vec<Package>,
+        cfg: crate::render::clusters::StreamBudgetConfig,
+        policy: settings::Settings,
+        parents: Vec<Vec<usize>>,
+    ) -> Result<Self> {
+        cfg.validate()?;
+        ensure!(
+            parents.len() == packages.iter().map(|p| p.parts.len()).sum::<usize>(),
+            "refinement dependency count mismatch"
+        );
+        Self::open(
+            packages,
+            cfg.into(),
+            settings::Settings {
+                cache_frames: cfg.cache_frames,
+                ..policy
+            },
+            Some(RefinementDependencies::new(parents)?),
+        )
+    }
+    fn open(
+        packages: Vec<Package>,
+        budget: Budget,
+        policy: settings::Settings,
+        dependencies: Option<RefinementDependencies>,
+    ) -> Result<Self> {
+        let mut sources = Vec::new();
         let mut parts = Vec::new();
         let mut roots = std::collections::HashSet::<Arc<[u8]>>::new();
         for mut package in packages {
@@ -151,28 +212,29 @@ impl Streamer {
                     roots.insert(part.root.clone());
                 }
             }
-            files.extend(std::iter::repeat_n(paths.len(), package.parts.len()));
-            paths.push(package.path);
+            let file = Arc::new(disk::Source {
+                first: parts.len(),
+                path: package.path,
+            });
+            sources.extend((0..package.parts.len()).map(|i| (file.clone(), file.first + i)));
             parts.extend(package.parts.into_iter().map(Some));
         }
         ensure!(
-            budget.requests > 0
-                && budget.upload_pages > 0
-                && budget.in_flight > 0
-                && budget.pool_pages > 0
-                && budget.pool_pages <= 16384
-                && (1..=feedback::MAX_UNITS).contains(&parts.len()),
-            "invalid stream budget or part count"
+            (1..=feedback::MAX_UNITS).contains(&parts.len()),
+            "invalid stream part count"
         );
-        let (jobs, work) = mpsc::sync_channel::<Vec<ReadJob>>(budget.in_flight);
+        let (jobs, work) = mpsc::sync_channel::<disk::Batch>(budget.in_flight.max(256));
         let (send, results) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let stop = cancelled.clone();
         thread::Builder::new()
             .name("lab-page-io".into())
-            .spawn(move || disk::run(paths, files, work, send, stop))?;
+            .spawn(move || disk::run(work, send, stop))?;
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Ok(Self {
+            io_rows: (0..parts.len()).map(|i| (i, i)).collect(),
+            next_io: parts.len(),
+            sources,
             permits: Default::default(),
             host_only: false,
             retry_after: Default::default(),
@@ -181,13 +243,16 @@ impl Streamer {
             last_visible: vec![0; parts.len()],
             parts,
             admission: None,
+            dependencies,
+            next_balance_frame: 0,
             pool: NEXT.fetch_add(1, Ordering::Relaxed),
             slots: (0..budget.pool_pages).map(|_| Weak::new()).collect(),
             budget,
             pages: Default::default(),
             pending: Default::default(),
-            cache_frames: 8,
-            frame_budget_ms: 1000. / 60.,
+            cache_frames: policy.cache_frames,
+            frame_budget_ms: 1000. / policy.target_fps,
+            retry_frames: policy.retry_frames,
             metrics: Default::default(),
             waiting: Default::default(),
             minimum: Default::default(),
@@ -200,6 +265,118 @@ impl Streamer {
     #[cfg(test)]
     pub(crate) fn bind(&mut self, g: &mut Graph, adapter: Option<[u8; 8]>) -> Result<View> {
         self.bind_view(g, adapter, true)
+    }
+    /// Change the shader-visible unit directory in place. Old frame graphs own their feedback
+    /// epoch and leases. Reads completing after the change resolve by immutable package ID.
+    pub(crate) fn replace_refinements(
+        &mut self,
+        packages: &[(&Package, Option<usize>)],
+        parents: Vec<Vec<usize>>,
+    ) -> Result<()> {
+        let count = packages.iter().map(|(p, _)| p.parts.len()).sum::<usize>();
+        ensure!(
+            count <= feedback::MAX_UNITS && parents.len() == count,
+            "invalid refinement directory"
+        );
+        let deps = RefinementDependencies::new(parents)?;
+        let mut parts = Vec::with_capacity(count);
+        let mut sources = Vec::with_capacity(count);
+        let mut rows = BTreeMap::new();
+        let mut next_io = self.next_io;
+        let mut roots = std::collections::HashSet::<Arc<[u8]>>::new();
+        for &(package, base) in packages {
+            if let Some(base) = base {
+                for old in base..base + package.parts.len() {
+                    let part = self.parts[old].as_ref().unwrap();
+                    roots.insert(part.root.clone());
+                    rows.insert(old, parts.len());
+                    parts.push(Some(part.clone()));
+                    sources.push(self.sources[old].clone());
+                }
+            } else {
+                let file = Arc::new(disk::Source {
+                    first: next_io,
+                    path: package.path.clone(),
+                });
+                next_io = next_io
+                    .checked_add(package.parts.len())
+                    .context("stream source identifier overflow")?;
+                for (i, mut part) in package.parts.iter().cloned().enumerate() {
+                    if let Some(root) = roots.get(&part.root) {
+                        part.root = root.clone();
+                    } else {
+                        roots.insert(part.root.clone());
+                    }
+                    parts.push(Some(part));
+                    sources.push((file.clone(), file.first + i));
+                }
+            }
+        }
+        let remap = |(i, l, p): Key| Some((*rows.get(&i)?, l, p));
+        self.pages = std::mem::take(&mut self.pages)
+            .into_iter()
+            .filter_map(|(k, v)| Some((remap(k)?, v)))
+            .collect();
+        self.pending = self.pending.iter().copied().filter_map(remap).collect();
+        self.retry_after = self
+            .retry_after
+            .iter()
+            .filter_map(|(k, v)| Some((remap(*k)?, *v)))
+            .collect();
+        self.waiting = self
+            .waiting
+            .iter()
+            .filter_map(|(i, v)| Some((*rows.get(i)?, *v)))
+            .collect();
+        self.minimum = self
+            .minimum
+            .iter()
+            .filter_map(|(i, v)| Some((*rows.get(i)?, *v)))
+            .collect();
+        let mut visible = vec![0; count];
+        for (&old, &new) in &rows {
+            visible[new] = self.last_visible[old];
+        }
+        self.last_visible = visible;
+        self.metrics.remap(&rows);
+        let reports = self.feedback.lock().unwrap().remap(&rows);
+        self.feedback = Arc::new(Mutex::new(reports));
+        self.io_rows = sources
+            .iter()
+            .enumerate()
+            .map(|(row, (_, io))| (*io, row))
+            .collect();
+        self.sources = sources;
+        self.next_io = next_io;
+        self.parts = parts;
+        self.dependencies = Some(deps);
+        self.admission = None;
+        Ok(())
+    }
+    /// Share actual issued reads and recorded copies with the other producers of this frame.
+    pub(crate) fn bind_frame(
+        &mut self,
+        g: &mut crate::render::FrameGraph,
+        s: &crate::render::Snapshot,
+    ) -> Result<View> {
+        let local = self.budget;
+        self.budget.requests = local.requests.min(
+            s.stream_limits
+                .read_pages
+                .saturating_sub(g.products.stream_reads),
+        );
+        self.budget.upload_pages = local.upload_pages.min(
+            s.stream_limits
+                .copy_pages
+                .saturating_sub(g.products.stream_copies),
+        );
+        let before = self.metrics.stats.reads;
+        let view = self.bind_view(g, s.stream_adapter, !s.secondary_view);
+        self.budget = local;
+        g.products.stream_reads += (self.metrics.stats.reads - before) as usize;
+        let view = view?;
+        g.products.stream_copies += view.uploads;
+        Ok(view)
     }
     pub(crate) fn bind_view(
         &mut self,
@@ -220,7 +397,8 @@ impl Streamer {
                 }
                 Some(UploadFailure::Capacity(e)) => {
                     self.last_error = Some(e.clone());
-                    self.retry_after.insert(*key, self.frame.saturating_add(60));
+                    self.retry_after
+                        .insert(*key, self.frame.saturating_add(self.retry_frames));
                     false
                 }
                 None => true,
@@ -243,10 +421,34 @@ impl Streamer {
             }
         }
         self.waiting.retain(|id, _| demand.contains_key(id));
-        if self
-            .admission
-            .as_ref()
-            .is_none_or(|(last, _)| last != &demand)
+        if let Some(deps) = &self.dependencies {
+            self.retry_after.retain(|_, resume| self.frame < *resume);
+            if !self.retry_after.is_empty() {
+                // A missing page suspends the complete geometry unit and its finer cut
+                // during backoff. Other drawable branches can use its reserved slots.
+                deps.suspend_failed(&mut demand, self.retry_after.keys().map(|key| key.0));
+            }
+        }
+        // Under sustained equal-priority pressure, give waiting units another turn
+        // after the current selection was actually published and held for a cache interval.
+        let reconsider = self.dependencies.is_some()
+            && dispatch
+            && self.budget.requests != 0
+            && self.budget.upload_pages != 0
+            && self.frame >= self.next_balance_frame
+            && self.admission.as_ref().is_some_and(|(_, selection)| {
+                self.waiting.iter().any(|(&i, w)| selection.levels[i] < w.0)
+                    && selection
+                        .levels
+                        .iter()
+                        .zip(&self.last_visible)
+                        .all(|(want, got)| want <= got)
+            });
+        if reconsider
+            || self
+                .admission
+                .as_ref()
+                .is_none_or(|(last, _)| last != &demand)
         {
             let selection = Admission::new(
                 &self.parts,
@@ -254,12 +456,16 @@ impl Streamer {
                 self.budget.pool_pages,
                 &self.waiting,
                 self.frame,
+                self.dependencies.as_ref(),
             );
+            self.next_balance_frame = self.frame.saturating_add(self.cache_frames.max(1));
             self.admission = Some((demand, selection));
         }
         let admission = &self.admission.as_ref().unwrap().1;
         let wanted = &admission.wanted;
-        self.retry_after.retain(|k, _| wanted.contains(k));
+        if self.dependencies.is_none() {
+            self.retry_after.retain(|k, _| wanted.contains(k));
+        }
         // Drop unwanted pending uploads immediately. Keep completed cold pages briefly while
         // spare capacity exists. Immutable old frame tables independently retain their leases.
         self.pages.retain(|key, p| {
@@ -279,31 +485,56 @@ impl Streamer {
             .pages
             .iter()
             .filter(|(k, _)| !wanted.contains(k))
-            .map(|(k, p)| (p.last_used, *k))
+            .map(|(k, p)| (p.page.lease.slot < self.budget.pool_pages, p.last_used, *k))
             .collect();
+        let high_slot_cold = cold.iter().filter(|(in_range, ..)| !in_range).count();
         let discard = cold
             .len()
-            .saturating_sub(self.budget.pool_pages.saturating_sub(wanted.len()));
+            .saturating_sub(self.budget.pool_pages.saturating_sub(wanted.len()))
+            .max(high_slot_cold);
         if discard > 0 {
             cold.sort_unstable();
-            for (_, key) in cold.into_iter().take(discard) {
+            for (_, _, key) in cold.into_iter().take(discard) {
                 self.pages.remove(&key);
             }
         }
         let allowed = &admission.levels;
-        let upload_limit = if slow { 1 } else { self.budget.upload_pages };
+        let upload_limit = if slow {
+            self.budget.upload_pages.min(1)
+        } else {
+            self.budget.upload_pages
+        };
         // Completed copies release CPU staging immediately; failed/dropped plans may retry.
         for p in self.pages.values_mut() {
             if p.page.lease.complete.load(Ordering::Acquire) {
                 p.page.stage = None;
             }
         }
+        while self.slots.len() > self.budget.pool_pages
+            && self.slots.last().is_some_and(|w| w.strong_count() == 0)
+        {
+            self.slots.pop();
+        }
         let mut uploaded = 0;
         if dispatch {
-            while let Some(slot) = self.slots.iter().position(|x| x.strong_count() == 0) {
-                let Ok((key, result)) = self.results.try_recv() else {
+            while self.slots.iter().filter(|x| x.strong_count() > 0).count()
+                < self.budget.pool_pages
+            {
+                let limit = self.budget.pool_pages.min(self.slots.len());
+                let Some(slot) = self.slots[..limit]
+                    .iter()
+                    .position(|x| x.strong_count() == 0)
+                    .or_else(|| self.slots.iter().position(|x| x.strong_count() == 0))
+                else {
                     break;
                 };
+                let Ok(((io, level, page), result)) = self.results.try_recv() else {
+                    break;
+                };
+                let Some(&row) = self.io_rows.get(&io) else {
+                    continue;
+                };
+                let key = (row, level, page);
                 self.pending.remove(&key);
                 if !wanted.contains(&key) {
                     continue;
@@ -311,7 +542,8 @@ impl Streamer {
                 let stage = match result {
                     Ok(v) => v,
                     Err(e) => {
-                        self.retry_after.insert(key, self.frame.saturating_add(60));
+                        self.retry_after
+                            .insert(key, self.frame.saturating_add(self.retry_frames));
                         self.last_error = Some(e);
                         continue;
                     }
@@ -377,7 +609,14 @@ impl Streamer {
         }
         if !jobs.is_empty() {
             let submitted: Vec<_> = jobs.iter().map(|(k, l, _, _)| (*k, l.bytes)).collect();
-            if self.jobs.try_send(jobs).is_ok() {
+            let batch = jobs
+                .into_iter()
+                .map(|(key, range, adapter, permit)| {
+                    let (file, io) = &self.sources[key.0];
+                    (file.clone(), ((*io, key.1, key.2), range, adapter, permit))
+                })
+                .collect();
+            if self.jobs.try_send(batch).is_ok() {
                 for (k, n) in submitted {
                     self.pending.insert(k);
                     self.metrics.read(k, n);
@@ -448,6 +687,9 @@ impl Streamer {
                 word_offset: p.root_offset(selected).unwrap_or(0) as u32,
             }));
             if dispatch {
+                if selected > self.last_visible[i] {
+                    self.next_balance_frame = self.frame.saturating_add(self.cache_frames.max(1));
+                }
                 self.last_visible[i] = selected;
                 if self.waiting.get(&i).is_some_and(|v| v.0 <= selected)
                     && let Some((_, _, start)) = self.waiting.remove(&i)
@@ -532,6 +774,37 @@ impl Streamer {
     pub fn set_cache_frames(&mut self, frames: u64) {
         self.cache_frames = frames;
     }
+    pub(crate) fn set_frame_limits(&mut self, requests: usize, upload_pages: usize) {
+        self.budget.requests = requests;
+        self.budget.upload_pages = upload_pages;
+    }
+    pub(crate) fn set_pool_limits(&mut self, pool_pages: usize, in_flight: usize) {
+        self.budget.in_flight = in_flight;
+        if self.budget.pool_pages != pool_pages {
+            self.budget.pool_pages = pool_pages;
+            self.admission = None;
+            if pool_pages > self.slots.len() {
+                self.slots.resize_with(pool_pages, Weak::new);
+            } else {
+                while self.slots.len() > pool_pages
+                    && self.slots.last().is_some_and(|w| w.strong_count() == 0)
+                {
+                    self.slots.pop();
+                }
+            }
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn pool_id(&self) -> u64 {
+        self.pool
+    }
+    #[cfg(test)]
+    pub(crate) fn resident_page_count(&self) -> usize {
+        self.pages
+            .values()
+            .filter(|p| p.page.lease.complete.load(Ordering::Acquire))
+            .count()
+    }
     /// A world/physics consumer can pin the minimum detail of a unit. Zero removes its vote.
     #[cfg(test)]
     pub(crate) fn set_minimum(&mut self, unit: usize, level: usize) -> Result<()> {
@@ -562,6 +835,133 @@ mod tests {
     use super::*;
     fn make(path: &std::path::Path, byte: u8) -> Result<Package> {
         Package::cook(path, vec![vec![vec![byte; 4], vec![byte; PAGE_BYTES]]])
+    }
+
+    #[test]
+    fn shared_refinement_survives_directory_changes_even_during_io() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let a = make(&dir.path().join("a.pages"), 1)?;
+        let b = make(&dir.path().join("b.pages"), 2)?;
+        let c = make(&dir.path().join("c.pages"), 3)?;
+        let mut s = Streamer::for_refinements(
+            vec![a.fresh_root_owners(), b.fresh_root_owners()],
+            crate::render::clusters::StreamBudgetConfig {
+                requests: 1,
+                upload_pages: 1,
+                in_flight: 2,
+                pool_pages: 2,
+                cache_frames: 4,
+            },
+            *settings::EMBEDDED,
+            vec![vec![], vec![]],
+        )?;
+        let mut g = Graph::new([1, 1]);
+        s.set_minimum(1, 1)?;
+        let pool = s.bind(&mut g, None)?.generation;
+        assert!(s.pending.contains(&(1, 1, 0)));
+        let retired = s.feedback.clone();
+        s.replace_refinements(&[(&b, Some(1)), (&c, None)], vec![vec![], vec![]])?;
+        assert!(!Arc::ptr_eq(&retired, &s.feedback));
+        let start = Instant::now();
+        let lease = loop {
+            let mut g = Graph::new([1, 1]);
+            let view = s.bind(&mut g, None)?;
+            assert_eq!(view.generation, pool);
+            assert_eq!(view.stats.reads, 1);
+            if let Some((_, copy)) = g.page_copies.first() {
+                copy.lease.complete.store(true, Ordering::Release);
+                break copy.lease.clone();
+            }
+            ensure!(start.elapsed().as_secs() < 5, "shared page did not arrive");
+            std::thread::yield_now();
+        };
+        s.replace_refinements(&[(&a, None), (&b, Some(0))], vec![vec![], vec![]])?;
+        let view = s.bind(&mut Graph::new([1, 1]), None)?;
+        assert_eq!(view.parts[1].unwrap().level, 1);
+        assert_eq!(
+            (view.generation, view.stats.reads, view.uploads),
+            (pool, 1, 0)
+        );
+        assert!(Arc::ptr_eq(&lease, &s.pages[&(1, 1, 0)].page.lease));
+        Ok(())
+    }
+
+    #[test]
+    fn two_streamers_consume_one_render_frame_transfer_allowance() -> Result<()> {
+        use crate::render::{Camera, FrameGraph, Snapshot};
+        let dir = tempfile::tempdir()?;
+        let mut a = Streamer::new(make(&dir.path().join("a.pages"), 1)?, Budget::default())?;
+        let mut b = Streamer::new(make(&dir.path().join("b.pages"), 2)?, Budget::default())?;
+        a.set_minimum(0, 1)?;
+        b.set_minimum(0, 1)?;
+        let mut s = Snapshot::new(
+            &crate::scene::World::demo(),
+            Camera::default(),
+            [1, 1],
+            Default::default(),
+        )?;
+        s.stream_limits.read_pages = 1;
+        s.stream_limits.copy_pages = 1;
+        let start = Instant::now();
+        loop {
+            let mut g = FrameGraph::new([1, 1]);
+            let a_view = a.bind_frame(&mut g, &s)?;
+            let b_view = b.bind_frame(&mut g, &s)?;
+            assert!(g.products.stream_reads <= 1 && a_view.uploads + b_view.uploads <= 1);
+            for (_, ticket) in &g.page_copies {
+                ticket.lease.complete.store(true, Ordering::Release);
+            }
+            if a_view.parts[0].unwrap().level == 1 && b_view.parts[0].unwrap().level == 1 {
+                break;
+            }
+            ensure!(
+                start.elapsed().as_secs() < 5,
+                "one consumer did not become resident"
+            );
+            std::thread::yield_now();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn culled_predecessor_preserves_upload_completion_pass() -> Result<()> {
+        use crate::rdg::{Dispatch, Shader};
+        let dir = tempfile::tempdir()?;
+        let mut s = Streamer::new(
+            make(&dir.path().join("upload.pages"), 1)?,
+            Default::default(),
+        )?;
+        s.set_minimum(0, 1)?;
+        let start = Instant::now();
+        loop {
+            let mut graph = Graph::new([1, 1]);
+            graph.pass(
+                "unused branch",
+                Op::Compute {
+                    program: Dispatch {
+                        shader: Shader::Compute(&[]),
+                        bindings: vec![],
+                        push: vec![],
+                    },
+                    groups: [1; 3],
+                },
+            );
+            s.bind(&mut graph, None)?;
+            if !graph.page_copies.is_empty() {
+                let plan = graph.compile_frame()?;
+                let (index, ticket) = &plan.graph().page_copies[0];
+                let Op::CopyStreamPage { dst, .. } = plan.graph().passes[*index].op else {
+                    anyhow::bail!("ticket refers to a different pass");
+                };
+                assert!(Arc::ptr_eq(
+                    &ticket.lease,
+                    &plan.graph().physical_pages[&dst]
+                ));
+                return Ok(());
+            }
+            ensure!(start.elapsed().as_secs() < 5, "no page upload");
+            std::thread::yield_now();
+        }
     }
     #[test]
     fn independent_packages_share_budget_and_explicit_unload_discards_late_io() -> Result<()> {
@@ -625,11 +1025,150 @@ mod tests {
         let p = Package::cook(&path, payloads)?;
         let parts = p.parts.into_iter().map(Some).collect::<Vec<_>>();
         let demand = BTreeMap::from([(0, 2 << 24 | 4), (1, 1 << 24 | 15)]);
-        let selection = Admission::new(&parts, &demand, 3, &Default::default(), 33);
+        let selection = Admission::new(&parts, &demand, 3, &Default::default(), 33, None);
         assert_eq!(selection.levels, [1, 1]);
         assert_eq!(selection.requests, [(1, 1, 0), (1, 1, 1), (0, 1, 0)]);
-        let small = Admission::new(&parts, &demand, 1, &Default::default(), 34);
+        let small = Admission::new(&parts, &demand, 1, &Default::default(), 34, None);
         assert_eq!(small.levels, [1, 0]); // Never reserve an undrawable half group.
+        Ok(())
+    }
+    #[test]
+    fn refinement_admission_inherits_priority_and_cannot_displace_required_ancestors() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let package = Package::cook(
+            &dir.path().join("dag.pages"),
+            vec![vec![vec![0; 4], vec![1; PAGE_BYTES]]; 4],
+        )?;
+        let parts: Vec<_> = package.parts.into_iter().map(Some).collect();
+        // Two coarse units are required to display unit 0. Unit 1 is a lower priority leaf.
+        let deps = RefinementDependencies::new(vec![vec![2, 3], vec![2], vec![], vec![]])?;
+        let demand = BTreeMap::from([(0, 1 << 24 | 100), (1, 1 << 24 | 10)]);
+        for (pages, expected) in [
+            (0, vec![]),
+            (1, vec![2]),
+            (2, vec![2, 3]),
+            (3, vec![2, 3, 0]),
+            (4, vec![2, 3, 0, 1]),
+        ] {
+            let plan = Admission::new(&parts, &demand, pages, &Default::default(), 1, Some(&deps));
+            assert_eq!(
+                plan.requests.iter().map(|k| k.0).collect::<Vec<_>>(),
+                expected
+            );
+        }
+        assert!(RefinementDependencies::new(vec![vec![1], vec![0]]).is_err());
+        let mut failed_fine = demand.clone();
+        deps.suspend_failed(&mut failed_fine, [0].into_iter());
+        assert_eq!(
+            failed_fine,
+            BTreeMap::from([(1, 1 << 24 | 10), (2, 1 << 24 | 100), (3, 1 << 24 | 100)])
+        );
+        Ok(())
+    }
+    #[test]
+    fn sustained_equal_refinements_take_turns_after_an_atomic_upload_and_can_pause() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pkg = Package::cook(
+            &dir.path().join("refinements.pages"),
+            vec![vec![vec![0; 4], vec![1; PAGE_BYTES * 2]]; 2],
+        )?;
+        let cfg = crate::render::clusters::StreamBudgetConfig {
+            requests: 1,
+            upload_pages: 1,
+            in_flight: 1,
+            pool_pages: 2,
+            cache_frames: 3,
+        };
+        let policy = *settings::EMBEDDED;
+        let mut coarse = Streamer::for_refinements(
+            vec![pkg.fresh_root_owners()],
+            crate::render::clusters::StreamBudgetConfig {
+                pool_pages: 0,
+                ..cfg
+            },
+            policy,
+            vec![vec![]; 2],
+        )?;
+        coarse.set_minimum(0, 1)?;
+        let root = coarse.bind(&mut Graph::new([1, 1]), None)?;
+        assert_eq!(
+            (root.parts[0].unwrap().level, root.uploads, root.stats.reads),
+            (0, 0, 0)
+        );
+        let mut s = Streamer::for_refinements(vec![pkg], cfg, policy, vec![vec![]; 2])?;
+        s.set_cache_frames(cfg.cache_frames);
+        s.set_minimum(0, 1)?;
+        s.set_minimum(1, 1)?;
+        s.set_frame_limits(0, 0);
+        assert_eq!(s.bind(&mut Graph::new([1, 1]), None)?.stats.reads, 0);
+        s.set_frame_limits(1, 0);
+        let start = Instant::now();
+        let mut served = vec![];
+        let mut copies = [0, 0];
+        while served.len() < 3 {
+            let mut g = Graph::new([1, 1]);
+            let view = s.bind(&mut g, None)?;
+            if s.budget.upload_pages == 0 {
+                assert_eq!(view.uploads, 0);
+                if !s.pages.is_empty() {
+                    s.set_frame_limits(1, 1);
+                }
+            }
+            assert!(view.uploads <= 1 && s.pending.len() <= 1 && s.pages.len() <= 2);
+            for (i, binding) in view.parts.iter().enumerate() {
+                if binding.unwrap().level == 1 && served.last() != Some(&i) {
+                    assert!(copies[i] >= 2, "partial unit published");
+                    served.push(i);
+                }
+            }
+            for (_, ticket) in &g.page_copies {
+                let key = s
+                    .pages
+                    .iter()
+                    .find(|(_, p)| Arc::ptr_eq(&p.page.lease, &ticket.lease))
+                    .unwrap()
+                    .0;
+                copies[key.0] += 1;
+                ticket.lease.complete.store(true, Ordering::Release);
+            }
+            ensure!(
+                start.elapsed().as_secs() < 5,
+                "stable feedback starved a peer"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(served, [0, 1, 0]);
+        Ok(())
+    }
+    #[test]
+    fn failed_refinement_branch_yields_capacity_until_retry_even_with_unchanged_feedback()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pkg = Package::cook(
+            &dir.path().join("retry.pages"),
+            vec![vec![vec![0; 4], vec![1; PAGE_BYTES]]; 3],
+        )?;
+        let cfg = crate::render::clusters::StreamBudgetConfig {
+            requests: 0,
+            upload_pages: 0,
+            in_flight: 1,
+            pool_pages: 2,
+            cache_frames: 8,
+        };
+        let mut s = Streamer::for_refinements(
+            vec![pkg],
+            cfg,
+            *settings::EMBEDDED,
+            vec![vec![2], vec![], vec![]],
+        )?;
+        s.minimum = BTreeMap::from([(0, 1 << 24 | 90), (1, 1 << 24 | 10)]);
+        s.retry_after.insert((2, 1, 0), 3); // parent 2 failed its page read
+        for expected in [[0, 1, 0], [0, 1, 0], [1, 0, 1]] {
+            let view = s.bind(&mut Graph::new([1, 1]), None)?;
+            assert_eq!(s.admission.as_ref().unwrap().1.levels, expected);
+            assert!(view.parts.iter().flatten().all(|b| b.level == 0));
+        }
         Ok(())
     }
     #[test]

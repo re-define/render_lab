@@ -19,7 +19,7 @@ pub mod regions;
 pub use geometry_assets::{GeometryAssets, LocalBounds};
 mod gi;
 mod material;
-pub use material::{Material, PbrMap, Shading};
+pub use material::{AlphaMode, Material, PbrMap, Shading};
 mod light;
 mod motion_policy;
 pub use gi::{GiHitMaterial, GiHitModel, GiNode, GiTexture};
@@ -257,7 +257,21 @@ pub struct World {
     #[serde(default)]
     pub regions: Option<Arc<regions::WorldIndex>>,
     #[serde(default)]
+    pub region_origin: [i64; 2],
+    #[serde(default)]
     region_changes: regions::Changes,
+    #[serde(default)]
+    region_dirty_cells: std::collections::BTreeSet<[i64; 2]>,
+    #[serde(skip)]
+    region_blocked: std::collections::BTreeSet<Id>,
+    #[serde(skip)]
+    region_actor_owners: BTreeMap<Id, [i64; 2]>,
+    #[serde(skip)]
+    region_actor_members: BTreeMap<[i64; 2], std::collections::BTreeSet<Id>>,
+    #[serde(skip)]
+    region_rebase_hooks: Vec<regions::RebaseRoot>,
+    #[serde(skip)]
+    region_proxy_motion: Vec<regions::ProxyMotion>,
     #[serde(skip)]
     region_live: BTreeMap<Id, regions::LiveRow>,
     #[serde(skip)]
@@ -287,7 +301,14 @@ impl Default for World {
         Self {
             version: 1,
             regions: None,
+            region_origin: [0; 2],
+            region_blocked: Default::default(),
+            region_actor_owners: Default::default(),
+            region_actor_members: Default::default(),
+            region_rebase_hooks: Vec::new(),
+            region_proxy_motion: Vec::new(),
             region_changes: Default::default(),
+            region_dirty_cells: Default::default(),
             region_live: Default::default(),
             region_waiting: false,
             time_seconds: 0.,

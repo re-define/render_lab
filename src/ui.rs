@@ -14,6 +14,8 @@ use std::{rc::Rc, sync::Arc, time::Instant};
 
 struct Studio {
     engine: Engine,
+    last_world_epoch: u64,
+    last_region_origin: [i64; 2],
     focus: FocusHandle,
     previous: Instant,
     navigation: Rc<input::Navigation>,
@@ -270,6 +272,22 @@ impl Render for Studio {
         let now = Instant::now();
         let dt = (now - self.previous).as_secs_f32().min(0.1);
         self.previous = now;
+        if self.engine.world_epoch != self.last_world_epoch {
+            self.last_world_epoch = self.engine.world_epoch;
+            self.last_region_origin = self.engine.world.region_origin;
+            self.route_time = None;
+            self.motion_anchor = None;
+            self.selected_pass = 0;
+        } else if self.engine.world.region_origin != self.last_region_origin {
+            let shift = render_lab::scene::regions::cell_offset(
+                self.engine.world.region_origin,
+                self.last_region_origin,
+            );
+            if let Some((_, anchor)) = &mut self.motion_anchor {
+                *anchor -= shift;
+            }
+            self.last_region_origin = self.engine.world.region_origin;
+        }
         if !window.is_window_active() || self.command.is_some() {
             self.navigation.clear();
         } else {
@@ -283,7 +301,7 @@ impl Render for Studio {
             self.route_time = None;
         } else if let (Some(time), Some(route)) = (self.route_time, self.engine.camera_route) {
             let progress = (time / route.seconds).min(1.);
-            self.engine.camera = (route.sample)(progress);
+            self.engine.camera = self.engine.route_camera(route, progress);
             let step = if self.console.paused || !window.is_window_active() {
                 0.
             } else {
@@ -369,6 +387,12 @@ impl Render for Studio {
             .gap_1()
             .text_xs()
             .text_color(rgb(0xb9cde1));
+        if let Some(status) = self.engine.transition_status() {
+            details = details.child(format!(
+                "Map transition · {} · {:?} · {:.0} ms",
+                status.target, status.phase, status.elapsed_ms
+            ));
+        }
         if let Ok(Some(p)) = motion::silver::status_for(
             &self.engine.world,
             self.engine.movement.target(&self.engine.world),
@@ -622,8 +646,12 @@ pub fn run(mut engine: Engine, console: Console, benchmark: Option<usize>) {
                         unsafe {
                             engine.set_viewport_window(viewport.hwnd);
                         }
+                        let last_world_epoch = engine.world_epoch;
+                        let last_region_origin = engine.world.region_origin;
                         Studio {
                             engine,
+                            last_world_epoch,
+                            last_region_origin,
                             focus,
                             previous: Instant::now(),
                             navigation: Default::default(),

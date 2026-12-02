@@ -41,6 +41,12 @@ impl FrameSlot {
         self.heap.slots.fill(None);
     }
 
+    pub fn has_spare_buffer_capacity(&self) -> bool {
+        self.resources.iter().any(|resource| {
+            matches!(resource, Physical::Buffer(buffer) if buffer.size > buffer.used_bytes())
+        })
+    }
+
     pub fn bind_layout(&mut self, graph: &Graph) {
         self.epoch += 1;
         self.idle.retain(|_, (_, last)| self.epoch - *last <= 120);
@@ -109,6 +115,52 @@ fn tier(bytes: u64, limit: u64) -> u64 {
         .max(bytes)
 }
 
+/// Use the configured quantum for large requests. Requests below a quarter quantum stay exact,
+/// then grow by at most a quarter of their size. Never round a valid request past the device limit.
+pub(super) fn transient_capacity(bytes: u64, quantum: u64, limit: u64) -> u64 {
+    if quantum == 0 || bytes < quantum.div_ceil(4) || bytes >= limit {
+        return bytes;
+    }
+    let step = quantum.min((1u64 << bytes.ilog2()).div_ceil(4));
+    bytes
+        .checked_next_multiple_of(step)
+        .filter(|&n| n <= limit)
+        .unwrap_or(bytes)
+}
+
+/// Keep the high-water mark across noise near a bucket boundary, but retire large stale
+/// capacities after a material decrease in demand (e.g. switching to a sparse camera).
+pub(super) fn transient_fits(capacity: u64, bytes: u64, quantum: u64) -> bool {
+    capacity == bytes || (quantum != 0 && bytes < capacity && capacity <= bytes.saturating_mul(2))
+}
+
+pub(super) fn memory_pressure(error: &anyhow::Error) -> bool {
+    error.is::<memory::BudgetExceeded>()
+        || matches!(
+            error.downcast_ref::<vk::ErrorCode>(),
+            Some(&vk::ErrorCode::OUT_OF_DEVICE_MEMORY | &vk::ErrorCode::OUT_OF_HOST_MEMORY)
+        )
+}
+
+pub(super) fn allocate_transient(
+    g: &Arc<Gpu>,
+    bytes: u64,
+    quantum: u64,
+    usage: vk::BufferUsageFlags,
+    prefer_local: bool,
+    prefer_host_cached: bool,
+    tag: Purpose<'_>,
+) -> Result<Buffer> {
+    let padded = transient_capacity(bytes, quantum, u64::from(g.limits.max_storage_buffer_range));
+    if padded > bytes && g.allocator.lock().unwrap().stats.allows(true, padded) {
+        match Buffer::try_padded(g, padded, usage, prefer_local, prefer_host_cached, tag) {
+            Err(e) if memory_pressure(&e) || e.is::<allocator::NoCompatibleMemoryType>() => {}
+            other => return other,
+        }
+    }
+    Buffer::new_mapped(g, bytes, usage, prefer_local, prefer_host_cached, tag)
+}
+
 pub(super) fn allocate_scratch(
     g: &Arc<Gpu>,
     bytes: u64,
@@ -143,7 +195,30 @@ pub(super) fn allocate_scratch(
 
 #[cfg(test)]
 mod tests {
-    use super::tier;
+    use super::{tier, transient_capacity, transient_fits};
+
+    #[test]
+    fn retained_capacity_bounds_size_rounding_and_shrinkage() {
+        const MIB: u64 = 1 << 20;
+        let quantum = 4 * MIB;
+        for (request, limit, expected) in [
+            (0, u64::MAX, 0),
+            (16, u64::MAX, 16),
+            (MIB - 1, u64::MAX, MIB - 1),
+            (MIB + 1, u64::MAX, MIB + MIB / 4),
+            (16 * MIB + 1, u64::MAX, 20 * MIB),
+            (16 * MIB + 1, 17 * MIB, 16 * MIB + 1),
+            (u64::MAX - 1, u64::MAX, u64::MAX - 1),
+        ] {
+            assert_eq!(transient_capacity(request, quantum, limit), expected);
+            assert_eq!(transient_capacity(request, 0, limit), request);
+        }
+        assert!(transient_fits(20 * MIB, 10 * MIB, quantum));
+        assert!(!transient_fits(20 * MIB, 10 * MIB - 1, quantum));
+        assert!(!transient_fits(20 * MIB, 20 * MIB + 1, quantum));
+        assert!(!transient_fits(20 * MIB, 20 * MIB - 1, 0));
+        assert!(transient_fits(20 * MIB, 20 * MIB, 0));
+    }
 
     #[test]
     fn capacity_tiers_respect_range_and_budget_without_truncating_requests() {

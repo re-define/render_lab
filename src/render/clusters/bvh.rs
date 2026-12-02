@@ -9,6 +9,7 @@ use std::{collections::HashMap, sync::Arc};
 
 pub(super) const NONE: u32 = u32::MAX;
 pub(super) const GROUP_RESIDENT: u32 = 256;
+mod shadow_roots;
 mod voxels;
 pub(crate) use voxels::Hierarchy as MixedHierarchy;
 
@@ -39,6 +40,7 @@ struct Node {
     max_error: f32,
 }
 
+#[derive(Clone)]
 pub(super) struct Streams {
     pub tree: Arc<[u8]>,
     pub groups: Arc<[u8]>,
@@ -54,6 +56,8 @@ pub(super) struct Streams {
 }
 pub(super) struct Packed {
     pub proxy: std::sync::OnceLock<Arc<[u8]>>,
+    pub shadow_roots: std::sync::OnceLock<ShadowRoots>,
+    source_shadow: std::sync::OnceLock<Option<shadow_roots::SourceGeometry>>,
     pub shadow_detail: std::sync::OnceLock<super::gpu::proxy::Detail>,
     pub streams: Streams,
     pub paging: Option<Arc<super::paging::VirtualPaging>>,
@@ -66,8 +70,153 @@ pub(super) struct Packed {
     plant: Option<Arc<PlantGeometry>>,
     mixed: bool,
 }
+#[derive(Default)]
+pub(super) struct ShadowRoots {
+    pub ids: Vec<u32>,
+    /// Physical CLAS pages, vertices and triangles in the entire coarsest cut.
+    pub cost: [u32; 3],
+}
+impl Streams {
+    pub(super) fn shadow_roots(&self) -> Result<ShadowRoots> {
+        let clusters: &[Cluster] = bytemuck::try_cast_slice(&self.clusters)
+            .map_err(|_| anyhow::anyhow!("invalid shadow cluster table"))?;
+        let groups: &[Group] = bytemuck::try_cast_slice(&self.groups)
+            .map_err(|_| anyhow::anyhow!("invalid shadow group table"))?;
+        let logical = clusters
+            .get(..self.count as usize)
+            .context("invalid logical shadow cluster count")?;
+        let mut root = vec![true; groups.len()];
+        for c in logical {
+            if c.meta[1] != NONE {
+                *root
+                    .get_mut(c.meta[1] as usize)
+                    .context("invalid shadow refinement group")? = false;
+            }
+        }
+        let mut result = ShadowRoots::default();
+        for (i, c) in logical.iter().enumerate() {
+            if !*root
+                .get(c.meta[0] as usize)
+                .context("invalid shadow owner group")?
+            {
+                continue;
+            }
+            result.ids.push(i as u32);
+            let (start, len) = if c.meta[3] & 1 == 0 {
+                (i, 1)
+            } else {
+                (c.span[2] as usize, c.span[1] as usize)
+            };
+            result.cost[0] = result.cost[0].saturating_add(len as u32);
+            for page in clusters
+                .get(start..start + len)
+                .context("invalid shadow root page range")?
+            {
+                result.cost[1] = result.cost[1].saturating_add(page.span[1]);
+                result.cost[2] = result.cost[2].saturating_add(page.span[3]);
+            }
+        }
+        ensure!(
+            logical.is_empty() || !result.ids.is_empty(),
+            "shadow DAG has no root cut"
+        );
+        Ok(result)
+    }
+}
 fn bytes<T: Pod>(v: &[T]) -> Arc<[u8]> {
     bytemuck::cast_slice(v).into()
+}
+
+fn append_vertex(words: &mut Vec<u32>, mesh: &Mesh, i: usize, plant: bool) -> Result<()> {
+    let p = mesh
+        .positions
+        .get(i)
+        .context("cluster vertex out of range")?;
+    let n = mesh.normals.get(i).copied().unwrap_or_default();
+    let uv = mesh.uv.get(i).copied().unwrap_or_default();
+    words.extend([p[0], p[1], p[2], uv[0], n[0], n[1], n[2], uv[1]].map(f32::to_bits));
+    if plant {
+        words.extend(
+            mesh.joints
+                .get(i)
+                .context("missing cluster plant joints")?
+                .map(u32::from),
+        );
+        words.extend(
+            mesh.weights
+                .get(i)
+                .context("missing cluster plant weights")?
+                .map(f32::to_bits),
+        );
+    }
+    Ok(())
+}
+
+/// Emit complete triangles in native 64-vertex, 64-triangle pages.
+fn pack_triangles(
+    mesh: &Mesh,
+    faces: &[u32],
+    meta: [u32; 4],
+    padding: f32,
+    indices: &mut Vec<u32>,
+    packed: &mut Vec<Cluster>,
+) -> Result<()> {
+    let mut faces = faces.iter().peekable();
+    while faces.peek().is_some() {
+        let mut local = HashMap::<u32, u32>::new();
+        let mut verts = vec![];
+        let mut tris = vec![];
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = -lo;
+        while let Some(&&t) = faces.peek() {
+            let start = t as usize * 3;
+            let ids = mesh
+                .indices
+                .get(start..start + 3)
+                .context("cluster triangle out of range")?;
+            if tris.len() == 64
+                || local.len() + ids.iter().filter(|v| !local.contains_key(*v)).count() > 64
+            {
+                break;
+            }
+            let mut tri = 0;
+            for (j, &v) in ids.iter().enumerate() {
+                let p = Vec3::from(
+                    *mesh
+                        .positions
+                        .get(v as usize)
+                        .context("cluster vertex out of range")?,
+                );
+                let ix = *local.entry(v).or_insert_with(|| {
+                    lo = lo.min(p);
+                    hi = hi.max(p);
+                    verts.push(v);
+                    verts.len() as u32 - 1
+                });
+                tri |= ix << (8 * j);
+            }
+            tris.push(tri);
+            faces.next();
+        }
+        let start: u32 = indices.len().try_into()?;
+        let nv = verts.len() as u32;
+        let nt = tris.len() as u32;
+        indices.extend(verts);
+        indices.extend(tris);
+        let mut bounds = sphere(lo, hi);
+        bounds[3] += padding;
+        packed.push(Cluster {
+            span: [
+                start,
+                nv,
+                start.checked_add(nv).context("cluster index overflow")?,
+                nt,
+            ],
+            sphere: bounds,
+            meta,
+        });
+    }
+    Ok(())
 }
 fn sphere(lo: Vec3, hi: Vec3) -> [f32; 4] {
     let c = (lo + hi) * 0.5;
@@ -256,6 +405,8 @@ pub(super) fn register_prebuilt(
     let bones = encode_plant_bones(&plant);
     let packed = Arc::new(Packed {
         proxy: Default::default(),
+        shadow_roots: Default::default(),
+        source_shadow: Default::default(),
         shadow_detail: Default::default(),
         streams,
         paging,
@@ -357,14 +508,8 @@ impl Packed {
         let mut vertices = Vec::<u32>::with_capacity(
             mesh.positions.len() * if e.plant.is_some() { 16 } else { 8 },
         );
-        for (i, p) in mesh.positions.iter().enumerate() {
-            let n = mesh.normals.get(i).copied().unwrap_or_default();
-            let uv = mesh.uv.get(i).copied().unwrap_or_default();
-            vertices.extend([p[0], p[1], p[2], uv[0], n[0], n[1], n[2], uv[1]].map(f32::to_bits));
-            if e.plant.is_some() {
-                vertices.extend(mesh.joints[i].map(u32::from));
-                vertices.extend(mesh.weights[i].map(f32::to_bits));
-            }
+        for i in 0..mesh.positions.len() {
+            append_vertex(&mut vertices, mesh, i, e.plant.is_some())?;
         }
         let padding = e
             .plant
@@ -398,49 +543,14 @@ impl Packed {
                     );
                     continue;
                 }
-                // Older/custom assets may exceed the shader's per-workgroup limits.
-                let mut faces = c.triangles.iter().peekable();
-                while faces.peek().is_some() {
-                    let mut local = HashMap::<u32, u32>::new();
-                    let mut verts = vec![];
-                    let mut tris = vec![];
-                    let mut lo = Vec3::splat(f32::INFINITY);
-                    let mut hi = -lo;
-                    while let Some(&&t) = faces.peek() {
-                        let ids = &mesh.indices[t as usize * 3..][..3];
-                        if tris.len() == 64
-                            || local.len() + ids.iter().filter(|v| !local.contains_key(*v)).count()
-                                > 64
-                        {
-                            break;
-                        }
-                        let mut tri = 0;
-                        for (j, &v) in ids.iter().enumerate() {
-                            let ix = *local.entry(v).or_insert_with(|| {
-                                let p = Vec3::from(mesh.positions[v as usize]);
-                                lo = lo.min(p);
-                                hi = hi.max(p);
-                                verts.push(v);
-                                verts.len() as u32 - 1
-                            });
-                            tri |= ix << (8 * j);
-                        }
-                        tris.push(tri);
-                        faces.next();
-                    }
-                    let start: u32 = indices.len().try_into()?;
-                    let nv = verts.len() as u32;
-                    let nt = tris.len() as u32;
-                    indices.extend(verts);
-                    indices.extend(tris);
-                    let mut bounds = sphere(lo, hi);
-                    bounds[3] += padding;
-                    packed.push(Cluster {
-                        span: [start, nv, start + nv, nt],
-                        sphere: bounds,
-                        meta: [owner as u32, c.refined_group.unwrap_or(NONE), level, 0],
-                    });
-                }
+                pack_triangles(
+                    mesh,
+                    &c.triangles,
+                    [owner as u32, c.refined_group.unwrap_or(NONE), level, 0],
+                    padding,
+                    &mut indices,
+                    &mut packed,
+                )?;
             }
             let members = &packed[first..];
             if !members.is_empty() {
@@ -504,6 +614,8 @@ impl Packed {
         let bones = encode_plant_bones(&plant);
         Ok(Self {
             proxy: Default::default(),
+            shadow_roots: Default::default(),
+            source_shadow: Default::default(),
             shadow_detail: Default::default(),
             streams: Streams {
                 tree: bytes(&nodes),

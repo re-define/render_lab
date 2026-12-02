@@ -78,7 +78,7 @@ pub(super) fn scope(a: Access) -> (S, A, L) {
         ),
         SdkImageRead => (S::ALL_COMMANDS, A::MEMORY_READ, L::GENERAL),
         SdkImageWrite => (S::ALL_COMMANDS, A::MEMORY_WRITE, L::GENERAL),
-        ComputeReadWrite => (
+        ComputeWriteThenRead | ComputeReadWrite => (
             S::COMPUTE_SHADER,
             A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE,
             L::UNDEFINED,
@@ -92,6 +92,11 @@ pub(super) fn scope(a: Access) -> (S, A, L) {
             S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS,
             A::DEPTH_STENCIL_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_WRITE,
             L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        ),
+        DepthRead => (
+            S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS,
+            A::DEPTH_STENCIL_ATTACHMENT_READ,
+            L::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
         ),
         CopySrc => (S::COPY, A::TRANSFER_READ, L::TRANSFER_SRC_OPTIMAL),
         CopyDst => (S::COPY, A::TRANSFER_WRITE, L::TRANSFER_DST_OPTIMAL),
@@ -147,7 +152,7 @@ struct RecordContext<'a> {
     plan: &'a Plan,
     res: &'a [Physical],
     heap: &'a vk::BindHeapInfoEXT,
-    pipes: &'a HashMap<(Shader, usize), Pipeline>,
+    pipes: &'a HashMap<(Shader, usize), Arc<Pipeline>>,
     image: Option<present::Acquired>,
 }
 
@@ -265,7 +270,7 @@ impl Recorder {
         steps: &[Step],
         res: &[Physical],
         heap: &vk::BindHeapInfoEXT,
-        pipes: &HashMap<(Shader, usize), Pipeline>,
+        pipes: &HashMap<(Shader, usize), Arc<Pipeline>>,
         image: Option<present::Acquired>,
     ) -> Result<()> {
         let cmd = self.cmd;
@@ -319,7 +324,7 @@ impl Recorder {
         let op = &plan.graph.passes[step.index].op;
         if let Some(p) = op.program() {
             let point = match p.shader {
-                Shader::Mesh(..) => vk::PipelineBindPoint::GRAPHICS,
+                Shader::Mesh(..) | Shader::MeshRaster(..) => vk::PipelineBindPoint::GRAPHICS,
                 Shader::RayTracing(..) | Shader::ClusterShadows(..) | Shader::ClusterRays(..) => {
                     vk::PipelineBindPoint::RAY_TRACING_KHR
                 }
@@ -354,6 +359,7 @@ impl Recorder {
         }
         match *op {
             Op::Draw {
+                ref program,
                 color,
                 depth,
                 clear,
@@ -375,11 +381,20 @@ impl Recorder {
                         color: vk::ClearColorValue { uint32: [0; 4] },
                     })
                     .build()];
+                let depth_read_only = !clear && !program.shader.depth_writes();
                 let z = vk::RenderingAttachmentInfo::builder()
                     .image_view(res[depth.0].attachment_view())
-                    .image_layout(L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                    .image_layout(if depth_read_only {
+                        L::DEPTH_STENCIL_READ_ONLY_OPTIMAL
+                    } else {
+                        L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
+                    })
                     .load_op(load)
-                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .store_op(if depth_read_only {
+                        vk::AttachmentStoreOp::NONE
+                    } else {
+                        vk::AttachmentStoreOp::STORE
+                    })
                     .clear_value(vk::ClearValue {
                         depth_stencil: vk::ClearDepthStencilValue {
                             depth: 0.,

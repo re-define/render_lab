@@ -1,17 +1,70 @@
-# 混合网格簇与稀疏体素的构建、虚拟分页与光栅化
+# 三角簇、体素砖与屏幕误差
 
-高精度硬表面建筑雕塑与植物群落均可由多个实例共享一套层级簇原型。三角簇保存可绘制的网格片段，体素簇保存稀疏砖；BVH 节点负责空间遍历，实例变换与风动姿态在运行时施加。体素网格位于原型的局部空间，因此两棵尺寸或朝向不同的树可以引用同一份占用数据；离线烘焙产物通过 `CLOD\x02` 二进制归档固定常驻根簇，并将非根细化 DAG 组拆入伴随 `.pages/.index` 64 KiB 虚拟几何流式包按需调入显存。[原型打包](../../src/render/clusters/bvh.rs) · [归档复水](../../src/render/clusters/archive.rs) · [虚拟分页](../../src/render/clusters/paging.rs) · [GPU 表](../../src/render/clusters/gpu/tables.rs)
+簇层级允许同一个资产在不同实例和视图中选择不同细节。植物还可在适合的内部区域用稀疏体素表示。节点保存边界、误差、替换关系及绘制载荷引用；骨骼风变形和保守边界影响实际可见性。[层级准备](../../src/render/clusters.rs) · [混合层级](../../src/render/clusters/bvh/voxels.rs)
 
-## 构建一个父层
+## 离线构建
 
-1. 从叶网格的 meshlet 开始，将当前层的成员分组。一个组的子级可以包含三角簇和已有体素簇。纯三角组可以锁住跨组的接缝位置，做带属性的简化，再把结果拆回网格簇。含有体素子级的组继续用整个子组评估体素父级；现有实现只为纯三角组生成三角简化候选。[层级构建与候选条件](../../src/render/clusters/bvh/voxels/levels.rs) · [混合子级输入](../../src/render/clusters/bvh/voxels/children.rs)
-2. 对可以体素化的区域，在有限长度的射线上采样表面。覆盖、命中面的 UV、法线方向信息和骨骼归属参与生成体素属性。取自代表表面的 UV 能保住贴图岛边界；方向覆盖还用于筛选稀疏表皮。每个 4×4×4 砖的 64 位掩码只编码占用，着色与变形另读属性。[表面采样与 UV 回归](../../src/render/clusters/bvh/voxels/sampling.rs) · [覆盖筛选](../../src/render/clusters/bvh/voxels/coverage.rs) · [砖布局](../../src/render/clusters/bvh/voxels/bricks.rs)
-3. 用子级误差作为下限，结合三角简化误差、投影覆盖差异和体素尺寸评估替代，并限制父级砖数量。纯三角区域还会先检查是否适合用体积表示。构建的结果是带误差的替代关系，运行时针对每个实例和视图作选择。[误差估计与预算](../../src/render/clusters/bvh/voxels.rs)
+构建器收集子级三角与既有体素，对候选父区域估算三角简化误差、体素尺寸和覆盖差异，使父级误差不小于子级下界。有限射线采样得到候选表面的 UV、法线、覆盖和骨骼信息，最后只保留有效体素。每个 4×4×4 砖用 64 位占用掩码表示 64 个单元，属性另存。芯片侧 DDA 使用相同的坐标和位顺序，该布局与烘焙格式必须同步。[子级收集](../../src/render/clusters/bvh/voxels/children.rs) · [采样](../../src/render/clusters/bvh/voxels/sampling.rs) · [砖编码](../../src/render/clusters/bvh/voxels/bricks.rs)
 
-## 一帧怎样得到可见表面
+## 一帧的选择与绘制
 
-GPU 先剔除视锥外的实例（含由 `WorldIndex` 区域驻留直接绑定的 `ProxySet` 远景实例），随后从全局工作列表展开 BVH 与候选簇。投影到屏幕上的误差结合向上闭合的 `GROUP_RESIDENT` 驻留位决定采用父层还是继续细化，并对未驻留细化组按屏幕误差回写 `Streamer` 页请求。在 Reverse-Z（`near = 1.0, far = 0.0`）下，上一帧的层次最小深度金字塔（Hi-Z）先筛除被遮挡候选，本帧三角绘制产生的新深度用于第二阶段复查补绘。普通网格也可以写入视图的可见性与深度。[遍历与两阶段剔除](../../src/render/clusters/gpu.rs) · [虚拟簇池](../../src/render/clusters/paging.rs) · [普通网格接口](../../src/render/geometry.rs)
+1. 收集场景实例和 `WorldIndex` 区域原型绑定，按快照的可视半径、包围体及视锥生成候选。GPU 以模型尺度、到边界的距离、投影焦距和组误差决定是否细化；细组及必需祖先均驻留时才替换父层。缺页会发出未来帧的请求。[实例与遍历](../../src/render/clusters/gpu.rs) · [页状态](../../src/render/clusters/paging.rs)
+2. 上一帧的层次深度用于首轮剔除。新的可见三角写入本帧 Reverse-Z 深度后，可重新检验并补绘被遮挡的候选。常规三角几何与簇几何都能贡献场景的可见表面。[两阶段绘制](../../src/render/clusters/gpu.rs)
+3. Compute 砖路径以已完成的不透明三角深度初始化竞争缓冲。着色器投影砖、裁剪屏幕矩形，在像素射线进入砖后按 DDA 检查占用掩码。深度和紧凑命中标识组成 64 位原子比较值，最后解析胜者。引擎另有网格着色器砖路径和对比模式。[绘制装配](../../src/render/clusters/gpu/bricks.rs) · [DDA](../../shaders/brick_trace.glsl) · [像素光栅](../../shaders/brick_raster.comp)
 
-compute 体素路径在三角深度就绪后统一处理砖。每个工作组投影至多八个砖，计算屏幕矩形，将候选像素分配给线程。通过 Reverse-Z 深度早期拒绝测试后，像素中心的射线进入砖的局部坐标，用 DDA 逐格检查占用掩码。命中的 Reverse-Z 深度（高 32 位）和表面标识（低 32 位）一起参加 64 位 `atomicMax` 竞争，最后解析胜者，供后续材质读取。这个阶段直接利用三角深度，耗时取决于投影覆盖、实际进入 DDA 的次数和深度竞争。[pass 装配](../../src/render/clusters/gpu/bricks.rs) · [像素分配](../../shaders/brick_raster.comp) · [砖内求交](../../shaders/brick_trace.glsl)
+## 改什么、看什么
 
-判断 overdraw 是否下降，固定原型、风相位、分辨率和相机路径，分别记录候选像素、早期深度拒绝、DDA 次数、命中和原子胜出次数，再核对轮廓、深度差和整帧 GPU 时间线。树冠变稀也会降低候选数，所以要同时看可见覆盖。[测量计数定义](../../src/render/clusters/gpu/bricks.rs) · [RDG 与 GPU 时间线](../architecture/render-graph.md) · [与 Nanite Foliage 的对照](../unreal/README.md)
+`streaming.json.cluster_pixel_error` 提供普通资产生成和缺少场景设置时的误差默认值。Citadel 的硬表面阈值由 `cluster_pixel_error` 指定，植被自动模式用 `vegetation.pixels`，同时可调风强、表现模式及砖光栅路径。屏幕误差越小，通常选择越细。区域可视半径和页预算分别影响实例数与可用细节，测量时应保持相机、风相位、分辨率及预算一致。观察候选像素、早期拒绝、DDA 次数、硬件深度差、最终覆盖和 GPU 耗时，才能区分少画了细节与同等画质下的提速。[Citadel 配置](../../config/citadel.json) · [通用配置](../../config/streaming.json) · [计数器](../../src/render/clusters/gpu/bricks.rs)
+
+`mega_shadows` 请求硬件簇加速结构；`prefer_mega_shadows` 允许设备和光线模式支持时自动使用。其 CLAS 缓存、风相位更新和主视图的三角/体素选择分别影响阴影与可见性，验证时可分开记录。[后端选择](../../src/experiments/restir.rs) · [MegaGeometry 回归](../../src/experiments/restir/studies/mega_tests.rs)
+
+## Citadel 的 CLAS 阴影页从哪里来
+
+主视图把常驻簇实例和可视半径内已加载的区域实例放入同一张实例表。GPU 按实例、BVH 节点和簇的包围球筛选，结合驻留状态、屏幕误差和植被过渡区间，生成一份 `(实例, 逻辑簇)` 列表。它提供光追想达到的细节。主视图光栅随后做视锥和 Hi-Z 剔除，光追另行分配 CLAS 预算。[实例收集与提交](../../src/render/clusters/gpu.rs) · [簇级选择](../../shaders/cluster_cull.comp) · [光栅可见性](../../shaders/occlusion.comp)
+
+Citadel 默认的 ReSTIR 多次反弹 GI 允许间接光线从屏外命中几何。候选筛选保留视锥内的包围球，也保留离相机最近点在 52 米以内的屏外包围球。更远的屏外几何会被截断。仅直接光照且使用场景光源时，最多两盏方向光可按方向和角半径排除屏外投影体。默认场景的太阳、天空补光、4 盏塔底点灯和 16 盏信标点灯会使直接光照也走上述半径路径。各光源共享随后构建的簇 BLAS。角色太阳 VSM 另由接收面请求虚拟阴影贴图页，使用蒙皮三角形光栅化。[方向筛选](../../src/render/clusters/gpu/mega.rs) · [屏外范围](../../shaders/cluster.glsl) · [主灯与塔底点灯](../../src/experiments/citadel/terrain.rs) · [信标](../../src/experiments/citadel/monuments.rs) · [蒙皮 VSM](../../src/experiments/composition.rs)
+
+一份三角簇工作提交一页。一个逻辑体素簇覆盖多块砖，离线烘焙为每个有外表面的单元记录 8 个角点，每个暴露面生成 2 个三角形。同骨骼相邻单元的内部面省略。每页最多 64 个顶点、64 个三角形，因此至多容纳 8 个表面单元，暴露面多时会更早换页。GPU 为每个选中的实例按烘焙页数展开，同一原型放置多次就有多份世界空间几何。[砖与页界限](../../src/render/clusters/bvh/voxels/bricks.rs) · [烘焙页](../../src/render/clusters/bvh/voxels.rs) · [GPU 展开](../../shaders/brick_clas.comp)
+
+例如，榕树冠的全部 LOD 共 24 个逻辑体素簇、708 页，单簇最多 94 页。松树冠为 41 簇、743 页，花蕨为 3 簇、116 页。榕木和松木原型只有三角簇。以上数字取自原型的烘焙簇表，每帧的实际请求还取决于实例数和各实例选中的 LOD。[榕树冠](../../assets/citadel/sacred_banyan_canopy.clod) · [松树冠](../../assets/citadel/imperial_pine_canopy.clod) · [花蕨](../../assets/citadel/blossom_fern.clod) · [归档结构](../../src/render/clusters/archive.rs)
+
+根级的实际成本也因原型而异。Citadel 的十个 `.clod` 原型各有一个逻辑根。在光追中，七个纯三角根各需一页，松树冠、榕树冠和花蕨的体素根分别需 39、40 和 58 页。同一档案还保留了体素化前的三角层级；这三种植物的原始三角根分别有 21、19 和 17 个三角形，各占一页。它们近似原型的形状，切换后枝叶投影细节会改变。[根级成本](../../src/render/clusters/bvh.rs) · [光追选择](../../src/render/clusters/gpu/mega.rs)
+
+### 当帧如何决定加载和投影
+
+1. **细页流送按原型共享。** 常驻粗级随原型可用。GPU 反馈所需细组及优先级，流送器把优先级传给祖先，按整个流送单元所需的 64 KiB 页计费。单元可以跨帧复制；只有全部页可用且祖先已就绪，细组才能参与替换。新建 Citadel 的默认上限是每帧派发 64 个页读取、上传 48 页、同时在途 64 页、细页池 1,024 页（64 MiB）。GPU 耗时超出目标后每帧最多上传一页。[预算配置](../../config/citadel.json) · [页池与反馈](virtual-resources.md)
+2. **光追按实例预留完整表示。** 候选 cut 的页、顶点和三角形都计入预算，几何成本按冷缓存下全部需要构建来估算。能容纳所有目标时，直接采用目标。否则先保证根覆盖；三种预算中任一容不下所有原生根时，可使用更便宜的源三角根。随后按包围球投影半径分档，同档按实例表顺序，优先升级完整目标，再将剩余空间用于原生根。即使最便宜的整套根也无法放下时，省略整实例并计数。体素页从已选定的表示展开。[GPU 成本](../../shaders/shadow_cut_cost.comp) · [优先级](../../shaders/shadow_cut_priority.comp) · [预算选择](../../shaders/shadow_cut_admit.comp)
+3. **提交和缓存分别计数。** `Requested CLAS jobs` 是目标 cut 所需页数。`Shadow admitted CLAS pages` 是实际所选页数，可与 `Reused CLAS` 和 `Submitted CLAS builds excluding sentinel` 的和比较。`Shadow coarse instances` 包括两种粗根，`Shadow source triangle fallback instances` 是其中使用源三角根的实例。`Shadow full detail instances` 表示达到当前可驻留、误差允许的目标，目标本身可能已经很粗。`Shadow root instances omitted` 只统计参与本次投影筛选却连根都未能提交的实例。改变页上限会限制当帧工作和构建暂存，持久 CLAS 槽池仍为跨帧地址复用保留容量。[构建与计数](../../src/render/clusters/gpu/mega.rs) · [缓存寻址](../../shaders/mega_clusters.comp)
+
+### 改造前的默认路线
+
+旧实现按 GPU 原子预留顺序填充 163,840 个槽，队列越界时一个簇只能贡献部分页。缓存槽和构建暂存还可能再次丢页。下面的数据用于衡量原始需求和旧策略的损失。
+
+RTX 5070、160 NPC、1280 × 720，预热 32 帧后采集第 32–127 帧。96 帧共选出 20,401,552 个三角簇和 1,061,597 个体素簇，分别请求 20,401,552 和 22,900,164 页。**占输入 4.95% 的体素簇贡献了 52.89% 的页请求**，每个体素簇平均展开 21.57 页，全部输入平均展开 2.02 页。倍率均以 96 帧总量相除。[逐帧 CSV](../../captures/citadel-benchmark/rtx5070-shadow-pages.csv) · [路线和采样入口](../../examples/citadel_showcase.rs)
+
+| 帧号 | 输入三角簇 | 输入体素簇 | 请求体素页 | 全部请求页 | 入队体素页 | 最终可用页（两类合计） |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | 183,935 | 11,718 | 253,280 | 437,215 | 126,824 | 139,644 |
+| 80 | 216,734 | 11,146 | 239,045 | 455,779 | 120,649 | 147,888 |
+| 127 | 232,488 | 10,070 | 216,162 | 448,650 | 110,886 | 152,629 |
+
+每帧至少有 183,935 个三角簇，单靠三角簇就超出队列上限。96 帧全部填满队列，合计 36.32% 的请求入队，32.58% 最终可用。分来源看，50.19% 的体素页和 20.76% 的三角页入队，这个比例取决于原子预留顺序。CSV 中的屏外页数仅覆盖已取得缓存槽的页。这个计数既含后续可能在暂存阶段丢弃的页，也遗漏在前两道容量限制处被丢弃的屏外页。[逐帧计数](../../captures/citadel-benchmark/rtx5070-shadow-pages.csv) · [GPU 计数时点](../../shaders/mega_clusters.comp)
+
+### 预算对照
+
+RTX 5070、160 NPC、1280 × 720，使用容量复用策略、TAA、风动和多次反弹 GI。每组新进程预热 32 帧，在相同的 96 个相机位置逐帧读回。下表使用同一批顺序运行，第一组和最后一组均为改造前程序。部署配置文件由 `RENDER_LAB_CONFIG_DIR` 指定；示例命令为 `citadel_showcase OUTPUT --npcs 160 --profile-only --profile-images`，各组均设置 `RENDER_LAB_PROFILE_RESOURCES=1`。[采样程序](../../examples/citadel_showcase.rs) · [768 帧原始计数与时间](../../captures/citadel-benchmark/rtx5070-cluster-lod.csv)
+
+| 配置 | 可用细组 P50 | GPU P50 / P95（ms） | 全帧读回 P50（ms） | 96 帧中每帧最大遗漏实例数 |
+| --- | ---: | ---: | ---: | ---: |
+| 旧程序，首组 | 未采集 | 32.39 / 34.78 | 74.71 | 未采集 |
+| 光追上限 32,768 页，默认流送 | 521 | 24.71 / 26.52 | 78.59 | 0 |
+| 默认，1,024 个流送页、163,840 个光追页 | 263 | 26.87 / 28.29 | 66.09 | 0 |
+| 细页池为 0，仅使用已固定的几何 | 0 | 20.10 / 21.99 | 57.55 | 0 |
+| 细页池 16 页，最多派发 2 个读取、上传 1 页/帧 | 32 | 21.48 / 24.97 | 61.13 | 0 |
+| 旧程序，末组 | 未采集 | 31.68 / 33.73 | 70.78 | 未采集 |
+
+四组新策略逐帧满足“实际准入页数 = 命中复用页数 + 实际提交构建页数”，没有缓存抢槽失败。默认组相对首尾旧程序的同机位 GPU 时间差，中位数分别为 −6.04 和 −5.37 ms。第 80 帧原始目标都是 455,779 页；新策略选定 98,980 页，其中 425 个实例达到目标、1,830 个实例使用原生粗根。32,768 档在该帧保住 2,250 个候选实例，1,657 个使用源三角根。第一版仅支持体素根时，同一紧预算试验曾有 1,199 个实例无处可放。[光追调度](../../src/render/clusters/gpu/mega.rs) · [源三角根](../../src/render/clusters/bvh/shadow_roots.rs)
+
+各配置持续接收实际 GPU 耗时反馈，流入细节可随配置和时序变化。32,768 光追页组的可用细组更多，CPU RHI 准备中位数为 21.80 ms，默认组为 13.27 ms，该轮读回墙钟更长。16 页池最多每帧上传一页；0 页池在包括预热的全部 128 帧均无细页读取或上传。预算内的可用细组数按原型计，根遗漏只涵盖进入投影筛选的实例，两者都不能衡量每像素的阴影误差。[流送决策](../../src/streaming.rs) · [配置说明](../configuration.md)
+
+独立硬件回归中，森林 Spruce 树冠的目标为 260 页，原生混合根为 40 页。把预算降到一页时，逐个向 22 个源根三角形的内部发射短射线，22 个均命中；恢复预算后能恢复目标。纯三角分片同样覆盖了预算收紧、近处优先和恢复。两项历史风动图像回归仍未达到原断言阈值，涉及光栅与光追内部采样的一致性，以及缓存与强制重建的图像差异。[硬件预算测试](../../src/experiments/restir/studies/mega_tests/budget.rs) · [风动测试](../../src/experiments/restir/studies/mega_tests.rs)

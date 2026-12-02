@@ -53,6 +53,7 @@ pub(super) const MODULE: Registration = Registration {
                 sun_direction: Vec3::new(-0.68, 1.0, 0.41).normalize(),
                 base_metres: 1.5,
                 history_seed: 0x5653_4d43_4954_5900,
+                max_updates: crate::streaming::settings::Settings::load()?.vsm_updates,
             },
         );
         a.camera = Some(camera(0.));
@@ -116,6 +117,7 @@ pub fn scene() -> Result<World> {
     let mat = w.spawn(Entity {
         name: PROGRAM.into(),
         material: Some(Material {
+            alpha_mode: Default::default(),
             shading: Shading::Custom(PROGRAM.into()),
             texture: Some(shadow_id),
             base_color: [1.; 4],

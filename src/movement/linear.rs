@@ -37,7 +37,7 @@ impl Default for LinearBody {
             mass: 1.,
             momentum: Vec3::ZERO,
             target_velocity: Vec3::ZERO,
-            acceleration: -9.81 * Vec3::Y,
+            acceleration: Vec3::NEG_Y * crate::config::simulation::physics().gravity_m_s2,
             restitution: 0.,
             support: None,
         }
@@ -89,6 +89,7 @@ impl World {
         // Stored JSON is decoded once before the policy and body validation passes.
         self.hydrate_components::<MotionPolicy>(MOTION_POLICY)?;
         self.hydrate_components::<crate::physics::BoxCollider>(crate::physics::COLLIDER)?;
+        self.hydrate_components::<crate::physics::HeightField>(crate::physics::HEIGHTFIELD)?;
         self.hydrate_components::<crate::physics::Capsule>(crate::physics::CAPSULE)?;
         self.hydrate_components::<crate::physics::Spring>(crate::physics::SPRING)?;
         self.hydrate_components::<f32>(crate::physics::TURNTABLE)?;

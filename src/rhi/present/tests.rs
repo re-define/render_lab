@@ -120,10 +120,32 @@ fn presents_and_resizes_with_optional_frame_capture() -> Result<()> {
             crate::rdg::Op::HostRead(diagnostic),
         );
         let frame = gpu.execute_to(graph.compile()?, &pool, Some(owner.0))?;
+        let target = gpu.slots[0].resources[output.0].buffer();
+        assert_eq!(target.prefer_host_cached, capture);
+        assert!(
+            !gpu.slots[0].resources[diagnostic.0]
+                .buffer()
+                .prefer_host_cached
+        );
         let surface = gpu.surface.as_ref().unwrap();
         assert_eq!(surface.extent, extent);
         assert!(!surface.chain.is_null());
         if capture {
+            let memory = &gpu.gpu.memory;
+            let required =
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+            let cached = required | vk::MemoryPropertyFlags::HOST_CACHED;
+            let bits =
+                unsafe { gpu.gpu.dev.get_buffer_memory_requirements(target.raw) }.memory_type_bits;
+            let cached_available = (0..memory.memory_type_count).any(|ty| {
+                bits & (1 << ty) != 0
+                    && memory.memory_types[ty as usize]
+                        .property_flags
+                        .contains(cached)
+            });
+            let actual = memory.memory_types[target.allocation.memory_type as usize].property_flags;
+            assert!(actual.contains(required));
+            assert_eq!(actual.contains(cached), cached_available);
             assert_eq!(frame.pixels.len(), (extent[0] * extent[1] * 4) as usize);
             assert!(
                 frame
@@ -133,6 +155,7 @@ fn presents_and_resizes_with_optional_frame_capture() -> Result<()> {
             );
         } else {
             assert!(frame.pixels.is_empty());
+            assert_eq!(frame.profile.output_readback_ms, 0.);
         }
         let active: std::collections::BTreeSet<_> =
             frame.passes.iter().map(|p| p.batch.queue).collect();

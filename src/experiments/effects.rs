@@ -203,15 +203,9 @@ impl SimulationSystem for Playback {
         if !self.pieces.is_empty() {
             let mut transforms = Vec::with_capacity(self.pieces.len());
             for piece in &self.pieces {
-                let (joint, local) = piece.pose(s.time);
-                let policy = cx.motion_policy(joint, crate::scene::MotionPolicy::KINEMATIC)?;
-                anyhow::ensure!(
-                    policy.physics != crate::scene::PhysicsParticipation::Simulated,
-                    "shard {joint} belongs to procedural playback"
-                );
-                if policy.mobility == crate::scene::Mobility::Movable && cx.local(joint)?.is_some()
-                {
-                    transforms.push((joint, local));
+                let policy = cx.motion_policy(piece.id, crate::scene::MotionPolicy::KINEMATIC)?;
+                if piece.is_movable(policy)? && cx.local(piece.id)?.is_some() {
+                    transforms.push(piece.pose(s.time));
                 }
             }
             cx.set_pose(transforms)?;
@@ -236,12 +230,7 @@ pub fn command(engine: &mut Engine, args: &str) -> Result<String> {
         let mut transforms = Vec::new();
         for piece in pieces {
             let policy = world.motion_policy(piece.id, crate::scene::MotionPolicy::KINEMATIC)?;
-            anyhow::ensure!(
-                policy.physics != crate::scene::PhysicsParticipation::Simulated,
-                "shard {} belongs to procedural playback",
-                piece.id
-            );
-            if policy.mobility == crate::scene::Mobility::Movable {
+            if piece.is_movable(policy)? {
                 transforms.push(piece.pose(s.time));
             }
         }

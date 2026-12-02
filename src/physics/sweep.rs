@@ -4,7 +4,7 @@
 use super::Capsule;
 use glam::{Mat4, Vec3};
 
-fn closest_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+pub(super) fn closest_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     let (ab, ac, ap) = (b - a, c - a, p - a);
     let (d1, d2) = (ab.dot(ap), ac.dot(ap));
     if d1 <= 0. && d2 <= 0. {
@@ -37,12 +37,17 @@ fn closest_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
 }
 
 fn closest_edge(p: Vec3, q: Vec3, a: Vec3, b: Vec3) -> Vec3 {
+    let (l, r) = closest_edge_points(p, q, a, b);
+    l - r
+}
+
+pub(super) fn closest_edge_points(p: Vec3, q: Vec3, a: Vec3, b: Vec3) -> (Vec3, Vec3) {
     let (u, v, r) = (q - p, b - a, p - a);
     let uu = u.length_squared();
     let vv = v.length_squared();
     let uv = u.dot(v);
     if uu < 1e-14 {
-        return p - (a + v * (v.dot(p - a) / vv).clamp(0., 1.));
+        return (p, a + v * (v.dot(p - a) / vv).clamp(0., 1.));
     }
     let denom = uu * vv - uv * uv;
     let mut s = if denom > 1e-12 * uu * vv {
@@ -57,7 +62,7 @@ fn closest_edge(p: Vec3, q: Vec3, a: Vec3, b: Vec3) -> Vec3 {
     if t > 1. {
         s = ((uv - u.dot(r)) / uu).clamp(0., 1.)
     }
-    p + u * s - a - v * t.clamp(0., 1.)
+    (p + u * s, a + v * t.clamp(0., 1.))
 }
 
 fn separation(p: Vec3, q: Vec3, corners: &[Vec3; 8]) -> Vec3 {
@@ -231,10 +236,138 @@ pub(crate) fn sweep_capsule(
     None
 }
 
+/// Endpoint AABBs suffice for translations. A rotating offset box sweeps around its entity
+/// pivot, so include a pivot-centred bounding sphere along its complete path.
+pub(super) fn swept_bounds(a: Mat4, b: Mat4, pivot: Vec3) -> super::collision::Bounds {
+    use super::collision::Bounds;
+    let ends = Bounds::for_box(a).union(Bounds::for_box(b));
+    if a.x_axis == b.x_axis && a.y_axis == b.y_axis && a.z_axis == b.z_axis {
+        return ends;
+    }
+    let radius = |m: Mat4| {
+        (0..8)
+            .map(|i| {
+                let p =
+                    Vec3::new((i & 1) as f32, ((i >> 1) & 1) as f32, ((i >> 2) & 1) as f32) - 0.5;
+                m.transform_vector3(p - pivot).length()
+            })
+            .fold(0., f32::max)
+    };
+    let r = Vec3::splat(radius(a).max(radius(b)));
+    let pa = a.transform_point3(pivot);
+    let pb = b.transform_point3(pivot);
+    ends.union(Bounds {
+        lo: pa.min(pb) - r,
+        hi: pa.max(pb) + r,
+    })
+}
+
+/// Conservative advancement for TRS boxes. Time is normalised to the full fixed step;
+/// the last vector is surface velocity multiplied by the full step duration.
+pub(super) fn sweep_moving(
+    shape: Capsule,
+    start: Vec3,
+    end: Vec3,
+    old: Mat4,
+    new: Mat4,
+    pivot: Vec3,
+    elapsed: f32,
+) -> Option<(f32, Vec3, Vec3)> {
+    let delta = (new.w_axis - old.w_axis).truncate();
+    if old.x_axis == new.x_axis && old.y_axis == new.y_axis && old.z_axis == new.z_axis {
+        return sweep_capsule(shape, start, end, new, delta * (1. - elapsed))
+            .map(|(t, n)| (t, n, delta));
+    }
+    let (sa, qa, _) = old.to_scale_rotation_translation();
+    let (sb, qb, _) = new.to_scale_rotation_translation();
+    let a = old.transform_point3(pivot);
+    let b = new.transform_point3(pivot);
+    let radius = (sa.abs().max(sb.abs()) * (pivot.abs() + 0.5)).length();
+    let speed = (end - start).length()
+        + (1. - elapsed)
+            * ((b - a).length()
+                + qa.angle_between(qb).abs() * radius
+                + ((sb - sa) * (pivot.abs() + 0.5)).length());
+    let pose = |t: f32| {
+        let mut m =
+            Mat4::from_scale_rotation_translation(sa.lerp(sb, t), qa.slerp(qb, t), Vec3::ZERO);
+        m.w_axis = (a.lerp(b, t) - m.transform_vector3(pivot)).extend(1.);
+        m
+    };
+    let mut t = 0.;
+    for _ in 0..crate::config::simulation::physics().rotating_sweep_iterations {
+        let time = elapsed + (1. - elapsed) * t;
+        let m = pose(time);
+        let at = start.lerp(end, t);
+        let p = at + Vec3::Y * shape.radius;
+        let q = at + Vec3::Y * (shape.height - shape.radius);
+        let gap = match box_corners(m) {
+            Some(c) => separation(p, q, &c),
+            None => {
+                let bb = super::collision::Bounds::for_box(m);
+                axis_separation(p, q, bb.lo, bb.hi)
+            }
+        };
+        let distance = gap.length() - shape.radius;
+        if distance <= 1e-5 {
+            let normal = gap
+                .try_normalize()
+                .or_else(|| depenetrate_capsule(shape, at, m).map(|(n, _)| n))?;
+            let axis_at = p.with_y(m.w_axis.y.clamp(p.y, q.y));
+            let witness = m
+                .inverse()
+                .transform_point3(axis_at - normal * shape.radius);
+            let l = (time - 0.0005).max(0.);
+            let h = (time + 0.0005).min(1.);
+            let surface =
+                (pose(h).transform_point3(witness) - pose(l).transform_point3(witness)) / (h - l);
+            return ((end - start - surface * (1. - elapsed)).dot(normal) < 0. || distance < -1e-4)
+                .then_some((t, normal, surface));
+        }
+        if speed <= 1e-9 {
+            return None;
+        }
+        t += distance / speed;
+        if t > 1. {
+            return None;
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use glam::Quat;
+
+    #[test]
+    fn rotating_offset_door_hits_mid_arc_with_clear_endpoints() {
+        let pivot = Vec3::new(-0.5, 0., 0.);
+        let m = |angle| {
+            let q = Quat::from_rotation_y(angle);
+            Mat4::from_scale_rotation_translation(
+                Vec3::new(4., 2., 0.08),
+                q,
+                q * (2. * Vec3::X) + Vec3::Y,
+            )
+        };
+        let start = m(0.);
+        let end = m(std::f32::consts::FRAC_PI_2);
+        let point = Vec3::new(2., 0., -2.);
+        let capsule = Capsule {
+            radius: 0.2,
+            height: 1.5,
+            ..Default::default()
+        };
+        assert!(
+            depenetrate_capsule(capsule, point, start).is_none()
+                && depenetrate_capsule(capsule, point, end).is_none()
+        );
+        let (t, n, surface) = sweep_moving(capsule, point, point, start, end, pivot, 0.).unwrap();
+        assert!((0.35..0.5).contains(&t) && n.is_normalized() && surface.dot(n) > 0.);
+        let bounds = swept_bounds(start, end, pivot);
+        assert!(bounds.hi.cmpge(point).all() && bounds.lo.cmple(point).all());
+    }
 
     #[test]
     fn swept_capsule_hits_affine_wall_and_ceiling_and_clears_rounded_corner() {

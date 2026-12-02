@@ -21,15 +21,6 @@ pub(super) struct Controls {
     pub stiffness: f32,
     pub motion: bool,
 }
-impl Default for Controls {
-    fn default() -> Self {
-        Self {
-            wind: 4.,
-            stiffness: 0.55,
-            motion: true,
-        }
-    }
-}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Strand {

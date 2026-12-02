@@ -60,6 +60,11 @@ impl Graph {
                 })
                 .collect();
             graph.external_effects = graph.external_effects.iter().map(|&i| remap[i]).collect();
+            for (pass, _) in &mut graph.page_copies {
+                // Uploads are external effects; their completion signals use execution-plan IDs.
+                debug_assert!(live[*pass]);
+                *pass = remap[*pass];
+            }
             let mut alive = live.iter();
             graph.passes.retain_mut(|pass| {
                 for parent in &mut pass.after {

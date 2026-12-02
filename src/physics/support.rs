@@ -16,6 +16,7 @@ pub struct SupportFace {
     pub id: Id,
     pub world: Mat4,
     inverse: Mat4,
+    triangular: bool,
     pub normal: Vec3,
     pub center: Vec3,
     pivot: Vec3,
@@ -60,6 +61,7 @@ impl SupportFace {
             min_normal_y,
             world,
             inverse,
+            triangular: false,
             normal,
             velocity: Vec3::ZERO,
             angular_velocity: Vec3::ZERO,
@@ -69,6 +71,51 @@ impl SupportFace {
             center,
             pivot: center,
         })
+    }
+
+    pub(crate) fn is_triangular(self) -> bool {
+        self.triangular
+    }
+
+    pub(crate) fn from_triangle(
+        id: Id,
+        world: Mat4,
+        tri: [Vec3; 3],
+        min_normal_y: f32,
+    ) -> Option<Self> {
+        let [a, b, c] = tri;
+        let x = b - a;
+        let z = c - a;
+        let normal = x.cross(z).try_normalize()?;
+        let basis = Mat4::from_cols(x.extend(0.), normal.extend(0.), z.extend(0.), a.extend(1.));
+        Some(Self {
+            id,
+            world,
+            inverse: basis.inverse(),
+            triangular: true,
+            normal,
+            center: a,
+            pivot: a,
+            velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+            rotation: world.to_scale_rotation_translation().1.normalize(),
+            local_normal: Vec3::Y,
+            tangent_axes: [0, 2],
+            min_normal_y,
+        })
+    }
+
+    pub(crate) fn rebase(&mut self, shift: Vec3) {
+        self.center -= shift;
+        self.pivot -= shift;
+        self.world.w_axis -= shift.extend(0.);
+        if self.triangular {
+            let mut basis = self.inverse.inverse();
+            basis.w_axis -= shift.extend(0.);
+            self.inverse = basis.inverse();
+        } else {
+            self.inverse = self.world.inverse();
+        }
     }
 
     /// Override the walkable slope threshold (`normal.y >= min_normal_y`) without rebuilding the face.
@@ -149,6 +196,9 @@ impl SupportFace {
         let at = p - Vec3::Y * self.clearance(p) / self.normal.y;
         let q = self.inverse.transform_point3(at).to_array();
         let [u, v] = self.tangent_axes;
+        if self.triangular {
+            return (q[u] >= -1e-5 && q[v] >= -1e-5 && q[u] + q[v] <= 1.00001).then_some(at);
+        }
         (q[u].abs() <= 0.50001 && q[v].abs() <= 0.50001).then_some(at)
     }
 

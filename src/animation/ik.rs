@@ -204,3 +204,56 @@ pub fn reach_hand(
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::Mat4;
+
+    #[test]
+    fn heightfield_multi_triangle_support_uses_entity_frame_across_subsets_and_rebase() {
+        let tile_id: Id = 77;
+        let terrain_frame = Mat4::from_translation(Vec3::new(64., 0., -32.));
+        let tri_far = [
+            Vec3::new(64., 0., -32.),
+            Vec3::new(64., 0., 0.),
+            Vec3::new(96., 2., -32.),
+        ];
+        let tri_under_foot = [
+            Vec3::new(96., 2., -32.),
+            Vec3::new(64., 0., 0.),
+            Vec3::new(96., 4., 0.),
+        ];
+        let f_far = SupportFace::from_triangle(tile_id, terrain_frame, tri_far, 0.5).unwrap();
+        let f_foot =
+            SupportFace::from_triangle(tile_id, terrain_frame, tri_under_foot, 0.5).unwrap();
+        assert_eq!(f_far.world, terrain_frame);
+        assert_eq!(f_foot.world, terrain_frame);
+
+        let foot_world = Vec3::new(90., 10., -6.);
+        let (hit, planted) = SupportFace::highest_below(foot_world, &[f_far, f_foot], 20.).unwrap();
+        let local_anchor = hit.world.inverse().transform_point3(planted);
+
+        // Even when `f_far` is the first entry for `tile_id`, reconstructing from its `.world` yields `planted`.
+        let reconstructed = [f_far, f_foot]
+            .iter()
+            .find(|s| s.id == tile_id)
+            .unwrap()
+            .world
+            .transform_point3(local_anchor);
+        assert!(reconstructed.abs_diff_eq(planted, 1e-5));
+
+        // After a floating-origin rebase, the same tile-local anchor tracks the shifted surface with zero pop.
+        let shift = Vec3::new(64., 0., -32.);
+        let mut f_far_rebased = f_far;
+        let mut f_foot_rebased = f_foot;
+        f_far_rebased.rebase(shift);
+        f_foot_rebased.rebase(shift);
+        let rebased_lock = f_far_rebased.world.transform_point3(local_anchor);
+        assert!(rebased_lock.abs_diff_eq(planted - shift, 1e-5));
+        let (_, rebased_below) =
+            SupportFace::highest_below(foot_world - shift, &[f_far_rebased, f_foot_rebased], 20.)
+                .unwrap();
+        assert!(rebased_below.abs_diff_eq(planted - shift, 1e-4));
+    }
+}

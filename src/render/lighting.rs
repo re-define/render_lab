@@ -188,6 +188,9 @@ impl LightStack {
     }
 }
 impl Technique for LightStack {
+    fn prewarm_shaders(&self, shaders: &mut Vec<crate::rdg::Shader>) {
+        super::Forward::prewarm_visibility_shaders(shaders);
+    }
     fn prepare_feature(
         &self,
         feature: &str,

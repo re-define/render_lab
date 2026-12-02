@@ -9,6 +9,7 @@ pub mod graph;
 pub mod ik;
 pub mod inertialize;
 pub mod physical;
+pub mod playback;
 pub mod pose;
 pub mod rig;
 pub mod sync;

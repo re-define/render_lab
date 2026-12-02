@@ -5,7 +5,7 @@ use std::{
 
 /// Unique unit IDs are appended here. Overflow can still be recovered from the priority words.
 const LIST: usize = 512;
-pub(super) const MAX_UNITS: usize = 16384;
+pub(crate) const MAX_UNITS: usize = 16384;
 pub(super) const PRIORITY_MASK: u32 = 0x00ff_ffff;
 pub(super) fn buffer(units: usize) -> Vec<u8> {
     let mut data = vec![0; 4 * (2 + units.min(LIST) + units)];
@@ -19,6 +19,21 @@ pub(super) struct Reports {
     pub overflows: u64,
 }
 impl Reports {
+    pub(super) fn remap(&self, rows: &BTreeMap<usize, usize>) -> Self {
+        Self {
+            views: self.views.each_ref().map(|(frame, demand)| {
+                (
+                    *frame,
+                    demand
+                        .iter()
+                        .filter_map(|(id, value)| Some((*rows.get(id)?, *value)))
+                        .collect(),
+                )
+            }),
+            gpu_ms: self.gpu_ms,
+            overflows: self.overflows,
+        }
+    }
     pub fn merge(&self, into: &mut BTreeMap<usize, u32>) {
         let main = self.views[0].0;
         for (frame, words) in &self.views {

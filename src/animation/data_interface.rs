@@ -9,12 +9,12 @@ use std::{collections::BTreeMap, sync::Arc};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SimLod {
-    /// Full 60 Hz search, full UAF graph, Two-Bone Foot/Hand IK, and XPBD secondary limbs.
+    /// Highest search cadence and all authored pose tasks, including enabled IK and secondary limbs.
     #[default]
     Full,
-    /// Throttled search cadence, skips Hand IK and XPBD secondary limbs, retains gait & Foot IK.
+    /// Reduced search cadence; procedural nodes run up to their authored LOD limit.
     Medium,
-    /// Off-screen / distant crowd: root steering + RVO + lightweight ground snap; inertializes on promotion.
+    /// Distant crowd: reduced search and pose layers; root simulation and pose publication continue.
     Coarse,
 }
 
@@ -32,12 +32,13 @@ pub struct SimLodConfig {
 
 impl Default for SimLodConfig {
     fn default() -> Self {
+        let animation = crate::config::simulation::animation();
         Self {
-            enabled: true,
+            enabled: animation.simulation_lod_enabled,
             camera_eye: Vec3::ZERO,
             focused_actor: None,
-            full_distance: 28.0,
-            medium_distance: 65.0,
+            full_distance: animation.full_distance_m,
+            medium_distance: animation.medium_distance_m,
         }
     }
 }

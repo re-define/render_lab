@@ -4,7 +4,7 @@ use serde::{Serializer, ser::SerializeMap};
 use std::{borrow::Cow, ops::Index};
 
 /// Pointer-sized `Option<Box<...>>` niche keeps empty entities at 8 bytes instead of 24 bytes.
-#[derive(Default, Clone, Deserialize)]
+#[derive(Default, Clone, PartialEq, Deserialize)]
 #[serde(from = "BTreeMap<String, Value>")]
 #[allow(clippy::box_collection)]
 pub struct ComponentSet(Option<Box<BTreeMap<String, Value>>>);

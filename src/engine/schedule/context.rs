@@ -577,6 +577,9 @@ impl<'w> SystemContext<'w> {
         ))
     }
 
+    pub fn region_contact_ready(&self, actor: Id) -> bool {
+        self.world.region_contact_ready(actor)
+    }
     pub fn component_owners(&self, key: &'static str) -> Result<&'w [Id]> {
         self.access.require(SimulationData::Component(key), false)?;
         Ok(self.world.entities.component_owners(key))

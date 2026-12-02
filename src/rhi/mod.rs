@@ -3,6 +3,7 @@
 mod allocator;
 mod clusters;
 mod device;
+mod driver_profile;
 mod frame;
 mod heap;
 mod memory;
@@ -13,8 +14,12 @@ mod prepare;
 mod present;
 mod purposes;
 mod queues;
+#[cfg(test)]
+mod raster_tests;
 mod ray;
 mod record;
+#[cfg(test)]
+mod retained_buffer_tests;
 mod retire;
 mod slot;
 mod streaming;
@@ -28,6 +33,8 @@ use heap::HeapBinding;
 use memory::Class;
 pub use memory::{AllocationActivity, Class as MemoryClass, ManagedMemory, MemoryBreakdown};
 use pipeline::Pipeline;
+pub(crate) use pipeline::PipelineLibrary;
+pub use pipeline::PipelineWarmup;
 use prepare::ResidentBuffer;
 use purposes::Purpose;
 pub use purposes::PurposeMemory;
@@ -111,10 +118,12 @@ pub(crate) fn device_lost(e: &anyhow::Error) -> bool {
 
 pub struct Backend {
     gpu: Arc<Gpu>,
+    transient_buffer_quantum: u64,
     slots: [FrameSlot; 2],
     pending: VecDeque<Submitted>,
     completed: VecDeque<Frame>,
-    pipes: HashMap<(Shader, usize), Pipeline>,
+    pub(crate) pipelines: Arc<PipelineLibrary>,
+    pipes: HashMap<(Shader, usize), Arc<Pipeline>>,
     page_retirement: std::sync::mpsc::Sender<(u64, usize)>,
     retired_pages: std::sync::mpsc::Receiver<(u64, usize)>,
     stream_roots: BTreeSet<(usize, u32)>,
@@ -166,6 +175,7 @@ impl Backend {
     }
 
     pub fn open() -> Result<Self> {
+        let transient_buffer_quantum = crate::config::rhi()?.transient_buffer_quantum_bytes;
         let gpu = Gpu::open()?;
         if let Some(value) = std::env::var_os("RENDER_LAB_GPU_BUDGET_MIB") {
             let mib: u64 = value
@@ -182,18 +192,25 @@ impl Backend {
             .map(|v| v.parse::<u64>())
             .transpose()
             .context("invalid stream budget in MiB")?
-            .unwrap_or(64)
+            .unwrap_or(
+                crate::streaming::settings::Settings::load()?
+                    .shared
+                    .resident_mib,
+            )
             .checked_mul(1 << 20)
             .context("stream budget overflow")?;
         gpu.allocator.lock().unwrap().stats.stream_budget_bytes = Some(stream_limit);
         let slots = [FrameSlot::new(&gpu, 0)?, FrameSlot::new(&gpu, 1)?];
+        let pipelines = Arc::new(PipelineLibrary::new(gpu.clone(), slots[0].heap.stride));
         let timelines = queues::Timelines::new(&gpu)?;
         let (page_retirement, retired_pages) = std::sync::mpsc::channel();
         Ok(Self {
+            transient_buffer_quantum,
             gpu,
             slots,
             pending: VecDeque::new(),
             completed: VecDeque::new(),
+            pipelines,
             pipes: HashMap::new(),
             page_retirement,
             retired_pages,
@@ -222,6 +239,15 @@ impl Backend {
 
     pub fn execute(&mut self, plan: FramePlan, tasks: &rayon::ThreadPool) -> Result<Frame> {
         self.execute_to(plan, tasks, None)
+    }
+
+    /// Compile the exact live shader/layout combinations of a plan without submitting GPU work.
+    pub fn prewarm_plan(
+        &self,
+        plan: &FramePlan,
+        tasks: &rayon::ThreadPool,
+    ) -> Result<PipelineWarmup> {
+        self.pipelines.warm_plan(plan, tasks)
     }
 
     pub(crate) fn execute_to(
@@ -319,12 +345,17 @@ impl Backend {
         index: usize,
     ) -> Result<Submitted> {
         let frame_start = Instant::now();
+        let warmup = match plan.pipeline_warmup.take() {
+            Some(stats) => stats,
+            None => self.prewarm_plan(&plan, tasks)?,
+        };
         let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.;
         if let Some(hwnd) = window
             && self.surface.as_ref().is_none_or(|s| s.window != hwnd)
         {
             self.surface = Some(present::Surface::new(&self.gpu, hwnd)?);
         }
+        let stage = Instant::now();
         let queue_count = self.timelines.cost_history.choose_queue_count(
             self.gpu.queues.len(),
             self.gpu.explicit_queue_count,
@@ -332,11 +363,21 @@ impl Backend {
         );
         plan.commands.queue_limit = queue_count;
         queues::remove_semaphore_covered_reads(&mut plan.commands, queue_count);
-        let reuse = transient::Reuse::plan_with(&mut plan, queue_count, |desc, declared| {
-            self.gpu
-                .transient_image_req(desc, Image::usage_for(desc.format, declared))
-        });
+        let rhi_queue_plan_ms = ms(stage);
+        let stage = Instant::now();
+        let reuse = transient::Reuse::plan_with(
+            &mut plan,
+            queue_count,
+            self.transient_buffer_quantum != 0,
+            |desc, declared| {
+                self.gpu
+                    .transient_image_req(desc, Image::usage_for(desc.format, declared))
+            },
+        );
+        let rhi_transient_plan_ms = ms(stage);
+        let stage = Instant::now();
         let uploads = self.prepare_with_budget(&plan, index, &reuse)?;
+        let rhi_resources_ms = ms(stage);
         let (tile_upload, tile_allocation, atlas_versions) =
             Self::prepare_atlases(&mut plan, &mut self.slots[index].resources);
         let layout = self
@@ -493,9 +534,18 @@ impl Backend {
             physical_queue_limit: plan.queue_limit,
             physical_queues: queue_mask.count_ones() as usize,
             culled_passes: plan.culled_passes,
-            pipeline_creations: uploads.pipelines,
-            pipeline_create_ms: uploads.pipeline_ms,
+            pipeline_creations: warmup.created,
+            pipeline_create_ms: warmup.elapsed_ms,
             rhi_prepare_ms: prepare_ms,
+            rhi_queue_plan_ms,
+            rhi_transient_plan_ms,
+            rhi_resources_ms,
+            rhi_slot_setup_ms: uploads.slot_setup_ms,
+            rhi_materialize_ms: uploads.materialize_ms,
+            rhi_addresses_ms: uploads.addresses_ms,
+            rhi_pass_setup_ms: uploads.pass_setup_ms,
+            rhi_slow_resources_ms: uploads.slow_resources,
+            rhi_buffer_preparation: uploads.buffers,
             acquire_ms,
             record_ms,
             submit_ms,

@@ -6,14 +6,14 @@ use std::{
     sync::Arc,
 };
 /// Level 0 is pinned. Other levels are immutable aligned file ranges, coarse to fine.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Part {
     pub root: Arc<[u8]>,
     pub levels: Vec<Level>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     inline: Vec<Option<usize>>,
 }
-#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Level {
     pub offset: u64,
     pub bytes: usize,
@@ -32,6 +32,21 @@ pub struct Package {
     pub parts: Vec<Part>,
 }
 impl Package {
+    /// Give a new page pool distinct root owners so the backend can retire the previous pool.
+    pub(crate) fn fresh_root_owners(&self) -> Self {
+        Self {
+            path: self.path.clone(),
+            parts: self
+                .parts
+                .iter()
+                .cloned()
+                .map(|mut part| {
+                    part.root = std::sync::Arc::from(part.root.as_ref());
+                    part
+                })
+                .collect(),
+        }
+    }
     pub fn open(path: &Path) -> Result<Self> {
         let file = std::fs::File::open(path.with_extension("index"))?;
         ensure!(

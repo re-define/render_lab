@@ -23,12 +23,19 @@ enum Source {
     Gpu(Resource),
 }
 
+#[derive(Clone, Copy)]
+struct PaletteSlot {
+    source: Source,
+    offset: u32,
+    stride: u32,
+}
+
 #[derive(Default)]
 pub(in crate::render) struct SkinBatches {
     active: BTreeMap<(Resource, bool, Source), usize>,
     // Hold each palette until the graph is finalized so its Arc address cannot be recycled.
-    palettes: BTreeMap<usize, (Arc<[Mat4]>, usize, u32)>,
-    pages: Vec<Vec<[f32; 16]>>,
+    palettes: BTreeMap<usize, (Arc<[Mat4]>, PaletteSlot)>,
+    pages: Vec<Vec<[f32; 4]>>,
     batches: Vec<Batch>,
     current_pool: Option<Resource>,
     current_vertices: u32,
@@ -54,24 +61,37 @@ struct SkinJob {
 }
 
 impl SkinBatches {
-    fn palette_slot(&mut self, palette: &Arc<[Mat4]>) -> Result<(usize, u32)> {
+    fn palette_slot(&mut self, palette: &Arc<[Mat4]>) -> Result<PaletteSlot> {
         let key = palette.as_ptr() as usize;
-        if let Some((_, page, offset)) = self.palettes.get(&key) {
-            return Ok((*page, *offset));
+        if let Some((_, slot)) = self.palettes.get(&key) {
+            return Ok(*slot);
         }
-        const MAX_MATRICES: usize = (16 << 20) / size_of::<Mat4>();
+        let affine = palette.iter().all(|m| m.row(3) == glam::Vec4::W);
+        let stride = if affine { 3 } else { 4 };
+        const MAX_ROWS: usize = (16 << 20) / size_of::<[f32; 4]>();
         if self
             .pages
             .last()
-            .is_none_or(|p| p.len() + palette.len() > MAX_MATRICES)
+            .is_none_or(|p| p.len() + palette.len() * stride > MAX_ROWS)
         {
             self.pages.push(Vec::new());
         }
         let page = self.pages.len() - 1;
         let offset = self.pages[page].len().try_into()?;
-        self.pages[page].extend(palette.iter().map(Mat4::to_cols_array));
-        self.palettes.insert(key, (palette.clone(), page, offset));
-        Ok((page, offset))
+        for matrix in palette.iter() {
+            if affine {
+                self.pages[page].extend((0..3).map(|row| matrix.row(row).to_array()));
+            } else {
+                self.pages[page].extend(matrix.to_cols_array_2d());
+            }
+        }
+        let slot = PaletteSlot {
+            source: Source::Page(page),
+            offset,
+            stride: stride as u32,
+        };
+        self.palettes.insert(key, (palette.clone(), slot));
+        Ok(slot)
     }
     pub(super) fn add(
         &mut self,
@@ -82,15 +102,8 @@ impl SkinBatches {
         palette: &Arc<[Mat4]>,
         previous: bool,
     ) -> Result<SkinSlice> {
-        let (page, offset) = self.palette_slot(palette)?;
-        self.add_source(
-            g,
-            input,
-            vertices,
-            [model, root],
-            (Source::Page(page), offset),
-            previous,
-        )
+        let slot = self.palette_slot(palette)?;
+        self.add_source(g, input, vertices, [model, root], slot, previous)
     }
 
     pub(super) fn add_gpu(
@@ -107,7 +120,11 @@ impl SkinBatches {
             input,
             vertices,
             transforms,
-            (Source::Gpu(pose), 0),
+            PaletteSlot {
+                source: Source::Gpu(pose),
+                offset: 0,
+                stride: 4,
+            },
             previous,
         )
     }
@@ -118,7 +135,11 @@ impl SkinBatches {
         input: MeshInputs,
         vertices: u32,
         [model, root]: [Mat4; 2],
-        (page, offset): (Source, u32),
+        PaletteSlot {
+            source: page,
+            offset,
+            stride,
+        }: PaletteSlot,
         previous: bool,
     ) -> Result<SkinSlice> {
         let influences = input
@@ -147,6 +168,9 @@ impl SkinBatches {
                 .context("skinned vertex pool overflow")?;
             (pool, start, first)
         };
+        if first_pool_alloc {
+            g.retain_buffer_capacity(pool);
+        }
         let key = (input.vertices, previous, page);
         let max_instances = 65_535;
         let index = match self.active.get(&key).copied() {
@@ -193,7 +217,7 @@ impl SkinBatches {
         batch.jobs.push(SkinJob {
             model: model.to_cols_array(),
             root: root.to_cols_array(),
-            offset: [offset, vertex_offset, 0, 0],
+            offset: [offset, vertex_offset, stride, 0],
         });
         Ok(SkinSlice {
             buffer: pool,
@@ -355,7 +379,7 @@ mod tests {
         }
         assert_eq!(pools[0], pools[1]);
         assert_eq!(skins.pages.len(), 1);
-        assert_eq!(skins.pages[0].len(), 2);
+        assert_eq!(skins.pages[0].len(), 6);
         assert_eq!(skins.batches.len(), 2);
         assert_eq!(
             skins.batches[0].jobs[0].offset[0],
@@ -379,6 +403,7 @@ mod tests {
             .filter(|(n, _)| n == "GPU-skinned vertices" || n == "Previous GPU-skinned positions")
             .collect();
         assert_eq!(skin_pools.len(), 2);
+        assert_eq!(plan.graph.retained_capacity.len(), 2);
         let producers: Vec<_> = plan
             .graph
             .passes
@@ -401,6 +426,7 @@ mod tests {
                 .collect();
             assert_eq!(writes.len(), 1);
             for &(out, _) in writes {
+                assert!(plan.graph.retained_capacity.contains(&out));
                 let consumer = plan
                     .steps
                     .iter()
@@ -427,7 +453,7 @@ mod tests {
                 .collect();
             assert_eq!(actual, expected);
             if tick == 0 {
-                assert_eq!(frame.profile.skin_pose_upload_bytes, 4 * 64);
+                assert_eq!(frame.profile.skin_pose_upload_bytes, 4 * 48);
             }
             if tick >= 2 {
                 assert_eq!(frame.profile.skin_pose_upload_bytes, 0);

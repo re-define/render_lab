@@ -1,6 +1,6 @@
 //! Persistent state and tuning of a simulated character root (translation-only body).
 use crate::{
-    physics::{Capsule, Particle, SupportFace, kinematic::WALKABLE_NORMAL_Y},
+    physics::{Capsule, Particle, SupportFace},
     scene::{Id, World},
 };
 use anyhow::{Result, ensure};
@@ -30,14 +30,7 @@ pub struct MoverSettings {
 
 impl Default for MoverSettings {
     fn default() -> Self {
-        Self {
-            max_step: 0.16,
-            traction: 1.4,
-            air_control: 0.,
-            landing_friction: 0.38,
-            wall_friction: 0.,
-            walkable_normal_y: WALKABLE_NORMAL_Y,
-        }
+        crate::config::simulation::movement().mover()
     }
 }
 
@@ -81,6 +74,11 @@ impl PreviousFace {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct CharacterBody {
     pub particle: Particle,
+    #[serde(default)]
+    pub mode: Option<super::modes::ModeState>,
+    /// Opt in to enter/stay/exit events for authored sensor volumes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensors: Option<crate::physics::SensorTracker>,
     /// Gravitational acceleration magnitude (m/s², acting along parent −Y).
     pub gravity: f32,
     /// Vertical takeoff impulse (N·s) for a launch with `vertical_scale = 1`.
@@ -106,36 +104,58 @@ fn default_crowd_separation() -> bool {
 }
 
 impl CharacterBody {
-    /// A 48 kg body with a 0.42 m standing jump (`137.34 N·s`) under standard gravity.
+    /// Construct a root at rest using the project's movement and physics tuning.
     pub fn new(at: Vec3) -> Self {
+        let movement = crate::config::simulation::movement();
         Self {
+            mode: None,
+            sensors: None,
             particle: Particle {
                 position: at,
                 momentum: Vec3::ZERO,
-                mass: 48.,
+                mass: movement.character_mass_kg,
             },
-            gravity: 9.81,
-            jump_impulse: 137.34,
+            gravity: crate::config::simulation::physics().gravity_m_s2,
+            jump_impulse: movement.jump_impulse_ns,
             support: None,
             flight_time: 0.,
             landing_impulse: 0.,
             palm_impulse: 0.,
             capsule: Capsule::default(),
             crowd_separation: true,
-            settings: MoverSettings::default(),
+            settings: movement.mover(),
             previous_faces: Vec::new(),
             base_velocity: Vec3::ZERO,
         }
     }
 
+    pub(crate) fn rebase(&mut self, shift: Vec3) {
+        self.particle.position -= shift;
+        if let Some(mode) = &mut self.mode {
+            mode.rebase(shift);
+        }
+        for (_, face) in &mut self.previous_faces {
+            face.center -= shift;
+        }
+    }
+
     pub fn remap_supports(&mut self, map: impl Fn(Id) -> Id) {
         self.support = self.support.map(&map);
+        if let Some(sensors) = &mut self.sensors {
+            sensors.remap(&map);
+        }
+        if let Some(mode) = &mut self.mode {
+            mode.attachment = mode.attachment.map(&map);
+        }
         for (id, _) in &mut self.previous_faces {
             *id = map(*id);
         }
     }
 
     pub fn forget_support(&mut self, removed: Id) {
+        if self.mode.is_some_and(|m| m.attachment == Some(removed)) {
+            self.mode = None;
+        }
         if self.support == Some(removed) {
             self.support = None;
             self.base_velocity = Vec3::ZERO;
@@ -144,6 +164,7 @@ impl CharacterBody {
     }
 
     pub fn reset_motion(&mut self, at: Vec3) {
+        self.mode = None;
         self.particle.position = at;
         self.particle.momentum = Vec3::ZERO;
         self.support = None;
@@ -158,7 +179,8 @@ impl CharacterBody {
         self.capsule.validate()?;
         self.settings.validate()?;
         ensure!(
-            self.particle.position.is_finite()
+            self.mode.is_none_or(|m| m.valid())
+                && self.particle.position.is_finite()
                 && self.particle.momentum.is_finite()
                 && self.particle.mass.is_finite()
                 && self.particle.mass > 0.

@@ -1,0 +1,46 @@
+#version 460
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#define TRANSPARENT_SURFACE
+#include "surface.glsl"
+#include "blend_triangles.glsl"
+layout(local_size_x=64) in;
+layout(binding=0,std430) writeonly buffer Triangles { ProjectedTriangle triangles[]; };
+layout(binding=2,std430) buffer Counts { uint counts[]; };
+layout(binding=5,std430) writeonly buffer Entries { uint entries[]; };
+layout(binding=6,std430) readonly buffer Draws { uvec4 draws[]; };
+layout(push_constant) uniform Params { layout(offset=28) uint surfaces; uint capacity; } p;
+
+void main() {
+    uint index = (gl_WorkGroupID.x + 32768u * gl_WorkGroupID.y) * 64u + gl_LocalInvocationID.x;
+    uint lo = 0u, hi = p.surfaces;
+    while (lo < hi) {
+        uint mid = (lo + hi) / 2u;
+        if (index < draws[mid].x) hi = mid; else lo = mid + 1u;
+    }
+    if (lo == p.surfaces) return;
+    uint item = draws[lo].y;
+    uint primitive = index - (lo == 0u ? 0u : draws[lo-1u].x);
+    mat3x4 clip; mat3 pos, normals; mat3x2 uv; uint mask;
+    surfaceTriangle(items[item], primitive, clip, pos, normals, uv, mask);
+    triangles[index].source = uvec4(item,primitive,0,0);
+    bool front = dot(cross(pos[1]-pos[0],pos[2]-pos[0]), eye.xyz-pos[0]) > 0.0;
+    if ((draws[lo].z & 1u) == 0u && front == ((draws[lo].z & 2u) != 0u)) return;
+    vec3 w = vec3(clip[0].w,clip[1].w,clip[2].w);
+    if (all(lessThanEqual(w,vec3(0)))) return;
+    uvec2 first = uvec2(0), last = (screen-1u)/16u;
+    if (all(greaterThan(w,vec3(0)))) {
+        vec2 a = clip[0].xy / w.x, b = clip[1].xy / w.y, c = clip[2].xy / w.z;
+        vec2 lower = min(min(a,b),c), upper = max(max(a,b),c);
+        if (any(greaterThan(lower,vec2(1))) || any(lessThan(upper,vec2(-1)))) return;
+        first = min(last,uvec2(clamp(lower*.5+.5,0.0,1.0)*vec2(screen))/16u);
+        last = min(last,uvec2(clamp(upper*.5+.5,0.0,1.0)*vec2(screen))/16u);
+    }
+    for (int j=0;j<3;++j) triangles[index].clip[j] = clip[j];
+    triangles[index].source.z = 1u;
+    for (uint y=first.y;y<=last.y;++y) for (uint x=first.x;x<=last.x;++x) {
+        uint tile = y*((screen.x+15u)/16u)+x;
+        uint slot = atomicAdd(counts[tile],1u);
+        if (slot < p.capacity) entries[tile*p.capacity+slot] = index;
+    }
+}

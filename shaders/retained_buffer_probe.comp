@@ -1,0 +1,18 @@
+#version 460
+layout(local_size_x=1) in;
+#ifdef APPEND_PROBE
+layout(set=0, binding=0, std430) buffer Data { uint words[]; };
+#else
+layout(set=0, binding=0, std430) readonly buffer Data { uint words[]; };
+#endif
+layout(set=0, binding=1, std430) writeonly buffer Probe { uvec4 result; };
+layout(push_constant) uniform Params { layout(offset=8) uint index; uint stamp; } p;
+
+void main() {
+    uint n = uint(words.length());
+    result = uvec4(n, words[0], words[p.index], p.stamp);
+#ifdef APPEND_PROBE
+    words[0] = 1u;
+    words[n-1u] = p.stamp;
+#endif
+}

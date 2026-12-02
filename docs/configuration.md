@@ -1,0 +1,42 @@
+# 模块配置
+
+在项目内运行时，可直接编辑下表中的 JSON，再重启进程。部署时可把文件放在可执行文件旁的 `config/`。要让不同测量使用独立参数，在启动进程前设置 `RENDER_LAB_CONFIG_DIR`。路径选择与文件解析集中在[加载器](../src/config.rs)。
+
+1. 若设置了 `RENDER_LAB_CONFIG_DIR`，使用该目录。无效的目录会报错。
+2. 否则，优先使用可执行文件旁的 `config/`；没有该目录时，使用构建时项目根目录下的 `config/`。
+3. 在选中的目录中找不到某个模块文件时，该模块使用编译时内置的同名文件。已存在的文件若读取或解析失败会报错。覆盖时复制整份模块文件，再修改所需字段。
+
+| 模块文件 | 参数及作用范围 |
+| --- | --- |
+| [engine.json](../config/engine.json) | 自动选择 worker 数的上下限、RHI 等待帧与空闲流送轮询时间（毫秒）。显式的 `RENDER_LAB_WORKERS` 可覆盖自动选择。 |
+| [rhi.json](../config/rhi.json) | `transient_buffer_quantum_bytes` 指定保留容量的瞬态工作缓冲的最大分档步长，单位为字节，默认 4 MiB。小于四分之一步长的请求按需分配，中等请求采用较小档位。已有容量超过当前需求的两倍时会缩容。设为 0 可恢复精确尺寸和原有别名规划。设备后端启动时读取。 |
+| [citadel.json](../config/citadel.json) | 新建 Citadel 的人口、巡游时长、层开关、灯光、GI、植被、VSM 基础尺度、区域视距与簇页预算。`--npcs` 可单次覆盖人口。 |
+| [streaming.json](../config/streaming.json) | 区域激活与保留半径、行提升时间与数量、GPU 页池与重试预算、VSM 更新页数、森林的建场默认值。 |
+| [windward-reach.json](../config/windward-reach.json) | 潮汐堤道的世界原点、格数、可视与预取距离、行走速度以及镜头和信标的周期。 |
+| [windward-shadows.json](../config/windward-shadows.json) | 区域太阳阴影的最细页宽和单网格投影轮廓的三角形目标数。每帧可更新的页数受 streaming.json 的阴影预算约束。 |
+| [windward-residents.json](../config/windward-residents.json) | 巡检员起点、巡逻范围、步速和步幅，货箱的位置和质量，以及沿线每个格的居民人数、人行带中心、速度区间和巡游半径。烘焙目录按生效的居民参数与原型内容选择。 |
+| [cluster_lod.json](../config/cluster_lod.json) | `shadow_page_budget` 指定单帧光追几何可选择的 CLAS 页数上限，默认 163,840，最小为 1。场景可在 Cluster LOD 设置实体写入 `lab.cluster_lod.shadow_page_budget` 覆盖。GPU 同时受实际缓存槽和构建暂存容量约束。 |
+| [animation.json](../config/animation.json) | 动画模拟 LOD 开关及距离、Silver 的加速/制动/转向响应率，以及惯性过渡的衰减率与时长。距离以米计，响应率以每秒计。 |
+| [movement.json](../config/movement.json) | 平面角色和普通刚体各固定时钟的默认频率（`fixed_step_hz`）与单帧最大子步数（`max_fixed_steps`），新角色的质量、跳跃冲量、台阶高度、可走表面的最小法线 Y 分量、牵引/空中控制、人群邻居搜索半径，以及角色和线性刚体各自的接触摩擦。 |
+| [physics.json](../config/physics.json) | 默认重力、胶囊尺寸、肢体求解子步频率与迭代数、弹簧质量、刚度、阻尼和行程。场景中已显式赋值的物体可以拥有自己的参数。 |
+| [skinned_lod.json](../config/skinned_lod.json) | 蒙皮几何 LOD 的屏幕投影跨度阈值（像素）、光线几何参与距离（世界单位）。场景组件 `render.skinned_lod` 可覆盖。 |
+| [toon.json](../config/toon.json) | 新角色场景的描边模式与宽度（像素）、光向角（度）、明暗阈值，以及图像边缘深度阈值和几何描边深度偏移。Citadel 建场时会关闭默认的全图 image 描边。 |
+| [hair.json](../config/hair.json) | 新建发丝场景的风、刚度和头部运动开关。运行中可用 `hair` 命令调整。 |
+| [audio.json](../config/audio.json) | 引擎启动时使用的最大并发声部与初始总音量，音量范围为 0 到 1。 |
+| [capture.json](../config/capture.json) | CLI 离线截图与录制的默认宽高、预热帧数、帧率、时长及第二视图偏航角，显式 CLI 参数优先。 |
+
+## 在 PowerShell 中做一次独立对照
+
+以下命令在项目根目录执行。示例只覆盖建场人口，其他模块使用该构建的内置默认值。
+
+```powershell
+$configDir = New-Item -ItemType Directory -Force target/config-16-npcs
+$settings = Get-Content -Raw config/citadel.json | ConvertFrom-Json
+$settings.default_npcs = 16
+[System.IO.File]::WriteAllText((Join-Path $configDir.FullName 'citadel.json'), ($settings | ConvertTo-Json -Depth 16))
+$env:RENDER_LAB_CONFIG_DIR = $configDir.FullName
+cargo run --release --locked -- --experiment citadel
+Remove-Item Env:RENDER_LAB_CONFIG_DIR
+```
+
+模块文件提供默认值。已经保存在世界中的字段随世界恢复，部分旧组件缺失的字段按各自迁移规则补全。场景组件、实际启动命令或运行期控制台命令都可能改变最终生效值。几何资产的坐标和时间线、页包布局、着色器绑定以及历史存档兼容值按各自格式维护。[存档与时钟](architecture/world-runtime.md) · [代码与文档规范](../CONTRIBUTING.md)

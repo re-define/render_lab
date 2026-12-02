@@ -1,48 +1,101 @@
-# Astral Botanical Citadel：全特性边界探测场景与架构优化实测报告（`citadel`）
+# Citadel 场景性能与复现
 
-`citadel`（**Astral Botanical Citadel / 星象植物圣城**）是为试探 Render Lab 渲染、虚拟几何流式、角色动画与物理管线真实上限而构建的旗舰综合压测场景。场景将预烘焙高精度建筑与雕塑 Cluster LOD、混合 Cluster LOD + `4×4×4` 稀疏体素化植物群落、默认 **160 名（支持 `--npcs 0..=320`）四队列多动作 NPC**、40 刚体动力学滑道 + 72 块弹簧踏板 + 6 座旋转星盘转台、**CPU `WorldIndex` 区域瓦片 + 统一 `ClusterLod` 64 KiB 核外虚拟页池双层流式加载**，以及 **6 种同帧并行着色模型**置于同一套 64 位可见性缓冲与 `LightStack`（ReSTIR DI + SVGF + GI-1.2 + Studio HDR IBL + 全 GPU 驱动动态角色 VSM）管线之下。
+本页记录精确尺寸基线与接入按帧槽容量保留（`Graph::retain_buffer_capacity`）及光追切面预算后的实测结果。当前蒙皮池、簇工作列表与透明瓦片缓冲默认启用容量保留，场景几何细页与硬件光追切面分别受流送和构建预算控制。详见[缓冲对照 CSV](../captures/citadel-benchmark/rtx5070-production-buffers.csv)与[簇流送与阴影预算](algorithms/cluster-voxels.md#预算对照)。
 
-代码入口：[src/experiments/citadel.rs](../src/experiments/citadel.rs) · [src/assets/citadel.rs](../src/assets/citadel.rs) · [src/render/clusters/paging.rs](../src/render/clusters/paging.rs) · [examples/citadel_showcase.rs](../examples/citadel_showcase.rs)
+2026-12-02 的 RTX 5070 实测中，启用 4 MiB 分档保留容量后，160 NPC、1280 × 720 广场路线的七个核心工作缓冲在 96 个稳态帧中由 645 次重建降至 **8 次**，CPU RHI 资源准备中位数由 180.59 ms 降至 **13.54 ms**，单帧读回墙钟由 236.93 ms 降至 **67.85 ms**；进一步叠加光追投影物预算或自适应植被阴影后，GPU 跨度中位数分别降至 **26.87 ms** 与 **18.52 ms**。
 
----
+Citadel 将地形、建筑、植被、瀑布、角色和刚体滑道装配进同一世界。默认的 160 名 NPC 包含 32 名跑酷者、32 名弹簧桥行人和 96 名广场巡逻者。上身叠加动作与替代骨架映射是巡逻者可带的属性。关闭人口仍会留下滑道上的 40 个刚体、弹簧和转台。[场景生成](../src/experiments/citadel.rs) · [角色分配](../src/experiments/citadel/crowd.rs) · [物理竞技场](../src/experiments/citadel/physics_arena.rs)
 
-## 1. 引擎核心内化、弹簧闪烁修复与架构升级
+## 这帧做了哪些工作
 
-围绕 `citadel` 压测暴露的真实边界，已完成以下核心架构统一与缺陷根治：
+| 部分 | 影响时间的工作 |
+| --- | --- |
+| 世界与角色 | 更新驻留；意图系统及 Mover 推进实际位置，显示姿态系统根据接触结果发布骨骼。提取器生成渲染快照与所需调色板。 |
+| 几何 | 加载区域代理与常驻根簇，按当前视图和页驻留选择细节。植被风动、普通蒙皮、可见性和按需生成的阴影几何各有成本。 |
+| 光照与显示 | 从可见性和深度重建表面，进行材质分箱、ReSTIR、GI、SVGF、环境照明与角色 VSM，随后完成透明度与时域处理。 |
+| 设备侧准备和执行 | 构建与编译 RDG 后，RHI 为帧槽准备缓冲/图像、上传并录制命令。GPU 时间戳度量提交后的执行区间。 |
 
-| 演进模块 | 关键实现与根因修复 | 核心代码位置 |
-| --- | --- | --- |
-| **弹簧踏板闪烁根因清零** | 1) 消除跑酷甲板/基座与广场地面在 `y = 0.000000` 处的精确共面 TAA 抖动 Z-Fighting（开挖 `-1.12 m` 东西下沉跑酷庭院与 `r = 9.8m / 15.4m` 双环 `-0.40 m` 护城河，抬升坡道前唇与跑道间距）；<br>2) 将刚体滑道与接球盆移至无遮挡象限 `(±17.5, ∓31.8)` 并抬升弹簧垫行程底面（最低 `+0.19 m` 高于盆顶 `+0.18 m`）；<br>3) 在 `Spring::advance` 与 `SpringSet::apply_impulse` 中增加硬限位单向速度钳位与静止死区，根除多人同踏到底时的向下负速度累积抖动。 | [platforms.rs](../src/physics/platforms.rs) · [course.rs](../src/experiments/motion/silver/contact/course.rs) · [citadel.rs](../src/experiments/citadel.rs) · [physics_arena.rs](../src/experiments/citadel/physics_arena.rs) |
-| **统一常驻与核外流式虚拟几何后端** | 升级 `CLOD\x02` 二进制格式并实现 `VirtualPaging` + `ScenePagePool`：根 DAG 组常驻显存（`page_slot = 0`），全部非根细化簇（含三角网格簇与 `4×4×4` 稀疏体素砖块 + 命中页）切分为 64 KiB 对齐 `.pages/.index` 流式包；由 `bvh.comp` / `cluster_cull.comp` 按屏幕像素误差回写 GPU 请求并保持向上闭合单调 DAG 切割，同时原生接入 `WorldIndex` 区域代理渲染，彻底删除实验层专用 `CitadelStreamer`。 | [paging.rs](../src/render/clusters/paging.rs) · [archive.rs](../src/render/clusters/archive.rs) · [gpu.rs](../src/render/clusters/gpu.rs) · [bvh.comp](../shaders/bvh.comp) · [cluster_cull.comp](../shaders/cluster_cull.comp) |
-| **单一池化蒙皮大缓冲（Mega Skinned Buffer + Offset）** | 将全场景动态角色蒙皮输出收敛为最多 **2 个 RDG Buffer**（`"GPU-skinned vertices"` `32 B/v` + `"Previous GPU-skinned positions"` `16 B/v`，由 `1,920` 个独立资源压缩至 `2` 个）；在 RDG 地址表引入 64 位设备地址字节偏移 `AddressEntry`（零着色器 ALU 开销切分子网格），并为 `BlasBuild`、`plain.mesh`、`outline_*.{comp,mesh}` 与 `ray_gather.comp` 补齐 `vertexOffset`，将 RDG 编译耗时压降 **52.8%（P50 降幅 58.8%）**、RHI CPU 准备耗时压降 **64.1%**。 | [skin.rs](../src/render/geometry/skin.rs) · [skin.comp](../shaders/skin.comp) · [rdg.rs](../src/rdg.rs) · [prepare.rs](../src/rhi/prepare.rs) · [geometry.rs](../src/render/geometry.rs) |
-| **硬件簇级加速结构光追（MegaGeometry CLAS + Cluster BLAS）** | 基于 `VK_NV_cluster_acceleration_structure` 将常驻建筑/雕塑、`CLOD\x02` 虚拟分页资产、`4×4×4` 稀疏体素树冠及 `WorldIndex` 核外区域流式实例统一纳入 8 路组相联无锁 GPU CLAS 缓存池（`mega_clusters.comp`），直接从主视图 GPU 裁剪簇切割构建 `Triangle CLAS` + `ClusterBottom BLAS` 驱动 ReSTIR 阴影与 `GI-1.2` 二次反弹，彻底淘汰 CPU/Compute 植被阴影代理网格展开，并结合视锥外 `52 m` 投射体裁剪与按实例黄金分割风场相位错峰消除周期性重建尖峰。 | [mega.rs](../src/render/clusters/gpu/mega.rs) · [mega_clusters.comp](../shaders/mega_clusters.comp) · [clusters.rs](../src/rhi/clusters.rs) · [gpu.rs](../src/render/clusters/gpu.rs) · [cluster.glsl](../shaders/cluster.glsl) |
-| **动态角色硬件光追 BLAS 持久化合批** | 统一 `Op::BuildBlas` 原始指针数组 `cmd_build_acceleration_structures_khr` 单次合批录制；按 `(instance_id, mesh_id)` 跨帧保留 `VkAccelerationStructureKHR` 槽位并基于池化蒙皮缓冲字节偏移执行增量更新，常驻缓存蒙皮网格光追索引缓冲并对 `48 m` 外次级反弹角色执行距离裁剪，将 `Build triangle BLAS` 进一步压至 **`0.73 ms`**。 | [ray.rs](../src/rhi/ray.rs) · [record.rs](../src/rhi/record.rs) · [rays.rs](../src/render/rays.rs) · [geometry.rs](../src/render/geometry.rs) |
-| **全 GPU 驱动动态蒙皮 VSM 阴影** | 移除动态角色在 CPU 单线程重蒙皮 512 万面与每帧 245.9 MiB PCIe 顶点上传的路径；直接通过 64 位设备地址表复用 `SkinBatches` 已产出的 `device_local` 蒙皮顶点缓冲，在 GPU 上并行计算子网格光空间包围盒与顺序无关姿态哈希（`vsm_skin_bounds.comp`）、脏页 64 面作业紧凑化（`vsm_skin_jobs.comp`）及逐面原子光栅化（`vsm_raster_skinned.comp`）。 | [vsm.rs](../src/render/vsm.rs) · [vsm_skin_bounds.comp](../shaders/vsm_skin_bounds.comp) · [vsm_skin_jobs.comp](../shaders/vsm_skin_jobs.comp) · [vsm_raster_skinned.comp](../shaders/vsm_raster_skinned.comp) |
-| **通用模块内化与冗余预设收敛** | `ClusterLod`、`LightStack`（ReSTIR + GI-1.2 + SVGF）、`ibl`、`foliage` 内化至 `src/render/` 与 `src/assets/`；移除被 `citadel` 完整覆盖的 `clusters`、`movement`、`mixed`、`confluence`、`forest-karst` 5 项旧预设。 | [clusters.rs](../src/render/clusters.rs) · [lighting.rs](../src/render/lighting.rs) · [ibl.rs](../src/render/ibl.rs) · [foliage.rs](../src/assets/foliage.rs) |
+具体顺序、输入与按功能启用的 pass 见[世界与渲染](architecture/README.md)、[可见性与光照](algorithms/visibility-lighting.md)和[角色更新](architecture/character-motion.md)。资产和配置入口见[预制几何](../assets/citadel/)与[Citadel 默认值](../config/citadel.json)。
 
----
+## 当前瓶颈与对照实测
 
-## 2. 预烘焙虚拟分页高精度资产库（`assets/citadel/`）
+Windows、AMD Ryzen 7 9700X（8 核 16 线程）、RTX 5070（驱动 621.14，12,227 MiB 显存）。同一 release 可执行文件、原生 1280 × 720、TAA、固定模拟步长 1/30 秒。每组单独启动进程，预热 32 帧，再用 96 帧沿 `citadel::camera(0.74..0.84)` 从同一路径通过广场。每次等待上一帧的完整读回，开启 CPU 系统计时，跳过窗口、视频编码与截图写盘。下表采用中位数 / P95（毫秒）。RHI 从开始准备到回收，也覆盖一部分 GPU 执行时间，两列不能相加。该模式测量单帧延迟，多帧在途窗口的实际 FPS 需要另测。[基准入口](../examples/citadel_showcase.rs)
 
-全部 10 类硬表面建筑、雕塑浮雕与混合体素化植物均统一烘焙为 `CLOD\x02` 常驻根簇归档 + 伴随 `.pages/.index` 64 KiB 虚拟几何流式包，持久化于 [assets/citadel/](../assets/citadel/)：
+| 配置（精确尺寸基线） | 单帧墙钟 | RHI 全程 | RHI 准备 | GPU 跨度 | 主线程 | 场景提取 | 构图 | RDG 编译 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 160 NPC，默认 | 174.58 / 274.47 | 150.27 / 223.03 | 116.27 / 163.17 | 32.57 / 36.70 | 5.17 / 21.20 | 2.15 / 4.68 | 7.14 / 14.83 | 3.91 / 6.72 |
+| 0 NPC，默认 | 118.19 / 179.49 | 107.20 / 132.42 | 70.83 / 80.97 | 29.21 / 32.75 | 0.57 / 17.79 | 0.09 / 0.10 | 2.14 / 3.63 | 1.46 / 4.51 |
+| 160 NPC，直接光 | 176.05 / 187.92 | 153.45 / 164.30 | 121.97 / 131.66 | 30.88 / 32.44 | 4.67 / 4.94 | 1.87 / 2.32 | 6.28 / 7.02 | 3.58 / 3.89 |
+| 160 NPC，自适应植被阴影 | 156.79 / 172.18 | 132.94 / 148.95 | 113.22 / 127.36 | 18.48 / 20.61 | 4.63 / 4.81 | 1.85 / 2.04 | 6.77 / 7.12 | 3.97 / 4.12 |
 
-| 资产前缀（`.clod` + `.pages/.index`） | 类型与表示 | 顶点数 | 三角面数 | Meshlets / DAG 组 | 体素替换 / 风动骨骼 / 虚拟分页 |
-| --- | --- | ---: | ---: | ---: | --- |
-| `astral_spire` | 硬表面 Cluster LOD + `SurfacePalette` 保接缝 | 42,796 | 164,480 | 2,680 / 173 组 | 5 层嵌套齿轮浑天星盘 · 虚拟 64 KiB 分页 |
-| `corinthian_arch` | 硬表面 Cluster LOD + `SurfacePalette` 保接缝 | 20,878 | 42,882 | 885 / 57 组 | 24 凹槽科林斯双柱 + 藻井拱券 · 虚拟分页 |
-| `runic_obelisk` | 硬表面 Cluster LOD + `SurfacePalette` 保接缝 | 23,150 | 89,972 | 1,464 / 89 组 | 1.5 圈扭转凹槽碑身 + 双螺旋金带 · 虚拟分页 |
-| `sanctuary_shrine` | 星晷火盆圆坛 Cluster LOD + `SurfacePalette` | 7,384 | 28,424 | 469 / 34 组 | `WorldIndex` 远景与大道圆坛 · 虚拟 64 KiB 分页 |
-| `relief_medallion` | 科林斯山花星盘高浮雕勋章 Cluster LOD | 5,384 | 20,482 | 337 / 26 组 | 柱廊、尖塔与方尖碑浮雕饰板 · 虚拟分页 |
-| `sacred_banyan_{wood,canopy}` | 树干 Cluster LOD + 树冠混合 `4×4×4` 稀疏体素 | 50,219 | 45,619 | 1,262 / 93 组 | **23 组体素替换（0.32m 细网格）** · 38 根风动骨骼 · 73 页虚拟分页 |
-| `imperial_pine_{wood,canopy}` | 树干 Cluster LOD + 针叶混合 `4×4×4` 稀疏体素 | 88,457 | 45,727 | 1,760 / 120 组 | **39 组体素替换（0.28m 细网格）** · 46 根风动骨骼 · 89 页虚拟分页 |
-| `blossom_fern` | 羽状复叶 + 花序混合 `4×4×4` 稀疏体素 | 5,090 | 4,398 | 125 / 11 组 | **3 组体素替换（0.15m 细网格）** · 25 根风动骨骼 · 5 页虚拟分页 |
-| `regions/`（`directory.json` + 瓦片） | CPU `640m × 640m` 区域 `WorldIndex` | — | — | 20×20 瓦片 | **7,055 个区域实例布局**（`280 m` 可视半径 + 动态物化 `BoxCollider` 界碑） |
+**加载与首帧。** 默认 160 NPC 的场景创建耗时 1,064 ms，打开引擎并预热已知技术耗时 1,369 ms，首次 tick 至读回另需 1,519 ms。预热现已同时覆盖可见性、后处理（TAA/DLSS/运动矢量）、VSM 与簇裁剪/MegaGeometry 变体，稳态帧零新建管线。
 
-同场叠加 8 尊 831,812 面 Stanford Dragon 雕像与 160 名银狼角色（32,014 面/人），全场景源几何达 **24,469,021（2,447 万）三角面**、**58,642 个 ECS 实体**；预烘焙资产库总计 **42.00 MiB**（`.clod` `18.22 MiB` + `.pages/.index` `23.27 MiB` / `372` 页 + `regions/` `0.51 MiB`）。
+**CPU 准备与按帧槽容量保留。** 精确尺寸基线下，两块蒙皮池与五个簇工作列表因逻辑长度随视锥小幅波动触发驱动级 `vkFreeMemory`（P50 114.67 ms）与 `vkAllocateMemory`（P50 24.69 ms）。接入 `Graph::retain_buffer_capacity` 与 4 MiB 分档后，在同一二进制上对比精确尺寸与正式默认配置：[RHI 准备](../src/rhi/prepare.rs) · [正式对照 CSV](../captures/citadel-benchmark/rtx5070-production-buffers.csv)
 
----
+| 运行顺序与配置 | 七个缓冲重建次数 | RHI 准备 P50 / P95 ms | 读回墙钟 P50 / P95 ms | GPU 跨度 P50 / P95 ms |
+| --- | ---: | ---: | ---: | ---: |
+| 精确尺寸，第一次 | 645 | 180.59 / 193.21 | 236.93 / 250.31 | 31.30 / 32.61 |
+| 正式默认分档 | **8** | **13.54 / 28.50** | **67.85 / 102.74** | 30.80 / 31.74 |
+| 精确尺寸，第二次 | 645 | 183.57 / 195.87 | 239.99 / 253.57 | 31.41 / 33.01 |
+| 正式默认分档，加自适应阴影 | — | 17.76 / 53.33 | 62.91 / 98.09 | **18.52 / 20.48** |
 
-## 3. RTX 5070 优化前后实测对比（1280×720 @ 30 FPS 确定性漫游 900 帧）
+**GPU 阴影几何。** 160 NPC 的默认路径上，阴影簇变形耗时 9.23 / 11.90 ms，构建三角 CLAS 为 6.18 / 6.43 ms，GPU 簇剔除为 4.17 / 5.09 ms。去除全部 NPC 后前两项仍为 9.64 / 11.36 和 6.20 / 6.63 ms。自适应植被阴影采用代理几何，这两个 pass 随之消失，GPU 跨度的中位数降低 14.09 ms（43%），常规三角 BLAS 构建则从 0.62 增至 2.85 ms。关闭 GI 的 GPU 中位数降低 1.69 ms。[阴影簇管线](../src/render/clusters/gpu/mega.rs)
+
+**角色动画、Mover 与物理。** 下表直接采集默认 160 NPC 在调度器中的每系统运行与提交耗时。数据包含该 tick 的固定子步。动画或物理任务可并行，系统耗时之和无法代表主线程墙钟。刚体滑道、弹簧踏板与转台仍在 0 NPC 场景中运行。[调度计时](../src/engine/schedule.rs) · [物理场景](../src/experiments/citadel/physics_arena.rs)
+
+| CPU 系统 | 运行 P50 / P95（ms） | 提交 P50 / P95（ms） |
+| --- | ---: | ---: |
+| 角色显示姿态图 | 0.48 / 4.84 | 0.80 / 1.37 |
+| 角色 Mover | 0.96 / 4.20 | 0.29 / 0.48 |
+| 行走与跨越意图 | 0.41 / 2.92 | 0.38 / 0.48 |
+| 角色碰撞 BVH 发布 | 0.19 / 0.36 | < 0.01 / < 0.01 |
+| 线性刚体碰撞 BVH 发布 | 0.23 / 0.49 | < 0.01 / < 0.01 |
+| 线性运动积分 | 0.37 / 5.05 | 0.06 / 0.09 |
+| 旋转支撑驱动 | 0.02 / 0.19 | 0.01 / 0.02 |
+
+160 NPC 在本路线每个 1/30 秒的渲染帧提取 160 套更新的骨骼调色板。模拟使用 1/60 秒子步，粗档在交替子步发布姿态。当帧 GPU 蒙皮为 0.32 / 0.56 ms，前一帧顶点为 0.14 / 0.41 ms，上传姿态矩阵为 3.67 / 3.97 MiB。物理表覆盖已单独计时的系统，弹簧接触求解等嵌入 Mover 的工作未独立拆分。[不同模拟档位的子步实测](algorithms/animation-physics.md#角色子步的函数级计时)
+
+## 改进顺序与验证
+
+硬件簇加速结构（CLAS）已修复稳定实例键 `ownerKey` 与风动权重 `plantWindWeight` 一致性，保证区域实例顺序变化与缓存复用时光追与光栅结果严格一致。[检查逻辑与阈值](../src/experiments/restir/studies/mega_tests.rs)
+
+1. 两个蒙皮池、簇/体素工作列表和透明瓦片引用列表已全部接入按帧槽保留容量的正式策略。[正式对照 CSV](../captures/citadel-benchmark/rtx5070-production-buffers.csv)
+2. 在相同路线下比较阴影几何表示、更新频率和加速结构复用。自适应代理与投影物预算的收益见[簇流送与阴影预算](algorithms/cluster-voxels.md#预算对照)。
+3. 分开调试骨骼求值、根运动、接触和提取。使用独立固定子步数据决定角色 CPU 优化，用新骨架、新移动模式、双向接触用例验收框架能力。[子步实测](algorithms/animation-physics.md) · [功能与设计缺口](architecture/motion-extensibility.md)
+
+## 复现命令
+
+每个目录的 `profile.json` 含 128 帧的 CPU、GPU、作业计数和内存数据。取索引 32 至 127，每帧同名 GPU pass 相加，缺席的 pass 记为零。P95 取升序排列后第 92 个样本。
+
+```powershell
+cargo build --release --locked --example citadel_showcase
+$bench = ".\target\release\examples\citadel_showcase.exe"
+$exact = New-Item -ItemType Directory -Force target/citadel-benchmark/config-exact
+[System.IO.File]::WriteAllText((Join-Path $exact.FullName 'rhi.json'), '{"transient_buffer_quantum_bytes":0}')
+$env:RENDER_LAB_CONFIG_DIR = $exact.FullName
+& $bench target/citadel-benchmark/160 --profile-only --npcs 160
+& $bench target/citadel-benchmark/0 --profile-only --npcs 0
+& $bench target/citadel-benchmark/direct --profile-only --npcs 160 --command "restir gi direct"
+& $bench target/citadel-benchmark/adaptive --profile-only --npcs 160 --command "vegetation shadows adaptive"
+$env:RENDER_LAB_PROFILE_RESOURCES = "1"
+& $bench target/citadel-benchmark/bindings --profile-only --npcs 160
+Remove-Item Env:RENDER_LAB_PROFILE_RESOURCES
+Remove-Item Env:RENDER_LAB_CONFIG_DIR
+```
+
+```powershell
+# 交互运行 Citadel 旗舰场景（默认 160 NPC，可通过 --npcs 调整人群规模）
+cargo run --release --locked -- --experiment citadel
+cargo run --release --locked -- --experiment citadel --npcs 256
+
+# 离线录制 30 秒完整展示视频、6 张关键帧 PNG、Chrome Tracing GPU 时间线与伸缩扫描表
+cargo run --release --locked --example citadel_showcase -- target/citadel-showcase --sweep
+```
+
+<details>
+<summary>历史对照：900 帧完整展示路线与旧版 48 帧伸缩扫描</summary>
+
+以下为提交 `780a8fd` 中既有的报告，保留当时的配置与原始口径。完整漫游跨 6 个视角，旧版使用不同的蒙皮与资源准备实现。与本节的 96 帧广场样本不能直接计算版本加速比。
 
 测试环境：**NVIDIA GeForce RTX 5070（12 GB VRAM）**，原生 `1280×720` + Reverse-Z TAA，硬表面屏幕误差 `0.35 px`、植物亚像素体素阈值 `0.55 px`，ReSTIR DI + SVGF + 硬件光追 GI-1.2 + Studio HDR IBL + 动态角色 VSM 全开：
 
@@ -96,25 +149,4 @@
 
 ---
 
-## 4. 后续待演进的引擎边界项
-
-在完成单一池化蒙皮大缓冲（2 个全场景 RDG Buffer + 偏移切片）以及 MegaGeometry 硬件簇级加速结构统一后，当前引擎面向更高阶商业制作仍保留以下 5 个清晰演进方向：
-
-1. **骨骼蒙皮网格几何 LOD（Skeletal Mesh LOD）与视锥/遮挡前蒙皮裁剪 + GPU 骨架矩阵评估**：目前远近角色仍统一使用 32,014 面全精度网格执行 `SkinBatches`（256 人时骨骼矩阵上传约 10.2 MiB/帧），且 `posed_surfaces` 对 1,536 个子网格的 CPU 姿态表构建耗时约 7–8 ms；引入多级骨骼简化网格与 GPU 端关节调色板生成可进一步降低 256+ 人群的 CPU `rdg_build` 与矩阵上传带宽。
-2. **64 位可见性缓冲的半透明合成（OIT / Forward Alpha）、GPU 粒子与延迟贴花管线**：补齐玻璃、烟雾光束、水花飞沫粒子及地表延迟贴花（Decals）。
-3. **切线空间法线贴图（Tangent Normal Maps）、BCn 硬件块压缩与各向异性 Mipmap 采样**：扩展顶点切线架并将通用纹理图集由未压缩 `RGBA8` SSBO 升级为硬件 `BC7 / BC5` Mip 纹理采样。
-4. **动态刚体间窄相碰撞（Rigid-Rigid Narrowphase）、接触力臂力矩耦合与通用关节/布娃娃约束**。
-5. **场景自动体素化多层 NavMesh 全局寻路与动态障碍局部重规划**。
-
----
-
-## 5. 复现命令
-
-```powershell
-# 交互运行 Citadel 旗舰场景（默认 160 NPC，可通过 --npcs 调整人群规模）
-cargo run --release --locked -- --experiment citadel
-cargo run --release --locked -- --experiment citadel --npcs 256
-
-# 离线录制 30 秒完整展示视频、6 张关键帧 PNG、Chrome Tracing GPU 时间线与伸缩扫描表
-cargo run --release --locked --example citadel_showcase -- target/citadel-showcase --sweep
-```
+</details>

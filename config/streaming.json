@@ -1,0 +1,32 @@
+{
+  "regions": {
+    "visual_radius": 48.0,
+    "prefetch_margin": 0.0,
+    "activate_radius": 7.0,
+    "actor_radius": 80.0,
+    "prediction_seconds": 0.25,
+    "detail_radius_fraction": 0.6,
+    "retain_radius": 10.0,
+    "max_pending_pages": 8,
+    "rows_per_tick": 32,
+    "row_budget_ms": 1,
+    "retry_ms": 250
+  },
+  "pages": { "requests": 8, "upload_pages": 4, "in_flight": 16, "pool_pages": 32 },
+  "shared": { "read_pages": 64, "copy_pages": 48, "shadow_updates_per_view": 128, "resident_mib": 64 },
+  "cache_frames": 8,
+  "target_fps": 60.0,
+  "retry_frames": 60,
+  "vsm_updates": 80,
+  "cluster_pixel_error": 1.0,
+  "cluster_pages": { "requests": 64, "upload_pages": 32, "in_flight": 64, "pool_pages": 512, "cache_frames": 24 },
+  "woodland": {
+    "visual_radius": 192.0,
+    "prefetch_margin": 32.0,
+    "tree_distance": 160.0,
+    "pixel_error": 1.25,
+    "default_npcs": 8,
+    "cache_frames": 75,
+    "pool_pages": 128
+  }
+}

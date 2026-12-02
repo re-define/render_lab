@@ -47,21 +47,60 @@ const MODULES: &[Registration] = &[
     vegetation::streaming::MODULE,
     super::city::MODULE,
     super::citadel::MODULE,
+    super::windward::MODULE,
     gaussian::MODULE,
     texture::MODULE,
 ];
 
-pub(super) struct SceneConfiguration {
-    pub(super) camera: Camera,
-    pub(super) camera_route: Option<crate::render::CameraRoute>,
-    pub(super) materials: Arc<MaterialPrograms>,
-    pub(super) schedule: Schedule,
-    pub(super) movement: crate::engine::MovementControls,
-    pub(super) technique: Arc<dyn Technique>,
+pub(crate) struct SceneConfiguration {
+    pub(crate) camera: Camera,
+    pub(crate) camera_route: Option<crate::render::CameraRoute>,
+    pub(crate) materials: Arc<MaterialPrograms>,
+    pub(crate) schedule: Schedule,
+    pub(crate) movement: crate::engine::MovementControls,
+    pub(crate) technique: Arc<dyn Technique>,
 }
 impl SceneConfiguration {
+    /// All live scene transitions must finish setup before replacing the published world.
+    pub(super) fn for_engine(world: &World, engine: &Engine) -> Result<Self> {
+        Self::for_context(
+            world,
+            &engine.tasks,
+            engine.ray_caps,
+            &engine.pipelines,
+            Some(engine.cluster_pager.clone()),
+        )
+    }
+    pub(crate) fn for_context(
+        world: &World,
+        tasks: &rayon::ThreadPool,
+        caps: RayCapabilities,
+        pipelines: &crate::rhi::PipelineLibrary,
+        pager: Option<crate::render::clusters::SharedPagePool>,
+    ) -> Result<Self> {
+        let next = Self::prepare_with_pager(world, tasks, caps, pager)?;
+        let mut shaders = Vec::new();
+        next.technique.prewarm_shaders(&mut shaders);
+        next.materials.prewarm_shaders(&mut shaders);
+        pipelines.warm_shaders(&shaders, tasks)?;
+        Ok(next)
+    }
     pub fn restore(world: &mut World) -> Result<()> {
         world.install_motion_providers(&ROOT_PROVIDERS)?;
+        crate::animation::playback::restore(world)?;
+        world.hydrate_components::<super::transition::MapPortal>(super::transition::MAP_PORTAL)?;
+        for &id in world
+            .entities
+            .component_owners(super::transition::MAP_PORTAL)
+        {
+            if let Some(portal) = world.typed_component::<super::transition::MapPortal>(
+                id,
+                super::transition::MAP_PORTAL,
+            )? {
+                portal.validate()?;
+            }
+        }
+        super::transition::enable_character_sensors_if_portals(world)?;
         for m in MODULES {
             if let Some(restore) = m.restore
                 && world.first_raw_component(m.key).is_some()
@@ -71,10 +110,19 @@ impl SceneConfiguration {
         }
         Ok(())
     }
+    #[cfg(test)]
     pub fn prepare(
         world: &World,
         tasks: &rayon::ThreadPool,
         caps: RayCapabilities,
+    ) -> Result<Self> {
+        Self::prepare_with_pager(world, tasks, caps, None)
+    }
+    pub(crate) fn prepare_with_pager(
+        world: &World,
+        tasks: &rayon::ThreadPool,
+        caps: RayCapabilities,
+        pager: Option<crate::render::clusters::SharedPagePool>,
     ) -> Result<Self> {
         let has = |key| world.first_raw_component(key).is_some();
         let has_clusters = has(crate::render::clusters::SETTING)
@@ -126,33 +174,55 @@ impl SceneConfiguration {
             camera: None,
             camera_route: None,
             technique: None,
-            visibility: Default::default(),
+            visibility: composition::GeometryModules::with_pager(pager),
         };
-        if !world
+        // Region simulation templates may supply the first actor after assembly has completed.
+        let can_spawn = |component: &str| {
+            !world.entities.component_owners(component).is_empty()
+                || world.regions.as_ref().is_some_and(|index| {
+                    index
+                        .prototypes
+                        .iter()
+                        .any(|p| p.interactive && p.entity.components.contains_key(component))
+                })
+        };
+        use crate::movement::{character::control, linear};
+        let planar = can_spawn(control::CONTROL) || can_spawn(control::PLANAR_INTENT);
+        let eager_linear = !world
             .entities
-            .component_owners(crate::movement::linear::LINEAR_BODY)
-            .is_empty()
-        {
-            crate::movement::linear::register(&mut a.schedule)?;
-            a.movement.register(crate::movement::linear::DRIVER)?;
+            .component_owners(linear::LINEAR_BODY)
+            .is_empty();
+        if eager_linear {
+            linear::register(&mut a.schedule)?;
+            a.movement.register(linear::DRIVER)?;
         }
-        if !world
-            .entities
-            .component_owners(crate::physics::TURNTABLE)
-            .is_empty()
-            && !has(motion::silver::contact::SETTING)
+        if can_spawn(crate::physics::TURNTABLE) && !planar && !has(motion::silver::contact::SETTING)
         {
             a.schedule.add_fixed_system(
-                crate::engine::FixedDomain {
-                    name: crate::movement::linear::CLOCK,
-                    step: std::time::Duration::from_secs_f64(1. / 60.),
-                    max_steps: 8,
-                },
-                std::sync::Arc::new(crate::physics::Turntables),
+                crate::config::simulation::movement().clock(linear::CLOCK),
+                Arc::new(crate::physics::Turntables),
             )?;
         }
+        crate::animation::playback::register(world, &mut a.schedule)?;
+        if planar {
+            control::install(world, &mut a.schedule, control::clock())?;
+            if can_spawn(control::CONTROL) {
+                a.movement.register(control::DRIVER)?;
+            }
+        } else if !world
+            .entities
+            .component_owners(super::transition::MAP_PORTAL)
+            .is_empty()
+        {
+            crate::physics::world::queries::register_queries(&mut a.schedule, control::clock())?;
+        }
+        // Keep the established order of character contacts followed by dormant regional cargo.
+        if !eager_linear && can_spawn(linear::LINEAR_BODY) {
+            linear::register(&mut a.schedule)?;
+            a.movement.register(linear::DRIVER)?;
+        }
         if has_clusters && composition::enabled(world, "forest") {
-            a.visibility.clustered();
+            a.visibility.clustered()?;
         }
         for m in active {
             (m.install)(world, &mut a)?;
@@ -179,15 +249,12 @@ impl SceneConfiguration {
     }
     pub fn apply_layers(mut self, e: &mut Engine) {
         self.camera = e.camera;
-        self.apply_rendering_and_schedule(e);
+        self.apply(e);
     }
     pub fn apply(self, e: &mut Engine) {
-        self.apply_rendering_and_schedule(e);
-    }
-    fn apply_rendering_and_schedule(self, e: &mut Engine) {
         e.movement = self.movement;
         e.camera = self.camera;
-        e.camera_route = self.camera_route;
+        e.set_camera_route(self.camera_route);
         e.materials = self.materials;
         e.schedule = self.schedule;
         e.technique = self.technique;
@@ -197,6 +264,100 @@ impl SceneConfiguration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn planar_ai_without_a_player_starts_from_live_entities_or_region_templates() -> Result<()> {
+        use crate::{
+            movement::character::{
+                CHARACTER_BODY, CharacterBody,
+                control::{self, PLANAR_INTENT, PlanarIntent},
+            },
+            physics::BoxCollider,
+            scene::{
+                Entity, MotionPolicy,
+                regions::{Placement, Prototype, Residency, WorldIndex},
+            },
+        };
+        use glam::{Mat4, Quat, Vec2, Vec3};
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build()?;
+        let dt = control::clock().step.as_secs_f32();
+        for streamed in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let mut w = World::demo();
+            let floor = w.spawn(Entity {
+                local: Mat4::from_scale_rotation_translation(
+                    Vec3::new(20., 1., 8.),
+                    Quat::IDENTITY,
+                    Vec3::new(4., -0.5, 0.),
+                ),
+                ..Default::default()
+            });
+            w.set_box_collider(floor, BoxCollider::default())?;
+            // The standalone turntable registration must not duplicate the mover's system.
+            w.set_turntable(floor, 0.)?;
+            let actor = Entity {
+                components: [
+                    (
+                        PLANAR_INTENT.into(),
+                        serde_json::to_value(PlanarIntent {
+                            velocity: Vec2::X * 2.,
+                            facing: Quat::IDENTITY,
+                        })?,
+                    ),
+                    (
+                        CHARACTER_BODY.into(),
+                        serde_json::to_value(CharacterBody::new(Vec3::ZERO))?,
+                    ),
+                    (
+                        crate::scene::MOTION_POLICY.into(),
+                        serde_json::to_value(MotionPolicy::DYNAMIC)?,
+                    ),
+                ]
+                .into(),
+                ..Default::default()
+            };
+            if streamed {
+                w.regions = Some(Arc::new(WorldIndex::cook(
+                    dir.path(),
+                    vec![Prototype {
+                        mesh: 1,
+                        interactive: true,
+                        entity: actor,
+                    }],
+                    [Placement::in_cell(0, 0, [0, 0], Mat4::IDENTITY)],
+                )?));
+                assert!(w.entities.component_owners(PLANAR_INTENT).is_empty());
+            } else {
+                w.spawn(actor);
+            }
+            assert!(w.entities.component_owners(control::CONTROL).is_empty());
+            let mut scene = SceneConfiguration::prepare(&w, &pool, Default::default())?;
+            assert!(scene.movement.candidates(&w).is_empty());
+            let mut residency = Residency::open(&w)?;
+            let mut w = Arc::new(w);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if let Some(rt) = &mut residency {
+                    rt.advance_drivers(Arc::make_mut(&mut w), &[Vec3::ZERO], &scene.movement, dt)?;
+                }
+                scene.schedule.tick(&mut w, dt, &pool)?;
+                if let Some(&id) = w.entities.component_owners(PLANAR_INTENT).first()
+                    && let Some(result) = w.resolved_motion(id)?
+                    && result.step >= 10
+                {
+                    assert_eq!(result.support, Some(floor));
+                    assert!(result.root_local.w_axis.x > 0. && result.velocity.x > 0.);
+                    break;
+                }
+                ensure!(
+                    std::time::Instant::now() < deadline,
+                    "AI failed to move (streamed={streamed})"
+                );
+                std::thread::yield_now();
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn silver_and_linear_drivers_share_input_and_restore_selection() -> Result<()> {
         use crate::movement::{AnalogMove, linear::LinearBody};

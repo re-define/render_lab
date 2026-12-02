@@ -87,14 +87,13 @@ impl Targets {
         &mut self,
         s: &Snapshot,
         i: &RenderInstance,
-        mut instance: SurfaceInstance,
+        instance: SurfaceInstance,
         geometry: Geometry,
         motion: Option<(motion::SurfaceHistory<'_>, MotionSource)>,
     ) -> Result<u32> {
         if self.full_upload {
             return self.register(instance, geometry, motion);
         }
-        let geom = self.geometry_addresses(geometry)?;
         let slot = i.material.map_or(0, |m| s.scene.routes.material_slots[&m]);
         let model_slot = if instance.model == Mat4::IDENTITY.to_cols_array() && i.palette.is_some()
         {
@@ -105,11 +104,45 @@ impl Targets {
             slot
         } else {
             // Repeated submeshes use the owner's material and a separate world transform.
-            let slot = u32::try_from(self.ordinary.placed_models.len())?;
-            ensure!(slot < (1 << 31) - 1, "placed model slot overflow");
-            self.ordinary.placed_models.push(instance.model);
-            slot | (1 << 31)
+            self.placed_model(instance.model)?
         };
+        self.register_slots(s, (model_slot, slot), instance, geometry, motion)
+    }
+    fn placed_model(&mut self, model: [f32; 16]) -> Result<u32> {
+        let slot = u32::try_from(self.ordinary.placed_models.len())?;
+        ensure!(slot < (1 << 31) - 1, "placed model slot overflow");
+        self.ordinary.placed_models.push(model);
+        Ok(slot | (1 << 31))
+    }
+    pub(crate) fn register_region(
+        &mut self,
+        s: &Snapshot,
+        material: MaterialId,
+        instance: SurfaceInstance,
+        geometry: Geometry,
+        motion: Option<(motion::SurfaceHistory<'_>, MotionSource)>,
+    ) -> Result<u32> {
+        if self.full_upload {
+            return self.register(instance, geometry, motion);
+        }
+        let model = self.placed_model(instance.model)?;
+        self.register_slots(
+            s,
+            (model, s.scene.routes.material_slots[&material]),
+            instance,
+            geometry,
+            motion,
+        )
+    }
+    fn register_slots(
+        &mut self,
+        s: &Snapshot,
+        (model_slot, slot): (u32, usize),
+        mut instance: SurfaceInstance,
+        geometry: Geometry,
+        motion: Option<(motion::SurfaceHistory<'_>, MotionSource)>,
+    ) -> Result<u32> {
+        let geom = self.geometry_addresses(geometry)?;
         let flags = std::mem::take(&mut instance.tex[3]);
         let payload = &bytemuck::bytes_of(&instance)[SurfaceInstance::MATERIAL_OFFSET..];
         let extra = if payload == self.material_rows(s)?.record(slot) {
@@ -181,9 +214,9 @@ impl Targets {
         let shader: &'static [u8] = if self.ordinary.placed_models.is_empty() {
             include_bytes!(concat!(env!("OUT_DIR"), "/ordinary_slots.comp.spv"))
         } else {
-            let placed = g.input(
+            let placed = g.table(
                 "Placed surface transforms",
-                bytemuck::cast_slice(&self.ordinary.placed_models).to_vec(),
+                &Rows::new(&self.ordinary.placed_models),
             );
             bindings.push((placed, Access::ComputeRead));
             include_bytes!(concat!(env!("OUT_DIR"), "/ordinary_placed.comp.spv"))

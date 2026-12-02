@@ -1,0 +1,6 @@
+{
+  "enabled": true,
+  "medium_pixels": 140.0,
+  "coarse_pixels": 48.0,
+  "ray_distance": 48.0
+}

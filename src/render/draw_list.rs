@@ -119,7 +119,11 @@ impl OrdinaryDrawList {
                 info: [
                     draw.item,
                     draw.surface.count,
-                    draw.template.vertices.try_into()?,
+                    if draw.skinned {
+                        draw.surface.vertex_count
+                    } else {
+                        draw.template.vertices.try_into()?
+                    },
                     u32::from(draw.skinned),
                 ],
             });

@@ -134,7 +134,8 @@ pub(crate) fn software(g: &mut FrameGraph, dynamic_only: bool) -> Result<Softwar
                 (
                     nodes,
                     if depth == height {
-                        Access::ComputeWrite
+                        // The leaf branch initializes bounds directly from the triangles.
+                        Access::ComputeWriteThenRead
                     } else {
                         Access::ComputeReadWrite
                     },

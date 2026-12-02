@@ -81,7 +81,28 @@ pub(in crate::experiments) const MODULE: SceneModule = SceneModule {
     },
 };
 
+fn rebase_contact(w: &mut World, id: Id, shift: Vec3) -> Result<()> {
+    let Some(contact) = w.typed_component::<Contact>(id, SETTING)? else {
+        return Ok(());
+    };
+    if contact.play.is_none() && contact.patrol_points.is_none() {
+        return Ok(());
+    }
+    let mut contact = contact.into_owned();
+    if let Some(play) = &mut contact.play {
+        play.rebase(shift);
+    }
+    if let Some(points) = &mut contact.patrol_points {
+        for p in points {
+            *p -= shift;
+        }
+    }
+    w.set_typed_component(id, SETTING, contact);
+    Ok(())
+}
+
 fn hydrate_contact(w: &mut World) -> Result<()> {
+    w.register_region_rebase(rebase_contact);
     w.hydrate_components::<crate::physics::BoxCollider>(crate::physics::COLLIDER)?;
     w.hydrate_components::<crate::animation::PoseGraph>(pose_graph::ASSET)?;
     w.hydrate_components::<Contact>(SETTING)?;

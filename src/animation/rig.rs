@@ -512,6 +512,8 @@ impl<'a> RigPose<'a> {
 
     /// Materialize final published joint `Mat4` matrices exactly once at the end of evaluation.
     pub fn publish_matrices(&self) -> Vec<Mat4> {
+        #[cfg(test)]
+        let _timer = crate::cpu_probe::time("Display publish matrices");
         self.rig
             .corrected
             .iter()

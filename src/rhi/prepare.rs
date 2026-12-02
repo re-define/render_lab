@@ -1,21 +1,93 @@
 //! Materialize physical resources, uploads, acceleration structures, and pipelines for a frame slot.
+use super::frame::BufferPreparation;
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 pub(super) struct UploadBytes {
-    pub(super) pipelines: usize,
-    pub(super) pipeline_ms: f64,
     pub(super) resident: u64,
     pub(super) dynamic: u64,
     pub(super) tables: u64,
     pub(super) skin_poses: u64,
     pub(super) atlas: u64,
+    pub(super) slot_setup_ms: f64,
+    pub(super) materialize_ms: f64,
+    pub(super) addresses_ms: f64,
+    pub(super) pass_setup_ms: f64,
+    pub(super) slow_resources: Vec<(String, f64)>,
+    pub(super) buffers: BTreeMap<String, BufferPreparation>,
 }
 
 pub(super) struct ResidentBuffer {
     pub(super) source: Weak<[u8]>,
     pub(super) buffer: Arc<Buffer>,
+}
+
+/// Do not read the clock or look up names on the normal path.
+fn profiled<T>(
+    sample: &mut Option<&mut BufferPreparation>,
+    work: impl FnOnce() -> T,
+    record: impl FnOnce(&mut BufferPreparation, &T, f64),
+) -> T {
+    if let Some(stats) = sample.as_deref_mut() {
+        let t = Instant::now();
+        let (result, calls) = driver_profile::capture(work);
+        record(stats, &result, t.elapsed().as_secs_f64() * 1000.);
+        stats.vk_create_buffer_ms += calls.create_buffer_ms;
+        stats.vk_allocate_memory_ms += calls.allocate_memory_ms;
+        stats.vk_bind_buffer_memory_ms += calls.bind_memory_ms;
+        result
+    } else {
+        work()
+    }
+}
+
+fn write_buffer_binding(
+    sample: &mut Option<&mut BufferPreparation>,
+    heap: &mut Heap,
+    gpu: &Arc<Gpu>,
+    index: usize,
+    buffer: &Buffer,
+    bytes: u64,
+) -> Result<()> {
+    let Some(s) = sample.as_deref_mut() else {
+        return heap.write(gpu, index, buffer, bytes);
+    };
+    s.bound_capacity_bytes += buffer.size;
+    if buffer.allocation.device_local {
+        s.local_bound_bytes += buffer.size;
+    }
+    let rewrite =
+        heap.slots[index] != Some(super::heap::HeapBinding::Buffer(buffer.address, bytes));
+    let t = Instant::now();
+    heap.write(gpu, index, buffer, bytes)?;
+    s.descriptor_ms += t.elapsed().as_secs_f64() * 1000.;
+    s.descriptor_writes += usize::from(rewrite);
+    Ok(())
+}
+
+fn release_and_bind(
+    sample: &mut Option<&mut BufferPreparation>,
+    entry: &mut Physical,
+    next: Physical,
+) {
+    let Some(s) = sample.as_deref_mut() else {
+        *entry = next;
+        return;
+    };
+    // Another Arc may retain a shared buffer. Count only actual final-owner releases.
+    let bytes = match &*entry {
+        Physical::Buffer(old) => old.size,
+        Physical::SharedBuffer(old) if Arc::strong_count(old) == 1 => old.size,
+        _ => 0,
+    };
+    let t = Instant::now();
+    let ((), calls) = driver_profile::capture(|| *entry = next);
+    s.vk_destroy_buffer_ms += calls.destroy_buffer_ms;
+    s.vk_free_memory_ms += calls.free_memory_ms;
+    s.release_ms += t.elapsed().as_secs_f64() * 1000.;
+    s.releases += usize::from(bytes > 0);
+    s.released_bytes += bytes;
 }
 
 impl Backend {
@@ -24,7 +96,9 @@ impl Backend {
         plan: &FramePlan,
         index: usize,
         reuse: &transient::Reuse,
+        quantum: u64,
     ) -> Result<UploadBytes> {
+        let stage = Instant::now();
         self.timelines.publish_stream_copies(&self.pending)?;
         self.prune_stream_pages();
         self.release_expired_atlases();
@@ -128,8 +202,6 @@ impl Backend {
         });
         let mut resident_upload_bytes = 0;
         let mut atlas_bytes = 0;
-        let mut pipelines = 0;
-        let mut pipeline_ms = 0.;
         let mut dynamic_bytes = 0;
         let mut skin_pose_bytes = 0;
         let mut table_bytes = 0;
@@ -190,7 +262,26 @@ impl Backend {
             frame_arenas.push(arena);
         }
         // Any non-matching arena drops after we finish rebinding or replacing aliased images below.
+        let slot_setup_ms = stage.elapsed().as_secs_f64() * 1000.;
+        let stage = Instant::now();
+        // Sample before the next iteration so early continues are counted as well.
+        let detailed = std::env::var_os("RENDER_LAB_PROFILE_RESOURCES").is_some();
+        let mut resource_times = BTreeMap::<&str, f64>::new();
+        let mut buffers = BTreeMap::<&str, BufferPreparation>::new();
+        let mut previous: Option<(&str, Instant)> = None;
+        // Only the selected output is copied to Frame.pixels. Present by itself uses a GPU copy.
+        let capture_output = graph
+            .passes
+            .iter()
+            .any(|p| matches!(p.op, Op::HostRead(r) if r == plan.output));
         for (i, (name, s)) in graph.resources.iter().enumerate() {
+            if detailed {
+                let now = Instant::now();
+                if let Some((label, start)) = previous.replace((name.as_str(), now)) {
+                    *resource_times.entry(label).or_default() +=
+                        (now - start).as_secs_f64() * 1000.;
+                }
+            }
             let resource = Resource(i);
             if plan.unused.contains(&resource) {
                 slot.resources[i] = Physical::Vacant;
@@ -208,6 +299,23 @@ impl Backend {
                 slot: Some(index),
             };
             let prefer_local = graph.local_buffers.contains(&resource);
+            // Trace transient buffers only. The generic per-name timer above includes all assets.
+            let mut timing = None;
+            if detailed
+                && let Storage::Buffer { bytes, .. } = s
+                && *bytes >= 1 << 20
+                && !graph.resident_inputs.contains(&resource)
+                && !graph.histories.contains_key(&resource)
+                && !graph.cluster_caches.contains_key(&resource)
+                && !graph.upload_sources.contains_key(&resource)
+                && !graph.physical_pages.contains_key(&resource)
+                && !graph.asset_tables.contains_key(&resource)
+            {
+                let sample = buffers.entry(name).or_default();
+                sample.requests += 1;
+                sample.requested_bytes += *bytes as u64;
+                timing = Some(sample);
+            }
             let mut usage = vk::BufferUsageFlags::STORAGE_BUFFER
                 | vk::BufferUsageFlags::TRANSFER_DST
                 | vk::BufferUsageFlags::TRANSFER_SRC
@@ -324,7 +432,12 @@ impl Backend {
                     unreachable!()
                 };
                 let buffer = match pooled.entry(leader.0) {
-                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Occupied(entry) => {
+                        if let Some(sample) = timing.as_deref_mut() {
+                            sample.reuses += 1;
+                        }
+                        entry.into_mut()
+                    }
                     std::collections::hash_map::Entry::Vacant(entry) => {
                         let old = slot.resources.get(leader.0).and_then(|item| match item {
                             Physical::SharedBuffer(b)
@@ -339,15 +452,32 @@ impl Backend {
                             _ => None,
                         });
                         let b = match old {
-                            Some(b) => b,
-                            None => Arc::new(Buffer::new(
-                                g,
-                                bytes as u64,
-                                usage,
-                                prefer_local,
-                                Purpose {
-                                    name: &graph.resources[leader.0].0,
-                                    ..tag
+                            Some(b) => {
+                                if let Some(sample) = timing.as_deref_mut() {
+                                    sample.reuses += 1;
+                                }
+                                b
+                            }
+                            None => Arc::new(profiled(
+                                &mut timing,
+                                || {
+                                    Buffer::new(
+                                        g,
+                                        bytes as u64,
+                                        usage,
+                                        prefer_local,
+                                        Purpose {
+                                            name: &graph.resources[leader.0].0,
+                                            ..tag
+                                        },
+                                    )
+                                },
+                                |sample, buf, ms| {
+                                    sample.allocations += 1;
+                                    sample.allocation_ms += ms;
+                                    if let Ok(buf) = buf {
+                                        sample.allocated_bytes += buf.size;
+                                    }
                                 },
                             )?),
                         };
@@ -436,8 +566,12 @@ impl Backend {
                     Storage::Buffer { bytes, .. } => *bytes as u64,
                     _ => buffer.size,
                 };
-                slot.heap.write(g, i, &buffer, bound)?;
-                slot.resources[i] = Physical::SharedBuffer(buffer);
+                write_buffer_binding(&mut timing, &mut slot.heap, g, i, &buffer, bound)?;
+                release_and_bind(
+                    &mut timing,
+                    &mut slot.resources[i],
+                    Physical::SharedBuffer(buffer),
+                );
                 continue;
             }
             if let Storage::Acceleration(shape) = s
@@ -484,15 +618,21 @@ impl Backend {
                 continue;
             }
             let growable = graph.scratch_owners.contains_key(&resource);
+            let retained = graph.retained_capacity.contains(&resource);
+            let prefer_host_cached = resource == plan.output && capture_output;
             let image_alias = reuse.image_aliases.get(&resource).copied();
             let matches = match (&slot.resources[i], s) {
                 (Physical::Buffer(b), Storage::Buffer { bytes, .. }) => {
                     let fits = if growable {
                         b.size >= *bytes as u64
+                    } else if retained {
+                        slot::transient_fits(b.size, *bytes as u64, quantum)
                     } else {
                         b.size == *bytes as u64
                     };
-                    fits && b.prefer_local == prefer_local && b.usage == usage
+                    fits && b.prefer_local == prefer_local
+                        && b.prefer_host_cached == prefer_host_cached
+                        && b.usage == usage
                 }
                 (Physical::Clusters(c), Storage::Acceleration(shape)) => c.shape == *shape,
                 (Physical::Acceleration(a), Storage::Acceleration(shape)) => a.shape == *shape,
@@ -513,55 +653,108 @@ impl Backend {
             };
             if !matches {
                 slot.heap.slots[i] = None;
+                if let Some(sample) = timing.as_deref_mut()
+                    && let (Physical::Buffer(old), Storage::Buffer { bytes, .. }) =
+                        (&slot.resources[i], s)
+                    && if retained {
+                        !slot::transient_fits(old.size, *bytes as u64, quantum)
+                    } else {
+                        old.size < *bytes as u64 || (!growable && old.size != *bytes as u64)
+                    }
+                {
+                    sample.size_mismatches += 1;
+                }
                 // Destroy any prior aliased VkImage before creating a replacement on the arena.
-                slot.resources[i] = Physical::Vacant;
-                let item = match s {
-                    Storage::Buffer { bytes, .. } if growable => {
-                        Physical::Buffer(slot::allocate_scratch(g, *bytes as u64, usage, tag)?)
-                    }
-                    Storage::Buffer { bytes, .. } => {
-                        Physical::Buffer(Buffer::new(g, *bytes as u64, usage, prefer_local, tag)?)
-                    }
-                    Storage::Color | Storage::Depth | Storage::Image(_) => {
-                        let desc = s.image(graph.extent).unwrap();
-                        ensure!(
-                            desc.extent
-                                .iter()
-                                .all(|&dim| dim != 0 && dim <= g.limits.max_image_dimension_2d)
-                                && desc.array_layers <= g.limits.max_image_array_layers,
-                            "image extent or array layers exceed device limits"
-                        );
-                        let img_usage = Image::usage_for(desc.format, plan.image_usage[i]);
-                        let img = if let Some(alias) = image_alias {
-                            Image::new_aliased(
+                release_and_bind(&mut timing, &mut slot.resources[i], Physical::Vacant);
+                let item = profiled(
+                    &mut timing,
+                    || -> Result<Physical> {
+                        Ok(match s {
+                            Storage::Buffer { bytes, .. } if growable => Physical::Buffer(
+                                slot::allocate_scratch(g, *bytes as u64, usage, tag)?,
+                            ),
+                            Storage::Buffer { bytes, .. } if retained => {
+                                Physical::Buffer(slot::allocate_transient(
+                                    g,
+                                    *bytes as u64,
+                                    quantum,
+                                    usage,
+                                    prefer_local,
+                                    prefer_host_cached,
+                                    tag,
+                                )?)
+                            }
+                            Storage::Buffer { bytes, .. } => Physical::Buffer(Buffer::new_mapped(
                                 g,
-                                desc,
-                                img_usage,
-                                frame_arenas[alias.arena].clone(),
-                                alias.offset,
-                            )?
-                        } else {
-                            Image::new(g, desc, img_usage, tag)?
-                        };
-                        Physical::Image(img, desc)
-                    }
-                    Storage::ImageView { .. } => unreachable!(),
-                    Storage::Acceleration(
-                        shape @ (AccelerationShape::TriangleClusters { .. }
-                        | AccelerationShape::ClusterBottom { .. }),
-                    ) => Physical::Clusters(Box::new(clusters::Allocation::new(g, *shape, tag)?)),
-                    Storage::Acceleration(shape) => {
-                        Physical::Acceleration(Box::new(ray::Acceleration::new(g, *shape, tag)?))
-                    }
-                };
+                                *bytes as u64,
+                                usage,
+                                prefer_local,
+                                prefer_host_cached,
+                                tag,
+                            )?),
+                            Storage::Color | Storage::Depth | Storage::Image(_) => {
+                                let desc = s.image(graph.extent).unwrap();
+                                ensure!(
+                                    desc.extent
+                                        .iter()
+                                        .all(|&dim| dim != 0
+                                            && dim <= g.limits.max_image_dimension_2d)
+                                        && desc.array_layers <= g.limits.max_image_array_layers,
+                                    "image extent or array layers exceed device limits"
+                                );
+                                let img_usage = Image::usage_for(desc.format, plan.image_usage[i]);
+                                let img = if let Some(alias) = image_alias {
+                                    Image::new_aliased(
+                                        g,
+                                        desc,
+                                        img_usage,
+                                        frame_arenas[alias.arena].clone(),
+                                        alias.offset,
+                                    )?
+                                } else {
+                                    Image::new(g, desc, img_usage, tag)?
+                                };
+                                Physical::Image(img, desc)
+                            }
+                            Storage::ImageView { .. } => unreachable!(),
+                            Storage::Acceleration(
+                                shape @ (AccelerationShape::TriangleClusters { .. }
+                                | AccelerationShape::ClusterBottom { .. }),
+                            ) => Physical::Clusters(Box::new(clusters::Allocation::new(
+                                g, *shape, tag,
+                            )?)),
+                            Storage::Acceleration(shape) => Physical::Acceleration(Box::new(
+                                ray::Acceleration::new(g, *shape, tag)?,
+                            )),
+                        })
+                    },
+                    |sample, item, ms| {
+                        if let Ok(Physical::Buffer(b)) = item {
+                            sample.allocations += 1;
+                            sample.allocated_bytes += b.size;
+                            sample.allocation_ms += ms;
+                        }
+                    },
+                )?;
                 slot.resources[i] = item;
+            } else if let Some(sample) = timing.as_deref_mut() {
+                sample.reuses += 1;
             }
             if let Physical::Buffer(b) = &mut slot.resources[i] {
                 if let Some(table) = graph.tables.get(&resource) {
                     ensure!(!plan.written[i], "snapshot table is immutable");
                     if !b.table.as_ref().is_some_and(|t| t.identical(table)) {
                         let old = b.table.take();
-                        let n = b.mapped(|p| Ok(table.upload(old.as_ref(), p)))? as u64;
+                        let n = profiled(
+                            &mut timing,
+                            || b.mapped(|p| Ok(table.upload(old.as_ref(), p))),
+                            |sample, n, ms| {
+                                sample.upload_ms += ms;
+                                if let Ok(n) = n {
+                                    sample.uploaded_bytes += *n as u64;
+                                }
+                            },
+                        )? as u64;
                         if plan.skin_pages.contains(&resource) {
                             skin_pose_bytes += n;
                         } else {
@@ -573,22 +766,39 @@ impl Backend {
                     b.uploaded = None;
                 } else if let Storage::Buffer {
                     initial: Some(data),
-                    ..
+                    bytes,
                 } = s
                 {
                     b.table = None;
                     let source = Arc::downgrade(data);
-                    if !b.uploaded.as_ref().is_some_and(|last| last.ptr_eq(&source)) {
-                        b.mapped(|p| {
-                            dynamic_bytes += data.len() as u64;
-                            p[..data.len()].copy_from_slice(data);
-                            if !graph.append_lists.contains(&Resource(i)) {
-                                p[data.len()..].fill(0);
-                            }
-                            Ok(())
-                        })?;
+                    let initialized = if graph.append_lists.contains(&resource) {
+                        data.len()
+                    } else {
+                        *bytes
+                    };
+                    if !b
+                        .uploaded
+                        .as_ref()
+                        .is_some_and(|(last, len)| last.ptr_eq(&source) && *len >= initialized)
+                    {
+                        profiled(
+                            &mut timing,
+                            || {
+                                b.mapped(|p| {
+                                    dynamic_bytes += data.len() as u64;
+                                    p[..data.len()].copy_from_slice(data);
+                                    p[data.len()..initialized].fill(0);
+                                    Ok(())
+                                })
+                            },
+                            |sample, _, ms| {
+                                sample.uploaded_bytes += data.len() as u64;
+                                sample.zeroed_bytes += (initialized - data.len()) as u64;
+                                sample.upload_ms += ms;
+                            },
+                        )?;
                     }
-                    b.uploaded = (!plan.written[i]).then_some(source);
+                    b.uploaded = (!plan.written[i]).then_some((source, initialized));
                 } else {
                     b.table = None;
                     b.uploaded = None;
@@ -597,7 +807,7 @@ impl Backend {
                     unreachable!()
                 };
                 b.use_bytes(*bytes as u64);
-                slot.heap.write(g, i, b, *bytes as u64)?;
+                write_buffer_binding(&mut timing, &mut slot.heap, g, i, b, *bytes as u64)?;
             }
             if let Physical::Image(image, ..) = &slot.resources[i]
                 && (plan.image_usage[i].descriptor_sampled
@@ -607,8 +817,20 @@ impl Backend {
                     .write_image(g, i, image, plan.image_usage[i].descriptor_storage)?;
             }
         }
+        if let Some((label, start)) = previous {
+            *resource_times.entry(label).or_default() += start.elapsed().as_secs_f64() * 1000.;
+        }
+        let mut slow_resources: Vec<_> = resource_times.into_iter().collect();
+        slow_resources.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        let slow_resources = slow_resources
+            .into_iter()
+            .take(12)
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect();
         drop(prior_arenas);
         slot.image_arenas = frame_arenas;
+        let materialize_ms = stage.elapsed().as_secs_f64() * 1000.;
+        let stage = Instant::now();
         for cache in graph.cluster_caches.values() {
             let Physical::Clusters(owner) = &mut slot.resources[cache.output.0] else {
                 unreachable!()
@@ -638,6 +860,8 @@ impl Backend {
                 Ok(())
             })?;
         }
+        let addresses_ms = stage.elapsed().as_secs_f64() * 1000.;
+        let stage = Instant::now();
         for step in &plan.steps {
             let p = &graph.passes[step.index];
             match p.op {
@@ -697,10 +921,11 @@ impl Backend {
                 );
                 let key = (d.shader, d.bindings.len());
                 if let std::collections::hash_map::Entry::Vacant(e) = self.pipes.entry(key) {
-                    let start = Instant::now();
-                    e.insert(Pipeline::new(g, d, slot.heap.stride, ray_bytes)?);
-                    pipeline_ms += start.elapsed().as_secs_f64() * 1000.;
-                    pipelines += 1;
+                    e.insert(
+                        self.pipelines
+                            .get(key)
+                            .context("missing prepared pipeline")?,
+                    );
                 }
             }
             if let Op::Compute { groups, .. } | Op::RayQuery { groups, .. } = p.op {
@@ -714,8 +939,15 @@ impl Backend {
             }
         }
         Ok(UploadBytes {
-            pipelines,
-            pipeline_ms,
+            slot_setup_ms,
+            materialize_ms,
+            addresses_ms,
+            slow_resources,
+            buffers: buffers
+                .into_iter()
+                .map(|(label, stats)| (label.to_owned(), stats))
+                .collect(),
+            pass_setup_ms: stage.elapsed().as_secs_f64() * 1000.,
             resident: resident_upload_bytes,
             dynamic: dynamic_bytes,
             tables: table_bytes,
@@ -741,10 +973,18 @@ impl Backend {
         index: usize,
         reuse: &transient::Reuse,
     ) -> Result<UploadBytes> {
-        match self.prepare(plan, index, reuse) {
-            Err(error) if error.is::<memory::BudgetExceeded>() => {
+        match self.prepare(plan, index, reuse, self.transient_buffer_quantum) {
+            Err(error)
+                if error.is::<memory::BudgetExceeded>()
+                    || (self.transient_buffer_quantum != 0
+                        && slot::memory_pressure(&error)
+                        && (!plan.graph.retained_capacity.is_empty()
+                            || self.slots.iter().any(FrameSlot::has_spare_buffer_capacity))) =>
+            {
                 self.release_idle_resources();
-                let retry = self.prepare(plan, index, reuse);
+                // An earlier rounded allocation can leave too little room for a later
+                // exact request. The recovery pass must not consume that slack again.
+                let retry = self.prepare(plan, index, reuse, 0);
                 if retry.is_err() {
                     self.release_idle_resources();
                 }

@@ -43,6 +43,25 @@ pub enum AtmospherePreset {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct DistanceHaze {
+    pub start_m: f32,
+    pub end_m: f32,
+    pub max_opacity: f32,
+}
+impl DistanceHaze {
+    pub fn validate(self) -> Result<()> {
+        ensure!(
+            self.start_m.is_finite()
+                && self.end_m.is_finite()
+                && self.start_m >= 0.
+                && self.end_m > self.start_m
+                && (0. ..=1.).contains(&self.max_opacity),
+            "invalid aerial perspective distances or opacity"
+        );
+        Ok(())
+    }
+}
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub struct PlantSettings {
     pub time: f32,
     pub wind: f32,
@@ -61,6 +80,8 @@ pub struct PlantSettings {
     pub rebuild_clusters: bool,
     #[serde(default)]
     pub preset: AtmospherePreset,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub haze: Option<DistanceHaze>,
 }
 
 impl Default for PlantSettings {
@@ -77,6 +98,7 @@ impl Default for PlantSettings {
             prefer_mega_shadows: false,
             rebuild_clusters: false,
             preset: AtmospherePreset::Meadow,
+            haze: None,
         }
     }
 }
@@ -84,6 +106,9 @@ impl Default for PlantSettings {
 impl PlantSettings {
     pub fn decode(raw: &serde_json::Value) -> Result<Self> {
         let s = Self::deserialize(raw)?;
+        if let Some(haze) = s.haze {
+            haze.validate()?;
+        }
         ensure!(
             (0. ..=4096.).contains(&s.time)
                 && (0. ..=2.).contains(&s.wind)
@@ -136,6 +161,7 @@ pub(crate) fn render_atmosphere(
     snapshot: &Snapshot,
     inputs: SceneLayers,
     debug: bool,
+    settings: PlantSettings,
 ) {
     #[repr(C)]
     #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -145,6 +171,7 @@ pub(crate) fn render_atmosphere(
         sun: [f32; 4],
         params: [u32; 4],
         vp: [f32; 16],
+        haze: [f32; 4],
     }
     let [width, height] = snapshot.extent;
     let sun = snapshot
@@ -167,11 +194,6 @@ pub(crate) fn render_atmosphere(
             3.
         },
     ));
-    let preset = snapshot
-        .scene
-        .setting(PLANT_SETTING)
-        .and_then(|s| s.get("preset"))
-        .and_then(|p| p.as_str());
     let view = Atmosphere {
         inverse_vp: snapshot.view_projection().inverse().to_cols_array(),
         eye: snapshot.camera.eye().extend(0.).into(),
@@ -180,13 +202,16 @@ pub(crate) fn render_atmosphere(
             width,
             height,
             u32::from(debug) | (u32::from(inputs.has_backdrop) << 1),
-            match preset {
-                Some("river") => 1,
-                Some("citadel") => 2,
+            match settings.preset {
+                AtmospherePreset::River => 1,
+                AtmospherePreset::Citadel => 2,
                 _ => 0,
             },
         ],
         vp: snapshot.view_projection().to_cols_array(),
+        haze: settings
+            .haze
+            .map_or([0.; 4], |h| [h.start_m, h.end_m, h.max_opacity, 1.]),
     };
     let view = graph.input(
         "Vegetation atmosphere view",

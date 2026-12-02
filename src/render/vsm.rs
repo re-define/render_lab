@@ -1,8 +1,10 @@
 //! General-purpose receiver-driven Virtual Shadow Map (VSM) clipmaps for proxy and triangle casters.
+mod regional;
 #[cfg(test)]
 mod tests;
 mod triangles;
 
+pub(crate) use regional::RegionalCasters;
 pub use triangles::TriangleCasters;
 
 use crate::{
@@ -21,8 +23,9 @@ pub const LEVELS: usize = 5;
 pub const GRID: usize = 8;
 pub const TILE: usize = 64;
 pub const SLOTS: usize = 128;
-pub const UPDATES: usize = 80;
 pub const PAGES: usize = LEVELS * GRID * GRID;
+/// Mark an instance as a receiver when another representation already owns its sun shadow.
+pub const RECEIVER_ONLY: &str = "engine.vsm.receiver_only";
 
 pub type PageKey = (usize, i32, i32);
 
@@ -31,6 +34,7 @@ pub struct VsmConfig {
     pub sun_direction: Vec3,
     pub base_metres: f32,
     pub history_seed: u64,
+    pub max_updates: u32,
 }
 
 impl Default for VsmConfig {
@@ -39,11 +43,25 @@ impl Default for VsmConfig {
             sun_direction: Vec3::new(-0.35, 0.82, 0.51).normalize(),
             base_metres: 2.0,
             history_seed: 0x5653_4d00_0000_0000,
+            max_updates: crate::streaming::settings::EMBEDDED.vsm_updates,
         }
     }
 }
 
 impl VsmConfig {
+    /// Conservative intersection with the outer clipmap, including its page snapping margin.
+    pub(crate) fn intersects_caster(self, eye: Vec3, lo: Vec3, hi: Vec3) -> bool {
+        let basis = self.light_space();
+        let center = basis.transform_point3((hi + lo) * 0.5 - eye).truncate();
+        let half = (hi - lo) * 0.5;
+        let radius = (basis.x_axis.abs() * half.x
+            + basis.y_axis.abs() * half.y
+            + basis.z_axis.abs() * half.z)
+            .truncate()
+            .truncate();
+        let span = self.page_width(LEVELS - 1) * (GRID as f32 * 0.5 + 1.5);
+        (center.abs() - radius).max_element() <= span
+    }
     pub fn light_space(self) -> Mat4 {
         let dir = self.sun_direction.normalize_or_zero();
         let up = if dir.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
@@ -123,17 +141,21 @@ pub(super) struct VsmCore {
 }
 
 impl VsmCore {
-    pub fn prepare(
+    pub fn prepare_anchored(
         g: &mut FrameGraph,
         s: &Snapshot,
         cfg: VsmConfig,
         generation: u64,
         stats: Option<Resource>,
+        world_offset: Vec3,
         mut on_level: impl FnMut(usize, IVec2),
     ) -> Self {
         let basis = cfg.light_space();
-        let center = basis.transform_point3(s.camera.eye()).truncate();
-        let mut frame = bytemuck::bytes_of(&basis.to_cols_array()).to_vec();
+        let world_to_sun = basis * Mat4::from_translation(world_offset);
+        let center = basis
+            .transform_point3(s.camera.eye() + world_offset)
+            .truncate();
+        let mut frame = bytemuck::bytes_of(&world_to_sun.to_cols_array()).to_vec();
         frame.extend(bytemuck::bytes_of(
             &s.view_projection().inverse().to_cols_array(),
         ));
@@ -147,12 +169,19 @@ impl VsmCore {
             ]));
             on_level(level, origin);
         }
+        let remaining = s
+            .stream_limits
+            .shadow_updates_per_view
+            .saturating_sub(g.products.shadow_updates_reserved);
+        let updates = cfg.max_updates.min(remaining);
+        g.products.shadow_updates_reserved += updates;
         frame.extend(bytemuck::bytes_of(&[
             GRID as u32,
             TILE as u32,
             SLOTS as u32,
-            UPDATES as u32,
+            updates,
         ]));
+        frame.extend(bytemuck::bytes_of(&[center.x, center.y, 0., 0.]));
         let frame = g.input("Directional shadow clipmaps", frame);
         let requests = g.input(
             "Visible virtual shadow pages",
@@ -257,25 +286,47 @@ pub(super) fn install_vsm_passes(
     depths: (Resource, Option<Resource>),
     stats: Option<Resource>,
 ) -> VirtualShadowMap {
+    install_vsm_passes_anchored(g, s, cfg, generation, Vec3::ZERO, source, depths, stats)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn install_vsm_passes_anchored(
+    g: &mut FrameGraph,
+    s: &Snapshot,
+    cfg: VsmConfig,
+    generation: u64,
+    world_offset: Vec3,
+    source: CasterSource<'_>,
+    depths: (Resource, Option<Resource>),
+    stats: Option<Resource>,
+) -> VirtualShadowMap {
     let mut bins = Vec::with_capacity(PAGES);
     let mut indices = Vec::<u32>::new();
-    let core = VsmCore::prepare(g, s, cfg, generation, stats, |level, origin| {
-        for y in 0..GRID {
-            for x in 0..GRID {
-                let mut row = [indices.len() as u32, 0, 0, 0];
-                if let Some(bin) =
-                    source
-                        .bins_map
-                        .get(&(level, origin.x + x as i32, origin.y + y as i32))
-                {
-                    row[1] = bin.members.len() as u32;
-                    row[2] = bin.revision;
-                    indices.extend(&bin.members);
+    let core = VsmCore::prepare_anchored(
+        g,
+        s,
+        cfg,
+        generation,
+        stats,
+        world_offset,
+        |level, origin| {
+            for y in 0..GRID {
+                for x in 0..GRID {
+                    let mut row = [indices.len() as u32, 0, 0, 0];
+                    if let Some(bin) =
+                        source
+                            .bins_map
+                            .get(&(level, origin.x + x as i32, origin.y + y as i32))
+                    {
+                        row[1] = bin.members.len() as u32;
+                        row[2] = bin.revision;
+                        indices.extend(&bin.members);
+                    }
+                    bins.push(row);
                 }
-                bins.push(row);
             }
-        }
-    });
+        },
+    );
     if indices.is_empty() {
         indices.push(0);
     }

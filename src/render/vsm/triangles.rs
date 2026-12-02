@@ -1,6 +1,6 @@
 use super::{
     Bin, CasterSource, GRID, LEVELS, PAGES, PageKey, VirtualShadowMap, VsmConfig, VsmCore,
-    bin_footprint, dispatch_vsm_compute, install_vsm_passes,
+    bin_footprint, dispatch_vsm_compute,
 };
 use crate::{
     rdg::{Access, Dispatch, Op, PassPhase, Resource, Shader},
@@ -14,8 +14,13 @@ use std::{
     sync::Arc,
 };
 
+fn solid_caster(s: &Snapshot, instance: &RenderInstance) -> bool {
+    instance
+        .material
+        .is_none_or(|id| s.scene.materials[&id].solid_caster())
+}
+
 const MAX_SKINNED_VSM_JOBS: u32 = 524_288;
-const SKINNED_CASTER_REACH: f32 = 8.0;
 
 fn mix_pose_hash(id: Id, mesh: MeshId, transform_version: u64, palette_ptr: usize) -> u32 {
     let mut x = id
@@ -49,6 +54,7 @@ struct CachedPose {
 /// falling back to 8-triangle SIMD CPU batches (`vsm_raster_triangles.comp`) otherwise.
 pub struct TriangleCasters {
     cfg: VsmConfig,
+    anchor: Option<[i64; 2]>,
     cached_poses: HashMap<(Id, MeshId), CachedPose>,
     signatures: Vec<BatchSignature>,
     vertices: Arc<[u8]>,
@@ -60,6 +66,7 @@ impl TriangleCasters {
     pub fn new(cfg: VsmConfig) -> Self {
         Self {
             cfg,
+            anchor: None,
             cached_poses: HashMap::new(),
             signatures: Vec::new(),
             vertices: bytemuck::cast_slice(&[[0.0f32; 4]; 24]).into(),
@@ -68,18 +75,34 @@ impl TriangleCasters {
         }
     }
 
+    fn world_offset(&mut self, origin: [i64; 2]) -> Vec3 {
+        let anchor = match self.anchor {
+            Some(a) if (origin[0] - a[0]).abs() <= 512 && (origin[1] - a[1]).abs() <= 512 => a,
+            _ => {
+                self.cached_poses.clear();
+                self.signatures.clear();
+                *self.anchor.insert(origin)
+            }
+        };
+        crate::scene::regions::cell_offset(origin, anchor)
+    }
+
     pub fn refresh_instances(
         &mut self,
         s: &Snapshot,
         include: impl Fn(&RenderInstance) -> bool,
     ) -> Result<()> {
+        let world_offset = self.world_offset(s.region_origin);
+        let offset_m = Mat4::from_translation(world_offset);
         let basis = self.cfg.light_space();
-        let cam_xy = basis.transform_point3(s.camera.eye()).truncate();
+        let cam_xy = basis
+            .transform_point3(s.camera.eye() + world_offset)
+            .truncate();
         let max_half_span = self.cfg.page_width(LEVELS - 1) * (GRID as f32 * 0.5 + 1.5);
 
         let mut active_keys = Vec::new();
         for instance in s.scene.instances.iter() {
-            if !include(instance) {
+            if !include(instance) || !solid_caster(s, instance) {
                 continue;
             }
             let palette_ptr = instance
@@ -96,14 +119,15 @@ impl TriangleCasters {
                 let asset = &s.scene.meshes[&instance.mesh];
                 let mesh = &asset.mesh;
                 let world_palette: Option<Vec<Mat4>> = instance.palette.as_ref().map(|pal| {
-                    let root = instance.model * instance.palette_root;
+                    let root = offset_m * instance.palette_root;
                     pal.iter().map(|&m| root * m).collect()
                 });
+                let anchored_model = offset_m * instance.model;
                 let mut light_positions = Vec::with_capacity(mesh.positions.len());
                 let mut lo_xy = Vec2::splat(f32::INFINITY);
                 let mut hi_xy = Vec2::splat(f32::NEG_INFINITY);
                 for (k, &pos) in mesh.positions.iter().enumerate() {
-                    let world_m = vertex_matrix(mesh, k, instance.model, world_palette.as_deref())?;
+                    let world_m = vertex_matrix(mesh, k, anchored_model, world_palette.as_deref())?;
                     let lp =
                         basis.transform_point3(world_m.transform_point3(Vec3::from_array(pos)));
                     lo_xy = lo_xy.min(lp.truncate());
@@ -205,28 +229,43 @@ impl TriangleCasters {
         depths: (Resource, Option<Resource>),
         stats: Option<Resource>,
     ) -> Result<VirtualShadowMap> {
-        let mut can_use_gpu_skinned = !g.products.skinned_surfaces.is_empty();
+        let mut can_use_gpu_skinned =
+            !g.products.skinned_surfaces.is_empty() || !g.products.culled_skinned.is_empty();
         let mut any_included = false;
         if can_use_gpu_skinned {
             for inst in s.scene.instances.iter() {
-                if include(inst) {
+                if include(inst) && solid_caster(s, inst) {
                     any_included = true;
-                    if !g.products.skinned_surfaces.contains_key(&inst.id) {
+                    if !g.products.skinned_surfaces.contains_key(&inst.id)
+                        && !g.products.culled_skinned.contains(&inst.id)
+                    {
                         can_use_gpu_skinned = false;
                         break;
                     }
                 }
             }
         }
+        let world_offset = self.world_offset(s.region_origin);
         if can_use_gpu_skinned && any_included {
-            return Ok(self.install_gpu_skinned(g, s, generation, include, depths, stats));
+            return Ok(self.install_gpu_skinned(
+                g,
+                s,
+                generation,
+                world_offset,
+                include,
+                depths,
+                stats,
+            ));
         }
-        self.refresh_instances(s, include)?;
-        Ok(install_vsm_passes(
+        self.refresh_instances(s, |instance| {
+            include(instance) && !g.products.culled_skinned.contains(&instance.id)
+        })?;
+        Ok(super::install_vsm_passes_anchored(
             g,
             s,
             self.cfg,
             generation,
+            world_offset,
             CasterSource {
                 bins_map: &self.bins,
                 vertices_bytes: &self.vertices,
@@ -238,42 +277,29 @@ impl TriangleCasters {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn install_gpu_skinned(
         &self,
         g: &mut FrameGraph,
         s: &Snapshot,
         generation: u64,
+        world_offset: Vec3,
         include: impl Fn(&RenderInstance) -> bool,
         depths: (Resource, Option<Resource>),
         stats: Option<Resource>,
     ) -> VirtualShadowMap {
-        let basis = self.cfg.light_space();
-        let center = basis.transform_point3(s.camera.eye()).truncate();
-        let max_half_span = self.cfg.page_width(LEVELS - 1) * (GRID as f32 * 0.5 + 1.5);
-
         let mut vert_ptrs = Vec::new();
         let mut face_ptrs = Vec::new();
         let mut surface_rows = vec![[0u32, MAX_SKINNED_VSM_JOBS, 0, 0]];
 
         for inst in s.scene.instances.iter() {
-            if !include(inst) {
-                continue;
-            }
-            let root_world = if inst.is_skinned() {
-                inst.palette_root
-            } else {
-                inst.model
-            };
-            let root_xy = basis
-                .transform_point3(root_world.w_axis.truncate())
-                .truncate();
-            if (root_xy - center).abs().max_element() > max_half_span + SKINNED_CASTER_REACH {
+            if !include(inst) || !solid_caster(s, inst) {
                 continue;
             }
             let Some(&surf) = g.products.skinned_surfaces.get(&inst.id) else {
                 continue;
             };
-            let vert_count = s.scene.meshes[&inst.mesh].mesh.positions.len() as u32;
+            let vert_count = surf.vertex_count;
             if vert_count == 0 || surf.count == 0 {
                 continue;
             }
@@ -281,7 +307,14 @@ impl TriangleCasters {
                 .palette
                 .as_ref()
                 .map_or(0usize, |p| Arc::as_ptr(p) as *const () as usize);
-            let pose_hash = mix_pose_hash(inst.id, inst.mesh, inst.transform_version, palette_ptr);
+            let pose_hash = mix_pose_hash(
+                inst.id,
+                inst.mesh,
+                inst.transform_version
+                    ^ u64::from(vert_count).rotate_left(32)
+                    ^ u64::from(surf.count),
+                palette_ptr,
+            );
             vert_ptrs.push(surf.vertex_address());
             face_ptrs.push(surf.faces);
             surface_rows.push([vert_count, surf.count, pose_hash, 0]);
@@ -290,11 +323,12 @@ impl TriangleCasters {
         let active_count = (surface_rows.len() - 1) as u32;
         if active_count == 0 {
             let empty_bins = BTreeMap::new();
-            return install_vsm_passes(
+            return super::install_vsm_passes_anchored(
                 g,
                 s,
                 self.cfg,
                 generation,
+                world_offset,
                 CasterSource {
                     bins_map: &empty_bins,
                     vertices_bytes: &self.vertices,
@@ -307,7 +341,8 @@ impl TriangleCasters {
         }
         surface_rows[0][0] = active_count;
 
-        let core = VsmCore::prepare(g, s, self.cfg, generation, stats, |_, _| {});
+        let core =
+            VsmCore::prepare_anchored(g, s, self.cfg, generation, stats, world_offset, |_, _| {});
         let vert_table = g.address_slice_table(vert_ptrs);
         let face_table = g.address_table(face_ptrs);
         let surfaces_buf = g.input(

@@ -19,8 +19,8 @@ pub(crate) use draw_list::{MeshTemplate, OrdinaryDrawList};
 mod lights;
 mod motion;
 pub(crate) mod rays;
-pub use geometry::SurfaceBuffers;
 pub(crate) use geometry::{MeshCache, PosedSurface, rigid_triangles, visibility_mesh};
+pub use geometry::{SkinnedLodSettings, SurfaceBuffers};
 pub use lights::RenderLight;
 pub(crate) use lights::{GpuLight, pack_lights};
 pub(crate) use motion::MotionSource;
@@ -306,9 +306,12 @@ pub use materials::{LightingInput, MaterialCode, MaterialPrograms};
 pub(crate) use materials::{material_code, spirv};
 pub mod post;
 pub struct Snapshot {
+    pub region_origin: [i64; 2],
+    pub(crate) stream_limits: crate::streaming::settings::SharedLimits,
     pub(crate) secondary_view: bool,
     pub(crate) stream_adapter: Option<[u8; 8]>,
     pub(crate) region_proxies: crate::scene::regions::ProxySet,
+    pub(crate) region_visual_radius: Option<f32>,
     /// Capabilities of the backend which will execute this snapshot.
     pub buffer_atomic64: bool,
     /// Keep individual mesh draws for correctness and performance comparisons.
@@ -334,8 +337,11 @@ impl Snapshot {
     /// A second view reads the same extracted scene, with its own camera and temporal sequence.
     pub(crate) fn for_camera(&self, camera: Camera, extent: [u32; 2]) -> Self {
         Self {
+            region_origin: self.region_origin,
             secondary_view: true,
+            stream_limits: self.stream_limits,
             region_proxies: self.region_proxies.clone(),
+            region_visual_radius: self.region_visual_radius,
             stream_adapter: self.stream_adapter,
             camera,
             extent,
@@ -370,6 +376,8 @@ impl Snapshot {
 }
 pub trait Technique: Send + Sync {
     fn build(&self, snapshot: &Snapshot) -> Result<FrameGraph>;
+    /// Variants known at scene load, including passes that appear only after streaming.
+    fn prewarm_shaders(&self, _shaders: &mut Vec<crate::rdg::Shader>) {}
     fn residency_views(&self, camera: Camera, sources: &mut Vec<Vec3>) {
         sources.push(camera.eye());
     }
@@ -495,7 +503,8 @@ pub(crate) struct Targets {
     pub(crate) prefix: Option<SurfacePrefix>,
     motion: Option<motion::Table>,
     addresses: Vec<AddressEntry>,
-    meshes: BTreeMap<MeshId, geometry::MeshInputs>,
+    meshes: BTreeMap<(MeshId, u8), geometry::MeshInputs>,
+    blended: Vec<transparency::BlendSurface>,
 }
 impl Targets {
     pub fn material(
@@ -677,7 +686,59 @@ impl VisibilityRenderer {
     }
 }
 
+impl VisibilityRenderer {
+    pub(crate) fn prewarm_visibility_shaders(shaders: &mut Vec<Shader>) {
+        shaders.extend([
+            Shader::Mesh(spirv!("plain.mesh"), spirv!("visibility.frag")),
+            Shader::Mesh(spirv!("alpha_mask.mesh"), spirv!("alpha_mask.frag")),
+            Shader::Compute(spirv!("blend_bins.comp")),
+            Shader::Compute(spirv!("blend_resolve.comp")),
+            Shader::Compute(spirv!("blend_resolve_hdr.comp")),
+            Shader::Compute(spirv!("blend_resolve_motion.comp")),
+            Shader::Compute(spirv!("blend_resolve_hdr_motion.comp")),
+            Shader::Compute(spirv!("ordinary_slots.comp")),
+            Shader::Compute(spirv!("ordinary_placed.comp")),
+            Shader::Compute(spirv!("surface_tail.comp")),
+            Shader::Compute(spirv!("regional_surface_tail.comp")),
+            Shader::Compute(spirv!("skin.comp")),
+            Shader::Compute(spirv!("skin_previous.comp")),
+            Shader::Compute(spirv!("ordinary_cull.comp")),
+            Shader::Compute(spirv!("ordinary_work.comp")),
+            Shader::Mesh(spirv!("ordinary.mesh"), spirv!("visibility.frag")),
+            Shader::Compute(spirv!("allocate.comp")),
+            Shader::Compute(spirv!("scatter.comp")),
+            Shader::Compute(spirv!("classify.comp")),
+            Shader::Compute(spirv!("classify_hdr.comp")),
+            Shader::Compute(spirv!("tone_map.comp")),
+            Shader::Compute(spirv!("surface_motion.comp")),
+            Shader::Compute(spirv!("motion_view.comp")),
+            Shader::Compute(spirv!("taa.comp")),
+            Shader::Compute(spirv!("taa_hdr.comp")),
+            Shader::Compute(spirv!("taa_store.comp")),
+            Shader::Compute(spirv!("taa_store_hdr.comp")),
+            Shader::Compute(spirv!("dlss_input.comp")),
+            Shader::Compute(spirv!("dlss_input_hdr.comp")),
+            Shader::Compute(spirv!("dlss_output.comp")),
+            Shader::Compute(spirv!("vsm_mark.comp")),
+            Shader::Compute(spirv!("vsm_actor_mark.comp")),
+            Shader::Compute(spirv!("vsm_allocate.comp")),
+            Shader::Compute(spirv!("vsm_clear.comp")),
+            Shader::Compute(spirv!("vsm_raster_triangles.comp")),
+            Shader::Compute(spirv!("vsm_raster_region.comp")),
+            Shader::Compute(spirv!("city_vsm_resolve.comp")),
+            Shader::Compute(spirv!("city_vsm_resolve_hdr.comp")),
+            Shader::Compute(spirv!("regional_vsm_resolve.comp")),
+            Shader::Compute(spirv!("regional_vsm_resolve_hdr.comp")),
+            Shader::Compute(spirv!("count_region_visibility.comp")),
+            Shader::Mesh(spirv!("district.mesh"), spirv!("visibility.frag")),
+        ]);
+    }
+}
+
 impl Technique for VisibilityRenderer {
+    fn prewarm_shaders(&self, shaders: &mut Vec<Shader>) {
+        Self::prewarm_visibility_shaders(shaders);
+    }
     fn build(&self, s: &Snapshot) -> Result<FrameGraph> {
         self.build_with_atlas(s, Atlas::cached(&s.scene)?)
     }
@@ -742,6 +803,7 @@ pub(crate) fn build_frame_with_lighting(
         motion: s.temporal.as_ref().map(|_| motion::Table::default()),
         addresses: vec![],
         meshes: BTreeMap::new(),
+        blended: Vec::new(),
     };
     let ray_view = rays::view(s);
     g.products.request_ray_proxies = ray_view.is_some();
@@ -765,8 +827,13 @@ pub(crate) fn build_frame_with_lighting(
         );
     }
     let depth = t.depth;
+    let atlas = t.texture;
+    let blended = std::mem::take(&mut t.blended);
     let (inputs, color, lighting) = visibility::resolve(&mut g, t, s, lighting)?;
     g.products.visibility = Some(inputs.ids);
+    if let Some(counted) = g.products.counted_region_surfaces.take() {
+        counted.count(&mut g, inputs.ids);
+    }
     g.products.depth = Some(depth);
     g.products.motion = inputs.motion;
     let mut color = post::ColorInput {
@@ -786,6 +853,7 @@ pub(crate) fn build_frame_with_lighting(
             has_backdrop: false,
         },
     )?;
+    transparency::composite(&mut g, s, inputs, color, atlas, &blended)?;
     if let Some((motion, frame)) = inputs
         .motion
         .zip(s.temporal.as_ref())
@@ -818,5 +886,6 @@ pub(crate) fn build_frame_with_lighting(
     Ok(g)
 }
 mod tables;
+mod transparency;
 mod visibility;
 pub(crate) mod vsm;

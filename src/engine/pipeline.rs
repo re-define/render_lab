@@ -77,6 +77,7 @@ struct Submission {
 }
 
 pub(super) struct DeviceInfo {
+    pub(super) pipelines: Arc<crate::rhi::PipelineLibrary>,
     pub(super) dlss_unavailable: Option<String>,
     pub(super) ray_caps: RayCapabilities,
     stream_adapter: Option<[u8; 8]>,
@@ -96,7 +97,10 @@ pub(super) struct Pipeline {
 }
 
 impl Pipeline {
-    pub(super) fn start(pool: &Arc<ThreadPool>) -> Result<(Self, DeviceInfo)> {
+    pub(super) fn start(
+        pool: &Arc<ThreadPool>,
+        settings: super::EngineSettings,
+    ) -> Result<(Self, DeviceInfo)> {
         let (input, scenes) = mpsc::sync_channel(1);
         let (out, plans) = mpsc::sync_channel(1);
         let (ready, startup) = mpsc::sync_channel(1);
@@ -109,7 +113,7 @@ impl Pipeline {
             let shared = shared.clone();
             thread::Builder::new()
                 .name("lab-rhi".into())
-                .spawn(move || run_rhi(plans, ready, &shared))?
+                .spawn(move || run_rhi(plans, ready, &shared, settings))?
         };
         let mut pipeline = Self {
             shared,
@@ -121,9 +125,10 @@ impl Pipeline {
         let atomic64 = device.buffer_atomic64;
         let adapter = device.stream_adapter;
         let rays = device.ray_caps;
+        let pipelines = device.pipelines.clone();
         let render = thread::Builder::new()
             .name("lab-render".into())
-            .spawn(move || run_render(scenes, out, &shared, adapter, atomic64, rays))?;
+            .spawn(move || run_render(scenes, out, &shared, adapter, atomic64, rays, &pipelines))?;
         pipeline.threads.push(render);
         Ok((pipeline, device))
     }
@@ -153,6 +158,7 @@ fn run_rhi(
     plans: Receiver<Submission>,
     ready: SyncSender<Result<DeviceInfo, String>>,
     shared: &Shared,
+    settings: super::EngineSettings,
 ) {
     let mut backend = match Backend::open() {
         Ok(b) => b,
@@ -163,6 +169,7 @@ fn run_rhi(
     };
     if ready
         .send(Ok(DeviceInfo {
+            pipelines: backend.pipelines.clone(),
             dlss_unavailable: backend.dlss_unavailable(),
             stream_adapter: backend.stream_adapter(),
             buffer_atomic64: backend.buffer_atomic64(),
@@ -184,9 +191,9 @@ fn run_rhi(
     };
     loop {
         let incoming = if backend.has_pending() {
-            plans.recv_timeout(Duration::from_millis(1))
+            plans.recv_timeout(Duration::from_millis(settings.pending_frame_poll_ms))
         } else if backend.has_stream_allocations() {
-            plans.recv_timeout(Duration::from_millis(100))
+            plans.recv_timeout(Duration::from_millis(settings.stream_idle_poll_ms))
         } else {
             plans.recv().map_err(|_| RecvTimeoutError::Disconnected)
         };
@@ -251,6 +258,7 @@ fn run_render(
     stream_adapter: Option<[u8; 8]>,
     buffer_atomic64: bool,
     ray_caps: RayCapabilities,
+    pipelines: &crate::rhi::PipelineLibrary,
 ) {
     let mut sequences = [post::Sequence::default(), post::Sequence::default()];
     let mut compilers = [
@@ -258,14 +266,25 @@ fn run_render(
         crate::rdg::Compiler::for_view(),
     ];
     let mut previous_generation = 0;
+    let mut previous_world_epoch = 0;
+    let mut origin = None;
     for mut frame in scenes {
         drop(frame.admission);
         let epoch = shared.generation.load(Ordering::Acquire);
-        if epoch != previous_generation {
+        if epoch != previous_generation || frame.world_epoch != previous_world_epoch {
             for sequence in &mut sequences {
                 sequence.discard();
             }
             previous_generation = epoch;
+            previous_world_epoch = frame.world_epoch;
+            origin = Some(frame.region_origin);
+        } else if let Some(old_origin) = origin.replace(frame.region_origin)
+            && old_origin != frame.region_origin
+        {
+            let shift = crate::scene::regions::cell_offset(frame.region_origin, old_origin);
+            for sequence in &mut sequences {
+                sequence.rebase(shift);
+            }
         }
         frame.stamp.generation = epoch;
         frame.stamp.render_dequeued = Some(Instant::now());
@@ -297,10 +316,11 @@ fn run_render(
                 }
                 let mut plan = graph.compile_with(Some(&mut compilers[usize::from(secondary)]))?;
                 plan.stamp = frame.stamp;
-                plan.stamp.plan_ready = Some(Instant::now());
                 // Include finalizing skin batches, output validation and view products in build time.
                 plan.build_ms =
                     (started.elapsed().as_secs_f64() * 1000. - plan.commands.compile_ms).max(0.);
+                plan.pipeline_warmup = Some(pipelines.warm_plan(&plan, &shared.pool)?);
+                plan.stamp.plan_ready = Some(Instant::now());
                 plan.main_ms = frame.main_ms;
                 plan.extract_ms = if secondary { 0. } else { frame.extract_ms };
                 plan.extraction = snapshot.scene.stats;

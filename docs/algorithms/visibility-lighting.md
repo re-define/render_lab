@@ -1,30 +1,44 @@
-# Reverse-Z 可见性缓冲、ReSTIR 直接光与 GI-1.2 全局光照
+# 从可见表面到 Citadel 最终颜色
 
-主延迟照明管线由**64 位可见性缓冲（Visibility Buffer）+ 材质分箱着色 + 内核 `LightStack`（ReSTIR DI、SVGF 降噪、GI-1.2 间接漫反射、Studio HDR IBL）+ 时域超分/抗锯齿（TAA / DLSS / DLAA）**组成。代码入口位于 [src/render/visibility.rs](../../src/render/visibility.rs)、[src/render/lighting.rs](../../src/render/lighting.rs) 与 [src/render/ibl.rs](../../src/render/ibl.rs)。
+Citadel 一帧同时运行不透明几何、材质分箱、时空直接光采样、探针间接光、环境照明、角色阴影和时域重建。它们通过具名光照输入汇合。相同画面中的不同材质可以消费不同的输入。[光照信号与依赖](../../src/render/lighting/stages.rs) · [帧顺序](../../src/render.rs)
 
-## 1. Reverse-Z 深度与 64 位可见性缓冲
+## 可见性、透明度与运动
 
-- **Reverse-Z 投影约定**：透视矩阵采用右手系 Reverse-Z（`near -> 1.0`，`far -> 0.0`）。浮点尾数密度集中在远景，既消除了公里级街区与森林的远景深度闪烁，也使 64 位可见性原子最大化（`atomicMax`：高 32 位存 Reverse-Z 深度位模式，低 32 位存实例/簇/图元 ID）天然保留最近表面。
-- **多几何源统一汇入**：标准网格簇（`VK_EXT_mesh_shader`）、GPU 64 KiB 流式细节网格与 Compute DDA 4³ 体素砖块（[brick_raster.comp](../../shaders/brick_raster.comp)）写入同一张可见性缓冲，随后按材质着色器类型分箱，仅对屏幕实际可见的像素执行插值与表面属性解包（[restir_surface.comp](../../shaders/restir_surface.comp)）。
+普通网格和簇网格把可见标识写入两个 32 位无符号整数组成的附件，同时写 D32 Reverse-Z 深度，近处深度大、远处深度小。Compute 体素使用自己的 64 位深度与命中竞争缓冲，胜者再进入可见性解析。屏幕像素按材质程序分箱，着色器根据胜出网格、图元及实例记录重建属性，需要时还会生成运动向量。[可见性解析](../../src/render/visibility.rs) · [体素竞争](../../src/render/clusters/gpu/bricks.rs) · [运动向量](../../src/render/motion.rs)
 
-## 2. ReSTIR DI 与 SVGF 直接光滤波
+glTF `OPAQUE` 走常规路径。`MASK` 在片元阶段将纹理与基色 alpha 相乘并比较阈值，保留的片元写深度和标识。`BLEND` 在场景照明与场景效果后分 16×16 像素块投影三角形，再逐像素按深度排序合成。块列表溢出会扫描全部混合三角形。透明表面保留底层深度，并为时域重建设置响应性标记；屏幕空间 DI/GI 的接收面仍取自不透明层。光追和三角形 VSM 的实心投影体判定可处理均匀通过阈值的常量遮罩，逐纹素镂空投影与透明透射投影尚未实现。[透明合成](../../src/render/transparency.rs) · [投影体判定](../../src/scene/material.rs)
 
-- 多点光源、发光网格与具有真实角半径的太阳方向光在 [lighting/stages.rs](../../src/render/lighting/stages.rs) 与 [experiments/restir.rs](../../src/experiments/restir.rs) 中通过流式 RIS 候选采样生成初始光线水塘，经硬件光追管线或 `rayQueryEXT` 验证可见性后，按表面运动向量、法线与深度阈值执行时域重投影与空域邻域水塘复用，最终经边缘保持 SVGF 小波滤波抑制软阴影噪点。
+## 角色描边在哪一步
 
-## 3. GI-1.2：屏幕空间预追踪 + 世界辐射度哈希缓存
+生成有 NPC 的 Citadel 时，如果角色预设选了 `image`，建场逻辑会将它关闭，避免整幅城堡画面参与屏幕空间描边。加载已保存的世界或使用 `toon outline hull` 等命令后，按角色组件的实际模式执行。[Citadel 建场](../../src/experiments/citadel.rs) · [描边控制](../../src/experiments/cartoon.rs)
 
-间接漫反射阶段（[lighting/diffuse_gi.rs](../../src/render/lighting/diffuse_gi.rs)、[gi12_trace.glsl](../../shaders/gi12_trace.glsl)）采用两级混合求交与多层缓存：
-1. **7 步屏幕空间深度预追踪（`intersectScreen`）**：漫反射采样光线先在当前帧 Reverse-Z 深度缓冲上执行 7 步自适应步进，精确捕获角色脚底、窗框折角与细小枝叶的屏幕内接触间接遮蔽与色彩溢散。
-2. **硬件光追接力与世界空间哈希辐射度缓存**：屏幕步进未命中或越出视口边界的光线无缝接力至硬件光追查询全场景混合 TLAS（[rays.rs](../../src/render/rays.rs) · [ray.rs](../../src/rhi/ray.rs)，同场包含静态/风动代理 BLAS 与经单次合批 `ALLOW_UPDATE` 持久槽位增量更新及 `48 m` 距离裁剪的动态蒙皮角色/刚体 BLAS），命中点查询或更新 131,072 槽多级世界空间哈希网格中的辐射度缓存单元，再经屏幕空间时域水塘重采样输出无闪烁的多次反弹漫反射。
+| 模式 | 写入时机与输入 |
+| --- | --- |
+| `hull` | 蒙皮后为标记的子网格沿投影法线外扩轮廓，绘制外壳背面。与原表面共用可见性及深度附件，产生后续解析使用的墨线标识。 |
+| `quad` | 复用网格边与邻接面的拓扑，在当前蒙皮姿态下识别边界或朝向翻转的轮廓边，扩成屏幕宽度的四边形，写入同一组可见性与深度附件。 |
+| `image` | 在显示阶段读取可见性 ID 和 Reverse-Z 深度。沿八个方向检查背景与几何的轮廓，以及相对深度台阶，把线色混到最终颜色上。 |
 
-## 4. 时域抗锯齿与超分重建（TAA / DLSS / DLAA）
+几何描边 pass 使用图中的 `Overlay` 阶段标签，但其颜色目标是可见性缓冲。判断算法发生在哪一步，应跟踪它读写的资源。线宽、深度阈值和偏移可在模块配置调整。[建图](../../src/experiments/cartoon/renderer.rs) · [Hull](../../shaders/outline_hull.mesh) · [Quad](../../shaders/outline_quad.mesh) · [图像描边](../../shaders/outline_image.comp) · [参数](../../config/toon.json)
 
-[src/render/post.rs](../../src/render/post.rs) 生成几何与蒙皮逐像素运动向量（[surface_motion.comp](../../shaders/surface_motion.comp)），支持内置 Reverse-Z 历史钳位 TAA，以及在连接 NGX SDK 时热切换 `post dlss` 或 `post dlaa`。双相机独立 TAA 历史隔离与光线/光栅一致性由 [tests/render_pipeline.rs](../../tests/render_pipeline.rs) 验证。
+## 直接光与间接光
 
-## 复现与检视命令
+| 分支 | Citadel 内置设置 | 当帧工作 |
+| --- | --- | --- |
+| ReSTIR DI | 场景光源，每个采样位置 6 个候选，时域及空域复用 | 由可见深度和材质重建接收面，结合可重投影历史生成初始水库，再对邻域重采样，对选出的光样本查询可见性，输出原始直接漫反射。 |
+| SVGF | 时域矩估计，随后使用步长 1、2、4 的 à-trous 滤波 | 结合表面、运动、历史和当前直接光抑制噪声，输出供材质请求的直接光信号。 |
+| GI-1.2 | `gi: multi` | 每 8×8 像素产生屏幕探针，每个探针 8 条路径。复用接收面、灯光、光线场景和历史；屏幕空间预追踪与场景遍历补全命中。世界空间哈希缓存积累首命中辐射并延迟传递二次反弹，最后将探针结果解析回像素。 |
+| Studio HDR IBL | 曝光 −0.35 EV，旋转 26 度，`sky: false` | 向请求环境项的材质提供照明；天空背景开关独立于材质的环境光。 |
 
-```powershell
-cargo run --release --locked -- --experiment citadel
-# 控制台可切换：restir gi multi|direct · restir reuse · restir denoise · post view motion|reprojection|off
-cargo test --release --locked --lib render::lighting::diffuse_gi::tests
-```
+GI 和 DI 共享接收面数据，GI 不依赖 SVGF 输出。`restir gi direct` 禁用间接漫反射，`single`、`multi` 和 `uncached` 提供其他探针模式。Auto 尽量为间接光选择光追管线，随后按能力使用内联查询或软件遍历。在兼容的设备和后端模式上，Citadel 的 `prefer_mega_shadows` 自动选用硬件簇加速结构。[直接光图](../../src/experiments/restir/graph.rs) · [SVGF](../../src/render/lighting/denoise.rs) · [GI-1.2](../../src/render/lighting/diffuse_gi.rs) · [遍历策略](../../src/experiments/restir.rs)
+
+## 场景效果和最终合成
+
+- 两处瀑布按程序积分水粒子，重建水面顶点，把当前几何交给可见性与光线表面收集，历史可用时计算前一帧位置。其自定义像素着色使用固定光向、天空渐变、Fresnel 与泡沫。只有河流材质生成河面反射 pass。[流水求解](../../src/experiments/effects/water.rs) · [几何接入](../../src/experiments/effects.rs) · [实际水材质](../../shaders/effect_material.comp)
+- 角色 VSM 从蒙皮投影体生成虚拟页，解析时在指定高度和覆盖范围内将可见性乘入已着色颜色。没有蒙皮实例时跳过。接下来才执行透明合成和时域后处理。[角色阴影](../../src/experiments/composition.rs) · [虚拟阴影页](virtual-shadow-maps.md)
+- CLI 的 `citadel` 和 showcase 默认选择 TAA。库直接打开世界时沿用引擎后处理设置。TAA 读取当前 HDR 颜色、深度、运动向量、历史颜色和表面标签，重投影后存回历史，再进行色调映射。DLSS/DLAA 需显式选择并具备可用的 NVIDIA NGX 后端。[CLI](../../src/main.rs) · [TAA](../../src/render/post/taa.rs) · [后处理接口](../../src/render/post.rs)
+
+场景装配、光源、IBL、ReSTIR、植被与 VSM 的预设在 [citadel.json](../../config/citadel.json)。资产写入场景的实际参数随世界保存。可见性格式、GI 探针数据结构、图像绑定和 shader push 布局与两侧代码共同演进；修改这些约定需要同时更新 Rust 和 GLSL。[GPU 探针布局](../../shaders/gi12_types.glsl) · [渲染图校验](../architecture/render-graph.md)
+
+## 可见区域对象计数
+
+场景可用 `engine.clusters.counted_region_tags` 指定一段左闭右开的区域网格标签。每次区域摆放注册表面时记下相应 ID，GPU 在不透明三角、体素和常规几何完成深度竞争后读取最终 ID 图。只要对象保有一个像素，`Visible counted region objects` 就为它计一次；`Visible counted region pixels` 累计这些表面占据的像素。被完全遮挡、位于屏外或未覆盖任何采样点的对象计为零。这是场景分辨率的不透明覆盖测量，透明合成、上采样和 UI 在其后运行。[GPU 计数](../../shaders/count_region_visibility.comp) · [表面 ID 与测试](../../src/render/clusters/count_visible.rs)

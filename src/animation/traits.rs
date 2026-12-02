@@ -94,6 +94,12 @@ pub enum StackedTrait {
         #[serde(default)]
         max_lod: SimLod,
     },
+    /// Absence of this host extension is permitted, including on restore without its plugin.
+    OptionalProcedural {
+        node: String,
+        #[serde(default)]
+        max_lod: SimLod,
+    },
     /// Shorthand for `Procedural { node: "physical_limbs", max_lod: Full }`.
     PhysicalLimbs,
     /// Shorthand for `Procedural { node: "foot_placement", max_lod: Medium }`.
@@ -106,7 +112,9 @@ impl StackedTrait {
     /// The procedural node name and LOD policy, for built-in shorthands and explicit nodes.
     pub fn procedural(&self) -> Option<(&str, SimLod)> {
         match self {
-            Self::Procedural { node, max_lod } => Some((node.as_str(), *max_lod)),
+            Self::Procedural { node, max_lod } | Self::OptionalProcedural { node, max_lod } => {
+                Some((node.as_str(), *max_lod))
+            }
             Self::PhysicalLimbs => Some((PHYSICAL_LIMBS, SimLod::Full)),
             Self::FootPlacement => Some((FOOT_PLACEMENT, SimLod::Medium)),
             Self::HandIk => Some((HAND_IK, SimLod::Full)),

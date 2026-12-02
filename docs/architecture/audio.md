@@ -1,19 +1,7 @@
-# 音频混音与场景事件触发
+# 音频输出与控制
 
-音频子系统（[src/audio.rs](../../src/audio.rs)）采用**核心无锁内存混音器 + 可选 CPAL/Rodio 系统输出设备**双层结构，使离线录制与无声卡测试环境能够走完与真实窗口完全一致的声部生命周期和增益计算。
+`Engine` 创建音频控制器时读取默认音量和最大声部数。首次调用 `play` 才打开默认输出设备。每个短音使用一个 Rodio `Sink`，音频设备推进采样游标，主线程的 `update` 回收播放完成的声部。设备中断时会清理现有声部，下次播放可以重新打开设备。[音频控制器](../../src/audio.rs) · [音频配置](../../config/audio.json)
 
-## 架构与资源生命周期
+`AudioClip` 支持单声道或双声道 WAV，能读取整数 PCM 或 32 位浮点采样。加载时校验采样率、长度与有限性。内置的 impact 音效可以直接按名字播放。[WAV 解码](../../src/audio/clip.rs)
 
-- **音频资产解码**：`AudioClip`（`audio/clip.rs`）支持加载单声道或立体声 WAV PCM 样本，校验采样率、通道数与有限性后以 `Arc` 共享样本缓冲。
-- **多声部混音与暂停同步**：`Engine.audio` 管理有限并发声部槽位，已播完槽位自动回收复用；控制台执行 `pause` 时同步冻结所有在播声部与新触发音效，恢复后从原采样点继续播放。
-- **物理与控制台触发**：刚体碰撞冲量等场景提示音可通过 `audio cues on|off` 统一开关（CLI 离线静默基准默认关闭场景提示音，避免干扰后台运行）；控制台提供 `audio status | play PATH | stop [ID] | volume V | cues on|off`。
-
-## 验证命令
-
-```powershell
-# 内存混音器多声部增益、暂停冻结与槽位复用测试（无需声卡）
-cargo test --release --locked --lib audio::tests
-
-# 真实音频设备短音回放与引擎替换生命周期测试（需音频输出设备）
-cargo test --release --locked --lib audio::tests::default_device_consumes_the_clip -- --ignored --exact
-```
+控制台可执行 `audio status`、`audio play impact`、`audio play FILE.wav`、`audio stop ID`、`audio stop all`、`audio volume 0.5` 和 `audio cues on`。场景提示音通过单独开关控制。测试用内存混音器可以在没有声卡时验证声部、增益和暂停。[命令](../../src/console/audio.rs) · [音频测试](../../src/audio/tests.rs)

@@ -1,13 +1,12 @@
-# 核心算法手册索引
+# 算法索引
 
-本目录按子系统说明引擎中各核心算法的数学模型、数据结构、误差边界与复现实验入口。所有预设名称均对应 [实验目录](../experiment-catalog.md) 中的现行预设。
-
-| 算法专题 | 核心算法与数据结构 | 代表实验预设 | 代码入口 |
-| --- | --- | --- | --- |
-| [Mover、UAF 动画虚拟机与共享物理](animation-physics.md) | 相机参考系输入投影、临界阻尼轨迹与 24 维 PCA/KD 动作匹配、UAF `TraitStack` 两阶段 `IUpdate/IEvaluate` VM、三级 `SimLod`、扫掠盒体 BVH、六面 `SupportFace`、`SpringSet`、RVO 避障、双骨骼 IK、XPBD `LimbIsland` 与李群中点刚体旋转。 | `citadel` · `silver-contact-duo` · `city` · `forest-library` | [src/animation.rs](../../src/animation.rs) · [src/movement.rs](../../src/movement.rs) · [src/physics.rs](../../src/physics.rs) |
-| [Reverse-Z 可见性缓冲、ReSTIR 与 GI-1.2](visibility-lighting.md) | 64 位可见性缓冲、材质分箱延迟求值、ReSTIR DI 时空水塘 + SVGF、GI-1.2 屏幕深度 7 步预追踪 + 硬件光追世界辐射度缓存、Studio HDR IBL、TAA / DLSS / DLAA。 | `citadel` · `city-gi` | [src/render/visibility.rs](../../src/render/visibility.rs) · [src/render/lighting.rs](../../src/render/lighting.rs) · [src/render/ibl.rs](../../src/render/ibl.rs) |
-| [通用虚拟阴影图（VSM）](virtual-shadow-maps.md) | 5 级 8×8 接收面标记 Clipmap、物理页哈希复用、静态/风动树冠 `ProxyCasters` 与刚体/蒙皮角色 `TriangleCasters` 增量脏页光栅。 | `citadel` · `forest-library` · `city` · `city-gi` | [src/render/vsm.rs](../../src/render/vsm.rs) |
-| [混合网格簇与稀疏体素光栅](cluster-voxels.md) | 层级网格簇 DAG、`CLOD\x02` 常驻根簇与 64 KiB 虚拟分页归档、远景 4³ 稀疏体素砖块保面积拟合、Reverse-Z Hi-Z 双阶段遮挡剔除与 Compute DDA 64 位原子可见性光栅。 | `citadel` · `city` · `river-forest` | [src/render/clusters.rs](../../src/render/clusters.rs) · [src/render/clusters/paging.rs](../../src/render/clusters/paging.rs) · [src/assets/foliage.rs](../../src/assets/foliage.rs) |
-| [流式虚拟几何与虚拟纹理](virtual-resources.md) | 统一 `ClusterLod` + `Streamer` 64 KiB 虚拟簇分页、核外树冠 DAG 割集与深度遮挡反馈、12 槽 RGBA8 虚拟树皮/地表纹理页池、收益/字节优先级准入与页池替换。 | `citadel` · `forest-library` | [src/streaming.rs](../../src/streaming.rs) · [src/render/clusters/paging.rs](../../src/render/clusters/paging.rs) · [vegetation/streaming.rs](../../src/experiments/vegetation/streaming.rs) |
-| [120 Hz GPU 发丝模拟](hair-simulation.md) | 120 Hz 引导发丝 XPBD 距离与弯曲约束、头部胶囊体推离、切架插值蒙皮与双端 CPU/GPU 一致性验证。 | `hair` | [src/experiments/hair.rs](../../src/experiments/hair.rs) |
-| [水体、破碎与神经/Gaussian 纹理](effects-textures.md) | 场景辐射度水体折射/反射与瀑布水团模拟、Voronoi 预破碎与噪声溶解、多分辨率神经特征网格 MLP 与 2D Gaussian 纹理片元求值。 | `citadel` · `river-forest` · `destruction` · `texture` · `gaussian` | [src/experiments/effects.rs](../../src/experiments/effects.rs) · [src/experiments/texture.rs](../../src/experiments/texture.rs) · [src/experiments/gaussian.rs](../../src/experiments/gaussian.rs) |
+| 输入或问题 | 专题 | 实现入口 |
+| --- | --- | --- |
+| 输入意图、动作数据库、支撑与碰撞 | [动画、Mover 与物理](animation-physics.md) | [Mover](../../src/movement/character.rs) · [物理查询](../../src/physics/world.rs) |
+| 关键帧片段播放、形变目标与布娃娃交接 | [片段播放与布娃娃](clip-playback.md) | [播放器](../../src/animation/playback.rs) · [布娃娃](../../src/animation/playback/ragdoll.rs) |
+| 可见表面与场景光源的求值 | [可见性、材质与光照](visibility-lighting.md) | [可见性解析](../../src/render/visibility.rs) |
+| 按接收面需求生成阴影页 | [虚拟阴影图](virtual-shadow-maps.md) | [VSM](../../src/render/vsm.rs) |
+| 分层选择网格与亚像素植被 | [簇与体素](cluster-voxels.md) | [GPU 选择](../../src/render/clusters/gpu.rs) |
+| 从根几何细化到按需页 | [虚拟资源](virtual-resources.md) | [Streamer](../../src/streaming.rs) |
+| 根据固定时钟重放发丝输入 | [发丝模拟](hair-simulation.md) | [CPU 时间线](../../src/experiments/hair/timeline.rs) · [GPU 求解](../../src/experiments/hair/gpu.rs) |
+| 水、程序化破碎、纹理表示 | [效果与纹理](effects-textures.md) | [效果模块](../../src/experiments/effects.rs) · [Gaussian 纹理](../../src/experiments/gaussian.rs) |

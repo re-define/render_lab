@@ -30,6 +30,7 @@ fn trees(list: &[(u64, Vec3)]) -> ProxySet {
     Arc::new(vec![
         list.iter()
             .map(|&(id, pos)| Proxy {
+                interest_cell: None,
                 id,
                 mesh: 1,
                 model: Mat4::from_translation(pos),
@@ -42,6 +43,14 @@ fn probe_receiver_visibility(
     gpu: &mut crate::rhi::Backend,
     workers: &rayon::ThreadPool,
     receiver: Vec3,
+    install_map: impl FnOnce(&mut FrameGraph, Resource, Resource) -> Result<VirtualShadowMap>,
+) -> Result<(u32, u64, u64)> {
+    probe_filter(gpu, workers, receiver.extend(1.), install_map)
+}
+fn probe_filter(
+    gpu: &mut crate::rhi::Backend,
+    workers: &rayon::ThreadPool,
+    receiver: glam::Vec4,
     install_map: impl FnOnce(&mut FrameGraph, Resource, Resource) -> Result<VirtualShadowMap>,
 ) -> Result<(u32, u64, u64)> {
     let extent = [33u32, 33];
@@ -63,7 +72,7 @@ fn probe_receiver_visibility(
     let map = install_map(&mut g, depth, stats)?;
     let pts = g.input(
         "Receiver",
-        bytemuck::bytes_of(&receiver.extend(1.).to_array()).to_vec(),
+        bytemuck::bytes_of(&receiver.to_array()).to_vec(),
     );
     let result = g.input("Visibility at receiver", vec![0; 4]);
     compute(
@@ -129,7 +138,7 @@ fn shadow_allocator_preserves_coarse_coverage_under_pressure() -> Result<()> {
     for (hits, updates) in [(0, 80), (80, 48), (128, 0)] {
         let mut g = FrameGraph::new([PAGES as u32, 1]);
         let mut config = vec![0u32; 32 + LEVELS * 4];
-        config.extend([GRID as u32, TILE as u32, SLOTS as u32, UPDATES as u32]);
+        config.extend([GRID as u32, TILE as u32, SLOTS as u32, 80]);
         let frame = g.input("clipmaps", bytemuck::cast_slice(&config).to_vec());
         let requests = g.input("requested", vec![255; PAGES / 8]);
         let bins = g.input(
@@ -256,9 +265,13 @@ fn triangle_vsm_casters_occlude_receivers_and_cache_unchanged_poses() -> Result<
         mesh: Some(Arc::new(crate::assets::primitives::cube())),
         ..Default::default()
     });
+    let mat = world.spawn(Entity {
+        material: Some(Default::default()),
+        ..Default::default()
+    });
     let actor = world.spawn(Entity {
         local: Mat4::from_translation(blocker_pos),
-        instance: Some(Instance::new(cube, None)),
+        instance: Some(Instance::new(cube, Some(mat))),
         ..Default::default()
     });
     world.validate()?;
@@ -278,7 +291,24 @@ fn triangle_vsm_casters_occlude_receivers_and_cache_unchanged_poses() -> Result<
     let (cached_val, hits, updates) = probe(&world)?;
     assert_eq!(cached_val & 511, 256 + 57);
     assert!(hits > 0 && updates == 0);
-    world.entities.get_mut(&actor).unwrap().local = Mat4::from_translation(Vec3::X * 30.0);
+    use crate::scene::{AlphaMode, Material};
+    for (alpha_mode, expected) in [
+        (AlphaMode::Blend, 100),
+        (AlphaMode::Mask { cutoff: 0.6 }, 100),
+        (AlphaMode::Mask { cutoff: 0.5 }, 57),
+        (AlphaMode::Opaque, 57),
+    ] {
+        world.set_material(
+            mat,
+            Material {
+                base_color: [1., 1., 1., 0.5],
+                alpha_mode,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(probe(&world)?.0 & 511, 256 + expected, "{alpha_mode:?}");
+    }
+    world.set_local(actor, Mat4::from_translation(Vec3::X * 30.0))?;
     let (lit, _, _) = probe(&world)?;
     assert_eq!(lit & 511, 256 + 100);
     Ok(())
@@ -335,12 +365,15 @@ fn gpu_skinned_vsm_casters_occlude_receivers_cache_poses_and_invalidate_on_motio
             );
             g.products.skinned_surfaces.insert(
                 inst.id,
-                crate::render::SurfaceBuffers::new(
-                    v_buf,
-                    f_buf,
-                    faces.len() as u32,
-                    Mat4::IDENTITY,
-                ),
+                crate::render::SurfaceBuffers {
+                    vertex_count: verts.len() as u32,
+                    ..crate::render::SurfaceBuffers::new(
+                        v_buf,
+                        f_buf,
+                        faces.len() as u32,
+                        Mat4::IDENTITY,
+                    )
+                },
             );
             casters.install(g, &snap, 101, |_| true, (depth, None), Some(stats))
         })
@@ -355,5 +388,143 @@ fn gpu_skinned_vsm_casters_occlude_receivers_cache_poses_and_invalidate_on_motio
     world.entities.get_mut(&actor).unwrap().local = Mat4::from_translation(Vec3::X * 30.0);
     let (lit, _, _) = probe(&world)?;
     assert_eq!(lit & 511, 256 + 100);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan descriptor heaps"]
+fn regional_sun_survives_identity_handoffs_and_fades_at_clip_boundary() -> Result<()> {
+    use crate::render::MeshId;
+    let cfg = VsmConfig {
+        base_metres: 1.,
+        sun_direction: Vec3::Y,
+        max_updates: 64,
+        ..Default::default()
+    };
+    let id = MeshId(7);
+    let cache = RegionalCasters::new(
+        cfg,
+        [(1, id)].into(),
+        Default::default(),
+        [(id, Arc::new(crate::assets::primitives::cube()))].into(),
+        32,
+    )?;
+    let gpu = &mut crate::rhi::Backend::open()?;
+    let workers = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
+    let world = World::default();
+    let mut probe = |distance: f32, proxy_id: u64| -> Result<(u32, u64, u64)> {
+        let camera = Camera {
+            near_floor: 0.,
+            target: Vec3::ZERO,
+            distance,
+            pitch: 0.2,
+            yaw: std::f32::consts::FRAC_PI_2,
+        };
+        let mut snap = Snapshot::new(
+            &world,
+            camera,
+            [33, 33],
+            Arc::new(crate::render::MaterialPrograms::default()),
+        )?;
+        snap.region_proxies = trees(&[(proxy_id, Vec3::Y * 2.)]);
+        probe_filter(gpu, &workers, Vec3::ZERO.extend(0.), |g, depth, stats| {
+            cache.map(g, &snap, depth, stats)
+        })
+    };
+    let (first, _, _) = probe(6., 3)?;
+    let (handoff, hits, dirty) = probe(6., 7)?;
+    assert_eq!(first & 255, 57);
+    assert_eq!(handoff, first);
+    assert!(hits > 0);
+    assert_eq!(
+        dirty, 0,
+        "replacing a placement ID with the same silhouette invalidated a cached page"
+    );
+    let mut previous = 57;
+    let mut max_delta = 0;
+    for step in 0..=92 {
+        let (value, _, _) = probe(6. + step as f32 * 0.5, 8 + step)?;
+        let shade = value & 255;
+        max_delta = max_delta.max(shade.abs_diff(previous));
+        if step < 44 {
+            assert_eq!(shade, 57, "interior ground shadow vanished at step {step}");
+        }
+        previous = shade;
+    }
+    assert_eq!(previous, 100);
+    assert!(
+        max_delta <= 4,
+        "one step changed visibility by {max_delta}%"
+    );
+    eprintln!(
+        "fixed ground receiver: 93 clip positions, visibility 57..100%, largest step {max_delta} points, handoff dirty={dirty}, hits={hits}"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan 1.4"]
+fn regional_vsm_preserves_cached_pages_with_zero_dirty_across_floating_origin_rebase() -> Result<()>
+{
+    use crate::render::MeshId;
+    let cfg = VsmConfig {
+        base_metres: 8.,
+        sun_direction: Vec3::new(-0.3, -0.85, 0.42).normalize(),
+        max_updates: 64,
+        ..Default::default()
+    };
+    let id = MeshId(11);
+    let cache = RegionalCasters::new(
+        cfg,
+        [(1, id)].into(),
+        Default::default(),
+        [(id, Arc::new(crate::assets::primitives::cube()))].into(),
+        32,
+    )?;
+    let gpu = &mut crate::rhi::Backend::open()?;
+    let workers = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
+    let world = World::default();
+
+    let mut run = |origin: [i64; 2], shift: Vec3| -> Result<(u32, u64, u64)> {
+        let camera = Camera {
+            near_floor: 0.1,
+            target: Vec3::new(1040., 0., -500.) - shift,
+            distance: 10.,
+            pitch: 0.35,
+            yaw: 0.5,
+        };
+        let mut snap = Snapshot::new(
+            &world,
+            camera,
+            [33, 33],
+            Arc::new(crate::render::MaterialPrograms::default()),
+        )?;
+        snap.region_origin = origin;
+        snap.region_proxies = trees(&[(99, Vec3::new(1040., 2., -500.) - shift)]);
+        let receiver = (Vec3::new(1040.7, 0., -501.) - shift).extend(0.);
+        probe_filter(gpu, &workers, receiver, |g, depth, stats| {
+            cache.map(g, &snap, depth, stats)
+        })
+    };
+
+    let origin_a = [10, -20];
+    let (vis_a, _, dirty_a) = run(origin_a, Vec3::ZERO)?;
+    assert!(
+        dirty_a > 0,
+        "initial cold VSM frame must rasterize dirty pages"
+    );
+
+    let origin_b = [42, -4];
+    let shift = crate::scene::regions::cell_offset(origin_b, origin_a);
+    let (vis_b, hits_b, dirty_b) = run(origin_b, shift)?;
+    assert_eq!(
+        dirty_b, 0,
+        "floating-origin rebase must reuse cached VSM pages with zero dirty updates"
+    );
+    assert!(hits_b > 0);
+    assert_eq!(
+        vis_b, vis_a,
+        "shadow visibility must match identically across rebase"
+    );
     Ok(())
 }

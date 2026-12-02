@@ -510,9 +510,11 @@ pub(super) struct Buffer {
     pub allocation: AllocationInfo,
     pub(super) class: Class,
     pub prefer_local: bool,
+    pub prefer_host_cached: bool,
     pub address: u64,
     pub table: Option<crate::rdg::rows::Rows>,
-    pub uploaded: Option<std::sync::Weak<[u8]>>,
+    // An unchanged source can be reused only if it initialized the entire visible range.
+    pub uploaded: Option<(std::sync::Weak<[u8]>, usize)>,
 }
 impl Buffer {
     pub(super) fn memory_block(&self) -> vk::DeviceMemory {
@@ -525,6 +527,16 @@ impl Buffer {
         prefer_local: bool,
         tag: Purpose<'_>,
     ) -> Result<Self> {
+        Self::new_mapped(gpu, bytes, usage, prefer_local, false, tag)
+    }
+    pub(super) fn new_mapped(
+        gpu: &Arc<Gpu>,
+        bytes: u64,
+        usage: vk::BufferUsageFlags,
+        prefer_local: bool,
+        prefer_host_cached: bool,
+        tag: Purpose<'_>,
+    ) -> Result<Self> {
         Self::allocate(
             gpu,
             bytes,
@@ -532,6 +544,7 @@ impl Buffer {
             prefer_local,
             tag,
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            prefer_host_cached,
         )
     }
     pub fn device(
@@ -547,6 +560,44 @@ impl Buffer {
             true,
             tag,
             vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            false,
+        )
+    }
+
+    /// A speculative size increase may use only the preferred placement. An exact-size
+    /// retry keeps the existing mapped nonlocal fallback if the preferred heap is tight.
+    pub(super) fn try_padded(
+        gpu: &Arc<Gpu>,
+        bytes: u64,
+        usage: vk::BufferUsageFlags,
+        prefer_local: bool,
+        prefer_host_cached: bool,
+        tag: Purpose<'_>,
+    ) -> Result<Self> {
+        if !prefer_local && !prefer_host_cached {
+            return Self::new(gpu, bytes, usage, false, tag);
+        }
+        let flags = vk::MemoryPropertyFlags::HOST_VISIBLE
+            | vk::MemoryPropertyFlags::HOST_COHERENT
+            | if prefer_host_cached {
+                vk::MemoryPropertyFlags::HOST_CACHED
+            } else {
+                vk::MemoryPropertyFlags::DEVICE_LOCAL
+            };
+        if !gpu.memory.memory_types[..gpu.memory.memory_type_count as usize]
+            .iter()
+            .any(|ty| ty.property_flags.contains(flags))
+        {
+            return Err(allocator::NoCompatibleMemoryType.into());
+        }
+        Self::allocate(
+            gpu,
+            bytes,
+            usage,
+            prefer_local,
+            tag,
+            flags,
+            prefer_host_cached,
         )
     }
     fn allocate(
@@ -556,6 +607,7 @@ impl Buffer {
         prefer_local: bool,
         tag: Purpose<'_>,
         memory: vk::MemoryPropertyFlags,
+        prefer_host_cached: bool,
     ) -> Result<Self> {
         unsafe {
             if usage.contains(vk::BufferUsageFlags::STORAGE_BUFFER) {
@@ -565,11 +617,16 @@ impl Buffer {
                 );
             }
             let d = &gpu.dev;
-            let raw = d.create_buffer(
-                &vk::BufferCreateInfo::builder()
-                    .size(bytes)
-                    .usage(usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS),
-                None,
+            let raw = driver_profile::measure(
+                |t| &mut t.create_buffer_ms,
+                || {
+                    d.create_buffer(
+                        &vk::BufferCreateInfo::builder()
+                            .size(bytes)
+                            .usage(usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS),
+                        None,
+                    )
+                },
             )?;
             let mut b = Self {
                 gpu: gpu.clone(),
@@ -579,19 +636,35 @@ impl Buffer {
                 usage,
                 allocation: Default::default(),
                 prefer_local,
+                prefer_host_cached,
                 class: tag.class,
                 address: 0,
                 table: None,
                 uploaded: None,
             };
-            (b.backing, b.allocation) = gpu.allocator.lock().unwrap().allocate(
-                gpu,
-                Target::Buffer(raw, bytes),
-                memory,
-                prefer_local,
-                tag,
+            (b.backing, b.allocation) = {
+                let mut allocator = gpu.allocator.lock().unwrap();
+                let mut bind = |flags| {
+                    allocator.allocate(gpu, Target::Buffer(raw, bytes), flags, prefer_local, tag)
+                };
+                if prefer_host_cached && !memory.contains(vk::MemoryPropertyFlags::HOST_CACHED) {
+                    match bind(memory | vk::MemoryPropertyFlags::HOST_CACHED) {
+                        Err(err)
+                            if err.is::<allocator::NoCompatibleMemoryType>()
+                                || slot::memory_pressure(&err) =>
+                        {
+                            bind(memory)
+                        }
+                        result => result,
+                    }
+                } else {
+                    bind(memory)
+                }
+            }?;
+            driver_profile::measure(
+                |t| &mut t.bind_memory_ms,
+                || d.bind_buffer_memory(raw, b.backing.memory, b.allocation.offset),
             )?;
-            d.bind_buffer_memory(raw, b.backing.memory, b.allocation.offset)?;
             b.address =
                 d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::builder().buffer(raw));
             Ok(b)
@@ -605,6 +678,9 @@ impl Buffer {
                 .unwrap()
                 .use_bytes(&mut self.backing, bytes);
         }
+    }
+    pub(super) fn used_bytes(&self) -> u64 {
+        self.backing.used
     }
     pub fn mapped<T>(&mut self, f: impl FnOnce(&mut [u8]) -> Result<T>) -> Result<T> {
         unsafe {
@@ -634,7 +710,10 @@ impl Buffer {
 impl Drop for Buffer {
     fn drop(&mut self) {
         unsafe {
-            self.gpu.dev.destroy_buffer(self.raw, None);
+            driver_profile::measure(
+                |t| &mut t.destroy_buffer_ms,
+                || self.gpu.dev.destroy_buffer(self.raw, None),
+            );
             self.gpu
                 .allocator
                 .lock()
@@ -730,6 +809,9 @@ impl Image {
             }
         };
         flags.set(vk::ImageUsageFlags::SAMPLED, declared.sampled);
+        if declared.color_attachment {
+            flags |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
+        }
         flags.set(vk::ImageUsageFlags::TRANSFER_SRC, declared.copy_source);
         flags.set(vk::ImageUsageFlags::TRANSFER_DST, declared.copy_destination);
         flags.set(vk::ImageUsageFlags::STORAGE, declared.storage);

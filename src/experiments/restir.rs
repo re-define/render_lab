@@ -49,7 +49,7 @@ enum LightSource {
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
-pub(super) struct Settings {
+pub(crate) struct Settings {
     #[serde(default)]
     gi: DiffuseGi,
     #[serde(default)]
@@ -162,7 +162,7 @@ impl Settings {
             || self.denoise == Denoise::Svgf
             || matches!(self.gi, DiffuseGi::Single | DiffuseGi::Multi)
     }
-    fn validate(self) -> Result<()> {
+    pub(crate) fn validate(self) -> Result<()> {
         ensure!(
             (1..=LIGHT_MAX).contains(&self.lights),
             "lights must be in 1..={LIGHT_MAX}"

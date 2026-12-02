@@ -4,8 +4,15 @@ use anyhow::Context;
 
 pub(crate) struct SurfaceHistory<'a> {
     pub previous: Option<&'a RenderInstance>,
+    pub previous_model: Option<Mat4>,
     // Scene slots in each of the two snapshots, with room for a surface type.
-    tokens: [u32; 2],
+    pub(super) tokens: [u32; 2],
+}
+
+pub(super) fn token(slot: usize) -> Result<u32> {
+    let id = u32::try_from(slot + 1)?;
+    ensure!(id <= u32::MAX >> 2, "too many temporal instances");
+    Ok(id << 2)
 }
 
 impl Snapshot {
@@ -16,23 +23,26 @@ impl Snapshot {
         let Some(frame) = &self.temporal else {
             return Ok(None);
         };
-        let token = |slot: usize| -> Result<u32> {
-            let id = u32::try_from(slot + 1)?;
-            ensure!(id <= u32::MAX >> 2, "too many temporal instances");
-            Ok(id << 2)
-        };
         let slot = self
             .scene
             .instances
             .binary_search_by_key(&instance.id, |i| i.id)
             .ok()
             .context("surface missing from the render snapshot")?;
-        let prior = frame.previous_instance(&self.scene, instance);
+        if let Some((prev_slot, prior)) = frame.previous_instance(&self.scene, instance) {
+            return Ok(Some(SurfaceHistory {
+                previous: Some(prior),
+                previous_model: Some(prior.model),
+                tokens: [token(slot)?, token(prev_slot)?],
+            }));
+        }
+        let promoted = frame.previous_proxy_for_instance(&self.scene, instance);
         Ok(Some(SurfaceHistory {
-            previous: prior.map(|(_, i)| i),
+            previous: None,
+            previous_model: promoted.map(|(_, m)| m),
             tokens: [
                 token(slot)?,
-                prior.map(|(slot, _)| token(slot)).transpose()?.unwrap_or(0),
+                promoted.map(|(s, _)| token(s)).transpose()?.unwrap_or(0),
             ],
         }))
     }

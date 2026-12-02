@@ -8,8 +8,14 @@ layout(push_constant) uniform Params {layout(offset=16) mat4 vp;uint object;uint
 #ifdef DISSOLVE
 float progress;
 #endif
+#ifdef DISTRICT_HLOD
+float eyeX; float eyeZ; float radius;
+#endif
 } p;
 layout(location=0) perprimitiveEXT flat out uvec2 id[];
+#ifdef ALPHA_MASK
+layout(location=1) out vec2 uv[];
+#endif
 #ifdef DISSOLVE
 layout(location=1) out vec3 restPosition[];
 layout(location=2) perprimitiveEXT flat out float threshold[];
@@ -21,9 +27,22 @@ void main(){
     uint lane=gl_LocalInvocationID.x;
     if(lane>=count)return;
     uint tri=first+lane;
+#ifdef DISTRICT_HLOD
+    // The cell key is constant over one silhouette primitive. Use the same cell/eye test
+    // as the streamed representation, independently of the triangle size and view angle.
+    uint k=2u*(p.vertexOffset+faces[tri].x);
+    int cell=int(data[k+1u].w);
+    vec2 lo=32.*vec2(cell/65,cell%65-32), eye=vec2(p.eyeX,p.eyeZ);
+    vec2 delta=max(max(lo-eye,eye-lo-32.),vec2(0.));
+    gl_MeshPrimitivesEXT[lane].gl_CullPrimitiveEXT=dot(delta,delta)<=p.radius*p.radius;
+#endif
     for(uint j=0;j<3;j++){
         vec3 position=data[2u*(p.vertexOffset+faces[tri][j])].xyz;
         gl_MeshVerticesEXT[3*lane+j].gl_Position=p.vp*vec4(position,1);
+#ifdef ALPHA_MASK
+        uint k=2u*(p.vertexOffset+faces[tri][j]);
+        uv[3*lane+j]=vec2(data[k].w,data[k+1].w);
+#endif
 #ifdef DISSOLVE
         restPosition[3*lane+j]=position;
 #endif

@@ -2,7 +2,7 @@
 use crate::render::Camera;
 use glam::Vec3;
 
-pub const DURATION: f32 = 30.0;
+pub use crate::config::builtin_presets::CITADEL_SECONDS as DURATION;
 
 #[derive(Clone, Copy)]
 struct Keyframe {

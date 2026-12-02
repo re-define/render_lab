@@ -1,0 +1,28 @@
+#version 460
+#include "visibility_image.glsl"
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=1,std430) readonly buffer Eligible { uint eligible[]; };
+layout(binding=2,std430) buffer Seen { uint seen[]; };
+layout(binding=3,std430) buffer Totals { uint objects; uint pixels; };
+shared uint objectCount, pixelCount;
+void main() {
+    if (gl_LocalInvocationIndex == 0u) { objectCount=0u; pixelCount=0u; }
+    barrier();
+    uvec2 pixel=gl_GlobalInvocationID.xy;
+    if (all(lessThan(pixel,uvec2(textureSize(visibilityImage,0))))) {
+        uint object=visibilityAt(pixel).x;
+        if (object!=0u) {
+            uint surface=object-1u, word=surface>>5u, bit=1u<<(surface&31u);
+            if (word<uint(eligible.length()) && (eligible[word]&bit)!=0u) {
+                atomicAdd(pixelCount,1u);
+                uint previous=atomicOr(seen[word],bit);
+                if ((previous&bit)==0u) atomicAdd(objectCount,1u);
+            }
+        }
+    }
+    barrier();
+    if (gl_LocalInvocationIndex == 0u) {
+        if(objectCount!=0u) atomicAdd(objects,objectCount);
+        if(pixelCount!=0u) atomicAdd(pixels,pixelCount);
+    }
+}

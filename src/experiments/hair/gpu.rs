@@ -131,7 +131,8 @@ fn solve(
                         (
                             particles,
                             if reset {
-                                Access::ComputeWrite
+                                // The reset branch reads the seed instead of previous particles.
+                                Access::ComputeWriteThenRead
                             } else {
                                 Access::ComputeReadWrite
                             },

@@ -49,7 +49,7 @@ pub struct LimbEnv<'a> {
 impl Default for LimbEnv<'_> {
     fn default() -> Self {
         Self {
-            gravity: Vec3::NEG_Y * 9.81,
+            gravity: Vec3::NEG_Y * crate::config::simulation::physics().gravity_m_s2,
             faces: &[],
             torso: None,
             solid_boxes: &[],
@@ -58,7 +58,7 @@ impl Default for LimbEnv<'_> {
     }
 }
 
-fn push_out_of_box(point: &mut Vec3, box_world: Mat4, joint_radius: f32) {
+pub(crate) fn push_out_of_box(point: &mut Vec3, box_world: Mat4, joint_radius: f32) {
     if !box_world.is_finite() || box_world.determinant().abs() <= 1e-12 {
         return;
     }
@@ -152,7 +152,8 @@ impl LimbIsland {
             }
             return Ok(self.position);
         }
-        let steps = (env.dt * 120.).ceil().max(1.) as u32;
+        let physics = crate::config::simulation::physics();
+        let steps = (env.dt * f32::from(physics.limb_substep_hz)).ceil().max(1.) as u32;
         let h = env.dt / steps as f32;
         let inv_mass = [1. / drive.masses[0], 1. / drive.masses[1]];
         let inv_sum = inv_mass[0] + inv_mass[1];
@@ -173,7 +174,7 @@ impl LimbIsland {
                 self.velocity[i] = self.velocity[i] * drag + env.gravity * h;
                 self.position[i] += self.velocity[i] * h;
             }
-            for _ in 0..8 {
+            for _ in 0..physics.limb_solver_iterations {
                 for i in 1..3 {
                     let w = inv_mass[i - 1];
                     let delta_lambda = if alpha.is_finite() {

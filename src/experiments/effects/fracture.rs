@@ -192,6 +192,14 @@ pub(super) struct Piece {
     shard: Shard,
 }
 impl Piece {
+    pub fn is_movable(&self, policy: crate::scene::MotionPolicy) -> Result<bool> {
+        ensure!(
+            policy.physics != crate::scene::PhysicsParticipation::Simulated,
+            "shard {} belongs to procedural playback",
+            self.id
+        );
+        Ok(policy.mobility == crate::scene::Mobility::Movable)
+    }
     pub fn pose(&self, time: f64) -> (Id, Mat4) {
         (
             self.id,

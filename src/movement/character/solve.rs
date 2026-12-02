@@ -10,7 +10,7 @@ use crate::{
     physics::{
         CollisionWorld, SpringSet, SupportFace,
         collision::Bounds,
-        kinematic::{SlideQuery, slide_capsule, solid, support_faces},
+        kinematic::{SlideQuery, slide_with_contacts, solid, support_faces},
     },
     scene::{Id, MotionPolicy, PhysicsParticipation},
 };
@@ -26,6 +26,7 @@ pub(super) struct Solved {
     pub policy: MotionPolicy,
     pub body: CharacterBody,
     pub spring_impulse: Option<(Id, f32, f32)>,
+    pub reactions: Vec<(Id, super::contact::Reaction)>,
     pub faces: Vec<SupportFace>,
     pub events: MotionEvents,
 }
@@ -39,7 +40,10 @@ pub(super) fn solve(
     dt: f32,
     springs: &SpringSet,
     query: &CollisionWorld,
+    modes: &[super::modes::ModeDefinition],
 ) -> Result<Option<Solved>> {
+    #[cfg(test)]
+    let _timer = crate::cpu_probe::time("Mover solve");
     let Some(motion) = cx.component::<ProposedMotion>(actor, PROPOSED)? else {
         return Ok(None);
     };
@@ -79,7 +83,12 @@ pub(super) fn solve(
         area.hi = area.hi.max(end + margin);
     }
     let mut candidates = if policy.physics != PhysicsParticipation::Off {
-        query.near(actor, body.capsule, area)
+        #[cfg(test)]
+        let _query = crate::cpu_probe::time("Mover query nearby");
+        let contacts = query.near(actor, body.capsule, area);
+        #[cfg(test)]
+        crate::cpu_probe::candidates(contacts.len());
+        contacts
     } else {
         vec![]
     };
@@ -122,8 +131,13 @@ pub(super) fn solve(
         body.support = SupportFace::highest_below(at, &floors, at.y + settings.max_step)
             .filter(|(_, point)| point.y >= at.y - settings.max_step)
             .map(|(face, _)| face.id);
-        body.previous_faces
-            .extend(floors.iter().map(|f| (f.id, PreviousFace::of(*f))));
+        body.previous_faces.clear();
+        body.previous_faces.extend(
+            floors
+                .iter()
+                .filter(|f| !f.is_triangular())
+                .map(|f| (f.id, PreviousFace::of(*f))),
+        );
         return Ok(Some(Solved {
             actor,
             step: motion.step,
@@ -133,6 +147,7 @@ pub(super) fn solve(
             policy,
             body,
             spring_impulse,
+            reactions: Vec::new(),
             faces: floors,
             events,
         }));
@@ -143,32 +158,45 @@ pub(super) fn solve(
         events,
         dt,
     };
+    let find_support_face = |id: Id, at: Vec3, faces: &[SupportFace]| {
+        SupportFace::highest_below(at, faces, at.y + settings.max_step)
+            .filter(|(f, _)| f.id == id)
+            .map(|(f, _)| f)
+            .or_else(|| faces.iter().find(|f| f.id == id).copied())
+    };
     let previous_support = body.support;
     let active_spring_support = previous_support.filter(|&id| springs.is_active(id));
-    let support_face = previous_support.and_then(|id| floors.iter().find(|f| f.id == id).copied());
+    let support_face =
+        previous_support.and_then(|id| find_support_face(id, body.particle.position, &floors));
     let mut base = support_face.map_or(Vec3::ZERO, |f| f.velocity_at(body.particle.position));
     if active_spring_support.is_some() {
         base.y = 0.;
     }
     let before = body.particle.position;
-    apply_drive_and_launch(
-        &mut body,
-        &motion,
-        support_face,
-        base,
-        active_spring_support,
-        &mut step,
-    );
-    let mut acceleration = -body.gravity * Vec3::Y;
-    if body.support.is_none()
-        && let Some(grip) = motion.grip
-        && query.permits_grip(grip.support, body.capsule.mask)
-    {
-        let lift = grip.fraction * body.gravity * grip.load;
-        acceleration += Vec3::Y * lift;
-        body.palm_impulse += body.particle.mass * lift * dt;
+    let mode_velocity = super::modes::update(actor, &mut body, &motion, query, modes, dt)?;
+    if let Some(v) = mode_velocity {
+        body.particle.momentum = v * body.particle.mass;
+        body.particle.position += v * dt;
+    } else {
+        apply_drive_and_launch(
+            &mut body,
+            &motion,
+            support_face,
+            base,
+            active_spring_support,
+            &mut step,
+        );
+        let mut acceleration = -body.gravity * Vec3::Y;
+        if body.support.is_none()
+            && let Some(grip) = motion.grip
+            && query.permits_grip(grip.support, body.capsule.mask)
+        {
+            let lift = grip.fraction * body.gravity * grip.load;
+            acceleration += Vec3::Y * lift;
+            body.palm_impulse += body.particle.mass * lift * dt;
+        }
+        body.particle.advance(acceleration, dt);
     }
-    body.particle.advance(acceleration, dt);
     // Carrier impulses and launches can send the capsule beyond the initial velocity prediction.
     let end = body.particle.position;
     let radius = Vec3::new(body.capsule.radius, 0., body.capsule.radius);
@@ -177,7 +205,14 @@ pub(super) fn solve(
         hi: before.max(end) + radius + Vec3::Y * body.capsule.height,
     };
     if swept.lo.cmplt(area.lo).any() || swept.hi.cmpgt(area.hi).any() {
-        candidates = query.near(actor, body.capsule, area.union(swept));
+        candidates = {
+            #[cfg(test)]
+            let _query = crate::cpu_probe::time("Mover query nearby");
+            let contacts = query.near(actor, body.capsule, area.union(swept));
+            #[cfg(test)]
+            crate::cpu_probe::candidates(contacts.len());
+            contacts
+        };
         floors = support_faces(
             actor,
             &candidates,
@@ -188,7 +223,9 @@ pub(super) fn solve(
             dt,
         );
     }
-    let slide = slide_capsule(
+    let mut rigids = super::contact::Contacts::default();
+    rigids.sample(cx, query, actor, &candidates)?;
+    let slide = slide_with_contacts(
         SlideQuery {
             shape: body.capsule,
             start: before,
@@ -200,23 +237,39 @@ pub(super) fn solve(
         &candidates,
         solid,
         &mut body.particle,
+        |id, p, at, n, v| {
+            if rigids
+                .respond(id, p, at, n, settings.wall_friction)
+                .is_none()
+            {
+                p.contact(n, v, 0., settings.wall_friction);
+            }
+        },
     );
     body.particle.position = slide.end;
     let blocking_normal = slide.blocking;
-    resolve_support_contact(&mut body, before, &motion, &floors, &mut step);
+    if mode_velocity.is_none() {
+        resolve_support_contact(&mut body, before, &motion, &floors, &mut step, &mut rigids);
+    } else {
+        body.particle.momentum = (body.particle.position - before) / dt * body.particle.mass;
+    }
     body.base_velocity = if body.support == previous_support && body.support.is_some() {
         base
     } else {
         body.support
-            .and_then(|id| floors.iter().find(|s| s.id == id))
+            .and_then(|id| find_support_face(id, body.particle.position, &floors))
             .map_or(Vec3::ZERO, |s| s.velocity_at(body.particle.position))
     };
     if body.support.is_some_and(|id| springs.is_active(id)) {
         body.base_velocity.y = 0.;
     }
     body.previous_faces.clear();
-    body.previous_faces
-        .extend(floors.iter().map(|s| (s.id, PreviousFace::of(*s))));
+    body.previous_faces.extend(
+        floors
+            .iter()
+            .filter(|s| !s.is_triangular())
+            .map(|s| (s.id, PreviousFace::of(*s))),
+    );
     Ok(Some(Solved {
         actor,
         step: motion.step,
@@ -226,6 +279,7 @@ pub(super) fn solve(
         policy,
         body,
         spring_impulse: step.spring_impulse,
+        reactions: rigids.reactions(),
         faces: floors,
         events: step.events,
     }))
@@ -310,7 +364,10 @@ fn resolve_support_contact(
     motion: &ProposedMotion,
     floors: &[SupportFace],
     step: &mut StepOut<'_>,
+    rigids: &mut super::contact::Contacts,
 ) {
+    #[cfg(test)]
+    let _timer = crate::cpu_probe::time("Mover resolve support");
     let dt = step.dt;
     let settings = body.settings;
     let end = body.particle.position;
@@ -347,16 +404,17 @@ fn resolve_support_contact(
     if let Some((fraction, surf, at)) = contact {
         let plate_mass = step.springs.active_mass(surf.id);
         let inv_mass = plate_mass.map_or(0., |m| 1. / m);
-        let impulse = body.particle.contact(
-            surf.normal,
-            surf.velocity_at(at),
-            inv_mass,
-            if grounded {
-                0.
-            } else {
-                settings.landing_friction
-            },
-        );
+        let friction = if grounded {
+            0.
+        } else {
+            settings.landing_friction
+        };
+        let impulse = rigids
+            .respond(surf.id, &mut body.particle, at, surf.normal, friction)
+            .unwrap_or_else(|| {
+                body.particle
+                    .contact(surf.normal, surf.velocity_at(at), inv_mass, friction)
+            });
         if grounded {
             body.particle.position.y = at.y;
         } else {

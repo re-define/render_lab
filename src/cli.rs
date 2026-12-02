@@ -26,6 +26,8 @@ pub enum Output {
         yaw: f32,
     },
     Record {
+        tour: bool,
+        frame_log: Option<PathBuf>,
         paths: Vec<PathBuf>,
         secondary: Option<PathBuf>,
         size: [u32; 2],
@@ -36,7 +38,7 @@ pub enum Output {
     },
 }
 
-const USAGE: &str = "render-lab [--list-experiments] [--experiment NAME] [--npcs COUNT] [--scene FILE] [--command COMMAND] [--capture FILE.png [--size WIDTHxHEIGHT] [--warmup FRAMES] [--secondary-capture FILE.png] | --benchmark FRAMES | --record FILE.mp4|FILE.gif [--size WIDTHxHEIGHT] [--secondary-record FILE.mp4|FILE.gif] [--secondary-yaw DEGREES] [--duration SEC] [--fps N] [--at SEC COMMAND]]";
+const USAGE: &str = "render-lab [--list-experiments] [--experiment NAME] [--npcs COUNT] [--scene FILE] [--command COMMAND] [--capture FILE.png [--size WIDTHxHEIGHT] [--warmup FRAMES] [--secondary-capture FILE.png] | --benchmark FRAMES | --record FILE.mp4|FILE.gif [--tour] [--frame-log FILE.jsonl] [--size WIDTHxHEIGHT] [--secondary-record FILE.mp4|FILE.gif] [--secondary-yaw DEGREES] [--duration SEC] [--fps N] [--at SEC COMMAND]]";
 
 fn image_size(value: OsString) -> Result<[u32; 2]> {
     let text = value.to_str().context("invalid image size")?;
@@ -57,13 +59,15 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>
     let mut capture = None;
     let mut secondary_capture = None;
     let mut recordings = Vec::new();
+    let mut tour = false;
+    let mut frame_log = None;
     let mut secondary_record = None;
     let mut benchmark = None;
     let mut warmup = None;
     let mut size = None;
-    let mut fps = 30u32;
-    let mut duration = 5f64;
-    let mut yaw = 45f32;
+    let mut fps = None;
+    let mut duration = None;
+    let mut yaw = None;
     let mut events = Vec::<(f64, String)>::new();
     while let Some(option) = args.next() {
         let mut next = |missing| args.next().context(missing);
@@ -94,6 +98,10 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>
             Some("--record") => {
                 recordings.push(PathBuf::from(next("--record needs a GIF or MP4 path")?))
             }
+            Some("--tour") => tour = true,
+            Some("--frame-log") => {
+                frame_log = Some(PathBuf::from(next("--frame-log needs a JSONL path")?))
+            }
             Some("--secondary-record") => {
                 secondary_record = Some(PathBuf::from(next("missing secondary recording path")?))
             }
@@ -106,19 +114,25 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>
                 )
             }
             Some("--fps") => {
-                fps = next("--fps needs a frame rate")?
-                    .to_string_lossy()
-                    .parse()?
+                fps = Some(
+                    next("--fps needs a frame rate")?
+                        .to_string_lossy()
+                        .parse()?,
+                )
             }
             Some("--duration") => {
-                duration = next("--duration needs seconds")?
-                    .to_string_lossy()
-                    .parse()?
+                duration = Some(
+                    next("--duration needs seconds")?
+                        .to_string_lossy()
+                        .parse()?,
+                )
             }
             Some("--secondary-yaw") => {
-                yaw = next("missing orbit angle in degrees")?
-                    .to_string_lossy()
-                    .parse()?
+                yaw = Some(
+                    next("missing orbit angle in degrees")?
+                        .to_string_lossy()
+                        .parse()?,
+                )
             }
             Some("--benchmark") => {
                 let n = next("--benchmark needs a frame count")?
@@ -170,50 +184,73 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>
         secondary_record.is_none() || !recordings.is_empty(),
         "a secondary recording needs a distinct primary recording"
     );
+    ensure!(
+        (!tour && frame_log.is_none()) || !recordings.is_empty(),
+        "--tour and --frame-log require --record"
+    );
+    if let (Some(log), Some(input)) = (&frame_log, &scene) {
+        ensure!(
+            !log.exists() || log.canonicalize()? != input.canonicalize()?,
+            "frame log would overwrite the input scene"
+        );
+    }
     validate_outputs(
         capture
             .iter()
             .chain(&secondary_capture)
             .chain(&recordings)
-            .chain(&secondary_record),
+            .chain(&secondary_record)
+            .chain(&frame_log),
     )?;
-    ensure!(yaw.is_finite(), "invalid secondary camera yaw");
     ensure!(
-        (1..=100).contains(&fps) && duration.is_finite() && duration > 0.,
+        yaw.is_none_or(f32::is_finite),
+        "invalid secondary camera yaw"
+    );
+    ensure!(
+        fps.is_none_or(|f| (1..=100).contains(&f))
+            && duration.is_none_or(|d: f64| d.is_finite() && d > 0.),
         "invalid recording duration or fps"
     );
     ensure!(
         events.is_empty() || !recordings.is_empty(),
         "--at requires --record"
     );
-    ensure!(
-        events
-            .iter()
-            .all(|(t, _)| t.is_finite() && *t >= 0. && *t < duration),
-        "command time outside recording"
-    );
-    let size = size.unwrap_or([800, 500]);
-    let output = if let Some(path) = capture {
-        Output::Capture {
-            path,
-            secondary: secondary_capture,
-            size,
-            yaw,
-            warmup: warmup.unwrap_or(1),
-        }
-    } else if !recordings.is_empty() {
-        events.sort_by(|a, b| a.0.total_cmp(&b.0));
-        Output::Record {
-            paths: recordings,
-            secondary: secondary_record,
-            size,
-            fps,
-            duration,
-            yaw,
-            events,
-        }
-    } else {
+    let output = if capture.is_none() && recordings.is_empty() {
         Output::Window { benchmark }
+    } else {
+        let defaults = render_lab::recording::CaptureDefaults::load()?;
+        let size = size.unwrap_or(defaults.size);
+        let yaw = yaw.unwrap_or(defaults.secondary_yaw_degrees);
+        if let Some(path) = capture {
+            Output::Capture {
+                path,
+                secondary: secondary_capture,
+                size,
+                yaw,
+                warmup: warmup.unwrap_or(defaults.warmup_frames),
+            }
+        } else {
+            let fps = fps.unwrap_or(defaults.fps);
+            let duration = duration.unwrap_or(defaults.duration_seconds);
+            ensure!(
+                events
+                    .iter()
+                    .all(|(t, _)| t.is_finite() && *t >= 0. && *t < duration),
+                "command time outside recording"
+            );
+            events.sort_by(|a, b| a.0.total_cmp(&b.0));
+            Output::Record {
+                tour,
+                frame_log,
+                paths: recordings,
+                secondary: secondary_record,
+                size,
+                fps,
+                duration,
+                yaw,
+                events,
+            }
+        }
     };
     Ok(Some(Options {
         npcs,
@@ -254,6 +291,45 @@ mod capture_tests {
 
     fn args<'a>(words: &'a [&'a str]) -> impl Iterator<Item = OsString> + 'a {
         words.iter().map(OsString::from)
+    }
+
+    #[test]
+    fn offline_defaults_apply_to_cli_and_explicit_flags_take_priority() -> Result<()> {
+        const CHILD: &str = "RENDER_LAB_CAPTURE_CONFIG_TEST";
+        if std::env::var_os(CHILD).is_some() {
+            let opts = parse(args(&["--capture", "frame.png", "--warmup", "9"]))?.unwrap();
+            let Output::Capture {
+                size, yaw, warmup, ..
+            } = opts.output
+            else {
+                panic!("expected capture")
+            };
+            assert_eq!((size, yaw, warmup), ([320, 180], -12., 9));
+            let opts = parse(args(&["--record", "frame.gif", "--fps", "15"]))?.unwrap();
+            let Output::Record { fps, duration, .. } = opts.output else {
+                panic!("expected recording")
+            };
+            assert_eq!((fps, duration), (15, 7.5));
+            assert!(parse(args(&["--record", "frame.gif", "--at", "8", "pause"])).is_err());
+            return Ok(());
+        }
+
+        let dir = tempfile::tempdir()?;
+        std::fs::write(
+            dir.path().join("capture.json"),
+            r#"{"size":[320,180],"secondary_yaw_degrees":-12,"warmup_frames":3,"fps":24,"duration_seconds":7.5}"#,
+        )?;
+        let result = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "cli::capture_tests::offline_defaults_apply_to_cli_and_explicit_flags_take_priority"])
+            .env("RENDER_LAB_CONFIG_DIR", dir.path())
+            .env(CHILD, "1")
+            .output()?;
+        ensure!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        Ok(())
     }
 
     #[test]

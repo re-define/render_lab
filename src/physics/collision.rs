@@ -14,6 +14,13 @@ pub enum BoxSurface {
     Solid,
     Platform,
     Anchor,
+    Sensor,
+}
+
+impl BoxSurface {
+    pub fn physical(self) -> bool {
+        matches!(self, Self::Solid | Self::Platform)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -35,6 +42,9 @@ impl Default for BoxCollider {
     }
 }
 impl BoxCollider {
+    pub(crate) fn pivot_local(self) -> Vec3 {
+        -self.center / (2. * self.half_extents)
+    }
     pub fn validate(self) -> Result<()> {
         ensure!(
             self.center.is_finite()
@@ -84,11 +94,7 @@ pub struct Capsule {
 }
 impl Default for Capsule {
     fn default() -> Self {
-        Self {
-            radius: 0.18,
-            height: 1.45,
-            mask: u32::MAX,
-        }
+        crate::config::simulation::physics().capsule()
     }
 }
 impl Capsule {
@@ -135,7 +141,7 @@ impl Bounds {
             hi: self.hi.max(b.hi),
         }
     }
-    fn overlaps(self, b: Self) -> bool {
+    pub fn overlaps(self, b: Self) -> bool {
         self.hi.cmpge(b.lo).all() && self.lo.cmple(b.hi).all()
     }
 }
@@ -199,6 +205,12 @@ impl BoxIndex {
                 Children::Leaf(k) => bounds[k],
                 Children::Pair(a, b) => self.nodes[a].0.union(self.nodes[b].0),
             };
+        }
+    }
+    pub fn translate(&mut self, delta: Vec3) {
+        for (bounds, _) in &mut self.nodes {
+            bounds.lo += delta;
+            bounds.hi += delta;
         }
     }
     pub fn query(&self, area: Bounds, mut found: impl FnMut(usize)) {

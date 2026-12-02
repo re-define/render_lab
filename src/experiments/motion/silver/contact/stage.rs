@@ -52,6 +52,7 @@ impl SimulationSystem for Prepare {
         SystemAccess {
             name: "Locomotion and traversal intent",
             reads: &[
+                Component(crate::animation::playback::ragdoll::OWNER),
                 Component(SETTING),
                 Component(PLAYER),
                 Component(RESOLVED),
@@ -83,6 +84,13 @@ impl SimulationSystem for Prepare {
         let lod_cfg = cx.resource::<SimLodConfig>(SIM_LOD_CONFIG)?.copied();
         cx.for_each_parallel_init(&self.actors, PoseScratch::default, |pose_scratch, s, cx| {
             let id = s.actor;
+            if !cx.region_contact_ready(id)
+                || cx
+                    .component::<Id>(id, crate::animation::playback::ragdoll::OWNER)?
+                    .is_some()
+            {
+                return Ok(());
+            }
             let mut p = cx
                 .component::<State>(id, PLAYER)?
                 .context("missing motion controller")?

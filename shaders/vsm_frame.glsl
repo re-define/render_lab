@@ -4,6 +4,7 @@ layout(std430,binding=VSM_FRAME) readonly buffer ShadowFrame {
     mat4 worldToSun,inverseVP;
     ivec4 levels[5]; // absolute page origin and the width of one page in metres
     uvec4 limits;    // virtual grid side, physical page side, pool capacity, update budget
+    vec4 viewCenter; // unsnapped light-space eye, for continuous clipmap transitions
 } light;
 float pageWidth(uint l){return intBitsToFloat(light.levels[l].z);}
 uint pageId(ivec2 absolute,uint l){
@@ -14,8 +15,8 @@ uint pageId(ivec2 absolute,uint l){
 }
 uint firstLevel(vec2 xy){
     for(uint l=0;l+1u<VSM_LEVELS;l++){
-        vec2 p=xy/pageWidth(l)-vec2(light.levels[l].xy);
-        if(all(greaterThanEqual(p,vec2(1)))&&all(lessThan(p,vec2(light.limits.x-1u))))return l;
+        vec2 d=abs(xy-light.viewCenter.xy)/pageWidth(l);
+        if(max(d.x,d.y)<float(light.limits.x)*.5-1.)return l;
     }
     return VSM_LEVELS-1u;
 }

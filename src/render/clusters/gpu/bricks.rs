@@ -173,6 +173,7 @@ impl BrickJobs {
         }
         let items = g.append_list("Visible voxel brick jobs", 16 * capacity as usize);
         g.prefer_local_buffer(items);
+        g.retain_buffer_capacity(items);
         let pages = capacity.div_ceil(DRAW_PAGE_SIZE);
         let args = arguments(g, "Voxel brick indirect arguments", pages);
         Some(Self { items, args, pages })

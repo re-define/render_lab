@@ -3,7 +3,7 @@ use crate::experiments::assembly::SceneConfiguration;
 
 #[test]
 fn moving_roots_hold_and_free_points_stay_outside_the_proxies() {
-    let controls = Controls::default();
+    let controls = Controls::load().unwrap();
     let mut stretch = 0_f32;
     let mut penetration = 0_f32;
     let mut lag = 0_f32;

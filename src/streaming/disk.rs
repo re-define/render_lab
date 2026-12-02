@@ -81,18 +81,19 @@ impl Reader {
 struct Pending {
     batch: Arc<super::directstorage::Batch>,
     jobs: Vec<ReadJob>,
-    file: usize,
+    file: Arc<Source>,
 }
 
+/// A package opening has its own identity, even when a newer revision has the same path.
+pub(super) struct Source {
+    pub first: usize,
+    pub path: PathBuf,
+}
+pub(super) type Batch = Vec<(Arc<Source>, ReadJob)>;
+
 /// A primary frame posts one bounded group. Native batches stay in flight while more arrive.
-pub(super) fn run(
-    paths: Vec<PathBuf>,
-    files: Vec<usize>,
-    work: mpsc::Receiver<Vec<ReadJob>>,
-    send: Output,
-    stop: Arc<AtomicBool>,
-) {
-    let mut readers: Vec<_> = (0..paths.len()).map(|_| Reader::default()).collect();
+pub(super) fn run(work: mpsc::Receiver<Batch>, send: Output, stop: Arc<AtomicBool>) {
+    let mut readers = BTreeMap::<usize, (std::sync::Weak<Source>, Reader)>::new();
     #[cfg(lab_directstorage)]
     let mut pending = Vec::<Pending>::new();
     #[cfg(lab_directstorage)]
@@ -131,7 +132,11 @@ pub(super) fn run(
                         let p = pending.swap_remove(i);
                         eprintln!("DirectStorage batch failed, using file staging: {e:#}");
                         if !stopping {
-                            readers[p.file].read_file(&paths[p.file], p.jobs, &send);
+                            readers.get_mut(&p.file.first).unwrap().1.read_file(
+                                &p.file.path,
+                                p.jobs,
+                                &send,
+                            );
                         }
                     }
                 }
@@ -155,7 +160,7 @@ pub(super) fn run(
                 Ok(j) => Some(j),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if !active {
-                        for reader in &mut readers {
+                        for (_, reader) in readers.values_mut() {
                             if let Some(r) = &mut reader.direct {
                                 r.trim();
                             }
@@ -178,11 +183,16 @@ pub(super) fn run(
         #[cfg(not(lab_directstorage))]
         let frame = work.recv().ok();
         let Some(jobs) = frame else { break };
-        let mut groups = BTreeMap::<_, Vec<ReadJob>>::new();
-        for job in jobs {
-            groups.entry((files[job.0.0], job.2)).or_default().push(job);
+        readers.retain(|_, (owner, _)| owner.strong_count() > 0);
+        let mut groups = BTreeMap::new();
+        for (file, job) in jobs {
+            groups
+                .entry((file.first, job.2))
+                .or_insert_with(|| (file, Vec::new()))
+                .1
+                .push(job);
         }
-        for ((file, _adapter), mut group) in groups {
+        for ((_, _adapter), (file, mut group)) in groups {
             group.sort_by_key(|job| job.1.offset);
             let mut iter = group.into_iter();
             loop {
@@ -190,12 +200,15 @@ pub(super) fn run(
                 if jobs.is_empty() {
                     break;
                 }
-                let reader = &mut readers[file];
+                let reader = &mut readers
+                    .entry(file.first)
+                    .or_insert_with(|| (Arc::downgrade(&file), Reader::default()))
+                    .1;
                 #[cfg(lab_directstorage)]
                 if let Some(adapter) = _adapter {
                     if !reader.attempted {
                         reader.attempted = true;
-                        match super::directstorage::Reader::open(&paths[file], adapter) {
+                        match super::directstorage::Reader::open(&file.path, adapter) {
                             Ok(r) => reader.direct = Some(r),
                             Err(e) => eprintln!("DirectStorage unavailable: {e:#}"),
                         }
@@ -204,7 +217,11 @@ pub(super) fn run(
                         let ranges: Vec<_> = jobs.iter().map(|j| j.1).collect();
                         match direct.submit(&ranges) {
                             Ok(batch) => {
-                                pending.push(Pending { batch, jobs, file });
+                                pending.push(Pending {
+                                    batch,
+                                    jobs,
+                                    file: file.clone(),
+                                });
                                 trim = true;
                                 continue;
                             }
@@ -214,7 +231,7 @@ pub(super) fn run(
                         }
                     }
                 }
-                reader.read_file(&paths[file], jobs, &send);
+                reader.read_file(&file.path, jobs, &send);
             }
         }
     }

@@ -15,6 +15,39 @@ use std::{
 };
 use tempfile::TempPath;
 
+/// Default parameters for the CLI's offline capture and recording entry points.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CaptureDefaults {
+    pub size: [u32; 2],
+    pub warmup_frames: u32,
+    pub fps: u32,
+    pub duration_seconds: f64,
+    pub secondary_yaw_degrees: f32,
+}
+impl CaptureDefaults {
+    pub fn load() -> Result<Self> {
+        let cfg: Self =
+            crate::config::module("capture.json", include_str!("../config/capture.json"))?;
+        let [w, h] = cfg.size;
+        ensure!(
+            w > 0 && h > 0 && w.checked_mul(h).is_some(),
+            "capture.json requires a valid image extent"
+        );
+        ensure!(
+            (1..=100).contains(&cfg.fps)
+                && cfg.duration_seconds.is_finite()
+                && cfg.duration_seconds > 0.,
+            "capture.json requires 1..=100 fps and a finite positive duration"
+        );
+        ensure!(
+            cfg.secondary_yaw_degrees.is_finite(),
+            "capture.json requires a finite secondary yaw"
+        );
+        Ok(cfg)
+    }
+}
+
 /// Save a tightly packed BGRA8 readback at its source orientation. The extension selects the encoder.
 pub fn save_capture(path: impl AsRef<Path>, extent: [u32; 2], mut pixels: Vec<u8>) -> Result<()> {
     let bytes = (extent[0] as usize)

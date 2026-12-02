@@ -16,10 +16,10 @@ use anyhow::{Context, Result, bail, ensure};
 #[cfg(test)]
 mod scene;
 use glam::Vec3;
+pub(super) use light_stack::{COMPOSITION_SETTING as SETTING, enabled_in_world as enabled};
 #[cfg(test)]
 use scene::scene;
 use std::sync::Arc;
-pub(super) const SETTING: &str = "lab.composition";
 const LAYER: &str = "lab.composition.layer";
 pub(crate) const HIDDEN: &str = "lab.render.hidden";
 
@@ -34,6 +34,7 @@ pub(super) fn install_skinned_vsm(
     static NEXT_SKINNED_VSM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let generation = NEXT_SKINNED_VSM.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let casters = std::sync::Mutex::new(vsm::TriangleCasters::new(cfg));
+    a.visibility.layers.skinned_shadow_views.push(cfg);
     a.visibility.layers.scene.push((
         SceneStage::Shadows,
         Box::new(move |g, s, layers, _| {
@@ -81,15 +82,11 @@ pub(super) fn is_scene(world: &World) -> bool {
     world.first_raw_component(SETTING).is_some()
 }
 
-pub(super) fn enabled(world: &World, layer: &str) -> bool {
-    layer_enabled(world.first_raw_component(SETTING).map(|(_, v)| v), layer)
-}
-
 pub(super) fn snapshot_layer_enabled(
     context: &mut crate::render::SnapshotContext<'_>,
     layer: &str,
 ) -> bool {
-    layer_enabled(context.first_setting(SETTING), layer)
+    light_stack::layer_enabled(context.first_setting(SETTING), layer)
 }
 
 pub(super) fn color_revision(scene: &crate::render::RenderScene) -> u64 {
@@ -109,12 +106,6 @@ pub(super) fn light_revision(scene: &crate::render::RenderScene, layer: &str) ->
         .unwrap_or(0)
 }
 
-pub(super) fn layer_enabled(settings: Option<&serde_json::Value>, layer: &str) -> bool {
-    settings
-        .and_then(|v| v.get(layer))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true)
-}
 pub(super) type Configured = (Arc<dyn Technique>, Camera);
 pub(super) struct SurfaceRoute {
     pub name: &'static str,
@@ -134,6 +125,7 @@ type OrdinaryDraw = dyn Fn(&mut FrameGraph, &mut Targets, &Snapshot, Vec<PosedSu
 pub(super) type RenderLayer = Box<dyn FnOnce(Arc<dyn Technique>) -> Arc<dyn Technique>>;
 #[derive(Default)]
 pub(super) struct GeometryModules {
+    shared_pager: Option<clusters::SharedPagePool>,
     cluster: Option<Arc<clusters::ClusterLod>>,
     routes: Vec<SurfaceRoute>,
     ordinary: Option<Box<OrdinaryDraw>>,
@@ -142,12 +134,22 @@ pub(super) struct GeometryModules {
     pub wrapper: Option<RenderLayer>,
 }
 impl GeometryModules {
-    pub fn clustered(&mut self) {
+    pub(super) fn with_pager(shared_pager: Option<clusters::SharedPagePool>) -> Self {
+        Self {
+            shared_pager,
+            ..Default::default()
+        }
+    }
+    pub fn clustered(&mut self) -> Result<()> {
         if self.cluster.is_none() {
-            let clusters = Arc::new(clusters::ClusterLod::default());
+            let clusters = Arc::new(match &self.shared_pager {
+                Some(pager) => clusters::ClusterLod::configured_with_pager(pager.clone())?,
+                None => clusters::ClusterLod::configured()?,
+            });
             self.providers.push(clusters.clone());
             self.cluster = Some(clusters);
         }
+        Ok(())
     }
     pub fn route(&mut self, technique: Arc<dyn Technique>, route: SurfaceRoute) {
         self.providers.push(technique);
@@ -188,6 +190,7 @@ type SupplementalGeometry =
     dyn Fn(&mut FrameGraph, &mut Targets, &Snapshot) -> Result<()> + Send + Sync;
 #[derive(Default)]
 pub(super) struct Contributors {
+    skinned_shadow_views: Vec<crate::render::vsm::VsmConfig>,
     pub geometry: Vec<Box<SupplementalGeometry>>,
     pub scene: Vec<(SceneStage, ScenePass)>,
     pub display: Vec<DisplayPass>,
@@ -207,6 +210,7 @@ pub(super) fn assemble(
         mut layers,
         mut providers,
         wrapper,
+        shared_pager: _,
     } = geometry;
     layers.scene.sort_by_key(|(stage, _)| *stage);
     let lights = LightStack::open_modules(
@@ -233,17 +237,30 @@ pub(super) fn assemble(
     } else {
         Camera::fit(world)?
     };
+    let has_contributors =
+        !layers.geometry.is_empty() || !layers.scene.is_empty() || !layers.display.is_empty();
     let technique: Arc<dyn Technique> = match (providers.len(), lights) {
-        (0, Some(lights)) if layers.geometry.is_empty() => Arc::new(lights),
-        (0, None) if layers.geometry.is_empty() => Arc::new(Forward::default()),
-        (1, None) if layers.geometry.is_empty() => providers.pop().unwrap(),
-        (_, lights) => Arc::new(Modules {
-            cluster,
-            routes,
-            ordinary,
-            lights,
-            layers,
-        }),
+        (0, Some(lights)) if !has_contributors => Arc::new(lights),
+        (0, None) if !has_contributors => Arc::new(Forward::default()),
+        (1, None) if !has_contributors => providers.pop().unwrap(),
+        (_, lights) => {
+            let mut shaders = Vec::new();
+            Forward::prewarm_visibility_shaders(&mut shaders);
+            for provider in &providers {
+                provider.prewarm_shaders(&mut shaders);
+            }
+            if let Some(stack) = &lights {
+                stack.prewarm_shaders(&mut shaders);
+            }
+            Arc::new(Modules {
+                cluster,
+                routes,
+                ordinary,
+                lights,
+                layers,
+                shaders,
+            })
+        }
     };
     Ok((
         match wrapper {
@@ -254,6 +271,7 @@ pub(super) fn assemble(
     ))
 }
 struct Modules {
+    shaders: Vec<crate::rdg::Shader>,
     cluster: Option<Arc<clusters::ClusterLod>>,
     routes: Vec<SurfaceRoute>,
     ordinary: Option<Box<OrdinaryDraw>>,
@@ -261,6 +279,9 @@ struct Modules {
     layers: Contributors,
 }
 impl Technique for Modules {
+    fn prewarm_shaders(&self, shaders: &mut Vec<crate::rdg::Shader>) {
+        shaders.extend_from_slice(&self.shaders);
+    }
     fn color_revision(&self, scene: &crate::render::RenderScene) -> u64 {
         color_revision(scene)
     }
@@ -281,17 +302,18 @@ impl Technique for Modules {
             .is_some_and(|l| l.needs_surface_motion(s))
     }
     fn build(&self, s: &Snapshot) -> Result<FrameGraph> {
-        let candidates: Vec<_> = if self.cluster.is_some() {
-            s.scene
-                .routes
-                .ordinary
-                .iter()
-                .map(|&slot| &s.scene.instances[slot])
-                .collect()
+        use rayon::iter::Either;
+        let candidates = if self.cluster.is_some() {
+            Either::Left(
+                s.scene
+                    .routes
+                    .ordinary
+                    .iter()
+                    .map(|&slot| &s.scene.instances[slot]),
+            )
         } else {
-            s.scene.instances.iter().collect()
+            Either::Right(s.scene.instances.iter())
         };
-        let visits = candidates.len();
         let mut custom = Vec::new();
         let mut ordinary = Vec::new();
         for instance in candidates {
@@ -310,6 +332,7 @@ impl Technique for Modules {
                 ordinary.push(instance);
             }
         }
+        let visits = custom.len() + ordinary.len();
         let ordinary = Forward::default().prepare_surfaces(s, ordinary)?;
         let layers = self
             .lights
@@ -321,6 +344,7 @@ impl Technique for Modules {
         light_stack::build_modules(
             s,
             |g, t| {
+                g.products.skinned_shadow_views = Some(self.layers.skinned_shadow_views.clone());
                 g.products.request_ray_proxies |=
                     self.lights.as_ref().is_some_and(|l| l.uses_shadow_rays(s));
                 if let Some(cfg) = s
@@ -439,7 +463,7 @@ pub fn command(engine: &mut Engine, arg: &str) -> Result<String> {
         }
     }
     world.validate()?;
-    let prepared = super::SceneConfiguration::prepare(&world, &engine.tasks, engine.ray_caps)?;
+    let prepared = super::SceneConfiguration::for_engine(&world, engine)?;
     engine.world = Arc::new(world);
     prepared.apply_layers(engine);
     Ok(format!("{layer} {state}"))
@@ -584,41 +608,45 @@ mod tests {
                     assert!(Arc::ptr_eq(&technique, &engine.technique));
                 }
             }
-            let expected: Vec<_> = [
-                (state[1], "Effect playback"),
-                (state[0], "Vegetation wind"),
-                (state[2], "Silver Wolf motion matcher"),
-            ]
-            .into_iter()
-            .filter_map(|(active, name)| active.then_some(name))
-            .collect();
             let groups: Vec<Vec<_>> = engine
                 .schedule
                 .stages()
                 .map(|(systems, _)| systems.iter().map(|s| s.name).collect())
                 .collect();
-            // Frame-rate contributors share the first parallel batch. Enabling characters
-            // also installs a fixed-step contact chain for actors that acquire a contact rig.
-            assert_eq!(
-                groups.first().map(Vec::as_slice).unwrap_or_default(),
-                expected,
-                "{cmd}"
+            let stage = |name| groups.iter().position(|batch| batch.contains(&name));
+            assert_eq!(stage("Effect playback"), state[1].then_some(0), "{cmd}");
+            assert_eq!(stage("Vegetation wind"), state[0].then_some(0), "{cmd}");
+            let actor_stages = [
+                "Silver Wolf motion matcher",
+                "Rotating support drives",
+                "Shared character collision BVH",
+                "Locomotion and traversal intent",
+                "Character mover",
+                "Character display pose graph",
+            ]
+            .map(stage);
+            for clock in ["silver-motion", "character"] {
+                assert_eq!(
+                    engine.schedule.fixed_seconds(clock).is_some(),
+                    state[2],
+                    "{cmd}"
+                );
+            }
+            assert!(
+                actor_stages.iter().all(|stage| stage.is_some() == state[2]),
+                "{cmd}: {groups:?}"
             );
-            let contact: Vec<_> = groups.iter().skip(1).flatten().copied().collect();
             if state[2] {
-                let stage = |name| {
-                    groups
-                        .iter()
-                        .position(|batch| batch.contains(&name))
-                        .unwrap()
-                };
-                assert_eq!(contact.len(), 4, "{cmd}");
-                let dynamics = stage("Character momentum and support impulses");
-                assert!(stage("Rotating support drives") < dynamics, "{cmd}");
-                assert!(stage("Locomotion and traversal intent") < dynamics, "{cmd}");
-                assert!(dynamics < stage("Character display pose graph"), "{cmd}");
-            } else {
-                assert!(contact.is_empty(), "{cmd}");
+                let [matcher, drives, collision, intent, mover, display] =
+                    actor_stages.map(Option::unwrap);
+                if state[0] || state[1] {
+                    assert!(matcher > 0, "{cmd}");
+                }
+                assert!(matcher < drives && drives < collision, "{cmd}");
+                assert!(
+                    collision < mover && intent < mover && mover < display,
+                    "{cmd}"
+                );
             }
             if cmd == "actor off" {
                 let temp = tempfile::tempdir()?;

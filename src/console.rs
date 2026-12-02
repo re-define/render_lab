@@ -19,6 +19,8 @@ mod memory;
 mod object;
 
 const HELP: &str = concat!(
+    "open/map [NAME|PATH|list|status|preload|cancel] · regions [status] · rebase [here|X Z|auto [CELLS|off]] · ",
+    "clip list/pause/resume/switch/rate/signal · ",
     "fit · camera [orbit/fly/toggle/speed/pos/target/angles/distance/near] · pause · rdg · timeline FILE.json · hud on/off · post off/taa/dlss/dlaa/reset/status",
     " · post view motion/reprojection/off · stats · schedule [profile on/off] · tick [MODULE HZ/frame/default] · interp [on/off/status] · simlod [status/off/on [FULL_M MEDIUM_M]]",
     " · memory idle/alloc/driver [NAME or #OWNER] · light list/point/sun/move/aim/power/color/sky/enable/angular-radius · import/save/load PATH · lod PIXELS",
@@ -70,6 +72,9 @@ impl Console {
             .unwrap_or(arg);
         match verb {
             "help" => return Ok(HELP.into()),
+            "clip" => {
+                return crate::animation::playback::command(Arc::make_mut(&mut engine.world), arg);
+            }
             "timeline" => {
                 ensure!(!arg.is_empty(), "timeline FILE.json");
                 crate::rhi::timeline::export(passes, Path::new(arg))?;
@@ -306,9 +311,137 @@ impl Console {
                 let world = World::load(Path::new(arg))?;
                 experiments::replace(engine, world)?;
             }
+            "open" | "map" => {
+                let words: Vec<_> = arg.split_whitespace().collect();
+                match words.as_slice() {
+                    [] | ["status"] => {
+                        let status = match engine.transition_status() {
+                            Some(s) => format!(
+                                "transition {:?} ({:?}, {:.1} ms)",
+                                s.target, s.phase, s.elapsed_ms
+                            ),
+                            None => "idle".into(),
+                        };
+                        return Ok(format!(
+                            "World epoch {} · origin {:?} · {} entities · {status}",
+                            engine.world_epoch,
+                            engine.world.region_origin,
+                            engine.world.entities.len()
+                        ));
+                    }
+                    ["list"] => {
+                        let names: Vec<_> = crate::presets::PRESETS
+                            .iter()
+                            .map(|(n, _)| *n)
+                            .chain(["demo"])
+                            .collect();
+                        return Ok(format!("Available maps: {}", names.join(", ")));
+                    }
+                    ["cancel"] => {
+                        engine.cancel_transition();
+                        return Ok("Cancelled pending map transition".into());
+                    }
+                    ["preload", rest @ ..] if !rest.is_empty() => {
+                        let target = rest.join(" ");
+                        experiments::preload(engine, &target, Default::default())?;
+                        return Ok(format!("Preloading map {target:?} in background"));
+                    }
+                    ["--sync", rest @ ..] if !rest.is_empty() => {
+                        let target = rest.join(" ");
+                        experiments::replace_target(engine, &target)?;
+                        return Ok(format!(
+                            "Opened {target:?} synchronously (epoch {})",
+                            engine.world_epoch
+                        ));
+                    }
+                    _ => {
+                        let outcome = experiments::begin_switch(engine, arg, Default::default())?;
+                        return Ok(match outcome {
+                            experiments::TransitionOutcome::Committed => {
+                                format!("Switched to {arg:?} (epoch {})", engine.world_epoch)
+                            }
+                            experiments::TransitionOutcome::Pending => {
+                                format!("Streaming transition to {arg:?} in background")
+                            }
+                        });
+                    }
+                }
+            }
+            "regions" => {
+                if !matches!(arg, "" | "status") {
+                    bail!("regions [status]");
+                }
+                let Some(rt) = &engine.residency else {
+                    return Ok(format!(
+                        "No streamed regions · origin {:?} · auto-rebase {}",
+                        engine.world.region_origin, engine.auto_rebase_cells
+                    ));
+                };
+                let c = rt.counts();
+                return Ok(format!(
+                    "Origin {:?} · auto-rebase {} cells · visible {} (missing {}, uncovered {}) · loaded {} · pending {} · active {} (blocked {})",
+                    engine.world.region_origin,
+                    engine.auto_rebase_cells,
+                    c.visual_cells,
+                    c.missing_visual,
+                    c.uncovered_cells,
+                    c.pages,
+                    c.pending,
+                    c.active,
+                    c.blocked_actors
+                ));
+            }
+            "rebase" => {
+                let words: Vec<_> = arg.split_whitespace().collect();
+                match words.as_slice() {
+                    [] | ["status"] => {
+                        return Ok(format!(
+                            "Region origin {:?} · auto-rebase {} cells ({:.0} m)",
+                            engine.world.region_origin,
+                            engine.auto_rebase_cells,
+                            engine.auto_rebase_cells as f32 * crate::scene::regions::CELL
+                        ));
+                    }
+                    ["here"] => {
+                        let anchor = engine
+                            .movement
+                            .target(&engine.world)
+                            .and_then(|id| engine.world.entities.get(&id))
+                            .map_or_else(|| engine.camera.eye(), |e| e.local.w_axis.truncate());
+                        let cell = engine.world.region_cell_at(anchor);
+                        let shift = engine.rebase_regions(cell)?;
+                        return Ok(format!("Rebased to {cell:?} (shift {shift:?})"));
+                    }
+                    ["auto", "off"] => {
+                        engine.auto_rebase_cells = 0;
+                        return Ok("Automatic floating-origin rebasing disabled".into());
+                    }
+                    ["auto", cells] => {
+                        let n: u32 = cells.parse()?;
+                        ensure!(
+                            n == 0 || (4..=4096).contains(&n),
+                            "rebase auto CELLS requires 0 (off) or 4..=4096"
+                        );
+                        engine.auto_rebase_cells = n;
+                        return Ok(format!(
+                            "Automatic floating-origin rebasing threshold: {n} cells ({:.0} m)",
+                            n as f32 * crate::scene::regions::CELL
+                        ));
+                    }
+                    [x, z] => {
+                        let cell = [x.parse::<i64>()?, z.parse::<i64>()?];
+                        let shift = engine.rebase_regions(cell)?;
+                        return Ok(format!("Rebased to {cell:?} (shift {shift:?})"));
+                    }
+                    _ => bail!("rebase [status | here | X Z | auto [CELLS|off]]"),
+                }
+            }
             "import" => {
-                import::import(Arc::make_mut(&mut engine.world), Path::new(arg))?;
-                engine.camera = Camera::fit(&engine.world)?;
+                let mut candidate = (*engine.world).clone();
+                import::import(&mut candidate, Path::new(arg))?;
+                let camera = Camera::fit(&candidate)?;
+                experiments::configure_candidate(engine, candidate)?;
+                engine.camera = camera;
                 engine.post.reset();
             }
             "lodview" => {

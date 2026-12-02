@@ -57,7 +57,10 @@ impl Target {
         if dedicated {
             info = info.push_next(&mut owner);
         }
-        unsafe { g.dev.allocate_memory(&info, None) }
+        driver_profile::measure(
+            |t| &mut t.allocate_memory_ms,
+            || unsafe { g.dev.allocate_memory(&info, None) },
+        )
     }
 }
 
@@ -134,6 +137,16 @@ pub(super) struct Allocator {
     blocks: Vec<Block>,
     tracker: purposes::Tracker,
 }
+
+#[derive(Debug)]
+pub(super) struct NoCompatibleMemoryType;
+
+impl std::fmt::Display for NoCompatibleMemoryType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no compatible memory type")
+    }
+}
+impl std::error::Error for NoCompatibleMemoryType {}
 
 impl Allocator {
     pub fn allocate(
@@ -331,7 +344,7 @@ impl Allocator {
             }
             .into());
         }
-        anyhow::bail!("no compatible memory type")
+        Err(NoCompatibleMemoryType.into())
     }
 
     fn try_range(
@@ -440,7 +453,10 @@ impl Allocator {
                 self.stats.stream_dedicated_bytes -= info.allocated_bytes;
             }
             unsafe {
-                g.dev.free_memory(backing.memory, None);
+                driver_profile::measure(
+                    |t| &mut t.free_memory_ms,
+                    || g.dev.free_memory(backing.memory, None),
+                );
             }
             self.stats
                 .free(class, info.device_local, info.allocated_bytes);
@@ -470,7 +486,10 @@ impl Allocator {
                 if backing.mapping.is_some() {
                     g.dev.unmap_memory(backing.memory);
                 }
-                g.dev.free_memory(backing.memory, None);
+                driver_profile::measure(
+                    |t| &mut t.free_memory_ms,
+                    || g.dev.free_memory(backing.memory, None),
+                );
             }
             self.stats
                 .free(Class::PoolFree, info.device_local, block.bytes);

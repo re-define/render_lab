@@ -10,7 +10,7 @@ use crate::{
         SurfaceBuffers, Targets, spirv,
     },
     scene::{Id, World},
-    streaming::{Budget, PAGE_BYTES, Package, Streamer},
+    streaming::{PAGE_BYTES, Package, Streamer},
 };
 use anyhow::{Result, ensure};
 use glam::Vec3;
@@ -105,15 +105,16 @@ impl FacadePages {
         } else {
             Package::cook(&path, levels)?
         };
+        let policy = crate::streaming::settings::Settings::load()?;
         Ok(Self {
             blocks,
             templates,
-            stream: Mutex::new(Streamer::new(pkg, Budget::default())?),
+            stream: Mutex::new(Streamer::with_policy(vec![pkg], policy.pages, policy)?),
         })
     }
     pub fn draw(&self, g: &mut FrameGraph, t: &mut Targets, s: &Snapshot) -> Result<()> {
         let mut stream = self.stream.lock().unwrap();
-        let view = stream.bind_view(g, s.stream_adapter, !s.secondary_view)?;
+        let view = stream.bind_frame(g, s)?;
         let feedback = stream.request_buffer(g);
         let mut requests = Vec::new();
         let mut drawn = 0u32;

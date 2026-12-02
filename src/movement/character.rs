@@ -5,6 +5,9 @@
 //! `CharacterMover` (see [`install`]) consumes it exactly once and publishes `ResolvedMotion`
 //! with the achieved root, support and discrete `MotionEvents` for animation and gameplay.
 mod body;
+mod contact;
+pub mod control;
+pub mod modes;
 mod solve;
 mod system;
 
@@ -49,6 +52,12 @@ pub struct ProposedMotion {
     /// Request `MotionEvents::landing_eta` while airborne and widen the support query for it.
     #[serde(default)]
     pub track_landing: bool,
+    /// Optional transition, processed before the numbered step.
+    #[serde(default)]
+    pub mode_change: Option<modes::ModeChange>,
+    /// Desired three-dimensional velocity relative to a mode attachment, metres per second.
+    #[serde(default)]
+    pub mode_velocity: Vec3,
 }
 
 /// Discrete outcomes of one resolved substep.
@@ -104,9 +113,19 @@ impl ProposedMotion {
             grip,
             launch: None,
             track_landing: false,
+            mode_change: None,
+            mode_velocity: Vec3::ZERO,
         };
         proposal.validate_after(previous)?;
         Ok(proposal)
+    }
+    pub fn remap_attachments(&mut self, map: impl Fn(Id) -> Id) {
+        if let Some(grip) = &mut self.grip {
+            grip.support = map(grip.support);
+        }
+        if let Some(modes::ModeChange::Enter { attachment, .. }) = &mut self.mode_change {
+            *attachment = attachment.map(map);
+        }
     }
     pub fn validate_after(&self, previous: Option<&ResolvedMotion>) -> Result<()> {
         ensure!(
@@ -114,7 +133,9 @@ impl ProposedMotion {
             "stale or missing character motion proposal"
         );
         ensure!(
-            self.root.target_local().is_finite()
+            self.mode_velocity.is_finite()
+                && self.mode_change.is_none_or(|c| c.valid())
+                && self.root.target_local().is_finite()
                 && self.inherited_velocity.is_none_or(|v| v.is_finite()),
             "invalid proposed motion"
         );
@@ -143,7 +164,7 @@ mod tests {
             step: 3,
             root_local: Mat4::IDENTITY,
             velocity: Vec3::ZERO,
-            gravity: Vec3::NEG_Y * 9.81,
+            gravity: Vec3::NEG_Y * crate::config::simulation::physics().gravity_m_s2,
             support: None,
             support_velocity: Vec3::ZERO,
             blocking_normal: None,
@@ -175,3 +196,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod mode_tests;

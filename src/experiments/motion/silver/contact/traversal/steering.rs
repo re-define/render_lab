@@ -32,7 +32,8 @@ fn apply_rvo_avoidance(p: &mut State, ctx: &SteerContext<'_>) {
     let mut side_delta = 0.0f32;
     let mut speed_scale = 1.0f32;
 
-    for other in snapshot.neighbors(ctx.actor_id, world_pos, 2.6) {
+    let radius = crate::config::simulation::movement().crowd_neighbor_radius_m;
+    for other in snapshot.neighbors(ctx.actor_id, world_pos, radius) {
         let rel_p = Vec2::new(
             other.world_pos.x - world_pos.x,
             other.world_pos.z - world_pos.z,
@@ -70,6 +71,8 @@ fn apply_rvo_avoidance(p: &mut State, ctx: &SteerContext<'_>) {
 }
 
 pub(in super::super) fn steer(c: &mut Contact, p: &mut State, ctx: &SteerContext<'_>) {
+    #[cfg(test)]
+    let _timer = crate::cpu_probe::time("Intent steer");
     let reference = CourseFrame::new(ctx.rail);
     if c.course.is_some()
         && let Some(clip) = c.section.clip()

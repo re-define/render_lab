@@ -3,10 +3,13 @@ use crate::rdg::PassPhase;
 use std::sync::{Mutex, Weak};
 
 mod skin;
+mod skinned_lod;
 pub(super) use skin::SkinBatches;
+pub use skinned_lod::SkinnedLodSettings;
+pub(super) use skinned_lod::SkinnedLods;
 
 #[derive(Default)]
-pub(crate) struct MeshCache(Mutex<BTreeMap<MeshId, MeshSource>>);
+pub(crate) struct MeshCache(Mutex<BTreeMap<(MeshId, u8), MeshSource>>);
 
 struct MeshSource {
     mesh: Weak<Mesh>,
@@ -116,11 +119,11 @@ impl MeshCache {
         mesh: &Arc<Mesh>,
         graph: &mut FrameGraph,
     ) -> (Resource, Resource) {
-        let streams = self.import(id, mesh, graph);
+        let streams = self.import((id, 0), mesh, graph);
         (streams.vertices, streams.faces)
     }
 
-    fn import(&self, id: MeshId, mesh: &Arc<Mesh>, g: &mut FrameGraph) -> MeshInputs {
+    fn import(&self, id: (MeshId, u8), mesh: &Arc<Mesh>, g: &mut FrameGraph) -> MeshInputs {
         let mut cache = self.0.lock().unwrap();
         let current = Arc::downgrade(mesh);
         if !cache
@@ -147,15 +150,19 @@ pub(crate) struct PosedSurface<'a> {
     pub geometry: SurfaceGeometry<'a>,
 }
 
-impl PosedSurface<'_> {
+impl<'a> PosedSurface<'a> {
+    /// A caller supplying source-mesh topology (such as silhouette quads) needs its exact indices.
+    pub(crate) fn keep_source_topology(&mut self) {
+        self.geometry.source_topology = true;
+    }
     pub(crate) fn draw(
         self,
         g: &mut FrameGraph,
         t: &mut Targets,
-        s: &Snapshot,
+        s: &'a Snapshot,
         material: SurfaceInstance,
         draws: &mut OrdinaryDrawList,
-    ) -> Result<SurfaceBuffers> {
+    ) -> Result<Option<SurfaceBuffers>> {
         self.geometry.draw(g, t, s, self.instance, material, draws)
     }
 }
@@ -169,6 +176,7 @@ pub(crate) struct SurfaceGeometry<'a> {
     palette_root: Mat4,
     pub(crate) selected: Option<Vec<u32>>,
     edges: Option<&'a [Edge]>,
+    source_topology: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -245,6 +253,7 @@ impl VisibilityRenderer {
                         selected,
                         palette: instance.palette.as_ref(),
                         palette_root: instance.palette_root,
+                        source_topology: instance.outline && asset.topology.is_some(),
                         edges: if instance.outline {
                             asset.topology.as_ref().map(|edges| edges.as_slice())
                         } else {
@@ -273,7 +282,7 @@ impl VisibilityRenderer {
     }
 }
 
-impl SurfaceGeometry<'_> {
+impl<'a> SurfaceGeometry<'a> {
     fn count(&self) -> usize {
         self.selected
             .as_ref()
@@ -321,18 +330,66 @@ impl SurfaceGeometry<'_> {
     }
 
     fn draw(
-        self,
+        mut self,
         g: &mut FrameGraph,
         t: &mut Targets,
-        s: &Snapshot,
+        s: &'a Snapshot,
         instance: &RenderInstance,
         mut material: SurfaceInstance,
         draws: &mut OrdinaryDrawList,
-    ) -> Result<SurfaceBuffers> {
-        let inputs = *t
-            .meshes
-            .entry(self.mesh_id)
-            .or_insert_with(|| s.scene.mesh_cache.import(self.mesh_id, self.mesh, g));
+    ) -> Result<Option<SurfaceBuffers>> {
+        let asset = &s.scene.meshes[&self.mesh_id];
+        let lods = (self.palette.is_some()
+            && self.selected.is_none()
+            && !g.gpu_poses.contains_key(&instance.id))
+        .then(|| {
+            asset
+                .skinned_lods
+                .get_or_init(|| SkinnedLods::new(&asset.mesh))
+                .as_ref()
+        })
+        .flatten();
+        let settings = SkinnedLodSettings::get(&s.scene);
+        let view = lods.map_or(skinned_lod::View::FULL, |l| {
+            l.view(
+                instance,
+                s.camera.view_projection(s.output_extent()),
+                s.extent,
+                settings,
+            )
+        });
+        let eye = s.camera.eye();
+        let nearest = view
+            .world_bounds
+            .map_or(self.palette_root.w_axis.truncate(), |(lo, hi)| {
+                eye.clamp(lo, hi)
+            });
+        let within_ray_range = self.palette.is_none()
+            || rays::view(s).is_some()
+            || (g.products.request_ray_proxies
+                && nearest.distance_squared(eye) <= settings.ray_distance * settings.ray_distance);
+        if !view.visible
+            && !within_ray_range
+            && let Some((lo, hi)) = view.world_bounds
+            && let Some(shadows) = &g.products.skinned_shadow_views
+            && shadows
+                .iter()
+                .all(|v| !v.intersects_caster(s.camera.eye(), lo, hi))
+        {
+            g.products.culled_skinned.insert(instance.id);
+            return Ok(None);
+        }
+        let mut tier = 0;
+        if let Some(lods) = lods
+            && !self.source_topology
+        {
+            (tier, self.mesh) = lods.mesh(&asset.mesh, view.level);
+        }
+        let inputs = *t.meshes.entry((self.mesh_id, tier)).or_insert_with(|| {
+            s.scene
+                .mesh_cache
+                .import((self.mesh_id, tier), self.mesh, g)
+        });
         let count = self.count().try_into()?;
         let (vertices, model) = self.current(g, inputs)?;
         let faces = if let Some(edges) = self.edges {
@@ -354,6 +411,7 @@ impl SurfaceGeometry<'_> {
         };
         let motion = if let Some(history) = s.surface_history(instance)? {
             let source = match (history.previous, self.palette) {
+                _ if !view.visible => MotionSource::Unavailable,
                 _ if g
                     .gpu_poses
                     .get(&instance.id)
@@ -363,9 +421,26 @@ impl SurfaceGeometry<'_> {
                 }
                 (Some(prior), Some(_)) => {
                     let palette = prior.palette.as_ref().unwrap();
-                    if inputs
-                        .last_joint
-                        .is_none_or(|joint| usize::from(joint) < palette.len())
+                    let compatible = lods.is_none_or(|lods| {
+                        let frame = s.temporal.as_ref().unwrap();
+                        let previous_view = lods.view(
+                            prior,
+                            frame.previous_camera.view_projection(frame.output_extent),
+                            s.extent,
+                            frame
+                                .previous_scene
+                                .as_deref()
+                                .map(SkinnedLodSettings::get)
+                                .unwrap_or_default(),
+                        );
+                        previous_view.visible
+                            && (self.source_topology
+                                || lods.mesh(&asset.mesh, previous_view.level).0 == tier)
+                    });
+                    if compatible
+                        && inputs
+                            .last_joint
+                            .is_none_or(|joint| usize::from(joint) < palette.len())
                     {
                         MotionSource::Skinned(
                             self.skin(g, inputs, [prior.model, prior.palette_root], palette, true)?
@@ -376,7 +451,12 @@ impl SurfaceGeometry<'_> {
                     }
                 }
                 (Some(prior), None) => MotionSource::rigid(self.model, prior.model),
-                (None, _) => MotionSource::Unavailable,
+                (None, None) => history
+                    .previous_model
+                    .map_or(MotionSource::Unavailable, |prev| {
+                        MotionSource::rigid(self.model, prev)
+                    }),
+                (None, Some(_)) => MotionSource::Unavailable,
             };
             Some((history, source))
         } else {
@@ -412,15 +492,9 @@ impl SurfaceGeometry<'_> {
                 },
             );
         }
-        let within_ray_range = self.palette.is_none()
-            || rays::view(s).is_some()
-            || self
-                .palette_root
-                .w_axis
-                .truncate()
-                .distance_squared(s.camera.eye())
-                <= 48.0 * 48.0;
-        if !instance.emitter && within_ray_range {
+        let source_material = instance.material.map(|id| &s.scene.materials[&id]);
+        if !instance.emitter && within_ray_range && source_material.is_none_or(|m| m.solid_caster())
+        {
             let mut ray = rays::Surface::new(
                 SurfaceBuffers {
                     faces: if self.selected.is_none() {
@@ -438,7 +512,11 @@ impl SurfaceGeometry<'_> {
                     .map_or(0, |m| s.scene.routes.material_slots[&m] as u32),
             );
             if self.palette.is_some() {
-                ray.owner = Some(instance.id.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ self.mesh_id.0);
+                ray.owner = Some(
+                    instance.id.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                        ^ self.mesh_id.0
+                        ^ u64::from(tier).rotate_left(53),
+                );
             }
             if let Some(proxy) = s
                 .scene
@@ -449,8 +527,8 @@ impl SurfaceGeometry<'_> {
                 let mesh = &s.scene.meshes[&id].mesh;
                 let source = *t
                     .meshes
-                    .entry(id)
-                    .or_insert_with(|| s.scene.mesh_cache.import(id, mesh, g));
+                    .entry((id, 0))
+                    .or_insert_with(|| s.scene.mesh_cache.import((id, 0), mesh, g));
                 ray.shadow_proxy = Some(SurfaceBuffers::new(
                     source.vertices,
                     source.faces,
@@ -460,6 +538,33 @@ impl SurfaceGeometry<'_> {
             }
             g.products.ray_surfaces.push(ray);
         }
+        // Offscreen casters still supply the current pose to VSM, reflections and shadows.
+        if !view.visible {
+            return Ok(None);
+        }
+        if let Some(source) = source_material.filter(|m| m.alpha_mode != AlphaMode::Opaque) {
+            // A negative-scale glTF node reverses the front-face winding.
+            let facing = u32::from(source.gi_hit.two_sided)
+                | (u32::from(instance.model.determinant() < 0.) << 1);
+            let draw = transparency::BlendSurface {
+                item,
+                triangles: count,
+                facing,
+            };
+            match source.alpha_mode {
+                AlphaMode::Opaque => {}
+                AlphaMode::Mask { cutoff } => {
+                    transparency::mask(g, t, s, surface, draw, material, cutoff);
+                    return Ok(Some(surface));
+                }
+                AlphaMode::Blend => {
+                    if count != 0 {
+                        t.blended.push(draw);
+                    }
+                    return Ok(Some(surface));
+                }
+            }
+        }
         draws.push(
             surface,
             item,
@@ -468,7 +573,7 @@ impl SurfaceGeometry<'_> {
             ),
             self.palette.is_some(),
         );
-        Ok(surface)
+        Ok(Some(surface))
     }
 
     fn skin(

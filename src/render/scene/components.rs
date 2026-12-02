@@ -203,6 +203,7 @@ impl SceneExtractor {
             last_clock_alpha: Default::default(),
             palettes: Default::default(),
             pose_tasks: None,
+            stream_limits: None,
             previous: None,
             cursor: None,
             dependencies: Default::default(),

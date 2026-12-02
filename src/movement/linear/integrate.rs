@@ -1,27 +1,29 @@
 //! Resolve kinematic or simulated roots on the fixed movement tick, including collision
 //! against shared world `BoxCollider`s and reactive `Spring` platforms.
+#[path = "pairs.rs"]
+mod pairs;
+
 use super::{
     CLOCK, CONTROL, LINEAR_BODY, LinearBody, LinearControl,
     collide::{LinearCollisionEnv, body_proxy, collide_linear_body},
 };
 use crate::{
     engine::{
-        FixedDomain, Schedule,
+        Schedule,
         SimulationData::{Component, LocalTransformsById, Resource as SimResource},
         SimulationSystem, SystemAccess, SystemContext, SystemOrder, TransformBindings,
         TransformTargets,
     },
     movement::{RootMotionRequest, SolvedRoot},
     physics::{
-        ANGULAR_BODY, AngularBody, CAPSULE, CHARACTER_COLLISION, COLLIDER, CollisionPublisherSpec,
-        CollisionWorld, LINEAR_COLLISION, Particle, SPRING, SpringSet, TURNTABLE,
-        world::register_dynamic,
+        ANGULAR_BODY, AngularBody, CAPSULE, COLLIDER, CollisionPublisherSpec, CollisionWorld,
+        LINEAR_COLLISION, Particle, SPRING, SpringSet, TURNTABLE, world::register_dynamic,
     },
     scene::{Id, MOTION_POLICY, Mobility, MotionPolicy, PhysicsParticipation},
 };
 use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Vec3};
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 struct BodyOutcome {
@@ -82,7 +84,9 @@ fn step_angular(
     Ok((Some(next), dirty))
 }
 
-struct Integrate;
+struct Integrate {
+    advance_springs: bool,
+}
 
 impl SimulationSystem for Integrate {
     fn order(&self) -> SystemOrder {
@@ -100,11 +104,11 @@ impl SimulationSystem for Integrate {
                 Component(CONTROL),
                 Component(ANGULAR_BODY),
                 Component(COLLIDER),
+                Component(crate::physics::HEIGHTFIELD),
                 Component(CAPSULE),
                 Component(SPRING),
                 Component(MOTION_POLICY),
                 SimResource(LINEAR_COLLISION),
-                SimResource(CHARACTER_COLLISION),
                 LocalTransformsById,
             ],
             writes: &[
@@ -118,9 +122,7 @@ impl SimulationSystem for Integrate {
 
     fn transform_targets(&self, bindings: &TransformBindings<'_>) -> Result<TransformTargets> {
         let mut ids = bindings.component_owners(LINEAR_BODY)?.to_vec();
-        if !bindings.component_owners(COLLIDER)?.is_empty() {
-            ids.extend_from_slice(bindings.component_owners(SPRING)?);
-        }
+        ids.extend_from_slice(bindings.component_owners(SPRING)?);
         Ok(TransformTargets {
             reads: ids.clone(),
             writes: ids,
@@ -132,13 +134,20 @@ impl SimulationSystem for Integrate {
             return Ok(());
         }
         let ids = cx.component_owners(LINEAR_BODY)?;
+        let has_capsules = !cx.component_owners(CAPSULE)?.is_empty();
         let query = cx
             .resource::<CollisionWorld>(LINEAR_COLLISION)?
-            .filter(|q| !q.is_empty());
+            .filter(|q| !q.is_empty() || (ids.len() > 1 && has_capsules));
 
         // Fast vacuum path when no world colliders exist.
         let Some(query) = query else {
+            if self.advance_springs {
+                SpringSet::predict(cx, dt, true)?.commit(cx)?;
+            }
             return cx.for_each_parallel(ids, |&id, cx| {
+                if !cx.region_contact_ready(id) {
+                    return Ok(());
+                }
                 let policy = cx.motion_policy(id, MotionPolicy::KINEMATIC)?;
                 if policy.mobility == Mobility::Static {
                     return Ok(());
@@ -186,21 +195,31 @@ impl SimulationSystem for Integrate {
             });
         };
 
-        // Spring plates have exactly one writer per substep: the character clock owns them whenever
-        // characters exist, and linear bodies then rest on them as kinematic supports.
-        let character_owns_springs = cx
-            .resource::<CollisionWorld>(CHARACTER_COLLISION)?
-            .is_some_and(CollisionWorld::has_actors);
-        let mut springs = SpringSet::predict(cx, dt, !character_owns_springs)?;
+        // Both clocks apply occupant loads. One integrator owns the free spring dynamics.
+        let mut springs = SpringSet::predict(cx, dt, self.advance_springs)?;
+        let mut mobile_boxes = std::collections::BTreeSet::new();
+        for &id in ids {
+            if cx.region_contact_ready(id)
+                && cx.motion_policy(id, MotionPolicy::KINEMATIC)? == MotionPolicy::DYNAMIC
+                && cx
+                    .component::<crate::physics::BoxCollider>(id, COLLIDER)?
+                    .is_some()
+            {
+                mobile_boxes.insert(id);
+            }
+        }
         let env = LinearCollisionEnv {
+            mobile_boxes: &mobile_boxes,
             query,
             springs: &springs,
-            reactive_springs: !character_owns_springs,
             dt,
         };
 
         let outcomes = std::sync::Mutex::new(Vec::with_capacity(ids.len()));
         cx.for_each_parallel(ids, |&id, cx| {
+            if !cx.region_contact_ready(id) {
+                return Ok(());
+            }
             let policy = cx.motion_policy(id, MotionPolicy::KINEMATIC)?;
             if policy.mobility == Mobility::Static {
                 return Ok(());
@@ -224,7 +243,8 @@ impl SimulationSystem for Integrate {
                 };
                 apply_control_traction(id, &body, &mut particle, cx, dt)?;
                 particle.advance(body.acceleration, dt);
-                if let Some(proxy) = body_proxy(id, cx)? {
+                let (rotation, dirty_ang) = step_angular(id, local, cx, dt)?;
+                if let Some(proxy) = body_proxy(id, cx, local, rotation)? {
                     let (sup, imp) = collide_linear_body(
                         id,
                         proxy,
@@ -242,7 +262,6 @@ impl SimulationSystem for Integrate {
                 );
                 body.momentum = particle.momentum;
                 body.support = support;
-                let (rotation, dirty_ang) = step_angular(id, local, cx, dt)?;
                 angular_after = dirty_ang;
                 Some(SolvedRoot {
                     position: particle.position,
@@ -268,6 +287,8 @@ impl SimulationSystem for Integrate {
 
         let mut outcomes = outcomes.into_inner().expect("linear outcomes");
         outcomes.sort_unstable_by_key(|o| o.id);
+
+        pairs::resolve(&mut outcomes, cx, query)?;
 
         for outcome in &outcomes {
             if let Some((plate_id, dv, dy)) = outcome.spring_impulse {
@@ -297,19 +318,12 @@ impl SimulationSystem for Integrate {
             }
         }
 
-        if character_owns_springs {
-            return Ok(());
-        }
         springs.commit(cx)
     }
 }
 
 pub fn register(schedule: &mut Schedule) -> Result<()> {
-    let domain = FixedDomain {
-        name: CLOCK,
-        step: Duration::from_secs_f64(1. / 60.),
-        max_steps: 8,
-    };
+    let domain = crate::config::simulation::movement().clock(CLOCK);
     register_dynamic(
         schedule,
         CollisionPublisherSpec {
@@ -320,6 +334,7 @@ pub fn register(schedule: &mut Schedule) -> Result<()> {
             reads: &[
                 LocalTransformsById,
                 Component(COLLIDER),
+                Component(crate::physics::HEIGHTFIELD),
                 Component(LINEAR_BODY),
                 Component(MOTION_POLICY),
                 Component(TURNTABLE),
@@ -328,5 +343,6 @@ pub fn register(schedule: &mut Schedule) -> Result<()> {
             writes: &[SimResource(LINEAR_COLLISION)],
         },
     )?;
-    schedule.add_fixed_system(domain, Arc::new(Integrate))
+    let advance_springs = schedule.claim_shared_integrator(SPRING);
+    schedule.add_fixed_system(domain, Arc::new(Integrate { advance_springs }))
 }

@@ -70,14 +70,35 @@ enum Outline {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Settings {
+    #[serde(flatten)]
+    style: Style,
+    head: Id,
+    face_material: Id,
+    sdf: Id,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Style {
     outline: Outline,
     width: f32,
     azimuth: f32,
     threshold: f32,
     face_shadow: bool,
-    head: Id,
-    face_material: Id,
-    sdf: Id,
+    #[serde(default = "legacy_outline_depth")]
+    outline_depth: OutlineDepth,
+}
+const STYLE_FILE: &str = include_str!("../../config/toon.json");
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OutlineDepth {
+    image_relative_step: f32,
+    geometry_bias_ndc: f32,
+}
+// Old saved scenes predate these fields and used the original shader defaults.
+fn legacy_outline_depth() -> OutlineDepth {
+    OutlineDepth {
+        image_relative_step: 0.023,
+        geometry_bias_ndc: 0.000002,
+    }
 }
 impl Settings {
     fn read(world: &World) -> Result<(Id, Self)> {
@@ -94,14 +115,19 @@ impl Settings {
     }
     fn validate(&self) -> Result<()> {
         ensure!(
-            (0.25..=8.).contains(&self.width),
+            (0.25..=8.).contains(&self.style.width),
             "outline width must be 0.25–8 pixels"
         );
         ensure!(
-            (-1.0..=1.).contains(&self.threshold),
+            (-1.0..=1.).contains(&self.style.threshold),
             "cel threshold must be between -1 and 1"
         );
-        ensure!(self.azimuth.is_finite(), "light angle must be finite");
+        ensure!(self.style.azimuth.is_finite(), "light angle must be finite");
+        ensure!(
+            (0.0..=1.0).contains(&self.style.outline_depth.image_relative_step)
+                && (0.0..=1.0).contains(&self.style.outline_depth.geometry_bias_ndc),
+            "outline depth threshold and reverse-Z bias must be in 0..=1"
+        );
         Ok(())
     }
 }
@@ -236,15 +262,12 @@ fn from_gltf(path: &Path) -> Result<World> {
         ..Default::default()
     });
     let settings = Settings {
-        outline: Outline::Image,
-        width: 1.5,
-        azimuth: 80.,
-        threshold: 0.16,
-        face_shadow: true,
+        style: crate::config::module("toon.json", STYLE_FILE)?,
         head,
         face_material,
         sdf,
     };
+    settings.validate()?;
     w.spawn(Entity {
         name: "Cartoon experiment".into(),
         components: [(SETTING.into(), serde_json::to_value(settings)?)].into(),
@@ -286,14 +309,9 @@ pub fn camera(world: &World, view: &str) -> Result<Camera> {
 /// A composed environment can retain facial shading without outlining the entire visibility buffer.
 pub(super) fn disable_image_outline(world: &mut World) -> Result<()> {
     let (id, mut settings) = Settings::read(world)?;
-    if settings.outline == Outline::Image {
-        settings.outline = Outline::Off;
-        world
-            .entities
-            .get_mut(&id)
-            .unwrap()
-            .components
-            .insert(SETTING.into(), serde_json::to_value(settings)?);
+    if settings.style.outline == Outline::Image {
+        settings.style.outline = Outline::Off;
+        world.set_setting(id, SETTING, serde_json::to_value(settings)?);
     }
     Ok(())
 }
@@ -303,7 +321,7 @@ pub fn command(engine: &mut Engine, arg: &str) -> Result<String> {
     let words: Vec<_> = arg.split_whitespace().collect();
     match words.as_slice() {
         ["outline", mode] => {
-            settings.outline = match *mode {
+            settings.style.outline = match *mode {
                 "off" => Outline::Off,
                 "image" => Outline::Image,
                 "hull" => Outline::Hull,
@@ -311,11 +329,11 @@ pub fn command(engine: &mut Engine, arg: &str) -> Result<String> {
                 _ => bail!("toon outline off|image|hull|quad"),
             }
         }
-        ["width", n] => settings.width = n.parse()?,
-        ["light", n] => settings.azimuth = n.parse::<f32>()? % 360.,
-        ["threshold", n] => settings.threshold = n.parse()?,
-        ["sdf", "on"] => settings.face_shadow = true,
-        ["sdf", "off"] => settings.face_shadow = false,
+        ["width", n] => settings.style.width = n.parse()?,
+        ["light", n] => settings.style.azimuth = n.parse::<f32>()? % 360.,
+        ["threshold", n] => settings.style.threshold = n.parse()?,
+        ["sdf", "on"] => settings.style.face_shadow = true,
+        ["sdf", "off"] => settings.style.face_shadow = false,
         ["view", view] => {
             engine.camera = camera(&engine.world, view)?;
             return Ok(format!("toon view {view}"));
@@ -325,18 +343,31 @@ pub fn command(engine: &mut Engine, arg: &str) -> Result<String> {
         ),
     }
     settings.validate()?;
-    Arc::make_mut(&mut engine.world)
-        .entities
-        .get_mut(&id)
-        .unwrap()
-        .components
-        .insert(SETTING.into(), serde_json::to_value(settings)?);
+    Arc::make_mut(&mut engine.world).set_setting(id, SETTING, serde_json::to_value(settings)?);
     Ok(format!("toon {arg}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_scenes_keep_their_outline_and_gain_depth_defaults() -> Result<()> {
+        let raw = serde_json::json!({
+            "outline": "quad", "width": 3.0, "azimuth": 17.0, "threshold": 0.25,
+            "face_shadow": false, "head": 1, "face_material": 2, "sdf": 3
+        });
+        let decoded = Settings::decode(&raw)?;
+        let saved = serde_json::to_value(decoded)?;
+        assert_eq!(
+            saved["outline_depth"],
+            serde_json::to_value(legacy_outline_depth())?
+        );
+        for (name, value) in raw.as_object().unwrap() {
+            assert_eq!(&saved[name], value);
+        }
+        Ok(())
+    }
 
     #[test]
     fn silhouette_adjacency_welds_uv_seams_but_respects_skinning() {
@@ -363,6 +394,65 @@ mod tests {
         );
         mesh.joints[3][0] = 1;
         assert!(silhouette_edges(&mesh).iter().all(|e| e.faces.len() == 1));
+    }
+
+    #[test]
+    #[ignore = "requires the Silver Wolf glTF and Vulkan mesh shaders"]
+    fn compact_skinned_lods_preserve_distant_character_coverage() -> Result<()> {
+        use crate::render::{MaterialPrograms, SceneExtractor, Technique};
+        let mut world = scene()?;
+        disable_image_outline(&mut world)?;
+        let mut programs = MaterialPrograms::default();
+        Cartoon::register(&mut programs)?;
+        let programs = Arc::new(programs);
+        let mut extractor = SceneExtractor::default();
+        let renderer = Cartoon::default();
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
+        let mut gpu = crate::rhi::Backend::open()?;
+        let mut camera = camera(&world, "full")?;
+        camera.distance *= 3.;
+        let owner = world.spawn(Entity::default());
+        let mut render = |reference: bool| -> Result<_> {
+            world.set_setting(
+                owner,
+                crate::render::SkinnedLodSettings::KEY,
+                serde_json::json!({"enabled": !reference}),
+            );
+            let view = extractor.snapshot(&world, camera, [384, 256], programs.clone())?;
+            let graph = renderer.build(&view)?;
+            let vertices: u32 = graph
+                .products
+                .skinned_surfaces
+                .values()
+                .map(|s| s.vertex_count)
+                .sum();
+            let triangles: u32 = graph
+                .products
+                .skinned_surfaces
+                .values()
+                .map(|s| s.count)
+                .sum();
+            let image = gpu.execute(graph.compile()?, &pool)?;
+            Ok((vertices, triangles, image))
+        };
+        let (base_vertices, base_faces, reference) = render(true)?;
+        let (vertices, faces, reduced) = render(false)?;
+        let base = &reference.pixels[..4];
+        let (mut overlap, mut union) = (0, 0);
+        for (a, b) in reference
+            .pixels
+            .chunks_exact(4)
+            .zip(reduced.pixels.chunks_exact(4))
+        {
+            overlap += usize::from(a != base && b != base);
+            union += usize::from(a != base || b != base);
+        }
+        eprintln!(
+            "Silver Wolf LOD: {vertices}/{base_vertices} vertices, {faces}/{base_faces} faces, {overlap}/{union} foreground intersection/union"
+        );
+        assert!(vertices * 4 < base_vertices * 3 && faces * 4 < base_faces * 3);
+        assert!(union > 100 && overlap * 100 >= union * 90);
+        Ok(())
     }
 
     #[test]
@@ -398,7 +488,7 @@ mod tests {
                 .filter(|(x, y)| x != y)
                 .count()
         };
-        settings.outline = Outline::Off;
+        settings.style.outline = Outline::Off;
         let base = draw(&settings)?;
         assert!(base.counters[PROGRAM] > 1000);
         let mut images = vec![base.pixels.clone()];
@@ -407,7 +497,7 @@ mod tests {
             (Outline::Hull, "Normal-extruded backfaces"),
             (Outline::Quad, "Degenerate edge quads"),
         ] {
-            settings.outline = mode;
+            settings.style.outline = mode;
             let frame = draw(&settings)?;
             assert!(frame.passes.iter().any(|p| p.name == pass));
             assert!(
@@ -418,19 +508,19 @@ mod tests {
             );
             images.push(frame.pixels);
         }
-        settings.outline = Outline::Off;
-        settings.face_shadow = false;
+        settings.style.outline = Outline::Off;
+        settings.style.face_shadow = false;
         let ordinary = draw(&settings)?;
         let diff = changed(&base.pixels, &ordinary.pixels);
         assert!(
             (100..base.counters[PROGRAM] as usize / 3).contains(&diff),
             "face region changed {diff} pixels"
         );
-        settings.face_shadow = true;
-        settings.azimuth = -settings.azimuth;
+        settings.style.face_shadow = true;
+        settings.style.azimuth = -settings.style.azimuth;
         let opposite = draw(&settings)?;
         assert!(changed(&base.pixels, &opposite.pixels) > diff);
-        settings.threshold = -1.;
+        settings.style.threshold = -1.;
         assert!(changed(&draw(&settings)?.pixels, &opposite.pixels) > 100);
         Ok(())
     }

@@ -1,0 +1,7 @@
+{
+  "size": [800, 500],
+  "warmup_frames": 1,
+  "fps": 30,
+  "duration_seconds": 5.0,
+  "secondary_yaw_degrees": 45.0
+}

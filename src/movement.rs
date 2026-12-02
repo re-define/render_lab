@@ -5,6 +5,44 @@ use crate::scene::{Id, Mobility, MotionPolicy, PhysicsParticipation, World};
 use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Quat, Vec2, Vec3};
 
+/// Shift persistent parent-space positions for a root entity during a floating-origin change.
+pub(crate) fn rebase_root_motion(world: &mut World, id: Id, shift: Vec3) -> Result<()> {
+    if let Some(mut body) = world.character_body(id)? {
+        body.rebase(shift);
+        world.set_typed_component(id, character::CHARACTER_BODY, body);
+    }
+    if let Some(proposed) =
+        world.typed_component::<character::ProposedMotion>(id, character::PROPOSED)?
+    {
+        let mut proposed = *proposed;
+        proposed.root.0.w_axis -= shift.extend(0.);
+        world.set_typed_component(id, character::PROPOSED, proposed);
+    }
+    if let Some(mut resolved) = world.resolved_motion(id)? {
+        resolved.root_local.w_axis -= shift.extend(0.);
+        if let Some(at) = &mut resolved.events.landed_at {
+            *at -= shift;
+        }
+        for face in std::sync::Arc::make_mut(&mut resolved.surfaces) {
+            face.rebase(shift);
+        }
+        world.set_typed_component(id, character::RESOLVED, resolved);
+    }
+    if let Some(spring) =
+        world.typed_component::<crate::physics::Spring>(id, crate::physics::SPRING)?
+    {
+        let mut spring = *spring;
+        spring.rest_y -= shift.y;
+        world.set_spring(id, spring)?;
+    }
+    Ok(())
+}
+
+/// Resolve and validate project-wide physics, movement and animation tuning at startup.
+pub fn validate_configuration() -> Result<()> {
+    crate::config::simulation::validate()
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MoveIntent {
     pub side: i8,

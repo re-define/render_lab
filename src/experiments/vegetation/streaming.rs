@@ -34,14 +34,24 @@ pub(in crate::experiments) const MODULE: Registration = Registration {
         let cache_frames = settings["cache_frames"]
             .as_u64()
             .context("forest stream retention")?;
+        let policy = crate::streaming::settings::Settings::load()?;
         let pixel_error = settings
             .get("pixel_error")
             .map(|v| v.as_f64().context("forest pixel_error must be numeric"))
             .transpose()?
-            .unwrap_or(f64::from(DEFAULT_PIXEL_ERROR)) as f32;
+            .unwrap_or(f64::from(policy.woodland.pixel_error)) as f32;
         ensure!(
             pixel_error.is_finite() && pixel_error > 0.,
             "forest pixel_error must be positive"
+        );
+        let upload_pages = std::env::var("RENDER_LAB_UPLOAD_PAGES")
+            .ok()
+            .map(|v| v.parse::<usize>())
+            .transpose()?
+            .unwrap_or(policy.pages.upload_pages);
+        ensure!(
+            upload_pages > 0 && upload_pages <= policy.woodland.pool_pages,
+            "forest upload budget must fit in the configured pool"
         );
         let (data, package) = cook::open()?;
         a.camera = Some(woodland_camera(0.));
@@ -52,6 +62,8 @@ pub(in crate::experiments) const MODULE: Registration = Registration {
         a.visibility.wrapper = Some(Box::new(move |inner| {
             Arc::new(Forest {
                 inner,
+                upload_pages,
+                policy,
                 mesh,
                 cache_frames,
                 pixel_error,
@@ -65,7 +77,8 @@ pub(in crate::experiments) const MODULE: Registration = Registration {
 };
 mod world;
 pub use world::{
-    DEFAULT_NPCS, DEFAULT_PIXEL_ERROR, MAX_NPCS, woodland, woodland_camera, woodland_population,
+    DEFAULT_NPCS, DEFAULT_PIXEL_ERROR, MAX_NPCS, woodland, woodland_camera, woodland_defaults,
+    woodland_population,
 };
 #[derive(Clone, Copy)]
 struct OakView {
@@ -89,6 +102,8 @@ struct Active {
     roots: Arc<[u8]>,
 }
 struct Forest {
+    upload_pages: usize,
+    policy: crate::streaming::settings::Settings,
     inner: Arc<dyn Technique>,
     mesh: u64,
     cache_frames: u64,
@@ -99,37 +114,15 @@ struct Forest {
 }
 impl Forest {
     fn activate(&self) -> Result<Active> {
-        // Distinct root owners let the RHI retire the entire previous residency on exit.
-        // The small CPU directory remains with the scene, so re-entry needs no synchronous I/O.
-        let package = Package {
-            path: self.package.path.clone(),
-            parts: self
-                .package
-                .parts
-                .iter()
-                .cloned()
-                .map(|mut part| {
-                    part.root = Arc::from(part.root.as_ref());
-                    part
-                })
-                .collect(),
-        };
-        let upload_pages = std::env::var("RENDER_LAB_UPLOAD_PAGES")
-            .ok()
-            .map(|v| v.parse::<usize>())
-            .transpose()?
-            .unwrap_or(Budget::default().upload_pages);
-        ensure!(
-            (1..=128).contains(&upload_pages),
-            "forest upload budget must be 1 to 128 pages per frame"
-        );
-        let mut stream = Streamer::new(
-            package,
+        let package = self.package.fresh_root_owners();
+        let mut stream = Streamer::with_policy(
+            vec![package],
             Budget {
-                pool_pages: 128,
-                upload_pages,
-                ..Default::default()
+                pool_pages: self.policy.woodland.pool_pages,
+                upload_pages: self.upload_pages,
+                ..self.policy.pages
             },
+            self.policy,
         )?;
         stream.set_cache_frames(self.cache_frames);
         let d = &self.data;
@@ -151,7 +144,10 @@ impl Forest {
             seeds,
             dependencies: bytemuck::cast_slice(&dependencies).into(),
             atlas: atlas::TilePool::default(),
-            shadows: Default::default(),
+            shadows: crate::render::vsm::ProxyCasters::new(crate::render::vsm::VsmConfig {
+                max_updates: self.policy.vsm_updates,
+                ..Default::default()
+            }),
             stream,
             groups: bytemuck::cast_slice(&groups).into(),
             chunks: bytemuck::cast_slice(&d.chunks).into(),
@@ -190,6 +186,30 @@ fn root(g: &mut FrameGraph, name: &str, data: &Arc<[u8]>) -> Resource {
     r
 }
 impl Technique for Forest {
+    fn prewarm_shaders(&self, shaders: &mut Vec<Shader>) {
+        self.inner.prewarm_shaders(shaders);
+        shaders.extend([
+            Shader::Compute(spv!("forest_stream_sky.comp")),
+            Shader::Compute(spv!("forest_stream_bvh.comp")),
+            Shader::Compute(spv!("forest_stream_cut.comp")),
+            Shader::Compute(spv!("forest_stream_depth.comp")),
+            Shader::Compute(spv!("forest_actor_depth.comp")),
+            Shader::Compute(spv!("forest_stream_feedback.comp")),
+            Shader::Compute(spv!("forest_stream_requests.comp")),
+            Shader::Compute(spv!("forest_stream_ranges.comp")),
+            Shader::Compute(spv!("forest_stream_draws.comp")),
+            Shader::Compute(spv!("forest_stream_resolve.comp")),
+            Shader::Compute(spv!("forest_actor_resolve.comp")),
+            Shader::Compute(spv!("vsm_mark.comp")),
+            Shader::Compute(spv!("vsm_actor_mark.comp")),
+            Shader::Compute(spv!("vsm_allocate.comp")),
+            Shader::Compute(spv!("vsm_clear.comp")),
+            Shader::Compute(spv!("vsm_raster.comp")),
+            Shader::Mesh(spv!("forest_brick.mesh"), spv!("forest_brick.frag")),
+            Shader::Mesh(spv!("forest_stream.mesh"), spv!("forest_stream.frag")),
+            Shader::Mesh(spv!("region_grass.mesh"), spv!("forest_stream.frag")),
+        ]);
+    }
     fn residency_views(&self, camera: Camera, out: &mut Vec<Vec3>) {
         out.push(camera.eye());
     }
@@ -217,7 +237,7 @@ impl Technique for Forest {
         let vp = s.view_projection();
         let visible = |p: &&crate::scene::regions::Proxy| {
             let local = p.model.w_axis.truncate() + Vec3::Y * 3.;
-            if local.distance_squared(s.camera.eye()) > world::TREE_DISTANCE.powi(2) {
+            if local.distance_squared(s.camera.eye()) > self.policy.woodland.tree_distance.powi(2) {
                 return false;
             }
             let q = vp * local.extend(1.);
@@ -250,9 +270,7 @@ impl Technique for Forest {
         let stats = g.input("Forest drawn primitives", vec![0; 30 * 4]);
         let mut metrics = [0u32; 11];
         if let Some(a) = state.as_mut() {
-            let view = a
-                .stream
-                .bind_view(&mut g, s.stream_adapter, !s.secondary_view)?;
+            let view = a.stream.bind_frame(&mut g, s)?;
             let mut units: Vec<_> = view
                 .parts
                 .iter()
@@ -301,7 +319,7 @@ impl Technique for Forest {
                     },
                 );
                 let n_groups = self.data.groups.len() as u32;
-                let fade = world::TREE_DISTANCE.to_bits();
+                let fade = self.policy.woodland.tree_distance.to_bits();
                 let mut params =
                     bytemuck::cast_slice(&s.view_projection().to_cols_array()).to_vec();
                 params.extend(bytemuck::bytes_of(
