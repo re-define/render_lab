@@ -2,7 +2,7 @@
 //! Light-space bins include off-camera casters and survive a placement's coarse/fine ID change.
 use super::*;
 use crate::{
-    render::{MeshId, SceneLayers, clusters, post::ColorEncoding, vertex_matrix},
+    render::{MeshId, SceneLayers, clusters, vertex_matrix},
     scene::{Entity, Id, LightKind, Mesh, World},
 };
 use anyhow::ensure;
@@ -536,26 +536,7 @@ impl RegionalCasters {
     pub fn draw(&self, g: &mut FrameGraph, s: &Snapshot, layers: SceneLayers) -> Result<()> {
         let stats = g.input("Regional sun shadow counters", vec![0; 116]);
         let map = self.map(g, s, layers.depth, stats)?;
-        let shader: &'static [u8] = if layers.color.encoding == ColorEncoding::LinearRgba32 {
-            spv!("regional_vsm_resolve_hdr.comp")
-        } else {
-            spv!("regional_vsm_resolve.comp")
-        };
-        dispatch_vsm_compute(
-            g,
-            "Resolve streamed sun shadows",
-            shader,
-            &[
-                (layers.ids, SAMPLE),
-                (layers.depth, SAMPLE),
-                (layers.color.resource, RW),
-                (map.frame, R),
-                (map.table, R),
-                (map.pool, R),
-                (stats, RW),
-            ],
-            [s.extent[0].div_ceil(8), s.extent[1].div_ceil(8), 1],
-        );
+        map.resolve(g, s, layers, SunReceivers::Regional { counters: stats });
         g.pass(
             "Read regional sun shadow coverage",
             Op::Counters {

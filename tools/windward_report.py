@@ -20,7 +20,7 @@ RECORD_TIMINGS = (
 REGION_GAUGES = (
     "pages", "pending", "coarse_cells", "detailed_cells", "visual_cells",
     "partial_cells", "missing_visual", "uncovered_cells", "failed_pages",
-    "blocked_actors", "active", "proxies", "payload_bytes",
+    "blocked_actors", "active", "proxies", "payload_bytes", "deferred_rows", "proxy_pages_checked",
     "visual_sectors", "missing_visual_sectors", "visual_sector_bytes", "coarse_package_rows",
 )
 # Residency resets these at every advance. payload_bytes above is resident memory.

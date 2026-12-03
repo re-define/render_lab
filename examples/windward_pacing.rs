@@ -246,6 +246,7 @@ fn main() -> Result<()> {
         if let Some(c) = counts {
             record["uncovered_cells"] = c.uncovered_cells.into();
             record["failed_pages"] = c.failed_pages.into();
+            record["deferred_rows"] = c.deferred_rows.into();
             record["proxy_pages_checked"] = c.proxy_pages_checked.into();
             record["actor_migrations"] = c.actor_migrations.into();
             record["active_entities"] = c.active.into();

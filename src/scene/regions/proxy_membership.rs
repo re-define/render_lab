@@ -9,52 +9,36 @@ pub(super) fn key_bounds(keys: impl Iterator<Item = Id>) -> Option<[Id; 2]> {
 
 #[derive(Default)]
 pub(super) struct ProxyMembership {
-    live: crate::scene::IdMap<bool>,
+    live_revision: u64,
     saved_revision: u64,
 }
 impl ProxyMembership {
-    pub(super) fn changes(&self, world: &World, index: &WorldIndex) -> (Self, bool, Vec<Id>) {
-        let mut next = crate::scene::IdMap::default();
-        next.reserve(world.region_live.len());
+    pub(super) fn changes(&self, world: &World) -> (Self, bool, Vec<Id>) {
+        let live = &world.entities.proxy_edits;
+        let saved = &world.region_changes.edits;
         let mut changed = Vec::new();
-        for (&id, live) in &world.region_live {
-            let hides_coarse = index.is_actor(live.prototype)
-                || world
-                    .entities
-                    .get(&id)
-                    .is_some_and(|e| e.instance.is_some());
-            if self.live.get(&id) != Some(&hides_coarse) {
-                changed.push(id);
-            }
-            next.insert(id, hides_coarse);
+        let full = live.changed_since(self.live_revision, &mut changed)
+            || saved.changed_since(self.saved_revision, &mut changed);
+        if !full {
+            changed.sort_unstable();
+            changed.dedup();
         }
-        changed.extend(
-            self.live
-                .keys()
-                .filter(|id| !next.contains_key(id))
-                .copied(),
-        );
-        let saved_changed = world
-            .region_changes
-            .changed_since(self.saved_revision, &mut changed);
-        changed.sort_unstable();
         (
             Self {
-                live: next,
-                saved_revision: world.region_changes.revision,
+                live_revision: live.revision,
+                saved_revision: saved.revision,
             },
-            saved_changed,
+            full,
             changed,
         )
     }
 }
 impl ProxyPage {
-    pub(super) fn needs_membership_check(&self, saved_changed: bool, changed: &[Id]) -> bool {
+    pub(super) fn needs_membership_check(&self, full: bool, changed: &[Id]) -> bool {
         self.keys.is_some_and(|[lo, hi]| {
-            saved_changed
-                || changed
-                    .get(changed.partition_point(|&id| id < lo))
-                    .is_some_and(|&id| id <= hi)
+            full || changed
+                .get(changed.partition_point(|&id| id < lo))
+                .is_some_and(|&id| id <= hi)
         })
     }
 }

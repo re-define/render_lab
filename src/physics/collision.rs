@@ -110,7 +110,7 @@ impl Capsule {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Bounds {
     pub lo: Vec3,
     pub hi: Vec3,

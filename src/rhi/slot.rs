@@ -56,24 +56,32 @@ impl FrameSlot {
                 graph.scratch_owners.get(&Resource(i)).copied(),
             )
         });
-        if self.layout.len() == graph.resources.len()
-            && self
-                .layout
-                .iter()
-                .zip(bindings.clone())
-                .all(|(key, (name, owner))| key.label == name && key.owner == owner)
-        {
+        let prefix = self
+            .layout
+            .iter()
+            .zip(bindings.clone())
+            .take_while(|(key, (name, owner))| key.label == *name && key.owner == *owner)
+            .count();
+        if prefix == self.layout.len() && prefix == graph.resources.len() {
             return;
         }
 
         // An inserted pass may shift every following descriptor index. Rebind by identity
         // before checking Vulkan usage, storage shape, and byte range in Backend::prepare.
         let mut available = std::mem::take(&mut self.idle);
-        for (key, item) in self.layout.drain(..).zip(self.resources.drain(..)) {
+        for (key, item) in self
+            .layout
+            .drain(prefix..)
+            .zip(self.resources.drain(prefix..))
+        {
             available.insert(key, (item, self.epoch));
         }
         let mut occurrences = HashMap::new();
-        for (name, owner) in bindings {
+        // Count duplicate names in the retained prefix so suffix identities remain stable.
+        for binding in bindings.clone().take(prefix) {
+            *occurrences.entry(binding).or_insert(0) += 1;
+        }
+        for (name, owner) in bindings.skip(prefix) {
             let next = occurrences.entry((name, owner)).or_insert(0);
             let key = BindingKey {
                 label: name.into(),
@@ -102,7 +110,7 @@ impl FrameSlot {
             }
         });
         self.idle = available;
-        self.heap.slots.fill(None);
+        self.heap.slots[prefix..].fill(None);
     }
 }
 

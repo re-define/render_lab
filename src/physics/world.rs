@@ -546,12 +546,20 @@ pub(super) fn publish_snapshot(
         );
         terrain_active.push(active);
     }
-    let terrain_index = if let Some(previous) = last
-        && binding
+    // A box or actor joining can renumber transform slots without changing the terrain BVH.
+    // Its leaves index the terrain array; compare the old and new mappings independently.
+    let terrain_index = if let Some(previous) = snapshot
+        && previous.binding.terrain.len() == binding.terrain.len()
+        && previous
+            .binding
             .terrain
             .iter()
-            .all(|t| previous.transforms[t.node] == transforms[t.node])
-    {
+            .zip(&binding.terrain)
+            .all(|(old, new)| {
+                old.id == new.id
+                    && old.local_bounds == new.local_bounds
+                    && previous.transforms[old.node] == transforms[new.node]
+            }) {
         previous.terrain_index.clone()
     } else {
         let bounds: Vec<_> = binding
@@ -586,4 +594,61 @@ pub(super) fn publish_snapshot(
             terrain_index,
         },
     )
+}
+
+#[cfg(test)]
+mod terrain_index_tests {
+    use super::*;
+    use crate::{
+        engine::{FixedDomain, Schedule},
+        scene::Entity,
+    };
+
+    fn index(world: &World) -> Arc<BoxIndex> {
+        world.simulation_resources[queries::WORLD_QUERY]
+            .downcast_ref::<CollisionWorld>()
+            .unwrap()
+            .terrain_index
+            .clone()
+    }
+
+    #[test]
+    fn terrain_bvh_survives_box_rebind_but_tracks_terrain_edits() -> Result<()> {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build()?;
+        let mut w = World::default();
+        let extra = w.spawn(Entity::default());
+        let terrain = w.spawn(Entity::default());
+        let mut field = HeightField {
+            size: [2, 2],
+            spacing: glam::Vec2::ONE,
+            layers: u32::MAX,
+            heights: vec![0.; 4].into(),
+        };
+        w.set_heightfield(terrain, field.clone())?;
+        let mut schedule = Schedule::default();
+        let step = std::time::Duration::from_millis(125);
+        queries::register_queries(
+            &mut schedule,
+            FixedDomain {
+                name: "terrain_test",
+                step,
+                max_steps: 1,
+            },
+        )?;
+        let mut w = Arc::new(w);
+        schedule.tick(&mut w, 0.125, &pool)?;
+        let before = index(&w);
+        Arc::make_mut(&mut w).set_box_collider(extra, BoxCollider::default())?;
+        schedule.tick(&mut w, 0.125, &pool)?;
+        assert!(Arc::ptr_eq(&before, &index(&w)));
+        field.heights = vec![4.; 4].into();
+        Arc::make_mut(&mut w).set_heightfield(terrain, field)?;
+        schedule.tick(&mut w, 0.125, &pool)?;
+        let raised = index(&w);
+        assert!(!Arc::ptr_eq(&before, &raised));
+        Arc::make_mut(&mut w).set_local(terrain, Mat4::from_translation(Vec3::X))?;
+        schedule.tick(&mut w, 0.125, &pool)?;
+        assert!(!Arc::ptr_eq(&raised, &index(&w)));
+        Ok(())
+    }
 }

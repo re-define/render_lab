@@ -49,7 +49,7 @@ pub(super) const MODULE: Registration = Registration {
         let view = View::for_world(world)?;
         let mut shadows = view.shadow()?;
         shadows.max_updates = crate::streaming::settings::Settings::load()?.vsm_updates;
-        composition::install_skinned_vsm(a, shadows);
+        a.visibility.install_skinned_vsm(shadows);
         a.camera = Some(camera(0.0));
         a.camera_route = Some(CameraRoute {
             seconds: view.tour_seconds,

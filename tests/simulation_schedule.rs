@@ -876,3 +876,49 @@ fn multi_rate_clocks_overlap_frame_systems_and_interleave_world_time() -> Result
     }
     Ok(())
 }
+
+#[test]
+fn failed_substep_restores_the_original_mesh_allocation() -> Result<()> {
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
+    let mut world = Arc::new(World::demo());
+    let (&id, original) = world
+        .entities
+        .iter()
+        .find_map(|(id, e)| e.mesh.as_ref().map(|mesh| (id, mesh.clone())))
+        .unwrap();
+    let deform = task(
+        "deform",
+        &[],
+        &[SimulationData::Mesh],
+        &[SimulationData::Mesh],
+        move |cx, _| {
+            let mut mesh = cx.mesh(id)?.unwrap().clone();
+            mesh.positions[0][0] += 1.;
+            cx.set_mesh(id, Arc::new(mesh))
+        },
+    );
+    let fail = task(
+        "after deformation",
+        &["deform"],
+        &[SimulationData::Mesh],
+        &[],
+        move |cx, _| {
+            anyhow::ensure!(cx.mesh(id)?.is_some(), "missing deformed mesh");
+            anyhow::bail!("test rollback")
+        },
+    );
+    let mut schedule = Schedule::default();
+    schedule.fixed_stage(Duration::from_millis(100), 1, vec![deform, fail])?;
+    assert!(
+        schedule
+            .tick(&mut world, 0.1, &pool)
+            .unwrap_err()
+            .to_string()
+            .contains("test rollback")
+    );
+    assert!(Arc::ptr_eq(
+        world.entities[&id].mesh.as_ref().unwrap(),
+        &original
+    ));
+    Ok(())
+}

@@ -29,6 +29,8 @@ pub enum SimulationData {
     LocalTransform,
     /// Access restricted to the IDs supplied by SimulationSystem::transform_targets.
     LocalTransformsById,
+    /// Vertex data on mesh asset entities, including instance-local morph outputs.
+    Mesh,
     Component(&'static str),
     Resource(&'static str),
 }
@@ -50,6 +52,7 @@ impl fmt::Display for SimulationData {
             Self::World => f.write_str("World"),
             Self::LocalTransform => f.write_str("LocalTransform"),
             Self::LocalTransformsById => f.write_str("entity local transforms"),
+            Self::Mesh => f.write_str("mesh geometry"),
             Self::Component(key) => write!(f, "component {key}"),
             Self::Resource(key) => write!(f, "resource {key}"),
         }

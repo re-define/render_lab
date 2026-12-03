@@ -9,7 +9,7 @@ use rayon::ThreadPool;
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     },
     thread::{self, JoinHandle},
@@ -90,7 +90,22 @@ struct Shared {
     generation: AtomicU64,
 }
 
+/// Owns the single waiting snapshot slot until the render thread dequeues it.
+pub(super) struct Admission(Arc<AtomicBool>);
+impl Admission {
+    pub(super) fn reserve(slot: &Arc<AtomicBool>) -> Option<Self> {
+        slot.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(slot.clone()))
+    }
+}
+impl Drop for Admission {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 pub(super) struct Pipeline {
+    admission: Arc<AtomicBool>,
     shared: Arc<Shared>,
     input: Option<SyncSender<Input>>,
     threads: Vec<JoinHandle<()>>,
@@ -116,6 +131,7 @@ impl Pipeline {
                 .spawn(move || run_rhi(plans, ready, &shared, settings))?
         };
         let mut pipeline = Self {
+            admission: Default::default(),
             shared,
             input: Some(input),
             threads: vec![rhi],
@@ -131,6 +147,13 @@ impl Pipeline {
             .spawn(move || run_render(scenes, out, &shared, adapter, atomic64, rays, &pipelines))?;
         pipeline.threads.push(render);
         Ok((pipeline, device))
+    }
+    pub(super) fn admit(&self, secondary: bool) -> Option<Admission> {
+        let reports = self.completions();
+        if reports.full(false) || (secondary && reports.full(true)) {
+            return None;
+        }
+        Admission::reserve(&self.admission)
     }
     pub(super) fn completions(&self) -> &Completions {
         &self.shared.completions

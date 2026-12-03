@@ -16,9 +16,7 @@ pub struct Override {
 #[serde(transparent)]
 pub struct Changes {
     #[serde(skip)]
-    pub(super) revision: u64,
-    #[serde(skip)]
-    edits: std::collections::VecDeque<(u64, Id)>,
+    pub(super) edits: crate::scene::changes::IdChanges,
     pub(super) records: BTreeMap<Id, Option<Override>>,
     #[serde(skip)]
     cells: BTreeMap<[i64; 2], BTreeSet<Id>>,
@@ -39,28 +37,14 @@ impl<'de> Deserialize<'de> for Changes {
     }
 }
 impl Changes {
-    pub(super) fn changed_since(&self, revision: u64, changed: &mut Vec<Id>) -> bool {
-        if revision == self.revision {
-            return false;
-        }
-        let Some(start) = self.edits.iter().position(|&(from, _)| from == revision) else {
-            return true;
-        };
-        changed.extend(self.edits.iter().skip(start).map(|&(_, id)| id));
-        false
-    }
-
-    fn touch(&mut self, id: Id) {
-        // A stale or divergent observer falls back to checking all resident proxy pages.
-        const RECENT_EDITS: usize = 128;
-        if self.edits.len() == RECENT_EDITS {
-            self.edits.pop_front();
-        }
-        self.edits.push_back((self.revision, id));
-        // Unique across separately edited world snapshots and reloads.
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        self.revision = NEXT.fetch_add(1, Ordering::Relaxed);
+    pub(in crate::scene) fn contains_component(&self, key: &str) -> bool {
+        self.records.values().flatten().any(|delta| {
+            delta.entity.components.contains_key(key)
+                || delta
+                    .members
+                    .values()
+                    .any(|member| member.components.contains_key(key))
+        })
     }
     pub(in crate::scene) fn is_empty(&self) -> bool {
         self.records.is_empty()
@@ -85,7 +69,7 @@ impl Changes {
         let Some(delta) = self.records.remove(id) else {
             return;
         };
-        self.touch(*id);
+        self.edits.touch(*id);
         if let Some(v) = delta {
             self.wide.remove(id);
             for cell in Self::changed_cells(&v) {
@@ -126,7 +110,7 @@ impl Changes {
             }
         }
         self.records.insert(id, delta);
-        self.touch(id);
+        self.edits.touch(id);
     }
     pub(super) fn near(&self, sources: &[Vec3], radius: f32, origin: [i64; 2]) -> BTreeSet<Id> {
         let mut ids = BTreeSet::new();

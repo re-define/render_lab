@@ -69,6 +69,26 @@ pub struct Mesh {
 }
 
 impl Mesh {
+    pub(crate) fn validate_streams(&self, id: Id) -> Result<()> {
+        let n = self.positions.len();
+        ensure!(
+            self.indices.len().is_multiple_of(3) && self.indices.iter().all(|&i| (i as usize) < n),
+            "entity {id}: invalid triangle indices"
+        );
+        ensure!(
+            [
+                self.normals.len(),
+                self.uv.len(),
+                self.joints.len(),
+                self.weights.len()
+            ]
+            .iter()
+            .all(|&l| l == 0 || l == n)
+                && self.joints.len() == self.weights.len(),
+            "entity {id}: inconsistent vertex streams"
+        );
+        Ok(())
+    }
     pub fn edges(&self) -> Vec<Edge> {
         let mut edges: BTreeMap<[u32; 2], Vec<u32>> = BTreeMap::new();
         for (face, tri) in self.indices.chunks_exact(3).enumerate() {
@@ -171,32 +191,53 @@ pub struct Instance {
     pub material: Option<Id>,
     pub outline: bool,
 }
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Entity {
-    pub name: String,
-    pub parent: Option<Id>,
-    pub local: Mat4,
-    pub instance: Option<Instance>,
-    pub mesh: Option<Arc<Mesh>>,
+// Save a row with either its raw components or a borrowed view of its typed columns.
+// Both paths must have exactly the same fields, order and omission rules.
+macro_rules! entity_fields {
+    ($( $(#[$attr:meta])* $name:ident: $ty:ty, )*) => {
+        #[derive(Clone, Default, Serialize, Deserialize)]
+        #[serde(default)]
+        pub struct Entity {
+            $( $(#[$attr])* pub $name: $ty, )*
+            pub components: ComponentSet,
+        }
+
+        impl Entity {
+            fn serialize_with_components<S: serde::Serializer>(
+                &self, components: impl Serialize, serializer: S,
+            ) -> Result<S::Ok, S::Error> {
+                #[derive(Serialize)]
+                struct Row<'a, C> {
+                    $( $(#[$attr])* $name: &'a $ty, )*
+                    components: C,
+                }
+                Row { $( $name: &self.$name, )* components }.serialize(serializer)
+            }
+        }
+    };
+}
+entity_fields! {
+    name: String,
+    parent: Option<Id>,
+    local: Mat4,
+    instance: Option<Instance>,
+    mesh: Option<Arc<Mesh>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub geometry_assets: Option<Arc<GeometryAssets>>,
-    pub texture: Option<Arc<Texture>>,
+    geometry_assets: Option<Arc<GeometryAssets>>,
+    texture: Option<Arc<Texture>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gaussian_payload: Option<Arc<Vec<u8>>>,
-    pub material: Option<Material>,
+    gaussian_payload: Option<Arc<Vec<u8>>>,
+    material: Option<Material>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub light: Option<Light>,
-    pub skin: Option<Skin>,
-    pub skin_binding: Option<Id>,
-    pub animation: Option<Arc<Vec<Track>>>,
-    pub meshlets: Option<Arc<Vec<Meshlet>>>,
-    pub hierarchy: Option<Arc<Vec<ClusterNode>>>,
-    pub topology: Option<Arc<Vec<Edge>>>,
+    light: Option<Light>,
+    skin: Option<Skin>,
+    skin_binding: Option<Id>,
+    animation: Option<Arc<Vec<Track>>>,
+    meshlets: Option<Arc<Vec<Meshlet>>>,
+    hierarchy: Option<Arc<Vec<ClusterNode>>>,
+    topology: Option<Arc<Vec<Edge>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub plant: Option<Arc<PlantGeometry>>,
-    // Namespaced plugin components round-trip even when their systems are absent.
-    pub components: ComponentSet,
+    plant: Option<Arc<PlantGeometry>>,
 }
 impl Instance {
     pub fn new(mesh: Id, material: Option<Id>) -> Self {
@@ -205,30 +246,6 @@ impl Instance {
             geometry_assets: None,
             material,
             outline: false,
-        }
-    }
-}
-impl Default for Entity {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            parent: None,
-            local: Mat4::IDENTITY,
-            instance: None,
-            mesh: None,
-            geometry_assets: None,
-            texture: None,
-            gaussian_payload: None,
-            material: None,
-            light: None,
-            skin: None,
-            skin_binding: None,
-            animation: None,
-            meshlets: None,
-            hierarchy: None,
-            topology: None,
-            plant: None,
-            components: ComponentSet::default(),
         }
     }
 }
@@ -427,18 +444,7 @@ impl World {
                 t.validate().with_context(|| format!("entity {id}"))?;
             }
             if let Some(m) = &e.mesh {
-                let n = m.positions.len();
-                ensure!(
-                    m.indices.len() % 3 == 0 && m.indices.iter().all(|&i| (i as usize) < n),
-                    "entity {id}: invalid triangle indices"
-                );
-                ensure!(
-                    [m.normals.len(), m.uv.len(), m.joints.len(), m.weights.len()]
-                        .iter()
-                        .all(|&l| l == 0 || l == n)
-                        && m.joints.len() == m.weights.len(),
-                    "entity {id}: inconsistent vertex streams"
-                );
+                m.validate_streams(id)?;
             }
             if let Some(s) = &e.skin {
                 ensure!(

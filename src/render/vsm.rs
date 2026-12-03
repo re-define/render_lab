@@ -85,6 +85,71 @@ pub struct VirtualShadowMap {
     pub pool: Resource,
 }
 
+/// Receiver policy determines the shader and its counter ABI. Both paths consume the same map.
+pub(crate) enum SunReceivers {
+    Skinned,
+    Regional { counters: Resource },
+}
+
+impl VirtualShadowMap {
+    pub(crate) fn resolve(
+        self,
+        g: &mut FrameGraph,
+        snapshot: &Snapshot,
+        layers: super::SceneLayers,
+        receivers: SunReceivers,
+    ) {
+        let mut bindings = vec![
+            (layers.ids, SAMPLE),
+            (layers.depth, SAMPLE),
+            (layers.color.resource, RW),
+            (self.frame, R),
+            (self.table, R),
+            (self.pool, R),
+        ];
+        let hdr = layers.color.encoding == super::post::ColorEncoding::LinearRgba32;
+        let (phase, name, shader): (_, _, &'static [u8]) = match receivers {
+            SunReceivers::Skinned => (
+                PassPhase::Shade,
+                "Apply dynamic VSM sun shadows",
+                if hdr {
+                    spv!("city_vsm_resolve_hdr.comp")
+                } else {
+                    spv!("city_vsm_resolve.comp")
+                },
+            ),
+            SunReceivers::Regional { counters } => {
+                bindings.push((counters, RW));
+                (
+                    PassPhase::Lighting,
+                    "Resolve streamed sun shadows",
+                    if hdr {
+                        spv!("regional_vsm_resolve_hdr.comp")
+                    } else {
+                        spv!("regional_vsm_resolve.comp")
+                    },
+                )
+            }
+        };
+        g.pass_in(
+            phase,
+            name,
+            Op::Compute {
+                program: Dispatch {
+                    shader: Shader::Compute(shader),
+                    bindings,
+                    push: vec![],
+                },
+                groups: [
+                    snapshot.extent[0].div_ceil(8),
+                    snapshot.extent[1].div_ceil(8),
+                    1,
+                ],
+            },
+        );
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Bin {
     pub members: Vec<u32>,

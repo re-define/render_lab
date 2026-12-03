@@ -9,9 +9,10 @@
 | 模块文件 | 参数及作用范围 |
 | --- | --- |
 | [engine.json](../config/engine.json) | 自动选择 worker 数的上下限、RHI 等待帧与空闲流送轮询时间（毫秒）。显式的 `RENDER_LAB_WORKERS` 可覆盖自动选择。 |
-| [rhi.json](../config/rhi.json) | `transient_buffer_quantum_bytes` 指定保留容量的瞬态工作缓冲的最大分档步长，单位为字节，默认 4 MiB。小于四分之一步长的请求按需分配，中等请求采用较小档位。已有容量超过当前需求的两倍时会缩容。设为 0 可恢复精确尺寸和原有别名规划。设备后端启动时读取。 |
+| [rhi.json](../config/rhi.json) | `transient_buffer_quantum_bytes` 是可复用缓冲的分档上限，单位为字节。独占大缓冲可在预算内预留 25% 增长空间。`retired_buffer_mib` 限制后台等待释放的独占缓冲字节，默认 256 MiB，设为 0 时同步释放。待释放的分配仍计入内存用量。 |
 | [citadel.json](../config/citadel.json) | 新建 Citadel 的人口、巡游时长、层开关、灯光、GI、植被、VSM 基础尺度、区域视距与簇页预算。`--npcs` 可单次覆盖人口。 |
-| [streaming.json](../config/streaming.json) | 区域激活与保留半径、行提升时间与数量、GPU 页池与重试预算、VSM 更新页数、森林的建场默认值。 |
+| [streaming.json](../config/streaming.json) | `regions` 管理视距、接触预取、区域任务并发和 CPU 暂存额度。`rows_per_tick` 和 `row_budget_ms` 限制单次驻留更新的实体切换工作。`shared` 与场景页设置共同限制 GPU 页读取、复制、阴影更新和常驻量。 |
+| [highlands.json](../config/highlands.json) | Highlands 的世界原点、格数、放置和地形扇区大小、开场细化上限、视距、路上居民密度、太阳阴影与簇页预算。 |
 | [windward-reach.json](../config/windward-reach.json) | 潮汐堤道的世界原点、格数、可视与预取距离、行走速度以及镜头和信标的周期。 |
 | [windward-shadows.json](../config/windward-shadows.json) | 区域太阳阴影的最细页宽和单网格投影轮廓的三角形目标数。每帧可更新的页数受 streaming.json 的阴影预算约束。 |
 | [windward-residents.json](../config/windward-residents.json) | 巡检员起点、巡逻范围、步速和步幅，货箱的位置和质量，以及沿线每个格的居民人数、人行带中心、速度区间和巡游半径。烘焙目录按生效的居民参数与原型内容选择。 |

@@ -2,6 +2,7 @@ mod assembly;
 pub mod cartoon;
 pub mod citadel;
 pub mod city;
+pub(crate) mod commands;
 pub mod composition;
 pub mod effects;
 pub mod gaussian;
@@ -44,13 +45,7 @@ impl WorldLoader for ExperimentWorldLoader {
     }
 
     fn configure(&self, world: &World, ctx: &TransitionContext) -> Result<ConfiguredWorld> {
-        SceneConfiguration::for_context(
-            world,
-            &ctx.tasks,
-            ctx.ray_caps,
-            &ctx.pipelines,
-            ctx.pager.clone(),
-        )
+        SceneConfiguration::for_context(world, ctx)
     }
 }
 

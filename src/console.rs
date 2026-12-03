@@ -1,8 +1,7 @@
 //! Shared debug commands for the GPUI console and integration tests.
 use crate::{
     engine::{Engine, TransitionOutcome},
-    experiments::{self, cartoon, gaussian, motion, restir, texture, vegetation},
-    import,
+    experiments, import,
     render::{
         Camera, clusters, ibl,
         post::{DebugView, Mode},
@@ -18,22 +17,38 @@ mod lights;
 mod memory;
 mod object;
 
-const HELP: &str = concat!(
-    "open/map [NAME|PATH|list|status|preload|cancel] · regions [status] · rebase [here|X Z|auto [CELLS|off]] · ",
-    "clip list/pause/resume/switch/rate/signal · ",
-    "fit · camera [orbit/fly/toggle/speed/pos/target/angles/distance/near] · pause · rdg · timeline FILE.json · hud on/off · post off/taa/dlss/dlaa/reset/status",
-    " · post view motion/reprojection/off · stats · schedule [profile on/off] · tick [MODULE HZ/frame/default] · interp [on/off/status] · simlod [status/off/on [FULL_M MEDIUM_M]]",
-    " · memory idle/alloc/driver [NAME or #OWNER] · light list/point/sun/move/aim/power/color/sky/enable/angular-radius · import/save/load PATH · lod PIXELS",
-    " · lodview on/off · vegetation auto/triangles/voxels/raster/pixels/cache/shadows/wind/time/view/camera",
-    " · audio status/play/stop/volume/cues · hair status/wind/stiffness/head/view/reset",
-    " · control [ENTITY] · drive SIDE FORWARD [camera] [orient|strafe] · motion SPEED TURN [STRAFE] · motionroot controller/clip · motionsearch kd/scan · motionbudget N/off · record PATH · stoprecord",
-    " · contact status/physics/auto/manual/target/hand/grip/limbs/feet/view/action/graph/param/inject · contact mode free/contact · contact gravity G · contact impulse J · contact spin DEG/S",
-    " · toon outline/width/light/threshold/sdf/view · texture neural/original/stats",
-    " · gaussian load/tile/bvh/compact-tile/compact-bvh/scan/original/stats",
-    " · object [ID [static|movable off|query|simulated] | velocity X Y Z | drive SPEED/off | impulse JX JY JZ [at PX PY PZ]]",
-    " · restir gi/uniform/ris/reuse/reference/rays/denoise/source/lights/candidates/samples/ev/camera/history-stats",
-    " · ibl ev/yaw/view/sky · effect restart/time SECONDS · rays hardware/software/normals/distance/off · feature forest/water/actor/ibl/restir on/off",
-);
+const CORE_HELP: &[&str] = &[
+    "open/map [NAME|PATH|list|status|preload|cancel]",
+    "regions [status]",
+    "rebase [here|X Z|auto [CELLS|off]]",
+    "clip list/pause/resume/switch/rate/signal",
+    "fit",
+    "camera [orbit/fly/toggle/speed/pos/target/angles/distance/near]",
+    "pause",
+    "rdg",
+    "timeline FILE.json",
+    "hud on/off",
+    "post off/taa/dlss/dlaa/reset/status",
+    "post view motion/reprojection/off",
+    "stats",
+    "schedule [profile on/off]",
+    "tick [MODULE HZ/frame/default]",
+    "interp [on/off/status]",
+    "simlod [status/off/on [FULL_M MEDIUM_M]]",
+    "memory idle/alloc/driver [NAME or #OWNER]",
+    "light list/point/sun/move/aim/power/color/sky/enable/angular-radius",
+    "import/save/load PATH",
+    "lod PIXELS",
+    "lodview on/off",
+    "audio status/play/stop/volume/cues",
+    "control [ENTITY]",
+    "drive SIDE FORWARD [camera] [orient|strafe]",
+    "record PATH",
+    "stoprecord",
+    "object [ID [static|movable off|query|simulated] | velocity X Y Z | drive SPEED/off | impulse JX JY JZ [at PX PY PZ]]",
+    "ibl ev/yaw/view/sky",
+    "rays hardware/software/normals/distance/off",
+];
 
 pub struct Console {
     pub recording: Option<crate::recording::LiveRecording>,
@@ -71,7 +86,14 @@ impl Console {
             .and_then(|s| s.strip_suffix('"'))
             .unwrap_or(arg);
         match verb {
-            "help" => return Ok(HELP.into()),
+            "help" => {
+                return Ok(CORE_HELP
+                    .iter()
+                    .copied()
+                    .chain(experiments::commands::help())
+                    .collect::<Vec<_>>()
+                    .join(" · "));
+            }
             "clip" => {
                 return crate::animation::playback::command(Arc::make_mut(&mut engine.world), arg);
             }
@@ -182,20 +204,6 @@ impl Console {
                     engine.movement.candidates(&engine.world)
                 ));
             }
-            "hair" => {
-                let mut reply =
-                    crate::experiments::hair::command(Arc::make_mut(&mut engine.world), arg)?;
-                if matches!(arg, "" | "status")
-                    && let Some(ppm) = engine.last_counter(crate::experiments::hair::STRETCH)
-                {
-                    reply.push_str(&format!(
-                        " · last rendered peak stretch {:.2}%",
-                        ppm as f64 / 10_000.
-                    ));
-                }
-                return Ok(reply);
-            }
-            "contact" => return motion::silver::contact::command(engine, arg),
             "tick" => {
                 let mut words = arg.split_whitespace();
                 if let Some(name) = words.next() {
@@ -509,57 +517,13 @@ impl Console {
                 engine.post.reset();
                 return Ok(format!("Ray inspection {arg}"));
             }
-            "feature" => return experiments::composition::command(engine, arg),
-            "effect" => return experiments::effects::command(engine, arg),
-            "toon" => return cartoon::command(engine, arg),
             "light" => return lights::command(engine, arg),
-            "vegetation" => return vegetation::command(engine, arg),
-            "gaussian" => return gaussian::command(engine, arg),
-            "texture" => return texture::command(engine, arg),
             "ibl" => return ibl::command(engine, arg),
-            "restir" => return restir::command(engine, arg),
-            "motionbudget" => {
-                if !arg.is_empty() {
-                    let limit = if arg == "off" {
-                        None
-                    } else {
-                        Some(
-                            arg.parse()
-                                .context("motionbudget requires a positive actor count or off")?,
-                        )
-                    };
-                    engine
-                        .extraction
-                        .set_visual_pose_budget(limit, motion::silver::cosmetic_pose);
+            _ => {
+                if let Some(reply) = experiments::commands::execute(engine, verb, arg)? {
+                    return Ok(reply);
                 }
-                return Ok(format!(
-                    "Visual pose budget {:?}; {} cosmetic actors held at the last snapshot",
-                    engine.extraction.visual_pose_budget(),
-                    engine.extraction.held_visual_actors()
-                ));
             }
-            "motionroot" => {
-                let target = engine.movement.target(&engine.world);
-                motion::silver::set_root_source(Arc::make_mut(&mut engine.world), target, arg)?;
-            }
-            "motionsearch" => motion::silver::set_search(Arc::make_mut(&mut engine.world), arg)?,
-            "motion" => {
-                let values: Vec<f32> = arg
-                    .split_whitespace()
-                    .map(str::parse)
-                    .collect::<Result<_, _>>()?;
-                ensure!(
-                    (2..=3).contains(&values.len()),
-                    "motion SPEED TURN [STRAFE]"
-                );
-                motion::silver::set_goal(
-                    Arc::make_mut(&mut engine.world),
-                    values[0],
-                    values[1],
-                    values.get(2).copied().unwrap_or(0.),
-                )?;
-            }
-            _ => bail!("Unknown command '{verb}'. Type help."),
         }
         Ok(format!("{line} ✓"))
     }

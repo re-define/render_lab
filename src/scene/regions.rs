@@ -254,6 +254,8 @@ pub struct Counts {
     pub partial_cells: usize,
     /// Camera-interest cells without a ready placement page or a coarse representation.
     pub uncovered_cells: usize,
+    /// Eligible activation and hibernation work left by this tick’s row/time limits.
+    pub deferred_rows: usize,
     pub pages_dispatched: usize,
     pub pages_published: usize,
     pub published_bytes: usize,
@@ -1238,6 +1240,7 @@ impl Residency {
             }
         }
         let mut spawn = Vec::new();
+        let mut requested_activations = 0;
         let mut close = self.contact_pages(actors, self.policy.activate_radius);
         close.extend(npc_pages);
         for i in close {
@@ -1268,7 +1271,11 @@ impl Residency {
                 if !regional_actor(prototype) || near(model, shape, self.policy.activate_radius) {
                     required.push((id, footprint(shape, model)));
                 }
-                if !world.region_live.contains_key(&id) && spawn.len() < spawn_cap {
+                if !world.region_live.contains_key(&id) {
+                    requested_activations += 1;
+                    if spawn.len() == spawn_cap {
+                        continue;
+                    }
                     let mut e = prototype.entity.clone();
                     if let Some(field) = rows.fields.get(&row.prototype) {
                         e.components.insert(
@@ -1332,6 +1339,7 @@ impl Residency {
                 continue;
             }
             required.push((id, bounds));
+            requested_activations += 1;
             if spawn.len() < spawn_cap {
                 let mut original = d
                     .contact_original
@@ -1367,6 +1375,7 @@ impl Residency {
             }
             spawn_budget -= 1;
         }
+        let requested_departures = departing.len();
         let mut demote_budget = self.policy.rows_per_tick;
         for id in departing {
             if demote_budget == 0
@@ -1481,14 +1490,13 @@ impl Residency {
         let before_coarse = self.coarse_pages.len();
         self.coarse_pages.retain(|t, _| coarse.contains(t));
         let mut coarse_rebuild = before_coarse != self.coarse_pages.len();
-        let (next_membership, saved_changed, changed_ids) =
-            self.proxy_membership.changes(world, &self.index);
+        let (next_membership, full_check, changed_ids) = self.proxy_membership.changes(world);
         let mut proxy_pages_checked = 0;
         for &tile in &coarse {
             if self
                 .coarse_pages
                 .get(&tile)
-                .is_some_and(|p| !p.needs_membership_check(saved_changed, &changed_ids))
+                .is_some_and(|p| !p.needs_membership_check(full_check, &changed_ids))
             {
                 continue;
             }
@@ -1572,7 +1580,7 @@ impl Residency {
             if self
                 .proxy_pages
                 .get(&i)
-                .is_some_and(|p| !p.needs_membership_check(saved_changed, &changed_ids))
+                .is_some_and(|p| !p.needs_membership_check(full_check, &changed_ids))
             {
                 continue;
             }
@@ -1789,6 +1797,9 @@ impl Residency {
             cpu_staging_peak_bytes: self.staging.peak,
             cpu_staging_deferred: self.staging.deferred,
             prefetched_contact_pages,
+            deferred_rows: requested_activations - (spawn_cap - spawn_budget)
+                + requested_departures
+                - (self.policy.rows_per_tick - demote_budget),
             proxy_pages_checked,
             advance_us: 0,
             detailed_cells,

@@ -97,28 +97,25 @@ impl WorldLoader for DefaultWorldLoader {
     }
 
     fn restore(&self, world: &mut World) -> Result<()> {
-        crate::animation::playback::restore(world)?;
-        crate::render::clusters::archive::restore_world(world)?;
-        hydrate_portals(world)
+        super::assembly::restore(world)
     }
 
     fn configure(&self, world: &World, ctx: &TransitionContext) -> Result<ConfiguredWorld> {
         let mut schedule = Schedule::default();
-        crate::animation::playback::register(world, &mut schedule)?;
+        let mut movement = MovementControls::default();
+        super::assembly::install_simulation(world, &mut schedule, &mut movement, false)?;
+        movement.validate(world)?;
         schedule.restore_clocks(world)?;
         schedule.bind_transforms(world)?;
         let technique: Arc<dyn Technique> = Arc::new(crate::render::Forward::default());
         let materials = Arc::new(MaterialPrograms::default());
-        let mut shaders = Vec::new();
-        technique.prewarm_shaders(&mut shaders);
-        materials.prewarm_shaders(&mut shaders);
-        ctx.pipelines.warm_shaders(&shaders, &ctx.tasks)?;
+        super::assembly::prewarm(technique.as_ref(), &materials, &ctx.pipelines, &ctx.tasks)?;
         Ok(ConfiguredWorld {
             camera: Camera::fit(world)?,
             camera_route: None,
             materials,
             schedule,
-            movement: MovementControls::default(),
+            movement,
             technique,
             post_mode: post::configured_mode(world)?,
         })

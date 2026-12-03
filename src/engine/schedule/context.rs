@@ -207,6 +207,7 @@ impl<T: Clone + Serialize + Send + Sync + 'static> StagedBatch for TypedBatch<T>
 }
 
 pub(super) enum Change {
+    Mesh(Id, Arc<crate::scene::Mesh>),
     Pose(LocalPose),
     PublishedPose(Id, PoseLayout, Vec<Mat4>),
     RawComponent(Id, &'static str, Value),
@@ -264,6 +265,11 @@ impl Change {
         counts: Option<&mut super::CommitCounts>,
     ) -> Option<Undo> {
         Some(match self {
+            Self::Mesh(id, _) => {
+                let id = *id;
+                let prior = world.entities.get(&id)?.mesh.clone()?;
+                Undo::Other(Box::new(move |w| w.entities.replace_mesh(id, prior)))
+            }
             Self::Pose(pose) => {
                 let old = pose.previous(world);
                 if let Some(c) = counts {
@@ -399,6 +405,7 @@ impl Change {
             Self::Resource(key, value) => {
                 world.simulation_resources.insert(key, value);
             }
+            Self::Mesh(id, mesh) => world.entities.replace_mesh(id, mesh),
             Self::Whole(edit) => edit(world),
         }
     }
@@ -469,7 +476,10 @@ impl<'w> SystemContext<'w> {
                             prev.append(pose);
                             return;
                         }
-                        Change::TypedBatch(_) | Change::RawComponent(..) | Change::Resource(..) => {
+                        Change::TypedBatch(_)
+                        | Change::RawComponent(..)
+                        | Change::Resource(..)
+                        | Change::Mesh(..) => {
                             continue;
                         }
                         Change::PublishedPose(..) | Change::Whole(_) => break,
@@ -664,6 +674,28 @@ impl<'w> SystemContext<'w> {
         }
         self.changes
             .push(Change::PublishedPose(owner, layout, locals));
+        Ok(())
+    }
+    pub fn mesh(&self, id: Id) -> Result<Option<&'w crate::scene::Mesh>> {
+        self.access.require(SimulationData::Mesh, false)?;
+        Ok(self
+            .world
+            .entities
+            .get(&id)
+            .and_then(|row| row.mesh.as_deref()))
+    }
+    /// Replace existing geometry. Structural edits and asset creation require whole-world access.
+    pub fn set_mesh(&mut self, id: Id, mesh: Arc<crate::scene::Mesh>) -> Result<()> {
+        self.access.require(SimulationData::Mesh, true)?;
+        ensure!(
+            self.world
+                .entities
+                .get(&id)
+                .is_some_and(|row| row.mesh.is_some()),
+            "missing mesh entity {id}"
+        );
+        mesh.validate_streams(id)?;
+        self.changes.push(Change::Mesh(id, mesh));
         Ok(())
     }
     pub fn set_component(&mut self, id: Id, key: &'static str, value: Value) -> Result<()> {

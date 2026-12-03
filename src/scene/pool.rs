@@ -449,56 +449,13 @@ impl Serialize for EntityWithPool<'_> {
                 map.end()
             }
         }
-        #[derive(Serialize)]
-        struct Projected<'a> {
-            name: &'a str,
-            parent: &'a Option<Id>,
-            local: &'a glam::Mat4,
-            instance: &'a Option<super::Instance>,
-            mesh: &'a Option<Arc<super::Mesh>>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            geometry_assets: &'a Option<Arc<super::GeometryAssets>>,
-            texture: &'a Option<Arc<super::Texture>>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            gaussian_payload: &'a Option<Arc<Vec<u8>>>,
-            material: &'a Option<super::Material>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            light: &'a Option<super::Light>,
-            skin: &'a Option<super::Skin>,
-            skin_binding: &'a Option<Id>,
-            animation: &'a Option<Arc<Vec<super::Track>>>,
-            meshlets: &'a Option<Arc<Vec<super::Meshlet>>>,
-            hierarchy: &'a Option<Arc<Vec<super::ClusterNode>>>,
-            topology: &'a Option<Arc<Vec<super::Edge>>>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            plant: &'a Option<Arc<super::PlantGeometry>>,
-            components: MergedComponents<'a>,
-        }
-        let e = self.entity;
-        Projected {
-            name: &e.name,
-            parent: &e.parent,
-            local: &e.local,
-            instance: &e.instance,
-            mesh: &e.mesh,
-            geometry_assets: &e.geometry_assets,
-            texture: &e.texture,
-            gaussian_payload: &e.gaussian_payload,
-            material: &e.material,
-            light: &e.light,
-            skin: &e.skin,
-            skin_binding: &e.skin_binding,
-            animation: &e.animation,
-            meshlets: &e.meshlets,
-            hierarchy: &e.hierarchy,
-            topology: &e.topology,
-            plant: &e.plant,
-            components: MergedComponents {
+        self.entity.serialize_with_components(
+            MergedComponents {
                 id: self.id,
-                raw: &e.components,
+                raw: &self.entity.components,
                 pool: self.pool,
             },
-        }
-        .serialize(serializer)
+            serializer,
+        )
     }
 }

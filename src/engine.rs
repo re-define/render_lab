@@ -5,15 +5,9 @@ use crate::{
 };
 use anyhow::Result;
 use rayon::{ThreadPool, ThreadPoolBuilder};
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread,
-    time::Instant,
-};
+use std::{sync::Arc, thread, time::Instant};
 
+pub(crate) mod assembly;
 mod pipeline;
 #[derive(Clone, Copy, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,20 +47,6 @@ pub use transition::{
 };
 
 pub type FrameResult = Result<Frame, String>;
-/// Owns the single waiting snapshot slot until the render thread dequeues it.
-struct Admission(Arc<AtomicBool>);
-impl Admission {
-    fn reserve(slot: &Arc<AtomicBool>) -> Option<Self> {
-        slot.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .ok()
-            .map(|_| Self(slot.clone()))
-    }
-}
-impl Drop for Admission {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
 /// Optional readback camera evaluated at the same simulation tick as the main view.
 #[derive(Clone, Copy)]
 pub struct OffscreenView {
@@ -84,7 +64,7 @@ struct Input {
     world_epoch: u64,
     region_origin: [i64; 2],
     secondary: Option<OffscreenView>,
-    admission: Admission,
+    admission: pipeline::Admission,
     stamp: crate::render::FrameStamp,
     main_ms: f64,
     extract_ms: f64,
@@ -123,7 +103,6 @@ pub struct Engine {
     pub sim_lod: crate::animation::SimLodConfig,
     pub technique: Arc<dyn Technique>,
     pub tasks: Arc<ThreadPool>,
-    admission: Arc<AtomicBool>,
     origin: Instant,
     tick_id: u64,
     snapshot_id: u64,
@@ -191,7 +170,6 @@ impl Engine {
             pipeline,
             pipelines: device.pipelines,
             cluster_pager,
-            admission: Default::default(),
             origin: Instant::now(),
             tick_id: 0,
             snapshot_id: 0,
@@ -272,10 +250,7 @@ impl Engine {
         technique: &dyn Technique,
         materials: &crate::render::MaterialPrograms,
     ) -> Result<crate::rhi::PipelineWarmup> {
-        let mut shaders = Vec::new();
-        technique.prewarm_shaders(&mut shaders);
-        materials.prewarm_shaders(&mut shaders);
-        self.pipelines.warm_shaders(&shaders, &self.tasks)
+        assembly::prewarm(technique, materials, &self.pipelines, &self.tasks)
     }
 
     pub fn dlss_unavailable(&self) -> Option<&str> {
@@ -506,12 +481,7 @@ impl Engine {
         {
             view.camera.target -= shift;
         }
-        let pending_reports = self.pipeline.completions().full(false)
-            || (secondary.is_some() && self.pipeline.completions().full(true));
-        let Some(admission) = (!pending_reports)
-            .then(|| Admission::reserve(&self.admission))
-            .flatten()
-        else {
+        let Some(admission) = self.pipeline.admit(secondary.is_some()) else {
             self.skipped += 1;
             return Ok(false);
         };
@@ -591,10 +561,10 @@ mod pipeline_tests {
     #[test]
     fn waiting_snapshot_slot_is_returned_on_failure_or_dequeue() {
         let slot = Default::default();
-        let held = Admission::reserve(&slot).unwrap();
-        assert!(Admission::reserve(&slot).is_none());
+        let held = pipeline::Admission::reserve(&slot).unwrap();
+        assert!(pipeline::Admission::reserve(&slot).is_none());
         drop(held);
-        assert!(Admission::reserve(&slot).is_some());
+        assert!(pipeline::Admission::reserve(&slot).is_some());
     }
 
     #[test]

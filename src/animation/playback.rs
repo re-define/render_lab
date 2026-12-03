@@ -571,12 +571,7 @@ impl SimulationSystem for Players {
 }
 
 pub(crate) fn register(w: &World, schedule: &mut Schedule) -> Result<()> {
-    let has_players = !w.entities.component_owners(PLAYER).is_empty()
-        || w.regions.as_ref().is_some_and(|r| {
-            r.templates()
-                .any(|p| p.interactive && p.entity.components.contains_key(PLAYER))
-        });
-    if has_players {
+    if w.can_spawn_component(PLAYER) {
         schedule.add_frame_system(PLAYER, Arc::new(Players))?;
     }
     morph::register(w, schedule)

@@ -15,6 +15,8 @@ pub(super) enum HeapBinding {
     Buffer(u64, u64),
     Image {
         raw: vk::Image,
+        format: vk::Format,
+        aspect: vk::ImageAspectFlags,
         base_mip: u32,
         level_count: u32,
         base_layer: u32,
@@ -131,6 +133,8 @@ impl Heap {
     ) -> Result<()> {
         let binding = HeapBinding::Image {
             raw: desc.raw,
+            format: desc.format,
+            aspect: desc.range.aspect_mask,
             base_mip: desc.range.base_mip_level,
             level_count: desc.range.level_count,
             base_layer: desc.range.base_array_layer,

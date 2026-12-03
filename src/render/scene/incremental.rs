@@ -300,6 +300,8 @@ impl SceneExtractor {
                         _ => return Ok(None),
                     }
                 }
+                // A mesh edit can change bounds and CPU/GPU derived geometry for every instance.
+                EntityWrite::Mesh => return Ok(None),
                 EntityWrite::GeometryAssets => {
                     let products = entity
                         .geometry_assets

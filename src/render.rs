@@ -11,6 +11,7 @@ pub(crate) use frame_graph::{FrameStamp, RayShadowHints};
 mod atlas;
 pub(crate) use atlas::{Atlas, AtlasCache};
 pub mod clusters;
+pub(crate) mod composition;
 mod draw_list;
 mod geometry;
 pub mod ibl;

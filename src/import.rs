@@ -43,26 +43,31 @@ fn imported_hit_material(m: &gltf::Material<'_>, textures: &[Id]) -> GiHitMateri
     }
     hit
 }
-/// Build into a temporary world so a bad primitive never partially changes the live scene.
-pub fn import(target: &mut World, path: &Path) -> Result<Vec<Id>> {
-    let (doc, buffers, images) =
-        gltf::import(path).with_context(|| format!("opening {}", path.display()))?;
-    let mut w = target.clone();
-    let mut textures = Vec::new();
-    for image in images {
-        let (channels, bytes) = match image.format {
-            Format::R8 => (1, 1),
-            Format::R8G8 => (2, 1),
-            Format::R8G8B8 => (3, 1),
-            Format::R8G8B8A8 => (4, 1),
-            Format::R16 => (1, 2),
-            Format::R16G16 => (2, 2),
-            Format::R16G16B16 => (3, 2),
-            Format::R16G16B16A16 => (4, 2),
-            Format::R32G32B32FLOAT => (3, 4),
-            Format::R32G32B32A32FLOAT => (4, 4),
-        };
-        let mut rgba = Vec::new();
+fn texture_from_image(image: gltf::image::Data) -> Result<Texture> {
+    let (channels, bytes) = match image.format {
+        Format::R8 => (1, 1),
+        Format::R8G8 => (2, 1),
+        Format::R8G8B8 => (3, 1),
+        Format::R8G8B8A8 => (4, 1),
+        Format::R16 => (1, 2),
+        Format::R16G16 => (2, 2),
+        Format::R16G16B16 => (3, 2),
+        Format::R16G16B16A16 => (4, 2),
+        Format::R32G32B32FLOAT => (3, 4),
+        Format::R32G32B32A32FLOAT => (4, 4),
+    };
+    let count = (image.width as usize)
+        .checked_mul(image.height as usize)
+        .context("glTF image extent overflow")?;
+    anyhow::ensure!(
+        count > 0 && count.checked_mul(channels * bytes) == Some(image.pixels.len()),
+        "invalid glTF image dimensions or byte count"
+    );
+    let rgba = if image.format == Format::R8G8B8A8 {
+        image.pixels
+    } else {
+        let mut rgba =
+            Vec::with_capacity(count.checked_mul(4).context("glTF RGBA extent overflow")?);
         for pixel in image.pixels.chunks_exact(channels * bytes) {
             let mut c = [0, 0, 0, 255];
             for (j, b) in pixel.chunks_exact(bytes).enumerate() {
@@ -78,12 +83,24 @@ pub fn import(target: &mut World, path: &Path) -> Result<Vec<Id>> {
             }
             rgba.extend(c);
         }
+        rgba
+    };
+    Ok(Texture {
+        width: image.width,
+        height: image.height,
+        rgba,
+    })
+}
+
+/// Build into a temporary world so a bad primitive never partially changes the live scene.
+pub fn import(target: &mut World, path: &Path) -> Result<Vec<Id>> {
+    let (doc, buffers, images) =
+        gltf::import(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut w = target.clone();
+    let mut textures = Vec::new();
+    for image in images {
         textures.push(w.spawn(Entity {
-            texture: Some(Arc::new(Texture {
-                width: image.width,
-                height: image.height,
-                rgba,
-            })),
+            texture: Some(Arc::new(texture_from_image(image)?)),
             ..Default::default()
         }));
     }
@@ -312,4 +329,42 @@ pub fn import(target: &mut World, path: &Path) -> Result<Vec<Id>> {
     w.validate()?;
     *target = w;
     Ok(roots)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn imported_rgba_reuses_pixels_and_luma_alpha_expands() -> Result<()> {
+        let pixels = vec![4, 16, 127, 252];
+        let original = pixels.as_ptr();
+        let rgba = texture_from_image(gltf::image::Data {
+            pixels,
+            format: Format::R8G8B8A8,
+            width: 1,
+            height: 1,
+        })?;
+        assert_eq!(rgba.rgba.as_ptr(), original);
+        let lum_alpha = [0x41ff_u16, 0x5e00]
+            .into_iter()
+            .flat_map(u16::to_ne_bytes)
+            .collect();
+        let rgba = texture_from_image(gltf::image::Data {
+            pixels: lum_alpha,
+            format: Format::R16G16,
+            width: 1,
+            height: 1,
+        })?;
+        assert_eq!(rgba.rgba, [0x41, 0x41, 0x41, 0x5e]);
+        assert!(
+            texture_from_image(gltf::image::Data {
+                pixels: vec![1, 2, 3],
+                format: Format::R8G8B8A8,
+                width: 1,
+                height: 1
+            })
+            .is_err()
+        );
+        Ok(())
+    }
 }

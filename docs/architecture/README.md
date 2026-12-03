@@ -12,6 +12,12 @@
 
 ## 扩展的接入位置
 
-- **世界与模拟**。场景以组件键声明需要的模块。装配根据世界内容注册模拟系统、恢复逻辑和根节点写权限。系统声明读写集合、执行顺序、时钟与变换目标。[装配注册](../../src/experiments/assembly.rs) · [世界与时钟](world-runtime.md)
-- **提取与绘制**。扩展可用 `SnapshotComponent` 提取所需数据，共享几何、蒙皮与材质。几何提供者向同一个可见性目标写入，光照读取约定的渲染产物。独占主技术的冲突在装配时报告。[提取](extraction.md) · [场景组合](../../src/experiments/composition.rs)
-- **通用性的边界**。当前注册表编译在程序内，新增一个场景模块要修改注册表。Silver 的骨架映射、步态与接触策略仍属于实验层。迁移第二种角色时，优先验证输入、根运动、支撑反馈和局部姿态四个接口能否独立复用。全引擎的大世界原生化进展、剩余缺口及各模块简化重构路线见 [无缝大世界与模块梳理](seamless-large-world.md)。[角色运动](character-motion.md) · [动画与物理](../algorithms/animation-physics.md)
+| 要添加的功能 | 所属模块与约定 |
+| --- | --- |
+| 可随分区激活的实体或附件 | 用持久放置键标识实例，定义预制体和存档覆盖。实体身份、模拟驻留和渲染代理分别维护。[实体生命周期](entity-resource-streaming.md) |
+| 通用角色、动画或物理系统 | 声明时钟、读写数据和变换目标，在内建模拟装配注册。实验模块在自己的注册项中安装专有系统。[基础装配](../../src/engine/assembly.rs) · [实验注册](../../src/experiments/assembly.rs) · [调度](world-runtime.md) |
+| 新几何路由或光照贡献 | 从快照读取数据，向共享可见性目标写入。组合器负责路由冲突、阶段顺序及预热，场景提供相机与算法策略。[渲染组合器](../../src/render/composition.rs) · [场景策略](../../src/experiments/composition.rs) · [快照提取](extraction.md) |
+| 新的实验控制台命令 | 在实验命令表登记用法及处理函数。帮助文本和查询、修改命令的分发读取同一项。[命令登记](../../src/experiments/commands.rs) |
+| 新的 GPU 资源路径 | 在图中声明资源、使用范围及访问模式。后端准备帧槽并按当前绑定信息更新描述符。[RDG 与 RHI](render-graph.md) |
+
+角色专用动作库和数据映射、大世界流送预算以及历史实测的适用范围见[角色运动](character-motion.md)和[无缝大世界](seamless-large-world.md)。

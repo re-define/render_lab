@@ -161,6 +161,10 @@ impl World {
 
     fn retire_placement(&mut self, id: Id) {
         if let Some(row) = self.region_live.remove(&id) {
+            // A gameplay edit may already have removed the entity row.
+            if !self.entities.contains_key(&id) {
+                self.entities.touch_proxy(id);
+            }
             for (child, _) in row.members.into_iter().rev() {
                 self.retire_row(child);
             }

@@ -75,6 +75,7 @@ pub(crate) enum Write {
     Light,
     GeometryAssets,
     GeometryBinding,
+    Mesh,
     Component(&'static str),
     TypedValue(&'static str),
     TypedMembership(&'static str),
@@ -92,6 +93,43 @@ impl Write {
 pub(crate) struct Cursor {
     identity: Arc<()>,
     sequence: u64,
+}
+
+/// A bounded list of identity changes shared by residency readers. Revisions are unique
+/// across world snapshots so a reader on another branch can safely rebuild its baseline.
+#[derive(Clone, Default)]
+pub(super) struct IdChanges {
+    pub(super) revision: u64,
+    edits: VecDeque<(u64, Id)>,
+}
+impl IdChanges {
+    fn next_revision() -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+    pub(super) fn touch(&mut self, id: Id) {
+        const RETAINED: usize = 128;
+        if self.edits.len() == RETAINED {
+            self.edits.pop_front();
+        }
+        self.edits.push_back((self.revision, id));
+        self.revision = Self::next_revision();
+    }
+    fn invalidate(&mut self) {
+        self.edits.clear();
+        self.revision = Self::next_revision();
+    }
+    /// True when the observer needs to recheck every cached page.
+    pub(super) fn changed_since(&self, revision: u64, changed: &mut Vec<Id>) -> bool {
+        if revision == self.revision {
+            return false;
+        }
+        let Some(start) = self.edits.iter().position(|&(from, _)| from == revision) else {
+            return true;
+        };
+        changed.extend(self.edits.iter().skip(start).map(|&(_, id)| id));
+        false
+    }
 }
 
 /// Taking a snapshot seals its epoch. Repeated writes to one property occupy one entry
@@ -209,6 +247,8 @@ pub struct Entities {
     #[serde(skip)]
     journal: Journal,
     #[serde(skip)]
+    pub(super) proxy_edits: IdChanges,
+    #[serde(skip)]
     raw_owners: OnceLock<BTreeMap<String, Vec<Id>>>,
     #[serde(skip)]
     mixed_owners: OnceLock<BTreeMap<String, Vec<Id>>>,
@@ -222,6 +262,7 @@ impl Clone for Entities {
             highest_id: self.highest_id,
             incarnations: self.incarnations.clone(),
             journal: Default::default(),
+            proxy_edits: self.proxy_edits.clone(),
             raw_owners: Default::default(),
             mixed_owners: Default::default(),
         }
@@ -256,6 +297,11 @@ impl Entities {
     }
     pub(crate) fn clear_mixed_owners(&mut self) {
         self.mixed_owners.take();
+    }
+    pub(crate) fn replace_mesh(&mut self, id: Id, mesh: Arc<Mesh>) {
+        if let Some(row) = self.edit(id, Write::Mesh) {
+            row.mesh = Some(mesh);
+        }
     }
     pub(crate) fn record_write(&mut self, id: Id, kind: Write) {
         self.journal.write(id, kind);
@@ -408,6 +454,7 @@ impl Entities {
         if !self.rows.contains_key(id) {
             return None;
         }
+        self.touch_proxy(*id);
         self.hierarchy_revision = self.hierarchy_revision.wrapping_add(1);
         self.raw_owners.take();
         self.mixed_owners.take();
@@ -511,8 +558,14 @@ impl Entities {
             && e.topology.is_none()
             && e.plant.is_none()
     }
+    pub(super) fn touch_proxy(&mut self, id: Id) {
+        if (regions::FIRST..1u64 << 63).contains(&id) {
+            self.proxy_edits.touch(id);
+        }
+    }
     fn structure_changed(&mut self, id: Id, old: Option<&Entity>) {
         self.hierarchy_revision = self.hierarchy_revision.wrapping_add(1);
+        self.touch_proxy(id);
         let new = self.rows.get(&id);
         if !old.into_iter().chain(new).all(Self::plain_leaf) {
             self.clear_raw_owners();
@@ -582,35 +635,27 @@ impl Entities {
         self.structure_changed(*id, Some(&row));
         Some(row)
     }
-    pub fn values_mut(&mut self) -> std::collections::btree_map::ValuesMut<'_, Id, Entity> {
+    fn editable_rows(&mut self) -> &mut BTreeMap<Id, Entity> {
         self.hierarchy_revision = self.hierarchy_revision.wrapping_add(1);
         self.raw_owners.take();
         self.mixed_owners.take();
         self.journal.invalidate();
+        self.proxy_edits.invalidate();
         let rows = Arc::make_mut(&mut self.rows);
         self.pool.demote_all(rows);
-        rows.values_mut()
+        rows
+    }
+    pub fn values_mut(&mut self) -> std::collections::btree_map::ValuesMut<'_, Id, Entity> {
+        self.editable_rows().values_mut()
     }
     pub fn iter_mut(&mut self) -> std::collections::btree_map::IterMut<'_, Id, Entity> {
-        self.hierarchy_revision = self.hierarchy_revision.wrapping_add(1);
-        self.raw_owners.take();
-        self.mixed_owners.take();
-        self.journal.invalidate();
-        let rows = Arc::make_mut(&mut self.rows);
-        self.pool.demote_all(rows);
-        rows.iter_mut()
+        self.editable_rows().iter_mut()
     }
     pub fn retain(&mut self, keep: impl FnMut(&Id, &mut Entity) -> bool) {
         self.remember_highest_id();
-        self.hierarchy_revision = self.hierarchy_revision.wrapping_add(1);
-        self.raw_owners.take();
-        self.mixed_owners.take();
-        self.journal.invalidate();
-        let rows = Arc::make_mut(&mut self.rows);
-        self.pool.demote_all(rows);
-        rows.retain(keep);
+        self.editable_rows().retain(keep);
         if !self.incarnations.is_empty() {
-            Arc::make_mut(&mut self.incarnations).retain(|id, _| rows.contains_key(id));
+            Arc::make_mut(&mut self.incarnations).retain(|id, _| self.rows.contains_key(id));
         }
     }
 }

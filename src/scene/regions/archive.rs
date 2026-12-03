@@ -572,6 +572,15 @@ impl WorldIndex {
         }
         Ok(None)
     }
+    pub(in crate::scene) fn can_spawn_component(&self, key: &str) -> bool {
+        self.templates()
+            .any(|p| p.interactive && p.entity.components.contains_key(key))
+            || self
+                .prefabs
+                .values()
+                .flatten()
+                .any(|member| member.components.contains_key(key))
+    }
     pub fn templates(&self) -> impl Iterator<Item = &Prototype> {
         self.prototypes.iter().chain(self.extra_prototypes.values())
     }

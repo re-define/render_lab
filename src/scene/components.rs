@@ -18,6 +18,16 @@ impl World {
         self.entities.get(&id)?.components.get(key)
     }
 
+    /// Systems can bind before the first interactive placement enters simulation range.
+    pub(crate) fn can_spawn_component(&self, key: &str) -> bool {
+        !self.entities.component_owners(key).is_empty()
+            || self
+                .regions
+                .as_ref()
+                .is_some_and(|index| index.can_spawn_component(key))
+            || self.region_changes.contains_component(key)
+    }
+
     /// First entity (in stable ID order) carrying this serialized extension key.
     pub fn first_raw_component(&self, key: &str) -> Option<(Id, &Value)> {
         let &id = self.entities.component_owners(key).first()?;

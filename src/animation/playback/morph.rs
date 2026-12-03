@@ -1,9 +1,6 @@
 //! Instance-local CPU morph targets. Skinning consumes the deformed bind-space geometry.
 use super::*;
-use crate::{
-    engine::{Edit, System},
-    scene::Mesh,
-};
+use crate::scene::Mesh;
 use glam::Vec3;
 
 const TARGETS: &str = "animation.morph_targets";
@@ -109,47 +106,48 @@ pub(crate) fn instantiate(
 }
 
 struct Morphs;
-impl System for Morphs {
-    fn update(&self, w: &World, _: f32) -> Result<Edit> {
-        let mut changed = Vec::new();
-        for &id in w.entities.component_owners(SURFACE) {
-            let surface = w
-                .typed_component::<Surface>(id, SURFACE)?
+impl SimulationSystem for Morphs {
+    fn access(&self) -> SystemAccess {
+        use SimulationData::{Component, Mesh};
+        SystemAccess {
+            name: SURFACE,
+            reads: &[
+                Component(WEIGHTS),
+                Component(TARGETS),
+                Component(SURFACE),
+                Mesh,
+            ],
+            writes: &[Component(SURFACE), Mesh],
+        }
+    }
+    fn run(&self, cx: &mut SystemContext<'_>, _: f32) -> Result<()> {
+        for &id in cx.component_owners(SURFACE)? {
+            let surface = cx
+                .component::<Surface>(id, SURFACE)?
                 .context("missing morph surface")?;
-            let weights = w
-                .typed_component::<Vec<f32>>(surface.node, WEIGHTS)?
+            let weights = cx
+                .component::<Vec<f32>>(surface.node, WEIGHTS)?
                 .context("missing morph weights")?;
             if surface.applied == *weights {
                 continue;
             }
-            let mesh = w
-                .entities
-                .get(&surface.base)
-                .and_then(|e| e.mesh.as_ref())
+            let mesh = cx
+                .mesh(surface.base)?
                 .context("missing morph source mesh")?;
-            let deltas = w
-                .typed_component::<Vec<Delta>>(surface.base, TARGETS)?
+            let deltas = cx
+                .component::<Vec<Delta>>(surface.base, TARGETS)?
                 .context("missing morph target deltas")?;
             let modified = deform(mesh, &deltas, &weights)?;
             let mut surface = surface.into_owned();
             surface.applied = weights.into_owned();
-            changed.push((id, Arc::new(modified), surface));
+            cx.set_mesh(id, Arc::new(modified))?;
+            cx.set_bound_state(id, SURFACE, surface)?;
         }
-        Ok(Box::new(move |world| {
-            for (id, mesh, surface) in changed {
-                world.entities.get_mut(&id).unwrap().mesh = Some(mesh);
-                world.set_typed_component(id, SURFACE, surface);
-            }
-        }))
+        Ok(())
     }
 }
 pub(super) fn register(w: &World, schedule: &mut Schedule) -> Result<()> {
-    let has_morphs = !w.entities.component_owners(SURFACE).is_empty()
-        || w.regions.as_ref().is_some_and(|r| {
-            r.templates()
-                .any(|p| p.interactive && p.entity.components.contains_key(SURFACE))
-        });
-    if has_morphs {
+    if w.can_spawn_component(SURFACE) {
         schedule.add_frame_system(SURFACE, Arc::new(Morphs))?;
     }
     Ok(())

@@ -58,33 +58,24 @@ pub(crate) type SceneConfiguration = crate::engine::ConfiguredWorld;
 impl SceneConfiguration {
     /// All live scene transitions must finish setup before replacing the published world.
     pub(super) fn for_engine(world: &World, engine: &Engine) -> Result<Self> {
-        Self::for_context(
-            world,
-            &engine.tasks,
-            engine.ray_caps,
-            &engine.pipelines,
-            Some(engine.cluster_pager.clone()),
-        )
+        Self::for_context(world, &engine.transition_context())
     }
     pub(crate) fn for_context(
         world: &World,
-        tasks: &rayon::ThreadPool,
-        caps: RayCapabilities,
-        pipelines: &crate::rhi::PipelineLibrary,
-        pager: Option<crate::render::clusters::SharedPagePool>,
+        ctx: &crate::engine::TransitionContext,
     ) -> Result<Self> {
-        let next = Self::prepare_with_pager(world, tasks, caps, pager)?;
-        let mut shaders = Vec::new();
-        next.technique.prewarm_shaders(&mut shaders);
-        next.materials.prewarm_shaders(&mut shaders);
-        pipelines.warm_shaders(&shaders, tasks)?;
+        let next = Self::prepare_with_pager(world, &ctx.tasks, ctx.ray_caps, ctx.pager.clone())?;
+        crate::engine::assembly::prewarm(
+            next.technique.as_ref(),
+            &next.materials,
+            &ctx.pipelines,
+            &ctx.tasks,
+        )?;
         Ok(next)
     }
     pub fn restore(world: &mut World) -> Result<()> {
         world.install_motion_providers(&ROOT_PROVIDERS)?;
-        crate::animation::playback::restore(world)?;
-        crate::render::clusters::archive::restore_world(world)?;
-        crate::engine::transition::hydrate_portals(world)?;
+        crate::engine::assembly::restore(world)?;
         for m in MODULES {
             if let Some(restore) = m.restore
                 && world.first_raw_component(m.key).is_some()
@@ -161,50 +152,12 @@ impl SceneConfiguration {
             technique: None,
             visibility: composition::GeometryModules::with_pager(pager),
         };
-        // Region simulation templates may supply the first actor after assembly has completed.
-        let can_spawn = |component: &str| {
-            !world.entities.component_owners(component).is_empty()
-                || world.regions.as_ref().is_some_and(|index| {
-                    index
-                        .templates()
-                        .any(|p| p.interactive && p.entity.components.contains_key(component))
-                })
-        };
-        use crate::movement::{character::control, linear};
-        let planar = can_spawn(control::CONTROL) || can_spawn(control::PLANAR_INTENT);
-        let eager_linear = !world
-            .entities
-            .component_owners(linear::LINEAR_BODY)
-            .is_empty();
-        if eager_linear {
-            linear::register(&mut a.schedule)?;
-            a.movement.register(linear::DRIVER)?;
-        }
-        if can_spawn(crate::physics::TURNTABLE) && !planar && !has(motion::silver::contact::SETTING)
-        {
-            a.schedule.add_fixed_system(
-                crate::config::simulation::movement().clock(linear::CLOCK),
-                Arc::new(crate::physics::Turntables),
-            )?;
-        }
-        crate::animation::playback::register(world, &mut a.schedule)?;
-        if planar {
-            control::install(world, &mut a.schedule, control::clock())?;
-            if can_spawn(control::CONTROL) {
-                a.movement.register(control::DRIVER)?;
-            }
-        } else if !world
-            .entities
-            .component_owners(crate::engine::MAP_PORTAL)
-            .is_empty()
-        {
-            crate::physics::world::queries::register_queries(&mut a.schedule, control::clock())?;
-        }
-        // Keep the established order of character contacts followed by dormant regional cargo.
-        if !eager_linear && can_spawn(linear::LINEAR_BODY) {
-            linear::register(&mut a.schedule)?;
-            a.movement.register(linear::DRIVER)?;
-        }
+        crate::engine::assembly::install_simulation(
+            world,
+            &mut a.schedule,
+            &mut a.movement,
+            has(motion::silver::contact::SETTING),
+        )?;
         if has_clusters && composition::enabled(world, "forest") {
             a.visibility.clustered()?;
         }

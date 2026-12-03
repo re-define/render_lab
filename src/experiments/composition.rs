@@ -6,8 +6,8 @@ use crate::{
     engine::Engine,
     render::FrameGraph,
     render::{
-        Camera, Forward, MaterialPrograms, PosedSurface, RenderInstance, Snapshot, Targets,
-        Technique, clusters,
+        Camera, MaterialPrograms, Snapshot, Technique,
+        composition::RenderHooks,
         lighting::{self as light_stack, LightStack},
     },
     scene::*,
@@ -21,61 +21,6 @@ pub(super) use light_stack::{COMPOSITION_SETTING as SETTING, enabled_in_world as
 use scene::scene;
 use std::sync::Arc;
 const LAYER: &str = "lab.composition.layer";
-
-pub(super) fn install_skinned_vsm(
-    a: &mut super::assembly::Assembly,
-    cfg: crate::render::vsm::VsmConfig,
-) {
-    use crate::{
-        rdg::{Access, Dispatch, Op, PassPhase, Shader},
-        render::{post::ColorEncoding, spirv, vsm},
-    };
-    static NEXT_SKINNED_VSM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let generation = NEXT_SKINNED_VSM.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let casters = std::sync::Mutex::new(vsm::TriangleCasters::new(cfg));
-    a.visibility.layers.skinned_shadow_views.push(cfg);
-    a.visibility.layers.scene.push((
-        SceneStage::Shadows,
-        Box::new(move |g, s, layers, _| {
-            if !s.scene.instances.iter().any(|inst| inst.is_skinned()) {
-                return Ok(());
-            }
-            let map = casters.lock().unwrap().install(
-                g,
-                s,
-                generation,
-                |inst| inst.is_skinned(),
-                (layers.depth, None),
-                None,
-            )?;
-            let shader: &'static [u8] = if layers.color.encoding == ColorEncoding::LinearRgba32 {
-                spirv!("city_vsm_resolve_hdr.comp")
-            } else {
-                spirv!("city_vsm_resolve.comp")
-            };
-            g.pass_in(
-                PassPhase::Shade,
-                "Apply dynamic VSM sun shadows",
-                Op::Compute {
-                    program: Dispatch {
-                        shader: Shader::Compute(shader),
-                        bindings: vec![
-                            (layers.ids, Access::ComputeSample),
-                            (layers.depth, Access::ComputeSample),
-                            (layers.color.resource, Access::ComputeReadWrite),
-                            (map.frame, Access::ComputeRead),
-                            (map.table, Access::ComputeRead),
-                            (map.pool, Access::ComputeRead),
-                        ],
-                        push: vec![],
-                    },
-                    groups: [s.extent[0].div_ceil(8), s.extent[1].div_ceil(8), 1],
-                },
-            );
-            Ok(())
-        }),
-    ));
-}
 
 pub(super) fn is_scene(world: &World) -> bool {
     world.first_raw_component(SETTING).is_some()
@@ -106,95 +51,13 @@ pub(super) fn light_revision(scene: &crate::render::RenderScene, layer: &str) ->
 }
 
 pub(super) type Configured = (Arc<dyn Technique>, Camera);
-pub(super) struct SurfaceRoute {
-    pub name: &'static str,
-    pub owns: fn(&Snapshot, &RenderInstance) -> bool,
-    pub draw: fn(
-        &mut FrameGraph,
-        &mut Targets,
-        &Snapshot,
-        &RenderInstance,
-        &mut GeometryOutputs,
-    ) -> Result<()>,
-}
-type OrdinaryDraw = dyn Fn(&mut FrameGraph, &mut Targets, &Snapshot, Vec<PosedSurface<'_>>) -> Result<()>
-    + Send
-    + Sync;
-
-pub(super) type RenderLayer = Box<dyn FnOnce(Arc<dyn Technique>) -> Arc<dyn Technique>>;
-#[derive(Default)]
-pub(super) struct GeometryModules {
-    shared_pager: Option<clusters::SharedPagePool>,
-    cluster: Option<Arc<clusters::ClusterLod>>,
-    routes: Vec<SurfaceRoute>,
-    ordinary: Option<Box<OrdinaryDraw>>,
-    providers: Vec<Arc<dyn Technique>>,
-    pub layers: Contributors,
-    pub wrapper: Option<RenderLayer>,
-}
-impl GeometryModules {
-    pub(super) fn with_pager(shared_pager: Option<clusters::SharedPagePool>) -> Self {
-        Self {
-            shared_pager,
-            ..Default::default()
-        }
-    }
-    pub fn clustered(&mut self) -> Result<()> {
-        if self.cluster.is_none() {
-            let clusters = Arc::new(match &self.shared_pager {
-                Some(pager) => clusters::ClusterLod::configured_with_pager(pager.clone())?,
-                None => clusters::ClusterLod::configured()?,
-            });
-            self.providers.push(clusters.clone());
-            self.cluster = Some(clusters);
-        }
-        Ok(())
-    }
-    pub fn route(&mut self, technique: Arc<dyn Technique>, route: SurfaceRoute) {
-        self.providers.push(technique);
-        self.routes.push(route);
-    }
-    pub fn ordinary(
-        &mut self,
-        technique: Arc<dyn Technique>,
-        draw: Box<OrdinaryDraw>,
-    ) -> Result<()> {
-        ensure!(
-            self.ordinary.is_none(),
-            "multiple renderers for ordinary surfaces"
-        );
-        self.providers.push(technique);
-        self.ordinary = Some(draw);
-        Ok(())
-    }
-}
+pub(super) use crate::render::composition::{SceneStage, SurfaceRoute};
+pub(super) type GeometryModules = crate::render::composition::GeometryModules<GeometryOutputs>;
 /// Visibility produces these optional records before scene-color contributors run.
 #[derive(Default)]
 pub(super) struct GeometryOutputs {
     pub rivers: Vec<effects::river::Reflector>,
 }
-#[derive(Clone, Copy, PartialOrd, Ord, PartialEq, Eq)]
-pub(super) enum SceneStage {
-    Shadows,
-    Reflections,
-    Atmosphere,
-}
-type ScenePass = Box<
-    dyn Fn(&mut FrameGraph, &Snapshot, crate::render::SceneLayers, &GeometryOutputs) -> Result<()>
-        + Send
-        + Sync,
->;
-type DisplayPass = fn(&mut FrameGraph, &Snapshot, crate::render::DisplayLayers) -> Result<()>;
-type SupplementalGeometry =
-    dyn Fn(&mut FrameGraph, &mut Targets, &Snapshot) -> Result<()> + Send + Sync;
-#[derive(Default)]
-pub(super) struct Contributors {
-    skinned_shadow_views: Vec<crate::render::vsm::VsmConfig>,
-    pub geometry: Vec<Box<SupplementalGeometry>>,
-    pub scene: Vec<(SceneStage, ScenePass)>,
-    pub display: Vec<DisplayPass>,
-}
-
 pub(super) fn assemble(
     world: &World,
     tasks: &rayon::ThreadPool,
@@ -202,21 +65,11 @@ pub(super) fn assemble(
     geometry: GeometryModules,
     camera: Option<Camera>,
 ) -> Result<Configured> {
-    let GeometryModules {
-        cluster,
-        routes,
-        ordinary,
-        mut layers,
-        mut providers,
-        wrapper,
-        shared_pager: _,
-    } = geometry;
-    layers.scene.sort_by_key(|(stage, _)| *stage);
     let lights = LightStack::open_modules(
         world,
         materials,
         tasks,
-        !providers.is_empty(),
+        geometry.has_providers(),
         LIGHT_REGISTRY,
         color_revision,
         super::draw_visibility_overlays,
@@ -236,169 +89,30 @@ pub(super) fn assemble(
     } else {
         Camera::fit(world)?
     };
-    let has_contributors =
-        !layers.geometry.is_empty() || !layers.scene.is_empty() || !layers.display.is_empty();
-    let technique: Arc<dyn Technique> = match (providers.len(), lights) {
-        (0, Some(lights)) if !has_contributors => Arc::new(lights),
-        (0, None) if !has_contributors => Arc::new(Forward::default()),
-        (1, None) if !has_contributors => providers.pop().unwrap(),
-        (_, lights) => {
-            let mut shaders = Vec::new();
-            Forward::prewarm_visibility_shaders(&mut shaders);
-            for provider in &providers {
-                provider.prewarm_shaders(&mut shaders);
-            }
-            if let Some(stack) = &lights {
-                stack.prewarm_shaders(&mut shaders);
-            }
-            Arc::new(Modules {
-                cluster,
-                routes,
-                ordinary,
-                lights,
-                layers,
-                shaders,
-            })
-        }
+    let hooks = RenderHooks {
+        color_revision,
+        prepare_rays,
+        overlays: super::draw_visibility_overlays,
     };
-    Ok((
-        match wrapper {
-            Some(wrap) => wrap(technique),
-            None => technique,
-        },
-        camera,
-    ))
+    Ok((geometry.finish(lights, hooks), camera))
 }
-struct Modules {
-    shaders: Vec<crate::rdg::Shader>,
-    cluster: Option<Arc<clusters::ClusterLod>>,
-    routes: Vec<SurfaceRoute>,
-    ordinary: Option<Box<OrdinaryDraw>>,
-    lights: Option<LightStack>,
-    layers: Contributors,
-}
-impl Technique for Modules {
-    fn prewarm_shaders(&self, shaders: &mut Vec<crate::rdg::Shader>) {
-        shaders.extend_from_slice(&self.shaders);
+
+fn prepare_rays(g: &mut FrameGraph, s: &Snapshot) -> Result<()> {
+    if let Some(cfg) = s
+        .scene
+        .setting(restir::SETTING)
+        .map(restir::decode)
+        .transpose()?
+    {
+        let traversal =
+            cfg.selected_rays(s.ray_caps, s.scene.setting(super::vegetation::SETTING))?;
+        g.products.ray_shadow_hints = Some(crate::render::RayShadowHints {
+            indirect: cfg.indirect(),
+            scene_lights: cfg.scene_lights(s),
+            pipeline_rays: traversal == crate::render::rays::Traversal::Pipeline,
+        });
     }
-    fn color_revision(&self, scene: &crate::render::RenderScene) -> u64 {
-        color_revision(scene)
-    }
-    fn prepare_feature(
-        &self,
-        feature: &str,
-        world: &World,
-        tasks: &rayon::ThreadPool,
-    ) -> Result<()> {
-        if let Some(stack) = &self.lights {
-            stack.prepare_feature(feature, world, tasks)?;
-        }
-        Ok(())
-    }
-    fn needs_surface_motion(&self, s: &Snapshot) -> bool {
-        self.lights
-            .as_ref()
-            .is_some_and(|l| l.needs_surface_motion(s))
-    }
-    fn build(&self, s: &Snapshot) -> Result<FrameGraph> {
-        use rayon::iter::Either;
-        let candidates = if self.cluster.is_some() {
-            Either::Left(
-                s.scene
-                    .routes
-                    .ordinary
-                    .iter()
-                    .map(|&slot| &s.scene.instances[slot]),
-            )
-        } else {
-            Either::Right(s.scene.instances.iter())
-        };
-        let mut custom = Vec::new();
-        let mut ordinary = Vec::new();
-        for instance in candidates {
-            let mut routes = self.routes.iter().filter(|route| (route.owns)(s, instance));
-            if let Some(route) = routes.next() {
-                if let Some(other) = routes.next() {
-                    bail!(
-                        "both {} and {} claim instance {:?}",
-                        route.name,
-                        other.name,
-                        instance.id
-                    );
-                }
-                custom.push((route, instance));
-            } else {
-                ordinary.push(instance);
-            }
-        }
-        let visits = custom.len() + ordinary.len();
-        let ordinary = Forward::default().prepare_surfaces(s, ordinary)?;
-        let layers = self
-            .lights
-            .as_ref()
-            .map(|l| l.layers(s, &ordinary))
-            .transpose()?
-            .unwrap_or_default();
-        let outputs = std::cell::RefCell::new(GeometryOutputs::default());
-        light_stack::build_modules(
-            s,
-            |g, t| {
-                g.products.skinned_shadow_views = Some(self.layers.skinned_shadow_views.clone());
-                g.products.request_ray_proxies |=
-                    self.lights.as_ref().is_some_and(|l| l.uses_shadow_rays(s));
-                if let Some(cfg) = s
-                    .scene
-                    .setting(restir::SETTING)
-                    .map(restir::decode)
-                    .transpose()?
-                {
-                    let traversal =
-                        cfg.selected_rays(s.ray_caps, s.scene.setting(super::vegetation::SETTING))?;
-                    g.products.ray_shadow_hints = Some(crate::render::RayShadowHints {
-                        indirect: cfg.indirect(),
-                        scene_lights: cfg.scene_lights(s),
-                        pipeline_rays: traversal == crate::render::rays::Traversal::Pipeline,
-                    });
-                }
-                g.products.instance_visits += visits;
-                let draw = |g: &mut FrameGraph, t: &mut crate::render::Targets| {
-                    if let Some(draw) = &self.ordinary {
-                        draw(g, t, s, ordinary)?;
-                    } else {
-                        light_stack::draw_surfaces(g, t, s, ordinary)?;
-                    }
-                    for draw in &self.layers.geometry {
-                        draw(g, t, s)?;
-                    }
-                    let mut outputs = outputs.borrow_mut();
-                    for (route, instance) in custom {
-                        (route.draw)(g, t, s, instance, &mut outputs)?;
-                    }
-                    Ok(())
-                };
-                if let Some(clusters) = &self.cluster {
-                    clusters.draw_with(g, t, s, draw)
-                } else {
-                    draw(g, t)
-                }
-            },
-            layers,
-            self.lights.as_ref().is_none_or(|lights| lights.hdr),
-            |g, inputs| {
-                let products = outputs.borrow();
-                for (_, draw) in &self.layers.scene {
-                    draw(g, s, inputs, &products)?;
-                }
-                Ok(())
-            },
-            |g, inputs| {
-                for draw in &self.layers.display {
-                    draw(g, s, inputs)?;
-                }
-                super::draw_visibility_overlays(g, s, inputs.ids, inputs.color)
-            },
-        )
-    }
+    Ok(())
 }
 pub fn command(engine: &mut Engine, arg: &str) -> Result<String> {
     let args: Vec<_> = arg.split_whitespace().collect();

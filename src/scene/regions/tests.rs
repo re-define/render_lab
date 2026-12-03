@@ -37,6 +37,46 @@ fn settle(rt: &mut Residency, w: &mut World, views: &[Vec3], actors: &[Vec3]) ->
 }
 
 #[test]
+fn proxy_membership_tracks_raw_edits_and_branches_without_scanning_live_rows() {
+    let mut world = World::default();
+    world.entities.insert(FIRST, Entity::default());
+    let (baseline, _, _) = ProxyMembership::default().changes(&world);
+    let mut branch = world.clone();
+    world
+        .set_local(FIRST, Mat4::from_translation(Vec3::X))
+        .unwrap();
+    let (_, full, ids) = baseline.changes(&world);
+    assert!(!full && ids.is_empty());
+    world.entities.get_mut(&FIRST).unwrap().instance = Some(super::super::Instance::new(1, None));
+    let (advanced, full, ids) = baseline.changes(&world);
+    assert!(!full && ids == [FIRST]);
+    branch.entities.remove(&FIRST);
+    assert!(advanced.changes(&branch).1);
+    let _ = world.entities.values_mut();
+    assert!(advanced.changes(&world).1);
+}
+
+#[test]
+fn simulation_binding_finds_components_on_cold_prefab_members() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut world = world(dir.path())?;
+    let member = Entity {
+        components: [("game.child_only".into(), true.into())].into(),
+        ..Default::default()
+    };
+    Arc::make_mut(world.regions.as_mut().unwrap()).set_owned_members(0, vec![member])?;
+    assert!(
+        world
+            .entities
+            .component_owners("game.child_only")
+            .is_empty()
+    );
+    assert!(world.can_spawn_component("game.child_only"));
+    assert!(!world.can_spawn_component("game.absent"));
+    Ok(())
+}
+
+#[test]
 fn cached_visual_pages_observe_dormant_tombstones_and_restore() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let mut world = world(directory.path())?;
@@ -174,7 +214,7 @@ fn settle_at(
     let until = Instant::now() + Duration::from_secs(3);
     loop {
         rt.advance_at(w, views, actors, now)?;
-        if rt.counts().pending == 0 {
+        if rt.counts().pending == 0 && rt.counts().deferred_rows == 0 {
             return Ok(());
         }
         ensure!(Instant::now() < until, "world worker timeout");

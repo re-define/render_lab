@@ -14,6 +14,8 @@ Citadel 和 Windward 使用 CPU 区域目录选择摆放实例，再用 GPU 几�
 
 每个世界的区域层在派发目录、摆放、粗代理和视觉任务前，从同一份 CPU 暂存预算预留字节。默认上限为 96 MiB，可在配置中修改。主线程接受、丢弃或处理失败回包时归还额度。计价涵盖文件输入和解码预留，已发布的世界组件、共享资源和驱动显存另行统计。超过上限的单包进入可诊断的失败状态，普通竞争留待后续帧。[预算与配置](../../src/scene/regions/staging.rs) · [流送配置](../../config/streaming.json)
 
+`pending` 统计异步 I/O，`deferred_rows` 统计本帧因行数或时间预算延后的激活、休眠行数。测试等待分区稳定时同时检查两项。驻留器通过两个版本游标跟踪活跃行及休眠覆盖层，按变更 ID 检查粗细代理缓存。整批原始行编辑或读者落后于日志保留窗口时，重新核对驻留页。[行预算与计数器](../../src/scene/regions.rs) · [代理变化](../../src/scene/regions/proxy_membership.rs)
+
 引擎把每个角色及线性刚体的 ID 送入 `advance_actors`。接触页缺失或必要的碰撞实体尚未提升时，`region_contact_ready(id)` 只阻塞受影响的 actor。独立工具使用匿名位置的 `advance` 时，仍可用 `contact_clocks` 等待整组匿名来源。相机缺页可通过 `page_errors()`、`failed_pages` 和 `missing_visual` 观察。[驻留](../../src/scene/regions.rs) · [引擎入口](../../src/engine.rs)
 
 `Placement::in_cell` 接受 `[i64; 2]` 和格内矩阵。跨越相邻格会自动换入页。需要主动维护浮点精度时，在帧边界调用 `Engine::rebase_regions`，并从独立副相机的 target 减去返回的位移。引擎同步更新主相机、轨线、根变换、插值、播放状态及接触缓存。应用可以用 `register_region_rebase` 接入含有绝对坐标的组件，载入存档后应随模块重新注册。已卸载修改保留原始坐标帧，在下次提升时才换算。[原点变换](../../src/scene/regions/origin.rs) · [差量索引](../../src/scene/regions/overlays.rs)
