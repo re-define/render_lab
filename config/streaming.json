@@ -8,9 +8,13 @@
     "detail_radius_fraction": 0.6,
     "retain_radius": 10.0,
     "max_pending_pages": 24,
+    "visual_pending_sectors": 8,
+    "cpu_staging_mib": 96,
+    "contact_prefetch_m": 24.0,
     "rows_per_tick": 64,
     "row_budget_ms": 2,
-    "retry_ms": 250
+    "retry_ms": 250,
+    "handoff_timeout_ms": 5000
   },
   "pages": { "requests": 8, "upload_pages": 4, "in_flight": 16, "pool_pages": 32 },
   "shared": { "read_pages": 192, "copy_pages": 160, "shadow_updates_per_view": 128, "resident_mib": 256 },

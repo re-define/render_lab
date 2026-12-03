@@ -166,8 +166,7 @@ impl SceneConfiguration {
             !world.entities.component_owners(component).is_empty()
                 || world.regions.as_ref().is_some_and(|index| {
                     index
-                        .prototypes
-                        .iter()
+                        .templates()
                         .any(|p| p.interactive && p.entity.components.contains_key(component))
                 })
         };

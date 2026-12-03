@@ -1,7 +1,7 @@
 //! Drive the same tour from a wall clock without waiting for each frame or running an encoder.
 use anyhow::{Context, Result, ensure};
 use render_lab::{
-    experiments::{self, windward},
+    experiments::{self, highlands, windward},
     render::post::Mode,
     rhi::Frame,
 };
@@ -15,12 +15,10 @@ use windows_sys::Win32::{
     Foundation::HWND, System::LibraryLoader::GetModuleHandleW, UI::WindowsAndMessaging::*,
 };
 
-const EXTENT: [u32; 2] = [1920, 1080];
-
 struct HiddenViewport(HWND);
 
 impl HiddenViewport {
-    fn open() -> Result<Self> {
+    fn open(extent: [u32; 2]) -> Result<Self> {
         unsafe {
             // The swapchain matches the client extent in physical pixels.
             SetProcessDPIAware();
@@ -31,8 +29,8 @@ impl HiddenViewport {
                 WS_POPUP,
                 0,
                 0,
-                EXTENT[0] as i32,
-                EXTENT[1] as i32,
+                extent[0] as i32,
+                extent[1] as i32,
                 null_mut(),
                 null_mut(),
                 GetModuleHandleW(null()),
@@ -66,10 +64,15 @@ impl Drop for HiddenViewport {
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let present = args.iter().any(|arg| arg == "--present");
-    let mut args = args.into_iter().filter(|arg| arg != "--present");
+    let highlands = args.iter().any(|arg| arg == "--highlands");
+    let fixed_camera = args.iter().any(|arg| arg == "--fixed-camera");
+    let extent = if highlands { [1280, 720] } else { [1920, 1080] };
+    let mut args = args
+        .into_iter()
+        .filter(|arg| arg != "--present" && arg != "--highlands" && arg != "--fixed-camera");
     let path = PathBuf::from(
         args.next()
-            .context("usage: windward_pacing [--present] OUT.jsonl [seconds] [Hz]")?,
+            .context("usage: windward_pacing [--present] [--highlands] [--fixed-camera] OUT.jsonl [seconds] [Hz]")?,
     );
     let seconds = args
         .next()
@@ -86,22 +89,40 @@ fn main() -> Result<()> {
         "invalid pacing interval"
     );
     // Drop the engine first so its RHI thread releases the surface while the HWND is alive.
-    let viewport = present.then(HiddenViewport::open).transpose()?;
-    let mut engine = experiments::open(windward::scene()?)?;
+    let viewport = present.then(|| HiddenViewport::open(extent)).transpose()?;
+    let setup = Instant::now();
+    let mut world = if highlands {
+        highlands::scene()?
+    } else {
+        windward::scene()?
+    };
+    // Start both fixed-camera measurements at tick one, including the offscreen path.
+    if fixed_camera && let Some(index) = &mut world.regions {
+        std::sync::Arc::make_mut(index).startup_refinement_frames = 0;
+    }
+    let mut engine = experiments::open(world)?;
     if let Some(viewport) = &viewport {
         unsafe { engine.set_viewport_window(viewport.0 as isize) };
     }
     engine.select_post(Mode::Taa)?;
     engine.set_ordered_completions(true);
-    let route = engine.camera_route.context("missing causeway route")?;
+    let route = engine.camera_route.context("missing camera route")?;
     let slots = seconds * hz;
     let mut next = 0;
     let mut admitted = 0;
+    let mut region_samples = Vec::new();
     let mut ticks = 0;
     let mut records = Vec::new();
     let mut present_requests = 0;
     let mut readback_frames = 0;
-    engine.prepare_initial_view(EXTENT)?;
+    if !highlands {
+        engine.prepare_initial_view(extent)?;
+    }
+    let profile_passes = std::env::var_os("RENDER_LAB_PROFILE_PASSES").is_some();
+    engine
+        .schedule
+        .set_profiling(std::env::var_os("RENDER_LAB_PROFILE_SYSTEMS").is_some());
+    let setup_ms = setup.elapsed().as_secs_f64() * 1000.;
     let origin = Instant::now();
     let mut collect = |f: Frame, records: &mut Vec<serde_json::Value>| {
         let p = f.profile;
@@ -109,14 +130,43 @@ fn main() -> Result<()> {
         let readback = !f.pixels.is_empty();
         present_requests += usize::from(present_requested);
         readback_frames += usize::from(readback);
-        records.push(serde_json::json!({"kind":"frame","tick":p.tick_id,"snapshot":p.snapshot_id,"submission":p.submission_id,
+        let mut record = serde_json::json!({"kind":"frame","tick":p.tick_id,"snapshot":p.snapshot_id,"submission":p.submission_id,
             "retired_ms":f.completed.duration_since(origin).as_secs_f64()*1000.,"gpu_ms":p.gpu_span_ms,
-            "latency_ms":p.tick_to_completion_ms,"build_ms":p.build_ms,"main_ms":p.main_ms,
+            "extract_ms":p.extract_ms,"latency_ms":p.tick_to_completion_ms,"build_ms":p.build_ms,"compile_ms":p.compile_ms,"plan_hit":p.rdg_template_hit,"main_ms":p.main_ms,
             "render_queue_ms":p.render_queue_ms,"rhi_queue_ms":p.rhi_queue_ms,"rhi_prepare_ms":p.rhi_prepare_ms,
+            "rhi_detail_ms":{
+                "queue_plan":p.rhi_queue_plan_ms, "transient_plan":p.rhi_transient_plan_ms,
+                "resources":p.rhi_resources_ms, "slot_setup":p.rhi_slot_setup_ms,
+                "materialize":p.rhi_materialize_ms, "addresses":p.rhi_addresses_ms, "pass_setup":p.rhi_pass_setup_ms
+            },
+            "physical_queues":p.physical_queues, "queue_limit":p.physical_queue_limit,
             "acquire_ms":p.acquire_ms,"record_ms":p.record_ms,"submit_ms":p.submit_ms,"present_ms":p.present_ms,
             "tick_to_present_request_ms":p.tick_to_present_request_ms,"retire_ms":p.retire_ms,"rhi_ms":p.rhi_ms,
             "output_readback_ms":p.output_readback_ms,
-            "present_requested":present_requested,"presentation":f.presentation,"readback":readback}));
+            "device_local_peak_bytes":f.memory.managed.peak_device_local_bytes,
+            "present_requested":present_requested,"presentation":f.presentation,"readback":readback});
+        if let Some(change) = p.rdg_template_miss {
+            record["template_miss"] = change;
+        }
+        record["cpu_times_us"] = serde_json::json!(p.cpu_times_us);
+        record["swapchain_recreate_ms"] = serde_json::json!(p.swapchain_recreate_ms);
+        record["surface_create_ms"] = serde_json::json!(p.surface_create_ms);
+        record["pipeline_creations"] = serde_json::json!(p.pipeline_creations);
+        record["pipeline_create_ms"] = serde_json::json!(p.pipeline_create_ms);
+        if !p.rhi_buffer_preparation.is_empty() {
+            record["rhi_buffers"] = serde_json::json!(p.rhi_buffer_preparation);
+        }
+        if profile_passes {
+            let mut timings = std::collections::BTreeMap::<&str, f64>::new();
+            for pass in &f.passes {
+                *timings.entry(&pass.name).or_default() += pass.ms;
+            }
+            record["gpu_pass_ms"] = serde_json::json!(timings);
+        }
+        if !p.rhi_slow_resources_ms.is_empty() {
+            record["rhi_slow_resources_ms"] = serde_json::json!(p.rhi_slow_resources_ms);
+        }
+        records.push(record);
     };
     let pump = || {
         if let Some(viewport) = &viewport {
@@ -141,13 +191,34 @@ fn main() -> Result<()> {
             collect(frame.map_err(anyhow::Error::msg)?, &mut records);
         }
         let slot = ((origin.elapsed().as_secs_f64() * f64::from(hz)) as u32).clamp(next, slots - 1);
-        engine.camera = engine.route_camera(route, slot as f32 / (slots - 1).max(1) as f32);
+        let progress = if fixed_camera {
+            0.
+        } else {
+            slot as f32 / (slots - 1).max(1) as f32
+        };
+        engine.camera = engine.route_camera(route, progress);
         let dt = if ticks == 0 {
             0.
         } else {
             (slot - next + 1) as f32 / hz as f32
         };
-        admitted += usize::from(engine.tick(dt, EXTENT)?);
+        let tick_start_ms = origin.elapsed().as_secs_f64() * 1000.;
+        if engine.tick(dt, extent)? {
+            let simulation=engine.schedule.tick_profile().zip(engine.schedule.system_profile()).map(|(tick,systems)|{
+                let ms=|d:Duration|d.as_secs_f64()*1000.;
+                let per_system:std::collections::BTreeMap<_,_>=systems.iter().map(|(&name,&d)|(name,ms(d))).collect();
+                (per_system,serde_json::json!({"binding":ms(tick.binding),"evaluate":ms(tick.evaluate),
+                    "commit":ms(tick.commit),"capture_undo":ms(tick.capture_undo),"rollback":ms(tick.rollback)}))
+            });
+            region_samples.push((
+                slot,
+                tick_start_ms,
+                engine.world.region_origin,
+                engine.residency.as_ref().map(|r| r.counts()),
+                simulation,
+            ));
+            admitted += 1;
+        }
         ticks += 1;
         next = slot + 1;
     }
@@ -165,15 +236,34 @@ fn main() -> Result<()> {
         }
     }
     let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
-    for record in records {
+    records.sort_by_key(|r| r["submission"].as_u64());
+    for (mut record, (slot, started, region_origin, counts, simulation)) in
+        records.into_iter().zip(region_samples)
+    {
+        record["region_origin"] = serde_json::json!(region_origin);
+        record["target_slot"] = slot.into();
+        record["tick_start_ms"] = started.into();
+        if let Some(c) = counts {
+            record["uncovered_cells"] = c.uncovered_cells.into();
+            record["failed_pages"] = c.failed_pages.into();
+            record["proxy_pages_checked"] = c.proxy_pages_checked.into();
+            record["actor_migrations"] = c.actor_migrations.into();
+            record["active_entities"] = c.active.into();
+            record["region_ms"] = serde_json::json!(c.advance_us as f64 / 1000.);
+            record["cpu_staging_bytes"] = serde_json::json!(c.cpu_staging_bytes);
+        }
+        if let Some((systems, phases)) = simulation {
+            record["cpu_system_ms"] = serde_json::to_value(systems)?;
+            record["schedule_ms"] = phases;
+        }
         writeln!(out, "{record}")?;
     }
     writeln!(
         out,
         "{}",
-        serde_json::json!({"kind":"summary","seconds":seconds,"hz":hz,"extent":EXTENT,
+        serde_json::json!({"kind":"summary","experiment":if highlands { "highlands" } else { "windward" },"seconds":seconds,"hz":hz,"extent":extent,
         "mode":if present {"present"} else {"offscreen"},"present_requests":present_requests,"readback_frames":readback_frames,
-        "initial_view":engine.initial_view,"target_slots":slots,"ticks":ticks,"submitted":admitted,"missed_tick_slots":slots-ticks,
+        "fixed_camera":fixed_camera,"setup_ms":setup_ms,"initial_view":engine.initial_view,"target_slots":slots,"ticks":ticks,"submitted":admitted,"missed_tick_slots":slots-ticks,
         "rejected_ticks":ticks as usize-admitted})
     )?;
     out.flush()?;

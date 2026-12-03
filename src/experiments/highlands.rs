@@ -7,6 +7,7 @@
 mod cells;
 mod far;
 mod kinetics;
+mod scenery;
 pub(crate) mod terrain;
 pub mod tour;
 
@@ -57,6 +58,7 @@ pub(crate) struct Settings {
     pub length_cells: u32,
     pub half_width_cells: i64,
     pub sector_cells: u16,
+    pub terrain_sector_cells: u16,
     pub startup_refinement_frames: u16,
     pub visual_radius: f32,
     pub prefetch_margin: f32,
@@ -75,6 +77,7 @@ impl Settings {
         self.cluster_pages.validate()?;
         ensure!(
             (64..=2048).contains(&self.length_cells)
+                && (8..=128).contains(&self.terrain_sector_cells)
                 && (6..=32).contains(&self.half_width_cells)
                 && self.sector_cells.is_power_of_two()
                 && self.sector_cells <= 64
@@ -433,12 +436,8 @@ fn build(cfg: Settings, dir: &Path) -> Result<World> {
     ];
 
     // Persistent Cluster-LOD mountain/lake terrain districts + water + kinetic plazas + windmills.
-    let districts = terrain::spawn(&mut w, &cfg, dir, meadow_mat, cliff_mat)?;
-    ensure!(
-        !districts.entities.is_empty(),
-        "missing highland terrain districts"
-    );
-    terrain::spawn_water(&mut w, &cfg, lake_mat);
+    let water_mesh = terrain::water_mesh(&mut w);
+    let horizon_road = far::road_mesh(&mut w, &cfg);
     let kinetic_cluster_meshes = kinetics::spawn_all(&mut w, &cfg, plaza_stone, monument_pbr)?;
 
     let (crate_mesh, crate_mat) = cargo::build(&mut w);
@@ -583,51 +582,71 @@ fn build(cfg: Settings, dir: &Path) -> Result<World> {
         },
     });
 
-    let prototype_tags: Vec<Id> = prototypes.iter().map(|p| p.mesh).collect();
-    let mut auth = cells::Authoring {
-        origin: cfg.origin,
-        length_cells: cfg.length_cells,
-        half_width_cells: cfg.half_width_cells,
-        road_crowd_base,
-        plaza_crowd_base,
-        cargo_proto,
-        cargo_tag: CARGO_TAG,
-        prototype_tags,
-        next_key: 1_000,
-        rows: Vec::new(),
-        coarse: Default::default(),
-    };
-    cells::populate_world(&mut auth, &cfg)?;
-
-    // Far-field (`640..2,800 m`) HLOD silhouettes + outer-belt forest crowns (`|z| > 640 m`).
-    far::spawn(
-        &mut w,
-        &cfg,
-        dir,
-        &static_bindings,
-        &auth.coarse,
-        village_mat,
-        pine_leaf_mat,
-    )?;
-
-    let recipe = serde_json::to_vec(&(cfg, &prototypes, auth.rows.len(), auth.coarse.len()))?;
+    let recipe = serde_json::to_vec(&(cfg, &prototypes, terrain::TERRAIN_VERSION))?;
     let index_dir = dir.join(crate::assets::key_name(&crate::assets::content_key(
         "highlands-cells",
-        3,
+        9,
         &recipe,
     )));
-    let cells::Authoring { rows, coarse, .. } = auth;
     let mut index = WorldIndex::open_or_cook_with_interest(
         &index_dir,
         cfg.visual_radius,
         cfg.prefetch_margin,
         |cook_dir| {
-            let mut cooked =
-                WorldIndex::cook_with_sector_size(cook_dir, prototypes, rows, cfg.sector_cells)?;
-            cooked.startup_refinement_frames = cfg.startup_refinement_frames;
-            for (cell, parts) in coarse {
-                cooked.set_cell_proxies_identified(cell, parts);
+            let mut auth = cells::Authoring {
+                origin: cfg.origin,
+                length_cells: cfg.length_cells,
+                half_width_cells: cfg.half_width_cells,
+                road_crowd_base,
+                plaza_crowd_base,
+                cargo_proto,
+                cargo_tag: CARGO_TAG,
+                prototype_tags: prototypes.iter().map(|p| p.mesh).collect(),
+                next_key: 1_000,
+                rows: Vec::new(),
+                coarse: Default::default(),
+            };
+            cells::populate_world(&mut auth, &cfg)?;
+            terrain::cook_contacts(&cfg, cook_dir, &mut prototypes, &mut auth.rows)?;
+            let mut cooked = WorldIndex::cook_with_sector_size(
+                cook_dir,
+                prototypes,
+                auth.rows,
+                cfg.sector_cells,
+            )?;
+            // Couriers carry their parcel across cell changes and release it with their placement.
+            for variant in (3..crowd::VARIANTS).step_by(4) {
+                cooked.set_owned_members(
+                    road_crowd_base + variant,
+                    vec![Entity {
+                        name: "Courier parcel".into(),
+                        local: Mat4::from_scale_rotation_translation(
+                            Vec3::new(0.23, 0.26, 0.18),
+                            glam::Quat::IDENTITY,
+                            Vec3::new(0.12, 1.05, -0.2),
+                        ),
+                        instance: Some(Instance::new(crate_mesh, Some(crate_mat))),
+                        ..Default::default()
+                    }],
+                )?;
             }
+            for (cell, parts) in auth.coarse {
+                cooked.set_cell_proxies_identified(cell, parts)?;
+            }
+            let mut scenery =
+                terrain::cook_visuals(&cfg, cook_dir, meadow_mat, cliff_mat, water_mesh, lake_mat)?;
+            scenery.extend(far::cook(
+                &w,
+                &cfg,
+                cook_dir,
+                &static_bindings,
+                &cooked,
+                village_mat,
+                pine_leaf_mat,
+                horizon_road,
+            )?);
+            cooked.set_visual_sectors((cfg.haze.end_m * 1.65).max(2800.), scenery)?;
+            cooked.package_coarse_geometry()?;
             Ok(cooked)
         },
     )?;

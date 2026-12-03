@@ -54,7 +54,9 @@ impl PassCostHistory {
     }
 
     pub fn choose_queue_count(&mut self, available: usize, explicit: bool, plan: &Plan) -> usize {
-        if explicit || available <= 1 || !plan.graph.page_copies.is_empty() {
+        // Copy tickets record the actual submitting queue and timeline point. They can share a
+        // single queue with their consumers when the graph offers little independent work.
+        if explicit || available <= 1 {
             return available.max(1);
         }
         if plan.steps.len() <= 1
@@ -613,6 +615,35 @@ impl Drop for Timelines {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stream_upload_can_use_the_consumer_queue() -> Result<()> {
+        use crate::streaming::{PAGE_BYTES, Package, Streamer};
+        let temp = tempfile::tempdir()?;
+        let package = Package::cook(
+            &temp.path().join("serial.pages"),
+            vec![vec![vec![7; 4], vec![7; PAGE_BYTES]]],
+        )?;
+        let mut stream = Streamer::new(package, Default::default())?;
+        stream.set_minimum(0, 1)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let mut g = Graph::new([1, 1]);
+            stream.bind(&mut g, None)?;
+            if !g.page_copies.is_empty() {
+                let plan = g.compile_frame()?;
+                let mut history = PassCostHistory::default();
+                assert_eq!(history.choose_queue_count(3, false, &plan), 1);
+                assert_eq!(history.choose_queue_count(3, true, &plan), 3);
+                return Ok(());
+            }
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for the upload"
+            );
+            std::thread::yield_now();
+        }
+    }
 
     #[test]
     fn queue_policy_preserves_explicit_replay_and_models_overlap_with_telemetry() -> Result<()> {

@@ -149,3 +149,30 @@ fn retained_buffers_preserve_logical_ranges_and_initialization_across_two_slots(
     assert_eq!(read_words(&mut gpu)?, [ORIGINAL as u32 / 4, 3, 0, 92]);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Vulkan descriptor heaps"]
+fn retired_dedicated_buffer_respects_queue_limit_and_drains_its_ledger() -> Result<()> {
+    let backend = Backend::open()?;
+    let gpu = &backend.gpu;
+    let baseline = gpu.allocator.lock().unwrap().stats.device_local.total();
+    let mut resource = Physical::Buffer(Buffer::device(
+        gpu,
+        12 << 20,
+        vk::BufferUsageFlags::STORAGE_BUFFER,
+        Class::Transient.named("retirement probe"),
+    )?);
+    let bytes = resource.buffer().allocation.allocated_bytes;
+    assert!(!resource.buffer().allocation.pooled);
+    let too_small = retired_buffers::RetiredBuffers::new(bytes - 1)?;
+    assert_eq!(too_small.take(&mut resource)?, 0);
+    let queue = retired_buffers::RetiredBuffers::new(bytes)?;
+    assert_eq!(queue.take(&mut resource)?, bytes);
+    assert!(matches!(resource, Physical::Vacant));
+    queue.drain()?;
+    assert_eq!(
+        gpu.allocator.lock().unwrap().stats.device_local.total(),
+        baseline
+    );
+    Ok(())
+}

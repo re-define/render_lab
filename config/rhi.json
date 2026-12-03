@@ -1,3 +1,4 @@
 {
-  "transient_buffer_quantum_bytes": 4194304
+  "transient_buffer_quantum_bytes": 4194304,
+  "retired_buffer_mib": 256
 }

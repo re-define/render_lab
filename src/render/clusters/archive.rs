@@ -89,10 +89,17 @@ impl CookedAsset {
         name: impl Into<String>,
         archive_uri: impl AsRef<Path>,
     ) -> Id {
+        world.spawn(self.into_archived_entity(name, archive_uri))
+    }
+    pub(crate) fn into_archived_entity(
+        self,
+        name: impl Into<String>,
+        archive_uri: impl AsRef<Path>,
+    ) -> Entity {
         let mut entity = self.into_entity(name);
         let normalized = archive_uri.as_ref().to_string_lossy().replace('\\', "/");
         entity.components.insert(ARCHIVE.into(), normalized.into());
-        world.spawn(entity)
+        entity
     }
 }
 

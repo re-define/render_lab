@@ -714,6 +714,20 @@ impl Drop for Buffer {
                 |t| &mut t.destroy_buffer_ms,
                 || self.gpu.dev.destroy_buffer(self.raw, None),
             );
+            if !self.allocation.pooled && !self.backing.memory.is_null() {
+                // A dedicated allocation has one owner. Keep it charged to the ledger
+                // until the driver returns, without holding the allocator lock during free.
+                driver_profile::measure(
+                    |t| &mut t.free_memory_ms,
+                    || self.gpu.dev.free_memory(self.backing.memory, None),
+                );
+                self.gpu
+                    .allocator
+                    .lock()
+                    .unwrap()
+                    .finish_dedicated_release(self.backing, &self.allocation);
+                return;
+            }
             self.gpu
                 .allocator
                 .lock()

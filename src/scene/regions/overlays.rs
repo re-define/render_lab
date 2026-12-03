@@ -6,11 +6,19 @@ pub struct Override {
     pub(super) origin: [i64; 2],
     pub(super) prototype: u32,
     pub(super) authored: Mat4,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) contact_original: Option<Entity>,
     pub(super) entity: Entity,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) members: BTreeMap<u8, Entity>,
 }
 #[derive(Clone, Default, Serialize)]
 #[serde(transparent)]
 pub struct Changes {
+    #[serde(skip)]
+    pub(super) revision: u64,
+    #[serde(skip)]
+    edits: std::collections::VecDeque<(u64, Id)>,
     pub(super) records: BTreeMap<Id, Option<Override>>,
     #[serde(skip)]
     cells: BTreeMap<[i64; 2], BTreeSet<Id>>,
@@ -31,6 +39,29 @@ impl<'de> Deserialize<'de> for Changes {
     }
 }
 impl Changes {
+    pub(super) fn changed_since(&self, revision: u64, changed: &mut Vec<Id>) -> bool {
+        if revision == self.revision {
+            return false;
+        }
+        let Some(start) = self.edits.iter().position(|&(from, _)| from == revision) else {
+            return true;
+        };
+        changed.extend(self.edits.iter().skip(start).map(|&(_, id)| id));
+        false
+    }
+
+    fn touch(&mut self, id: Id) {
+        // A stale or divergent observer falls back to checking all resident proxy pages.
+        const RECENT_EDITS: usize = 128;
+        if self.edits.len() == RECENT_EDITS {
+            self.edits.pop_front();
+        }
+        self.edits.push_back((self.revision, id));
+        // Unique across separately edited world snapshots and reloads.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        self.revision = NEXT.fetch_add(1, Ordering::Relaxed);
+    }
     pub(in crate::scene) fn is_empty(&self) -> bool {
         self.records.is_empty()
     }
@@ -43,14 +74,7 @@ impl Changes {
         })
     }
     fn changed_cells(v: &Override) -> BTreeSet<[i64; 2]> {
-        if v.authored == v.entity.local
-            || [
-                crate::movement::character::CHARACTER_BODY,
-                crate::movement::linear::LINEAR_BODY,
-            ]
-            .iter()
-            .any(|&key| v.entity.components.contains_key(key))
-        {
+        if v.authored == v.entity.local || actor_template(&v.entity) {
             return BTreeSet::new();
         }
         [v.authored, v.entity.local]
@@ -58,7 +82,11 @@ impl Changes {
             .into()
     }
     pub(super) fn remove(&mut self, id: &Id) {
-        if let Some(Some(v)) = self.records.remove(id) {
+        let Some(delta) = self.records.remove(id) else {
+            return;
+        };
+        self.touch(*id);
+        if let Some(v) = delta {
             self.wide.remove(id);
             for cell in Self::changed_cells(&v) {
                 if let Some(count) = self.displaced.get_mut(&cell) {
@@ -98,6 +126,7 @@ impl Changes {
             }
         }
         self.records.insert(id, delta);
+        self.touch(id);
     }
     pub(super) fn near(&self, sources: &[Vec3], radius: f32, origin: [i64; 2]) -> BTreeSet<Id> {
         let mut ids = BTreeSet::new();

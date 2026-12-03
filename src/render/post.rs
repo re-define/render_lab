@@ -151,17 +151,41 @@ pub(crate) struct TemporalFrame {
 }
 
 impl TemporalFrame {
-    pub(super) fn region_history(
+    #[cfg(test)]
+    fn region_history(
         &self,
         id: Id,
         tag: Id,
     ) -> Result<(super::motion::SurfaceHistory<'_>, Option<glam::Mat4>)> {
-        let current = &self.regions.rows[&(id, tag)];
+        let location = self.regions.index().rows[&(id, tag)];
+        self.region_history_at(location)
+    }
+
+    pub(super) fn region_history_at(
+        &self,
+        [page, row]: [usize; 2],
+    ) -> Result<(super::motion::SurfaceHistory<'_>, Option<glam::Mat4>)> {
+        let current = &self.regions.pages.owners[page][row];
+        let (id, tag) = (current.id, current.mesh);
+        let slot = self.regions.base + self.regions.pages.offsets[page] + row;
         let prior = self
             .previous_regions
             .as_ref()
             .filter(|_| !self.changed_region_assets.contains(&tag))
-            .and_then(|r| r.rows.get(&(id, tag)).copied())
+            .and_then(|r| {
+                let location = if r
+                    .pages
+                    .owners
+                    .get(page)
+                    .and_then(|p| p.get(row))
+                    .is_some_and(|p| p.id == id && p.mesh == tag)
+                {
+                    [page, row]
+                } else {
+                    *r.index().rows.get(&(id, tag))?
+                };
+                Some(r.sample(location))
+            })
             .or_else(|| {
                 if self.changed_region_assets.contains(&tag) {
                     return None;
@@ -180,7 +204,7 @@ impl TemporalFrame {
                 previous: None,
                 previous_model: prior.map(|v| v.1),
                 tokens: [
-                    super::motion::token(current.0)?,
+                    super::motion::token(slot)?,
                     prior
                         .map(|v| super::motion::token(v.0))
                         .transpose()?
@@ -200,7 +224,9 @@ impl TemporalFrame {
             return None;
         }
         let regions = self.previous_regions.as_ref()?;
-        let &(tag, slot, model) = regions.by_id.get(&instance.id)?;
+        let &[page, row] = regions.index().by_id.get(&instance.id)?;
+        let tag = regions.pages.owners[page][row].mesh;
+        let (slot, model) = regions.sample([page, row]);
         if self.changed_region_assets.contains(&tag) {
             return None;
         }
@@ -254,65 +280,88 @@ struct Previous {
     revision: u64,
 }
 
-struct RegionHistory {
+// Immutable sector pages already carry the transforms. Look up a moved placement by
+// identity only when the previous page and row no longer identify the same object.
+#[derive(Default)]
+struct RegionIndex {
+    rows: std::collections::HashMap<
+        (Id, Id),
+        [usize; 2],
+        std::hash::BuildHasherDefault<crate::scene::IdHasher>,
+    >,
+    by_id: crate::scene::IdMap<[usize; 2]>,
+}
+
+struct HistoryPages {
     owners: crate::scene::regions::ProxySet,
+    offsets: Vec<usize>,
+    index: std::sync::OnceLock<RegionIndex>,
+}
+struct RegionHistory {
+    pages: Arc<HistoryPages>,
     base: usize,
-    rows: std::collections::HashMap<(Id, Id), (usize, glam::Mat4)>,
-    by_id: std::collections::HashMap<Id, (Id, usize, glam::Mat4)>,
+    shift: glam::Vec3,
 }
 impl RegionHistory {
     fn capture(view: &Snapshot, prior: Option<&Previous>) -> Arc<Self> {
         let base = view.scene.instances.len();
-        if let Some(p) = prior
-            && p.regions.base == base
-            && Arc::ptr_eq(&view.region_proxies, &p.regions.owners)
+        let shared = prior
+            .map(|p| &p.regions)
+            .filter(|r| Arc::ptr_eq(&view.region_proxies, &r.pages.owners));
+        if let Some(r) = shared
+            && r.base == base
+            && r.shift == glam::Vec3::ZERO
         {
-            return p.regions.clone();
+            return r.clone();
         }
-        let total: usize = view.region_proxies.iter().map(|p| p.len()).sum();
-        let mut rows = std::collections::HashMap::with_capacity(total);
-        let mut by_id = std::collections::HashMap::with_capacity(total);
-        for (i, p) in view
-            .region_proxies
-            .iter()
-            .flat_map(|p| p.iter())
-            .enumerate()
-        {
-            let slot = base + i;
-            rows.insert((p.id, p.mesh), (slot, p.model));
-            by_id.insert(p.id, (p.mesh, slot, p.model));
-        }
+        let pages = shared.map(|r| r.pages.clone()).unwrap_or_else(|| {
+            let mut next = 0;
+            let offsets = view
+                .region_proxies
+                .iter()
+                .map(|p| {
+                    let offset = next;
+                    next += p.len();
+                    offset
+                })
+                .collect();
+            Arc::new(HistoryPages {
+                owners: view.region_proxies.clone(),
+                offsets,
+                index: Default::default(),
+            })
+        });
         Arc::new(Self {
-            owners: view.region_proxies.clone(),
+            pages,
             base,
-            rows,
-            by_id,
+            shift: glam::Vec3::ZERO,
         })
     }
-
+    fn index(&self) -> &RegionIndex {
+        self.pages.index.get_or_init(|| {
+            let count = self.pages.owners.iter().map(|p| p.len()).sum();
+            let mut index = RegionIndex::default();
+            index.rows.reserve(count);
+            index.by_id.reserve(count);
+            for (page, rows) in self.pages.owners.iter().enumerate() {
+                for (row, p) in rows.iter().enumerate() {
+                    index.rows.insert((p.id, p.mesh), [page, row]);
+                    index.by_id.insert(p.id, [page, row]);
+                }
+            }
+            index
+        })
+    }
+    fn sample(&self, [page, row]: [usize; 2]) -> (usize, glam::Mat4) {
+        let mut model = self.pages.owners[page][row].model;
+        model.w_axis -= self.shift.extend(0.);
+        (self.base + self.pages.offsets[page] + row, model)
+    }
     fn rebased(&self, shift: glam::Vec3) -> Arc<Self> {
-        let shift4 = shift.extend(0.);
-        let rows = self
-            .rows
-            .iter()
-            .map(|(&k, &(slot, mut m))| {
-                m.w_axis -= shift4;
-                (k, (slot, m))
-            })
-            .collect();
-        let by_id = self
-            .by_id
-            .iter()
-            .map(|(&id, &(tag, slot, mut m))| {
-                m.w_axis -= shift4;
-                (id, (tag, slot, m))
-            })
-            .collect();
         Arc::new(Self {
-            owners: Default::default(),
+            pages: self.pages.clone(),
             base: self.base,
-            rows,
-            by_id,
+            shift: self.shift + shift,
         })
     }
 }

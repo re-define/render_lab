@@ -106,7 +106,8 @@ impl Targets {
             // Repeated submeshes use the owner's material and a separate world transform.
             self.placed_model(instance.model)?
         };
-        self.register_slots(s, (model_slot, slot), instance, geometry, motion)
+        let refs = self.geometry_addresses(geometry)?;
+        self.register_slots(s, (model_slot, slot), instance, refs, motion)
     }
     fn placed_model(&mut self, model: [f32; 16]) -> Result<u32> {
         let slot = u32::try_from(self.ordinary.placed_models.len())?;
@@ -117,32 +118,25 @@ impl Targets {
     pub(crate) fn register_region(
         &mut self,
         s: &Snapshot,
-        material: MaterialId,
+        material_slot: usize,
         instance: SurfaceInstance,
-        geometry: Geometry,
+        geom: [u32; 4],
         motion: Option<(motion::SurfaceHistory<'_>, MotionSource)>,
     ) -> Result<u32> {
         if self.full_upload {
-            return self.register(instance, geometry, motion);
+            return self.register_item(instance, geom, motion);
         }
         let model = self.placed_model(instance.model)?;
-        self.register_slots(
-            s,
-            (model, s.scene.routes.material_slots[&material]),
-            instance,
-            geometry,
-            motion,
-        )
+        self.register_slots(s, (model, material_slot), instance, geom, motion)
     }
     fn register_slots(
         &mut self,
         s: &Snapshot,
         (model_slot, slot): (u32, usize),
         mut instance: SurfaceInstance,
-        geometry: Geometry,
+        geom: [u32; 4],
         motion: Option<(motion::SurfaceHistory<'_>, MotionSource)>,
     ) -> Result<u32> {
-        let geom = self.geometry_addresses(geometry)?;
         let flags = std::mem::take(&mut instance.tex[3]);
         let payload = &bytemuck::bytes_of(&instance)[SurfaceInstance::MATERIAL_OFFSET..];
         let extra = if payload == self.material_rows(s)?.record(slot) {

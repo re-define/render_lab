@@ -107,6 +107,7 @@ impl CollisionWorld {
             self.visit_terrain(
                 Mat4::IDENTITY,
                 area,
+                area,
                 filter.layers,
                 filter.exclude,
                 |id, _, tri| {
@@ -269,6 +270,8 @@ pub struct SensorEvent {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SensorTracker {
     previous: BTreeSet<Id>,
+    /// Notifications from the last live step. The overlap set alone continues across checkpoints.
+    #[serde(skip)]
     pub events: Vec<SensorEvent>,
 }
 

@@ -154,6 +154,7 @@ pub struct CollisionWorld {
     pub restore_history: bool,
     hierarchy: Arc<BoxIndex>,
     terrain_active: Vec<bool>,
+    terrain_index: Arc<BoxIndex>,
 }
 
 impl CollisionWorld {
@@ -253,12 +254,17 @@ impl CollisionWorld {
         &self,
         inverse: Mat4,
         area: Bounds,
+        world_area: Bounds,
         mask: u32,
         exclude: Option<Id>,
         mut callback: impl FnMut(Id, Mat4, [Vec3; 3]),
     ) {
-        for (t, active) in self.binding.terrain.iter().zip(&self.terrain_active) {
-            if *active && t.field.layers & mask != 0 && Some(t.id) != exclude {
+        if self.binding.terrain.is_empty() {
+            return;
+        }
+        self.terrain_index.query(world_area, |index| {
+            let t = &self.binding.terrain[index];
+            if self.terrain_active[index] && t.field.layers & mask != 0 && Some(t.id) != exclude {
                 let to_actor = inverse * self.transforms[t.node];
                 if t.local_bounds.transformed(to_actor).overlaps(area) {
                     t.field.visit(to_actor, area, |tri| {
@@ -266,7 +272,7 @@ impl CollisionWorld {
                     });
                 }
             }
-        }
+        });
     }
 
     pub(crate) fn near(&self, actor: Id, shape: Capsule, area: Bounds) -> Vec<ColliderCandidate> {
@@ -332,6 +338,7 @@ impl CollisionWorld {
         self.visit_terrain(
             inverse,
             area,
+            area.transformed(frame),
             shape.mask,
             Some(actor),
             |id, terrain_frame, tri| {
@@ -406,6 +413,8 @@ impl CollisionWorld {
             .collect();
         let mut tree = (*self.hierarchy).clone();
         tree.translate(-shift);
+        let mut terrain_index = (*self.terrain_index).clone();
+        terrain_index.translate(-shift);
         Self {
             binding: self.binding.clone(),
             boxes: Arc::new(boxes),
@@ -417,6 +426,7 @@ impl CollisionWorld {
             restore_history: self.restore_history,
             hierarchy: Arc::new(tree),
             terrain_active: self.terrain_active.clone(),
+            terrain_index: Arc::new(terrain_index),
         }
     }
 }
@@ -536,6 +546,21 @@ pub(super) fn publish_snapshot(
         );
         terrain_active.push(active);
     }
+    let terrain_index = if let Some(previous) = last
+        && binding
+            .terrain
+            .iter()
+            .all(|t| previous.transforms[t.node] == transforms[t.node])
+    {
+        previous.terrain_index.clone()
+    } else {
+        let bounds: Vec<_> = binding
+            .terrain
+            .iter()
+            .map(|t| t.local_bounds.transformed(transforms[t.node]))
+            .collect();
+        Arc::new(BoxIndex::build(&bounds))
+    };
     let hierarchy = match last {
         None => Arc::new(BoxIndex::build(&bounds)),
         Some(q) if !moved && !q.swept => q.hierarchy.clone(),
@@ -558,6 +583,7 @@ pub(super) fn publish_snapshot(
             restore_history,
             hierarchy,
             terrain_active,
+            terrain_index,
         },
     )
 }

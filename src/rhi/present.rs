@@ -210,10 +210,20 @@ impl Surface {
             Ok(true)
         }
     }
-    pub fn acquire(&mut self, extent: [u32; 2], slot: usize) -> Result<Option<Acquired>> {
+    pub fn acquire(
+        &mut self,
+        extent: [u32; 2],
+        slot: usize,
+        recreate_ms: &mut f64,
+    ) -> Result<Option<Acquired>> {
         unsafe {
-            if (self.dirty || self.extent != extent) && !self.recreate(extent)? {
-                return Ok(None);
+            if self.dirty || self.extent != extent {
+                let start = std::time::Instant::now();
+                let ready = self.recreate(extent)?;
+                *recreate_ms = start.elapsed().as_secs_f64() * 1000.;
+                if !ready {
+                    return Ok(None);
+                }
             }
             match self.gpu.dev.acquire_next_image_khr(
                 self.chain,

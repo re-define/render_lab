@@ -527,7 +527,7 @@ mod tests {
         let mut index = WorldIndex::cook(temp.path(), prototypes, placements)?;
         index.visual_radius = 160.;
         for (cell, parts) in coarse {
-            index.set_cell_proxies_identified(cell, parts);
+            index.set_cell_proxies_identified(cell, parts)?;
         }
         let mut world = World::default();
         world.regions = Some(Arc::new(index));
@@ -540,6 +540,32 @@ mod tests {
         let mut poses = std::collections::BTreeMap::<Id, BTreeSet<Id>>::new();
         let mut initial = std::collections::BTreeMap::<Id, Vec3>::new();
         let mut walkers = BTreeSet::new();
+        // Start the gait measurement once the worker has delivered the actors and their floors.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            rt.advance_drivers(
+                Arc::make_mut(&mut w),
+                &[Vec3::new(128., 2., 12.)],
+                &cfg.movement,
+                0.,
+            )?;
+            if w.active_region_actors().count() >= 12
+                && rt.counts().pending == 0
+                && w.active_region_actors()
+                    .filter(|&id| w.region_contact_ready(id))
+                    .count()
+                    >= 12
+            {
+                break;
+            }
+            ensure!(
+                std::time::Instant::now() < until,
+                "crowd contact pages did not become ready: {:?}, {} live actors",
+                rt.counts(),
+                w.active_region_actors().count()
+            );
+            std::thread::yield_now();
+        }
         for _ in 0..125 {
             rt.advance_drivers(
                 Arc::make_mut(&mut w),

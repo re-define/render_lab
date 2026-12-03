@@ -10,7 +10,7 @@ use crate::{
 use glam::{Mat4, Quat, Vec3};
 
 pub(crate) const OWNER: &str = "animation.ragdoll_owner";
-pub(super) const SIMULATION: &str = "animation.ragdoll_simulation";
+pub(crate) const SIMULATION: &str = "animation.ragdoll_simulation";
 
 pub(super) fn restore(w: &mut World) -> Result<()> {
     w.hydrate_components::<Id>(OWNER)?;
@@ -48,6 +48,37 @@ struct Simulation {
     points: Vec<Particle>,
     root: TransformTRS,
     pelvis_offset: Vec3,
+}
+
+pub(super) fn remap_references(e: &mut Entity, map: &dyn Fn(Id) -> Id) -> Result<()> {
+    super::remap_component(e, OWNER, |id: &mut Id| *id = map(*id))?;
+    super::remap_component(e, SIMULATION, |s: &mut Simulation| {
+        s.profile.actor = map(s.profile.actor);
+        for joint in &mut s.profile.joints {
+            joint.entity = map(joint.entity);
+        }
+        for collider in &mut s.profile.colliders {
+            *collider = map(*collider);
+        }
+    })
+}
+pub(crate) fn rebase_player(w: &mut World, id: Id, shift: Vec3) -> Result<()> {
+    if let Some(s) = w.typed_component::<Simulation>(id, SIMULATION)? {
+        if w.entities
+            .get(&s.profile.actor)
+            .is_none_or(|a| a.parent.is_some())
+        {
+            return Ok(());
+        }
+        let mut s = s.into_owned();
+        s.root.translation -= shift;
+        for p in &mut s.points {
+            p.position -= shift;
+            p.initial.translation -= shift;
+        }
+        w.set_typed_component(id, SIMULATION, s);
+    }
+    Ok(())
 }
 
 fn model(w: &World, id: Id) -> Result<Mat4> {
@@ -355,19 +386,7 @@ pub(super) fn advance(w: &World, cx: &mut SystemContext<'_>, player: Id, dt: f32
 
 pub(super) fn rebase(w: &mut World, shift: Vec3) -> Result<()> {
     for player in w.entities.component_owners(SIMULATION).to_vec() {
-        let Some(sim) = w.typed_component::<Simulation>(player, SIMULATION)? else {
-            continue;
-        };
-        let actor = sim.profile.actor;
-        if w.entities.get(&actor).is_none_or(|e| e.parent.is_some()) {
-            continue;
-        }
-        let mut sim = sim.into_owned();
-        sim.root.translation -= shift;
-        for p in &mut sim.points {
-            p.position -= shift;
-        }
-        w.set_typed_component(player, SIMULATION, sim);
+        rebase_player(w, player, shift)?;
     }
     Ok(())
 }

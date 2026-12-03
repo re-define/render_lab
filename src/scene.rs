@@ -259,7 +259,7 @@ pub struct World {
     #[serde(default)]
     pub region_origin: [i64; 2],
     #[serde(default)]
-    region_changes: regions::Changes,
+    region_changes: Arc<regions::Changes>,
     #[serde(default)]
     region_dirty_cells: std::collections::BTreeSet<[i64; 2]>,
     #[serde(skip)]
@@ -271,9 +271,13 @@ pub struct World {
     #[serde(skip)]
     region_rebase_hooks: Vec<regions::RebaseRoot>,
     #[serde(skip)]
+    prefab_references: Vec<regions::PrefabReferences>,
+    #[serde(skip)]
     region_proxy_motion: Vec<regions::ProxyMotion>,
     #[serde(skip)]
     region_live: BTreeMap<Id, regions::LiveRow>,
+    #[serde(skip)]
+    visual_rows: std::collections::BTreeSet<Id>,
     #[serde(skip)]
     pub(crate) region_waiting: bool,
     /// Simulation seconds at the current dispatch, or the accepted boundary between ticks.
@@ -306,10 +310,12 @@ impl Default for World {
             region_actor_owners: Default::default(),
             region_actor_members: Default::default(),
             region_rebase_hooks: Vec::new(),
+            prefab_references: Vec::new(),
             region_proxy_motion: Vec::new(),
             region_changes: Default::default(),
             region_dirty_cells: Default::default(),
             region_live: Default::default(),
+            visual_rows: Default::default(),
             region_waiting: false,
             time_seconds: 0.,
             motion_writers: &[],
@@ -549,6 +555,24 @@ impl World {
         }
         Ok(())
     }
+    /// Resolve one hierarchy chain without building the transform table for unrelated entities.
+    pub fn world_transform(&self, id: Id) -> Result<Mat4> {
+        let mut model = Mat4::IDENTITY;
+        let mut at = Some(id);
+        let mut count = 0;
+        while let Some(id) = at {
+            let entity = self.entities.get(&id).context("missing transform node")?;
+            model = entity.local * model;
+            at = entity.parent;
+            count += 1;
+            ensure!(
+                count <= self.entities.len(),
+                "transform hierarchy cycle at {id}"
+            );
+        }
+        ensure!(model.is_finite(), "non-finite transform at entity {id}");
+        Ok(model)
+    }
     pub fn transforms(&self) -> Result<BTreeMap<Id, Mat4>> {
         let mut output = BTreeMap::new();
         for id in self.transform_order()? {
@@ -597,13 +621,21 @@ impl World {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        if let Some(index) = &self.regions {
+        let mut regions = self.regions.clone();
+        if let Some(index) = &mut regions {
+            if index.has_inline_pages() {
+                Arc::make_mut(index).package_page_directory()?;
+            }
             index.export(dir)?;
         }
         let mut file = tempfile::NamedTempFile::new_in(dir)?;
         {
             let mut writer = std::io::BufWriter::new(file.as_file_mut());
-            self.serialize_with_clocks(clocks, &mut serde_json::Serializer::new(&mut writer))?;
+            self.serialize_with_clocks(
+                clocks,
+                regions.as_deref(),
+                &mut serde_json::Serializer::new(&mut writer),
+            )?;
             std::io::Write::flush(&mut writer)?;
         }
         file.as_file().sync_all()?;

@@ -13,6 +13,9 @@ use std::{fs, io::ErrorKind, path::Path};
 pub(crate) struct Rhi {
     /// Zero selects exact-size allocation for opted-in transient buffers.
     pub(crate) transient_buffer_quantum_bytes: u64,
+    /// Maximum timeline-retired dedicated buffer memory awaiting driver release.
+    #[serde(default)]
+    pub(crate) retired_buffer_mib: u32,
 }
 
 pub(crate) fn rhi() -> Result<Rhi> {

@@ -4,12 +4,18 @@ layout(local_size_x=32) in;
 layout(triangles,max_vertices=96,max_primitives=32) out;
 layout(set=0,binding=0,std430) readonly buffer Vertices {vec4 data[];};
 layout(set=0,binding=1,std430) readonly buffer Faces {uvec4 faces[];};
+#ifdef PARTIAL_COVERAGE
+layout(set=0,binding=2,std430) readonly buffer Missing { ivec2 cells[]; };
+#endif
 layout(push_constant) uniform Params {layout(offset=16) mat4 vp;uint object;uint triangles;uint vertexOffset;
 #ifdef DISSOLVE
 float progress;
 #endif
 #ifdef DISTRICT_HLOD
 float eyeX; float eyeZ; float radius;
+#ifdef PARTIAL_COVERAGE
+ivec2 anchor; uint missingCount;
+#endif
 #endif
 } p;
 layout(location=0) perprimitiveEXT flat out uvec2 id[];
@@ -19,6 +25,18 @@ layout(location=1) out vec2 uv[];
 #ifdef DISSOLVE
 layout(location=1) out vec3 restPosition[];
 layout(location=2) perprimitiveEXT flat out float threshold[];
+#endif
+#ifdef PARTIAL_COVERAGE
+bool needsFallback(ivec2 cell) {
+    uint lo=0u, hi=p.missingCount;
+    while(lo<hi) {
+        uint mid=lo+(hi-lo)/2u;
+        ivec2 v=cells[mid];
+        if(v.x<cell.x || (v.x==cell.x && v.y<cell.y)) lo=mid+1u;
+        else hi=mid;
+    }
+    return lo<p.missingCount && all(equal(cells[lo],cell));
+}
 #endif
 void main(){
     uint group=gl_WorkGroupID.x+gl_WorkGroupID.y*32768u;
@@ -32,9 +50,14 @@ void main(){
     // Cull cells already inside the streamed region radius independently of triangle span.
     uint k=2u*(p.vertexOffset+faces[tri].x);
     int packed=int(data[k+1u].w);
-    vec2 lo=32.*vec2(float((packed>>12)-2048),float((packed&4095)-2048)), eye=vec2(p.eyeX,p.eyeZ);
+    ivec2 cell=ivec2((packed>>12)-2048,(packed&4095)-2048);
+    vec2 lo=32.*vec2(cell), eye=vec2(p.eyeX,p.eyeZ);
     vec2 delta=max(max(lo-eye,eye-lo-32.),vec2(0.));
-    gl_MeshPrimitivesEXT[lane].gl_CullPrimitiveEXT=dot(delta,delta)<=p.radius*p.radius;
+    bool covered=p.radius>=0. && dot(delta,delta)<=p.radius*p.radius;
+#ifdef PARTIAL_COVERAGE
+    if(covered) covered=!needsFallback(p.anchor+cell);
+#endif
+    gl_MeshPrimitivesEXT[lane].gl_CullPrimitiveEXT=covered;
 #endif
     for(uint j=0;j<3;j++){
         vec3 position=data[2u*(p.vertexOffset+faces[tri][j])].xyz;

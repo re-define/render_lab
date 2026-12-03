@@ -18,7 +18,7 @@ pub use types::*;
 
 use anyhow::{Context, Result, ensure};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
 
@@ -351,33 +351,53 @@ impl Graph {
         table
     }
 
-    pub(super) fn uses(&self, op: &Op) -> Vec<(Resource, Access)> {
-        let mut uses = op.uses();
-        let mut seen: Option<HashSet<(Resource, Access)>> = None;
-        let mut index = 0;
-        while index < uses.len() {
-            let (r, a) = uses[index];
-            index += 1;
-            let mut append = |item| {
-                let seen = seen.get_or_insert_with(|| uses.iter().copied().collect());
-                if seen.insert(item) {
-                    uses.push(item);
+    /// Expand nested address tables once in binding order. Marks are cleared only for
+    /// touched handles; repeated page references do not allocate hash sets per pass.
+    fn expanded_uses(&self) -> Result<Vec<Vec<(Resource, Access)>>> {
+        let mut marks = vec![0_u64; self.resources.len()];
+        self.passes
+            .iter()
+            .map(|pass| {
+                let mut uses = pass.op.uses();
+                for &(r, access) in &uses {
+                    *marks.get_mut(r.0).context("unknown resource")? |= 1 << access as u32;
                 }
-            };
-            if a == Access::RayAcceleration
-                && let Some(&child) = self.cluster_children.get(&r)
-            {
-                append((child, a));
-            }
-            if let Some(refs) = self.addresses.get(&r)
-                && let Some(pointee) = self.address_overrides.get(&r).copied().unwrap_or(Some(a))
-            {
-                for &src in refs {
-                    append((src.resource, pointee));
+                let mut index = 0;
+                while index < uses.len() {
+                    let (r, access) = uses[index];
+                    index += 1;
+                    let mut append = |resource: Resource, mode: Access| -> Result<()> {
+                        let bit = 1 << mode as u32;
+                        let seen = marks.get_mut(resource.0).context("unknown resource")?;
+                        if *seen & bit == 0 {
+                            *seen |= bit;
+                            uses.push((resource, mode));
+                        }
+                        Ok(())
+                    };
+                    if access == Access::RayAcceleration
+                        && let Some(&child) = self.cluster_children.get(&r)
+                    {
+                        append(child, access)?;
+                    }
+                    if let Some(refs) = self.addresses.get(&r)
+                        && let Some(mode) = self
+                            .address_overrides
+                            .get(&r)
+                            .copied()
+                            .unwrap_or(Some(access))
+                    {
+                        for entry in refs {
+                            append(entry.resource, mode)?;
+                        }
+                    }
                 }
-            }
-        }
-        uses
+                for &(r, _) in &uses {
+                    marks[r.0] = 0;
+                }
+                Ok(uses)
+            })
+            .collect()
     }
 
     /// Particle and geometry state survives viewport resolution changes.

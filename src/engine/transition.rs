@@ -305,7 +305,52 @@ struct SharedJob {
 pub(crate) struct MapTransition {
     job: Option<Arc<SharedJob>>,
     pub(crate) commit_when_ready: bool,
-    camera_inside_portals: BTreeSet<Id>,
+    inside_portals: BTreeSet<Id>,
+    /// None for an explicit console or API request.
+    source_portal: Option<Id>,
+    source_incarnation: u64,
+    approach_local: Option<Vec3>,
+    entrance: Option<PortalEntrance>,
+}
+
+/// Face crossed in portal-local coordinates. A reversal exits through the entry face;
+/// a forward crossing can wait on the far side while the destination is streaming.
+#[derive(Clone, Copy)]
+struct PortalEntrance {
+    axis: usize,
+    sign: f32,
+    limit: f32,
+}
+
+impl PortalEntrance {
+    fn crossed(from: Vec3, at: Vec3) -> Option<Self> {
+        (0..3)
+            .filter(|&i| from[i].abs() > 0.5)
+            .map(|axis| {
+                let sign = from[axis].signum();
+                let travel = (from[axis] - at[axis]) * sign;
+                let t = if travel > 0. {
+                    (from[axis].abs() - 0.5) / travel
+                } else {
+                    f32::NEG_INFINITY
+                };
+                (
+                    t,
+                    Self {
+                        axis,
+                        sign,
+                        limit: (at[axis] * sign).max(0.5),
+                    },
+                )
+            })
+            .filter(|(t, _)| t.is_finite())
+            .max_by(|(a, _), (b, _)| a.total_cmp(b))
+            .map(|(_, face)| face)
+    }
+
+    fn retreated(self, local: Vec3) -> bool {
+        local[self.axis] * self.sign > self.limit
+    }
 }
 
 impl Drop for MapTransition {
@@ -316,10 +361,15 @@ impl Drop for MapTransition {
 
 impl MapTransition {
     pub fn cancel(&mut self) {
+        self.reset_portal_request();
         if let Some(job) = self.job.take() {
             job.cancelled.store(true, Ordering::Release);
         }
         self.commit_when_ready = false;
+    }
+
+    pub(crate) fn spatial_request(&self) -> bool {
+        self.source_portal.is_some()
     }
 
     pub fn status(&self) -> Option<TransitionStatus> {
@@ -332,8 +382,15 @@ impl MapTransition {
         })
     }
 
+    fn reset_portal_request(&mut self) {
+        self.source_portal = None;
+        self.entrance = None;
+        self.approach_local = None;
+    }
+
     pub fn reset_portal_tracking(&mut self) {
-        self.camera_inside_portals.clear();
+        self.reset_portal_request();
+        self.inside_portals.clear();
     }
 
     pub fn begin_preload(
@@ -401,27 +458,40 @@ fn prepare_background(
     loader.restore(&mut world)?;
     let mut config = loader.configure(&world, ctx)?;
     apply_spawn_placement(&mut world, &mut config, &job.dest)?;
-    let mut residency = Residency::open(&world)?;
+    let mut residency = Residency::open_runtime(&mut world)?;
     if let Some(rt) = &mut residency {
         let mut views = Vec::new();
         config.technique.residency_views(config.camera, &mut views);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let timeout_ms = crate::streaming::settings::Settings::load()?
+            .regions
+            .handoff_timeout_ms;
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         loop {
             if job.cancelled.load(Ordering::Acquire) {
                 bail!("cancelled");
             }
             rt.advance_drivers(&mut world, &views, &config.movement, 0.0)?;
             let c = rt.counts();
-            let missing = c.missing_visual + c.uncovered_cells;
+            let missing = c.partial_cells
+                + c.uncovered_cells
+                + c.missing_visual_sectors
+                + c.missing_page_sectors;
             *job.phase.lock().unwrap() = TransitionPhase::StreamingSpawn {
                 pending_pages: c.pending,
                 missing_cells: missing,
             };
-            if missing == 0 && c.blocked_actors == 0 && c.pending == 0 {
+            if rt.spawn_ready(&world, config.movement.target(&world)) {
                 break;
             }
             if Instant::now() >= deadline {
-                break;
+                bail!(
+                    "spawn deadline exceeded for {target:?}: {missing} cells lack complete coverage, {} failed pages, traveler ready={}",
+                    c.failed_pages,
+                    config
+                        .movement
+                        .target(&world)
+                        .is_none_or(|id| world.region_contact_ready(id))
+                );
             }
             thread::sleep(Duration::from_millis(1));
         }
@@ -521,6 +591,7 @@ fn apply_carried_traveler(
 }
 
 pub fn preload(engine: &mut Engine, target: &str, dest: TransitionDestination) -> Result<()> {
+    engine.transition.reset_portal_request();
     let loader = engine.effective_world_loader();
     let ctx = engine.transition_context();
     engine.transition.begin_preload(loader, ctx, target, dest)
@@ -570,13 +641,10 @@ pub(crate) fn poll_and_commit(engine: &mut Engine) -> Result<bool> {
             commit_prepared(engine, prepared)?;
             Ok(true)
         }
-        TransitionPhase::Failed(err) => {
-            engine.transition.job = None;
+        TransitionPhase::Failed(_) => {
+            // Keep the current world live and the diagnostic available to the caller.
             engine.transition.commit_when_ready = false;
-            bail!(
-                "background map transition to {:?} failed: {err}",
-                job.target
-            )
+            Ok(false)
         }
         TransitionPhase::Preloading | TransitionPhase::StreamingSpawn { .. } => Ok(false),
     }
@@ -605,12 +673,12 @@ pub(crate) fn enable_character_sensors_if_portals(world: &mut World) -> Result<(
 
 /// Evaluate proximity preloading and sensor entry triggers for any `MapPortal` entities in the live world.
 pub(crate) fn step_portals(engine: &mut Engine) -> Result<bool> {
-    if poll_and_commit(engine)? {
-        return Ok(true);
-    }
     let portal_ids = engine.world.entities.component_owners(MAP_PORTAL).to_vec();
     if portal_ids.is_empty() {
-        engine.transition.camera_inside_portals.clear();
+        engine.transition.inside_portals.clear();
+        if engine.transition.source_portal.is_some() {
+            engine.transition.cancel();
+        }
         return Ok(false);
     }
     let actor = engine.movement.target(&engine.world);
@@ -622,26 +690,69 @@ pub(crate) fn step_portals(engine: &mut Engine) -> Result<bool> {
     {
         enable_character_sensors(Arc::make_mut(&mut engine.world))?;
     }
-    let transforms = engine.world.transforms()?;
     let traveler_pos = actor
-        .and_then(|id| transforms.get(&id).map(|m| m.w_axis.truncate()))
-        .unwrap_or_else(|| engine.camera.eye());
+        .map(|id| engine.world.world_transform(id))
+        .transpose()?
+        .map_or_else(|| engine.camera.eye(), |m| m.w_axis.truncate());
+    let mut transforms = std::collections::BTreeMap::new();
+    for &id in &portal_ids {
+        transforms.insert(id, engine.world.world_transform(id)?);
+    }
+    let mut retreated_from = None;
+    if let Some(id) = engine.transition.source_portal {
+        let in_range = if engine.world.entities.incarnation(id)
+            == engine.transition.source_incarnation
+            && let Some(xf) = transforms.get(&id)
+            && let Some(portal) = engine.world.typed_component::<MapPortal>(id, MAP_PORTAL)?
+            && engine.transition.job.as_ref().is_some_and(|job| {
+                job.target == portal.target.trim() && job.dest == portal.destination()
+            }) {
+            let local = xf.inverse().transform_point3(traveler_pos);
+            if engine
+                .transition
+                .entrance
+                .is_some_and(|face| face.retreated(local))
+            {
+                engine.transition.commit_when_ready = false;
+                engine.transition.entrance = None;
+                retreated_from = Some(id);
+            }
+            xf.w_axis.truncate().distance(traveler_pos) <= portal.preload_distance
+                || local.abs().max_element() <= 0.5
+        } else {
+            false
+        };
+        if !in_range {
+            engine.transition.cancel();
+            engine.transition.inside_portals.remove(&id);
+        } else if poll_and_commit(engine)? {
+            return Ok(true);
+        }
+    }
 
-    let mut entered_portal: Option<MapPortal> = None;
+    let mut entered_portal: Option<(Id, MapPortal)> = None;
     if let Some(id) = actor
         && let Some(body) = engine.world.character_body(id)?
         && let Some(sensors) = &body.sensors
     {
+        let mut currently_inside = BTreeSet::new();
         for event in &sensors.events {
+            if event.phase == SensorPhase::Exit || !transforms.contains_key(&event.sensor) {
+                continue;
+            }
+            currently_inside.insert(event.sensor);
             if event.phase == SensorPhase::Enter
+                && Some(event.sensor) != retreated_from
+                && !engine.transition.inside_portals.contains(&event.sensor)
+                && entered_portal.is_none()
                 && let Some(portal) = engine
                     .world
                     .typed_component::<MapPortal>(event.sensor, MAP_PORTAL)?
             {
-                entered_portal = Some(portal.into_owned());
-                break;
+                entered_portal = Some((event.sensor, portal.into_owned()));
             }
         }
+        engine.transition.inside_portals = currently_inside;
     } else {
         let mut currently_inside = BTreeSet::new();
         for &pid in &portal_ids {
@@ -651,25 +762,39 @@ pub(crate) fn step_portals(engine: &mut Engine) -> Result<bool> {
             let local_pt = world_xf.inverse().transform_point3(traveler_pos);
             if local_pt.abs().cmple(Vec3::splat(0.5)).all() {
                 currently_inside.insert(pid);
-                if !engine.transition.camera_inside_portals.contains(&pid)
+                if !engine.transition.inside_portals.contains(&pid)
                     && entered_portal.is_none()
                     && let Some(portal) =
                         engine.world.typed_component::<MapPortal>(pid, MAP_PORTAL)?
                 {
-                    entered_portal = Some(portal.into_owned());
+                    entered_portal = Some((pid, portal.into_owned()));
                 }
             }
         }
-        engine.transition.camera_inside_portals = currently_inside;
+        engine.transition.inside_portals = currently_inside;
     }
 
-    if let Some(portal) = entered_portal {
-        let dest = portal.destination();
-        return Ok(begin_switch(engine, &portal.target, dest)? == TransitionOutcome::Committed);
+    if let Some((id, portal)) = entered_portal {
+        let local = transforms[&id].inverse().transform_point3(traveler_pos);
+        let entrance = engine
+            .transition
+            .approach_local
+            .filter(|_| engine.transition.source_portal == Some(id))
+            .and_then(|from| PortalEntrance::crossed(from, local));
+        let committed = begin_switch(engine, &portal.target, portal.destination())?
+            == TransitionOutcome::Committed;
+        if !committed {
+            engine.transition.source_portal = Some(id);
+            engine.transition.source_incarnation = engine.world.entities.incarnation(id);
+            engine.transition.entrance = entrance;
+        }
+        return Ok(committed);
     }
 
-    if !engine.transition.commit_when_ready {
-        let mut nearest: Option<(f32, MapPortal)> = None;
+    if !engine.transition.commit_when_ready
+        && (engine.transition.job.is_none() || engine.transition.source_portal.is_some())
+    {
+        let mut nearest: Option<(f32, Id, MapPortal)> = None;
         for &pid in &portal_ids {
             let Some(&world_xf) = transforms.get(&pid) else {
                 continue;
@@ -679,14 +804,26 @@ pub(crate) fn step_portals(engine: &mut Engine) -> Result<bool> {
             };
             let dist = world_xf.w_axis.truncate().distance(traveler_pos);
             if dist <= portal.preload_distance
-                && nearest.as_ref().is_none_or(|(best, _)| dist < *best)
+                && nearest.as_ref().is_none_or(|(best, ..)| dist < *best)
             {
-                nearest = Some((dist, portal.into_owned()));
+                nearest = Some((dist, pid, portal.into_owned()));
             }
         }
-        if let Some((_, portal)) = nearest {
+        if let Some((_, id, portal)) = nearest
+            && engine.transition.source_portal != Some(id)
+        {
             let dest = portal.destination();
             preload(engine, &portal.target, dest)?;
+            engine.transition.source_portal = Some(id);
+            engine.transition.source_incarnation = engine.world.entities.incarnation(id);
+        }
+    }
+    if !engine.transition.commit_when_ready
+        && let Some(id) = engine.transition.source_portal
+    {
+        let local = transforms[&id].inverse().transform_point3(traveler_pos);
+        if local.abs().max_element() > 0.5 {
+            engine.transition.approach_local = Some(local);
         }
     }
     Ok(false)
@@ -703,6 +840,69 @@ mod tests {
             regions::{Placement, Prototype, WorldIndex},
         },
     };
+
+    #[test]
+    #[ignore = "requires a Vulkan device"]
+    fn pending_portal_reversal_and_bad_spawn_keep_the_source_world() -> Result<()> {
+        let target = tempfile::tempdir()?;
+        let cook = tempfile::tempdir()?;
+        let path = target.path().join("destination.json");
+        regional_test_world(cook.path(), [0, 0], 8.)?.save(&path)?;
+        for entry in std::fs::read_dir(target.path().join("regions"))? {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(entry?.path())?
+                .set_len(0)?;
+        }
+        let target = path.to_str().unwrap();
+        let mut source = World::demo();
+        let mut portal = MapPortal::new(target);
+        portal.preload_distance = 10.;
+        spawn_portal(&mut source, "gate", Mat4::IDENTITY, portal)?;
+        let mut engine = crate::experiments::open(source)?;
+        let epoch = engine.world_epoch;
+        let move_eye = |e: &mut Engine, x| {
+            e.camera.target += Vec3::X * x - e.camera.eye();
+        };
+        move_eye(&mut engine, -3.);
+        step_portals(&mut engine)?;
+        assert!(!engine.transition_status().unwrap().commit_when_ready);
+        move_eye(&mut engine, 0.);
+        step_portals(&mut engine)?;
+        assert!(engine.transition_status().unwrap().commit_when_ready);
+        move_eye(&mut engine, -2.);
+        step_portals(&mut engine)?;
+        assert!(!engine.transition_status().unwrap().commit_when_ready);
+        move_eye(&mut engine, -20.);
+        step_portals(&mut engine)?;
+        assert!(engine.transition_status().is_none());
+
+        // A manual switch owns its request independently of the camera and retains the error.
+        begin_switch(&mut engine, target, TransitionDestination::default())?;
+        let start = Instant::now();
+        loop {
+            engine.advance_world(0., None)?;
+            let status = engine
+                .transition_status()
+                .context("missing fault diagnostic")?;
+            if let TransitionPhase::Failed(reason) = status.phase {
+                ensure!(reason.contains("spawn deadline"), "{reason}");
+                break;
+            }
+            ensure!(
+                start.elapsed() < Duration::from_secs(15),
+                "transition failed to settle"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        engine.advance_world(1. / 60., None)?;
+        assert_eq!(engine.world_epoch, epoch);
+        assert!(matches!(
+            engine.transition_status().unwrap().phase,
+            TransitionPhase::Failed(_)
+        ));
+        Ok(())
+    }
 
     fn regional_test_world(dir: &std::path::Path, origin: [i64; 2], spawn_x: f32) -> Result<World> {
         let mut w = World::default();

@@ -8,6 +8,25 @@ pub struct Prototype {
     pub interactive: bool,
     pub mesh: Id,
 }
+impl Prototype {
+    pub(super) fn contact_only(&self) -> bool {
+        let c = &self.entity.components;
+        c.contains_key(terrain::SOURCE)
+            || self.interactive
+                && self.mesh == 0
+                && !regional_actor(self)
+                && self.entity.instance.is_none()
+                && self.entity.animation.is_none()
+                && self.entity.light.is_none()
+                && [
+                    crate::physics::COLLIDER,
+                    crate::physics::CAPSULE,
+                    crate::physics::HEIGHTFIELD,
+                ]
+                .iter()
+                .any(|&k| c.contains_key(k))
+    }
+}
 /// An authored identity is independent of page order, position and prototype.
 #[repr(C)]
 #[derive(Pod, Zeroable, Copy, Clone)]
@@ -68,11 +87,35 @@ pub(super) struct Region {
     pub(super) contact: bool,
     #[serde(default)]
     pub(super) actors: bool,
+    #[serde(default)]
+    pub(super) contact_only: bool,
     // Cell-relative XZ bounds include transformed contact shapes that cross cell borders.
     pub(super) bounds: [f32; 4],
     pub(super) pack: String,
     pub(super) offset: u64,
     pub(super) digest: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(alias = "terrain_ids")]
+    pub(super) contact_ids: Vec<u32>,
+    #[serde(skip)]
+    pub(super) has_coarse: bool,
+    #[serde(skip)]
+    pub(super) local_templates: Arc<BTreeMap<u32, catalog::ContactTemplate>>,
+}
+impl Region {
+    pub(super) fn decode_bytes(&self, index: &WorldIndex) -> Result<usize> {
+        let mut n = 3 * self.count * size_of::<Placement>();
+        for &id in &self.contact_ids {
+            let p = index
+                .shared(id)
+                .or_else(|| self.local_templates.get(&id).map(|p| &p.template))
+                .context("missing contact budget descriptor")?;
+            if let Some(source) = terrain::source(p)? {
+                n += 3 * source.bytes();
+            }
+        }
+        Ok(n)
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct CellProxy {
@@ -97,6 +140,11 @@ fn check_sector_size(width: u16) -> Result<()> {
 pub struct WorldIndex {
     pub(super) format: u32,
     pub prototypes: Vec<Prototype>,
+    pub(super) extra_prototypes: BTreeMap<u32, Prototype>,
+    pub(super) prototype_count: usize,
+    pub(super) shards: Vec<catalog::Shard>,
+    pub(super) prefabs: BTreeMap<u32, Vec<Entity>>,
+    pub(super) scenery: visual::VisualDirectory,
     pub contact_clocks: Vec<String>,
     pub visual_radius: f32,
     pub prefetch_margin: f32,
@@ -106,6 +154,7 @@ pub struct WorldIndex {
     pub(super) regions: Vec<Region>,
     pub(super) objects: String,
     spatial_object_table: bool,
+    pub(super) packages: Vec<coarse::Package>,
     pub(super) coarse: Vec<CellProxy>,
     pub(super) directory: PathBuf,
 }
@@ -115,7 +164,16 @@ impl Serialize for WorldIndex {
         let mut out = serializer.serialize_struct("WorldIndex", 11)?;
         out.serialize_field("startup_refinement_frames", &self.startup_refinement_frames)?;
         out.serialize_field("format", &self.format)?;
+        out.serialize_field("scenery", &self.scenery)?;
         out.serialize_field("prototypes", &self.prototypes)?;
+        if !self.shards.is_empty() {
+            out.serialize_field("page_sectors", &self.shards)?;
+            out.serialize_field("prototype_count", &self.prototype_count)?;
+            out.serialize_field("extra_prototypes", &self.extra_prototypes)?;
+        }
+        if !self.prefabs.is_empty() {
+            out.serialize_field("prefabs", &self.prefabs)?;
+        }
         out.serialize_field("contact_clocks", &self.contact_clocks)?;
         out.serialize_field("visual_radius", &self.visual_radius)?;
         out.serialize_field("prefetch_margin", &self.prefetch_margin)?;
@@ -126,6 +184,9 @@ impl Serialize for WorldIndex {
         )?;
         out.serialize_field("objects", &self.objects)?;
         out.serialize_field("spatial_object_table", &self.spatial_object_table)?;
+        if !self.packages.is_empty() {
+            out.serialize_field("coarse_sectors", &self.packages)?;
+        }
         out.serialize_field("coarse", &self.coarse)?;
         out.end()
     }
@@ -137,7 +198,17 @@ impl<'de> Deserialize<'de> for WorldIndex {
         #[derive(Deserialize)]
         struct Directory {
             format: u32,
+            #[serde(default)]
+            scenery: visual::VisualDirectory,
             prototypes: Vec<Prototype>,
+            #[serde(default)]
+            extra_prototypes: BTreeMap<u32, Prototype>,
+            #[serde(default)]
+            prototype_count: usize,
+            #[serde(default)]
+            page_sectors: Vec<catalog::Shard>,
+            #[serde(default)]
+            prefabs: BTreeMap<u32, Vec<Entity>>,
             #[serde(default)]
             contact_clocks: Vec<String>,
             visual_radius: Option<f32>,
@@ -153,6 +224,8 @@ impl<'de> Deserialize<'de> for WorldIndex {
             spatial_object_table: bool,
             #[serde(default)]
             coarse: Vec<CellProxy>,
+            #[serde(default)]
+            coarse_sectors: Vec<coarse::Package>,
         }
         let data = Directory::deserialize(deserializer)?;
         check_sector_size(data.sector_cells).map_err(serde::de::Error::custom)?;
@@ -171,7 +244,12 @@ impl<'de> Deserialize<'de> for WorldIndex {
         };
         Ok(Self {
             format: data.format,
+            scenery: data.scenery,
+            prototype_count: data.prototype_count.max(data.prototypes.len()),
             prototypes: data.prototypes,
+            extra_prototypes: data.extra_prototypes,
+            shards: data.page_sectors,
+            prefabs: data.prefabs,
             contact_clocks: data.contact_clocks,
             visual_radius,
             prefetch_margin,
@@ -183,15 +261,16 @@ impl<'de> Deserialize<'de> for WorldIndex {
                 .map_err(serde::de::Error::custom)?,
             objects: data.objects,
             spatial_object_table: data.spatial_object_table,
+            packages: data.coarse_sectors,
             coarse: data.coarse,
             directory: PathBuf::new(),
         })
     }
 }
-fn digest(bytes: &[u8]) -> String {
+pub(super) fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
-fn publish(dir: &Path, key: &str, bytes: &[u8]) -> Result<()> {
+pub(super) fn publish(dir: &Path, key: &str, bytes: &[u8]) -> Result<()> {
     fs::create_dir_all(dir)
         .with_context(|| format!("creating region directory {}", dir.display()))?;
     // tempfile passes both paths directly to SetFileAttributesW/MoveFileExW. Rust's Windows
@@ -252,7 +331,7 @@ impl WorldIndex {
         directory: &Path,
         build: impl FnOnce(&Path) -> Result<Self>,
     ) -> Result<Self> {
-        let manifest = directory.join("directory-v2.json");
+        let manifest = directory.join("directory-v3.json");
         let existing = match fs::File::open(&manifest) {
             Ok(file) => Some(file),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -275,11 +354,12 @@ impl WorldIndex {
             index.directory = directory.to_owned();
             return Ok(index);
         }
-        let index = build(directory)?;
+        let mut index = build(directory)?;
+        index.package_page_directory()?;
         index
             .validate()
             .context("validating authored world directory")?;
-        publish(directory, "directory-v2.json", &serde_json::to_vec(&index)?)?;
+        publish(directory, "directory-v3.json", &serde_json::to_vec(&index)?)?;
         Ok(index)
     }
     pub fn cook(
@@ -303,7 +383,7 @@ impl WorldIndex {
         sector_cells: u16,
     ) -> Result<Self> {
         check_sector_size(sector_cells)?;
-        let mut groups = BTreeMap::<([i64; 2], [i64; 2], bool, bool), Vec<Placement>>::new();
+        let mut groups = BTreeMap::<([i64; 2], [i64; 2], bool, bool, bool), Vec<Placement>>::new();
         let shapes = prototype_shapes(&prototypes)?;
         let mut ids = BTreeMap::new();
         for row in rows {
@@ -328,6 +408,7 @@ impl WorldIndex {
                     row.cell,
                     prototypes[row.prototype as usize].interactive,
                     regional_actor(&prototypes[row.prototype as usize]),
+                    prototypes[row.prototype as usize].contact_only(),
                 ))
                 .or_default()
                 .push(row);
@@ -343,7 +424,7 @@ impl WorldIndex {
         publish(directory, &objects, &object_bytes)?;
         let mut regions = Vec::new();
         let mut packs = BTreeMap::<[i64; 2], (Vec<u8>, Vec<usize>)>::new();
-        for ((macro_cell, tile, contact, actors), mut items) in groups {
+        for ((macro_cell, tile, contact, actors, contact_only), mut items) in groups {
             items.sort_unstable_by_key(|r| r.key);
             let (pack, members) = packs.entry(macro_cell).or_default();
             for page in items.chunks(PAGE_ROWS) {
@@ -368,10 +449,20 @@ impl WorldIndex {
                     tile,
                     contact,
                     actors,
+                    contact_only,
                     bounds,
                     offset: pack.len() as u64,
                     count: page.len(),
                     digest: digest(bytes),
+                    contact_ids: page
+                        .iter()
+                        .filter(|row| prototypes[row.prototype as usize].contact_only())
+                        .map(|row| row.prototype)
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect(),
+                    has_coarse: false,
+                    local_templates: Default::default(),
                     pack: String::new(),
                 });
                 pack.extend_from_slice(bytes);
@@ -389,13 +480,19 @@ impl WorldIndex {
             format: 2,
             spatial_object_table: true,
             objects,
+            packages: Vec::new(),
             coarse: Vec::new(),
             visual_radius: policy.visual_radius,
             prefetch_margin: policy.prefetch_margin,
             startup_refinement_frames: 0,
             contact_clocks: vec![],
             sector_cells,
+            prototype_count: prototypes.len(),
+            extra_prototypes: Default::default(),
+            shards: Vec::new(),
             prototypes,
+            prefabs: Default::default(),
+            scenery: Default::default(),
             regions,
             directory: directory.to_owned(),
         };
@@ -403,15 +500,31 @@ impl WorldIndex {
         Ok(index)
     }
     /// Assign a cell-local, premerged mesh. Its fine pages take visibility as one group.
-    pub fn set_cell_proxy(&mut self, tile: [i64; 2], mesh: Id, local: Mat4) {
-        self.set_cell_proxies_identified(tile, vec![(mesh, local, None)]);
+    pub fn set_cell_proxy(&mut self, tile: [i64; 2], mesh: Id, local: Mat4) -> Result<()> {
+        self.set_cell_proxies_identified(tile, vec![(mesh, local, None)])
     }
     /// A one-to-one coarse part can retain its authored placement ID across page handovers.
+    /// Authored coarse geometry in the local coordinates of one cell, including its stable key.
+    pub(crate) fn authored_coarse_cell(
+        &self,
+        tile: [i64; 2],
+    ) -> impl Iterator<Item = (Id, Mat4, Option<u64>)> + '_ {
+        let start = self.coarse.partition_point(|p| p.tile < tile);
+        self.coarse[start..]
+            .iter()
+            .take_while(move |p| p.tile == tile)
+            .map(|p| (p.mesh, p.local, p.key))
+    }
+
     pub fn set_cell_proxies_identified(
         &mut self,
         tile: [i64; 2],
         parts: Vec<(Id, Mat4, Option<u64>)>,
-    ) {
+    ) -> Result<()> {
+        ensure!(
+            self.packages.is_empty(),
+            "coarse geometry has already been packaged"
+        );
         let start = self.coarse.partition_point(|p| p.tile < tile);
         let end = self.coarse.partition_point(|p| p.tile <= tile);
         self.coarse.splice(
@@ -423,6 +536,7 @@ impl WorldIndex {
                 key,
             }),
         );
+        Ok(())
     }
     // The id index stays on disk; a deletion can locate the authored aggregate even if no pages are live.
     pub(super) fn object_cell(&self, id: Id) -> Result<Option<Option<[i64; 2]>>> {
@@ -458,14 +572,30 @@ impl WorldIndex {
         }
         Ok(None)
     }
+    pub fn templates(&self) -> impl Iterator<Item = &Prototype> {
+        self.prototypes.iter().chain(self.extra_prototypes.values())
+    }
+    pub(super) fn shared(&self, id: u32) -> Option<&Prototype> {
+        self.prototypes
+            .get(id as usize)
+            .or_else(|| self.extra_prototypes.get(&id))
+    }
+    pub(super) fn is_actor(&self, id: u32) -> bool {
+        self.shared(id).is_some_and(regional_actor)
+    }
     pub fn placements(&self) -> usize {
-        self.regions.iter().map(|r| r.count).sum()
+        self.regions.iter().map(|r| r.count).sum::<usize>()
+            + self.shards.iter().map(|s| s.placements).sum::<usize>()
     }
     /// Describe authored storage without opening any placement pack.
     pub fn layout_counts(&self) -> (usize, usize, usize) {
         let packs: BTreeSet<_> = self.regions.iter().map(|r| r.pack.as_str()).collect();
         let cells = self.regions.chunk_by(|a, b| a.tile == b.tile).count();
-        (packs.len(), cells, self.placements())
+        (
+            packs.len() + self.shards.len(),
+            cells + self.shards.iter().map(|s| s.cells).sum::<usize>(),
+            self.placements(),
+        )
     }
     pub(in crate::scene) fn validate(&self) -> Result<()> {
         ensure!(self.format == 2, "unsupported world index");
@@ -486,6 +616,10 @@ impl WorldIndex {
                 "invalid region directory"
             );
         }
+        catalog::validate_index(self)?;
+        self.check_packages()?;
+        self.scenery.validate()?;
+        self.validate_prefabs()?;
         let mut proxy_keys = BTreeSet::new();
         ensure!(
             self.coarse.iter().all(|p| p.local.is_finite()
@@ -493,7 +627,17 @@ impl WorldIndex {
                     .is_none_or(|key| key < (1u64 << 63) - FIRST && proxy_keys.insert(key))),
             "invalid cell proxy"
         );
-        for p in &self.prototypes {
+        for p in self.templates() {
+            if let Some(tag) = p.entity.components.get(REGIONAL_ACTOR) {
+                ensure!(tag.is_boolean(), "regional actor marker must be a boolean");
+            }
+            if let Some(s) = terrain::source(p)? {
+                s.extent()?;
+                ensure!(
+                    p.interactive && !regional_actor(p),
+                    "archived heightfield requires an interactive static prototype"
+                );
+            }
             ensure!(
                 !regional_actor(p) || p.interactive,
                 "body prototypes must enable simulation"
@@ -517,19 +661,19 @@ impl WorldIndex {
     // Open each pack once per dispatch. Adjacent requested pages share a single range read.
     pub(super) fn read_batch(
         &self,
-        mut ids: Vec<usize>,
-        send: &mpsc::Sender<(usize, Result<Arc<[Placement]>>)>,
+        mut jobs: Vec<(usize, Arc<Region>)>,
+        send: &mpsc::Sender<(usize, Result<DecodedPage>)>,
     ) {
-        ids.sort_unstable_by_key(|&i| (&self.regions[i].pack, self.regions[i].offset));
-        for group in ids.chunk_by(|a, b| self.regions[*a].pack == self.regions[*b].pack) {
-            let path = self.directory.join(&self.regions[group[0]].pack);
+        jobs.sort_unstable_by(|a, b| (&a.1.pack, a.1.offset).cmp(&(&b.1.pack, b.1.offset)));
+        for group in jobs.chunk_by(|a, b| a.1.pack == b.1.pack) {
+            let path = self.directory.join(&group[0].1.pack);
             let file = fs::File::open(&path);
             let mut file = match file {
                 Ok(f) => f,
                 Err(e) => {
-                    for &i in group {
+                    for (i, _) in group {
                         let _ = send.send((
-                            i,
+                            *i,
                             Err(anyhow::anyhow!(
                                 "opening region pack {}: {e}",
                                 path.display()
@@ -540,13 +684,13 @@ impl WorldIndex {
                 }
             };
             for run in group.chunk_by(|a, b| {
-                let r = &self.regions[*a];
-                r.offset + (r.count * size_of::<Placement>()) as u64 == self.regions[*b].offset
+                let r = &a.1;
+                r.offset + (r.count * size_of::<Placement>()) as u64 == b.1.offset
             }) {
-                let start = self.regions[run[0]].offset;
+                let start = run[0].1.offset;
                 let length: usize = run
                     .iter()
-                    .map(|&i| self.regions[i].count * size_of::<Placement>())
+                    .map(|(_, r)| r.count * size_of::<Placement>())
                     .sum();
                 let mut data = Vec::with_capacity(length);
                 let read = file.seek(SeekFrom::Start(start)).and_then(|_| {
@@ -554,15 +698,15 @@ impl WorldIndex {
                         .take(length as u64)
                         .read_to_end(&mut data)
                 });
-                for &i in run {
-                    let r = &self.regions[i];
+                for (i, r) in run {
                     let offset = (r.offset - start) as usize;
                     let result = match &read {
                         Err(e) => Err(anyhow::anyhow!("{e}")),
                         Ok(_) => data
                             .get(offset..offset + r.count * size_of::<Placement>())
                             .context("truncated world page")
-                            .and_then(|bytes| self.decode(i, bytes)),
+                            .and_then(|bytes| self.decode(r, bytes))
+                            .and_then(|rows| DecodedPage::load(self, rows, r)),
                     };
                     let result = result.with_context(|| {
                         format!(
@@ -572,7 +716,7 @@ impl WorldIndex {
                             r.offset
                         )
                     });
-                    if send.send((i, result)).is_err() {
+                    if send.send((*i, result)).is_err() {
                         return;
                     }
                 }
@@ -582,13 +726,24 @@ impl WorldIndex {
     pub(in crate::scene) fn export(&self, dir: &Path) -> Result<()> {
         self.validate()?;
         let dest = dir.join("regions");
-        let keys: BTreeSet<_> = self
+        if dest == self.directory {
+            return Ok(());
+        }
+        self.scenery.export(&self.directory, &dest)?;
+        let mut keys: BTreeSet<_> = self
             .regions
             .iter()
-            .map(|r| &r.pack)
-            .chain(std::iter::once(&self.objects))
+            .map(|r| r.pack.clone())
+            .chain(self.packages.iter().map(|p| p.key.clone()))
+            .chain(std::iter::once(self.objects.clone()))
             .collect();
-        for key in keys {
+        for prototype in self.templates() {
+            if let Some(source) = terrain::source(prototype)? {
+                keys.insert(source.digest);
+            }
+        }
+        catalog::export_keys(self, &mut keys)?;
+        for key in &keys {
             if dest.join(key) == self.directory.join(key) {
                 continue;
             }
@@ -609,22 +764,25 @@ impl WorldIndex {
         self.directory = dir.join("regions");
         Ok(())
     }
-    fn decode(&self, i: usize, data: &[u8]) -> Result<Arc<[Placement]>> {
-        ensure!(
-            digest(data) == self.regions[i].digest,
-            "corrupt world region"
-        );
+    fn decode(&self, region: &Region, data: &[u8]) -> Result<Arc<[Placement]>> {
+        ensure!(digest(data) == region.digest, "corrupt world region");
         let mut rows = Vec::new();
         for bytes in data.chunks_exact(size_of::<Placement>()) {
             let row: Placement = bytemuck::pod_read_unaligned(bytes);
             ensure!(
-                (row.prototype as usize) < self.prototypes.len()
+                (row.prototype as usize) < self.prototype_count
                     && row.local().is_finite()
-                    && row.cell == self.regions[i].tile
+                    && row.cell == region.tile
                     && tile(row.local().w_axis.truncate()) == [0, 0]
                     && row.key < (1u64 << 63) - FIRST
-                    && self.prototypes[row.prototype as usize].interactive
-                        == self.regions[i].contact,
+                    && (!self.prefabs.contains_key(&row.prototype) || row.key < (1u64 << 53))
+                    && self
+                        .shared(row.prototype)
+                        .or_else(|| region
+                            .local_templates
+                            .get(&row.prototype)
+                            .map(|p| &p.template))
+                        .is_some_and(|p| p.interactive == region.contact),
                 "invalid world page row"
             );
             rows.push(row);

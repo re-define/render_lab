@@ -72,6 +72,49 @@ pub struct Player {
     entering: bool,
 }
 
+pub(crate) fn remap_entity_references(e: &mut Entity, map: &dyn Fn(Id) -> Id) -> Result<()> {
+    fn keys<T>(rows: &mut BTreeMap<Id, T>, map: &dyn Fn(Id) -> Id) {
+        *rows = std::mem::take(rows)
+            .into_iter()
+            .map(|(k, v)| (map(k), v))
+            .collect();
+    }
+    remap_component(e, BINDING, |b: &mut Binding| {
+        for clip in &mut b.clips {
+            *clip = map(*clip);
+        }
+        keys(&mut b.rest, map);
+        keys(&mut b.markers, map);
+    })?;
+    remap_component(e, PLAYER, |p: &mut Player| {
+        p.clip = map(p.clip);
+        for event in &mut p.events {
+            event.clip = map(event.clip);
+        }
+        if let Some(f) = &mut p.fade {
+            keys(&mut f.from, map);
+        }
+    })?;
+    remap_component(e, machine::MACHINE, |m: &mut Machine| {
+        for state in m.states.values_mut() {
+            state.clip = map(state.clip);
+        }
+    })?;
+    ragdoll::remap_references(e, map)
+}
+fn remap_component<T: serde::de::DeserializeOwned + Serialize>(
+    e: &mut Entity,
+    key: &str,
+    edit: impl FnOnce(&mut T),
+) -> Result<()> {
+    if let Some(raw) = e.components.get_mut(key) {
+        let mut value = serde_json::from_value(raw.clone())?;
+        edit(&mut value);
+        *raw = serde_json::to_value(value)?;
+    }
+    Ok(())
+}
+
 pub fn state(w: &World, id: Id) -> Result<Player> {
     Ok(w.typed_component::<Player>(id, PLAYER)?
         .context("missing animation player")?
@@ -530,8 +573,7 @@ impl SimulationSystem for Players {
 pub(crate) fn register(w: &World, schedule: &mut Schedule) -> Result<()> {
     let has_players = !w.entities.component_owners(PLAYER).is_empty()
         || w.regions.as_ref().is_some_and(|r| {
-            r.prototypes
-                .iter()
+            r.templates()
                 .any(|p| p.interactive && p.entity.components.contains_key(PLAYER))
         });
     if has_players {
@@ -604,36 +646,51 @@ pub(crate) fn restore(w: &mut World) -> Result<()> {
 /// The partition rebases source translation keys. Move the saved reference pose and any interrupted blend with them.
 pub(crate) fn rebase(w: &mut World, shift: glam::Vec3) -> Result<()> {
     for id in w.entities.component_owners(BINDING).to_vec() {
-        let binding = w
-            .typed_component::<Binding>(id, BINDING)?
-            .context("missing animation binding")?;
-        let roots: Vec<_> = binding
-            .rest
-            .keys()
-            .copied()
-            .filter(|target| w.entities.get(target).is_some_and(|e| e.parent.is_none()))
-            .collect();
-        if roots.is_empty() {
-            continue;
-        }
-        let mut binding = binding.into_owned();
-        let mut s = state(w, id)?;
-        for target in roots {
-            binding.rest.get_mut(&target).unwrap().local.translation -= shift;
-            if let Some(p) = w.typed_component::<TransformTRS>(target, SINGULAR_TRS)? {
-                let mut p = *p;
-                p.translation -= shift;
-                w.set_typed_component(target, SINGULAR_TRS, p);
-            }
-            if let Some(from) = s.fade.as_mut().and_then(|fade| fade.from.get_mut(&target)) {
-                from.local.translation -= shift;
-            }
-        }
-        w.set_typed_component(id, BINDING, binding);
-        w.set_typed_component(id, PLAYER, s);
+        rebase_binding(w, id, shift)?;
     }
-    ragdoll::rebase(w, shift)?;
+    ragdoll::rebase(w, shift)
+}
+fn rebase_binding(w: &mut World, id: Id, shift: glam::Vec3) -> Result<()> {
+    let binding = w
+        .typed_component::<Binding>(id, BINDING)?
+        .context("missing animation binding")?;
+    let roots: Vec<_> = binding
+        .rest
+        .keys()
+        .copied()
+        .filter(|target| w.entities.get(target).is_some_and(|e| e.parent.is_none()))
+        .collect();
+    if roots.is_empty() {
+        return Ok(());
+    }
+    let mut binding = binding.into_owned();
+    let mut s = state(w, id)?;
+    for target in roots {
+        binding.rest.get_mut(&target).unwrap().local.translation -= shift;
+        if let Some(p) = w.typed_component::<TransformTRS>(target, SINGULAR_TRS)? {
+            let mut p = *p;
+            p.translation -= shift;
+            w.set_typed_component(target, SINGULAR_TRS, p);
+        }
+        if let Some(from) = s.fade.as_mut().and_then(|fade| fade.from.get_mut(&target)) {
+            from.local.translation -= shift;
+        }
+    }
+    w.set_typed_component(id, BINDING, binding);
+    w.set_typed_component(id, PLAYER, s);
+
     Ok(())
+}
+pub(crate) fn rebase_placement_player(w: &mut World, id: Id, shift: glam::Vec3) -> Result<bool> {
+    let binding = w.entities.has_component(id, BINDING);
+    let ragdoll = w.entities.has_component(id, ragdoll::SIMULATION);
+    if binding {
+        rebase_binding(w, id, shift)?;
+    }
+    if ragdoll {
+        ragdoll::rebase_player(w, id, shift)?;
+    }
+    Ok(binding || ragdoll)
 }
 
 #[cfg(test)]

@@ -129,7 +129,7 @@ mod tests {
     }
 
     fn expanded(graph: &Graph, cache: &Cache) -> Arc<Expansion> {
-        let uses: Vec<_> = graph.passes.iter().map(|p| graph.uses(&p.op)).collect();
+        let uses = graph.expanded_uses().unwrap();
         expand(graph, &uses, Some(cache)).unwrap()
     }
 

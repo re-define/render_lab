@@ -311,6 +311,7 @@ pub struct Snapshot {
     pub(crate) secondary_view: bool,
     pub(crate) stream_adapter: Option<[u8; 8]>,
     pub(crate) region_proxies: crate::scene::regions::ProxySet,
+    pub(crate) region_holes: Option<Arc<[[i32; 2]]>>,
     pub(crate) region_visual_radius: Option<f32>,
     /// Capabilities of the backend which will execute this snapshot.
     pub buffer_atomic64: bool,
@@ -341,6 +342,7 @@ impl Snapshot {
             secondary_view: true,
             stream_limits: self.stream_limits,
             region_proxies: self.region_proxies.clone(),
+            region_holes: self.region_holes.clone(),
             region_visual_radius: self.region_visual_radius,
             stream_adapter: self.stream_adapter,
             camera,
@@ -572,6 +574,15 @@ impl Targets {
         motion: Option<(motion::SurfaceHistory<'_>, MotionSource)>,
     ) -> Result<u32> {
         let refs = self.geometry_addresses(geometry)?;
+        self.register_item(instance, refs, motion)
+    }
+
+    fn register_item(
+        &mut self,
+        instance: SurfaceInstance,
+        refs: [u32; 4],
+        motion: Option<(motion::SurfaceHistory<'_>, MotionSource)>,
+    ) -> Result<u32> {
         let id = u32::try_from(self.items.len())?
             .checked_add(self.prefix.as_ref().map_or(0, |p| p.count))
             .ok_or_else(|| anyhow::anyhow!("surface ID overflow"))?;
@@ -628,11 +639,14 @@ pub(crate) fn raster_plain(
         s,
         surface,
         item,
-        Shader::Mesh(
-            include_bytes!(concat!(env!("OUT_DIR"), "/plain.mesh.spv")),
-            include_bytes!(concat!(env!("OUT_DIR"), "/visibility.frag.spv")),
+        (
+            Shader::Mesh(
+                include_bytes!(concat!(env!("OUT_DIR"), "/plain.mesh.spv")),
+                include_bytes!(concat!(env!("OUT_DIR"), "/visibility.frag.spv")),
+            ),
+            &[],
+            None,
         ),
-        &[],
     );
 }
 
@@ -642,10 +656,14 @@ pub(crate) fn raster_surface(
     s: &Snapshot,
     surface: &SurfaceBuffers,
     item: u32,
-    shader: Shader,
-    parameters: &[u8],
+    (shader, parameters, extra): (Shader, &[u8], Option<Resource>),
 ) {
-    let mut push = vec![0; 8];
+    let mut bindings = vec![
+        (surface.vertices, Access::Mesh),
+        (surface.faces, Access::Mesh),
+    ];
+    bindings.extend(extra.map(|r| (r, Access::Mesh)));
+    let mut push = vec![0; 16 - bindings.len() * 4];
     push.extend(bytemuck::bytes_of(
         &(s.view_projection() * surface.model).to_cols_array(),
     ));
@@ -656,10 +674,7 @@ pub(crate) fn raster_surface(
     let groups = surface.count.div_ceil(32);
     let program = Dispatch {
         shader,
-        bindings: vec![
-            (surface.vertices, Access::Mesh),
-            (surface.faces, Access::Mesh),
-        ],
+        bindings,
         push,
     };
     g.pass(
@@ -731,6 +746,7 @@ impl VisibilityRenderer {
             Shader::Compute(spirv!("regional_vsm_resolve_hdr.comp")),
             Shader::Compute(spirv!("count_region_visibility.comp")),
             Shader::Mesh(spirv!("district.mesh"), spirv!("visibility.frag")),
+            Shader::Mesh(spirv!("district_partial.mesh"), spirv!("visibility.frag")),
         ]);
     }
 }

@@ -360,6 +360,7 @@ impl SceneExtractor {
             secondary_view: false,
             stream_adapter: None,
             region_proxies: Default::default(),
+            region_holes: Default::default(),
             region_visual_radius: world.regions.as_ref().map(|index| index.visual_radius),
             buffer_atomic64: false,
             reference_draws: std::env::var_os("RENDER_LAB_REFERENCE_DRAWS").is_some(),

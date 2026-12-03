@@ -1,4 +1,4 @@
-"""Summarize the primary frames of a Windward Reach --tour --frame-log recording."""
+"""Summarize streaming, simulation, and presentation traces from recorded world routes."""
 import argparse
 import json
 import math
@@ -21,8 +21,10 @@ REGION_GAUGES = (
     "pages", "pending", "coarse_cells", "detailed_cells", "visual_cells",
     "partial_cells", "missing_visual", "uncovered_cells", "failed_pages",
     "blocked_actors", "active", "proxies", "payload_bytes",
+    "visual_sectors", "missing_visual_sectors", "visual_sector_bytes", "coarse_package_rows",
 )
 # Residency resets these at every advance. payload_bytes above is resident memory.
+REGION_GAUGES += ("page_descriptors", "missing_page_sectors", "cpu_staging_bytes", "cpu_staging_peak_bytes", "cpu_staging_deferred", "prefetched_contact_pages")
 REGION_DELTAS = ("pages_dispatched", "pages_published", "published_bytes", "actor_migrations")
 GPU_COUNTERS = (
     "Voxel plant clusters", "Visible voxel bricks", "Triangle plant clusters",
@@ -34,7 +36,7 @@ GPU_COUNTERS = (
     "Sun shadow parent-filter pixels", "Visible counted region objects", "Visible counted region pixels",
 )
 PACING_TIMINGS = (
-    "gpu_ms", "main_ms", "build_ms", "rhi_prepare_ms", "extract_ms", "compile_ms",
+    "gpu_ms", "main_ms", "region_ms", "build_ms", "rhi_prepare_ms", "extract_ms", "compile_ms",
     "render_queue_ms", "rhi_queue_ms", "acquire_ms", "record_ms", "submit_ms", "present_ms",
     "retire_ms", "rhi_ms",
     "tick_to_present_request_ms", "output_readback_ms",
@@ -105,6 +107,81 @@ def check_frames(frames):
             ids = [entity["id"] for entity in frame.get(group, ())]
             if len(ids) != len(set(ids)):
                 raise ValueError(f"duplicate {group} ID at frame {i}")
+
+
+def owned_groups_report(frames):
+    """Compare the active group membership at every observation, including after hibernation."""
+    members_by_root = {}
+    for frame in frames:
+        for actor in frame.get("actors", ()):
+            if members := actor.get("owned_members"):
+                members_by_root.setdefault(actor["id"], tuple(members))
+    last_cell = {}
+    first_sector_crossing = None
+    crossed_cells = set()
+    crossed_sectors = set()
+    changed = duplicates = 0
+    for frame in frames:
+        seen = set()
+        width = frame.get("sector_cells")
+        for actor in frame.get("actors", ()):
+            members = tuple(actor.get("owned_members", ()))
+            root = actor["id"]
+            if root not in members_by_root:
+                continue
+            for member in members:
+                duplicates += int(member in seen)
+                seen.add(member)
+            changed += int(members_by_root[root] != members)
+            cell = actor.get("owner_cell")
+            if cell is None:
+                continue
+            before = last_cell.get(root)
+            if before and before[0] == frame["frame"] - 1 and before[1] != cell:
+                crossed_cells.add(root)
+                if width and any(a // width != b // width for a, b in zip(before[1], cell)):
+                    crossed_sectors.add(root)
+                    if first_sector_crossing is None:
+                        first_sector_crossing = {
+                            "frame": frame["frame"], "seconds": frame["seconds"], "root": root,
+                            "members": members, "ready": actor.get("ready"),
+                            "from": [v // width for v in before[1]],
+                            "to": [v // width for v in cell],
+                        }
+            last_cell[root] = (frame["frame"], cell)
+    return {"distinct_roots": len(members_by_root), "distinct_members": len({
+                member for ids in members_by_root.values() for member in ids}),
+            "roots_crossing_cells_in_consecutive_frames": len(crossed_cells),
+            "roots_crossing_sectors_in_consecutive_frames": len(crossed_sectors),
+            "first_sector_crossing": first_sector_crossing,
+            "changed_member_lists": changed, "duplicate_members_in_frame": duplicates}
+
+
+def streamed_actors_report(frames):
+    """Only count character roots that are tracked by the region simulation."""
+    actors = set()
+    total = blocked = longest = 0
+    previous_wait = {}
+    active_counts = []
+    for frame in frames:
+        waiting = {}
+        active = 0
+        for actor in frame.get("actors", ()):
+            if actor.get("owner_cell") is None:
+                continue
+            root = actor["id"]
+            actors.add(root)
+            active += 1
+            if actor.get("ready") is False:
+                blocked += 1
+                waiting[root] = previous_wait.get(root, 0) + 1
+                longest = max(longest, waiting[root])
+        total += active
+        active_counts.append(active)
+        previous_wait = waiting
+    return {"distinct_roots": len(actors), "min_active": min(active_counts),
+            "max_active": max(active_counts), "observations": total,
+            "contact_blocked_observations": blocked, "longest_blocked_run_frames": longest}
 
 
 def regions_report(frames):
@@ -258,6 +335,8 @@ def summarize(frames):
             for f in slowest
         ],
         "regions": regions_report(frames),
+        "owned_groups": owned_groups_report(frames),
+        "streamed_actors": streamed_actors_report(frames),
         "render_counters": counters_report(frames),
         "patrol": patrol_report(frames),
         "cargo": cargo_report(frames),
@@ -265,6 +344,63 @@ def summarize(frames):
         "peak_stream_pool_mib": round(max(f["stream_pool_bytes"] for f in frames) / MIB, 2),
         "skipped_ticks": last["skipped"],
     }
+
+
+def present_tail_stages(rows, budget_ms):
+    """Largest increase in stage duration for the slowest 1% of consecutive slots."""
+    stages = ("tick", "snapshot", "render", "plan", "rhi", "acquire", "submit", "present_return")
+    frames = [(row["target_slot"], row["cpu_times_us"]) for row in rows
+              if "target_slot" in row and (row.get("cpu_times_us") or {}).get("present_return") is not None]
+    frames.sort(key=lambda frame: frame[0])
+    samples = []
+    for (slot, prev), (next_slot, curr) in zip(frames, frames[1:]):
+        if next_slot != slot + 1:
+            continue
+        increases = {"tick_start": curr["tick"] - prev["tick"] - budget_ms * 1000}
+        for start, end in zip(stages, stages[1:]):
+            increases[f"{start}_to_{end}"] = (curr[end] - curr[start]) - (prev[end] - prev[start])
+        samples.append((curr["present_return"] - prev["present_return"], max(increases, key=increases.get)))
+    if not samples:
+        return {}
+    tail = sorted(samples, key=lambda sample: sample[0], reverse=True)[:math.ceil(len(samples) / 100)]
+    counts = {}
+    for _, stage in tail:
+        counts[stage] = counts.get(stage, 0) + 1
+    return {"consecutive_pairs": len(samples), "tail_pairs": len(tail),
+            "minimum_interval_ms": tail[-1][0] / 1000, "largest_stage_increase_counts": counts}
+
+
+def frame_budget(frames, summary):
+    hz = summary["hz"]
+    budget = 1000 / hz
+    slots = summary["target_slots"]
+
+    def timings(rows):
+        retired = sorted(r["retired_ms"] for r in rows)
+        requests = []
+        for r in rows:
+            stamp = (r.get("cpu_times_us") or {}).get("present_return")
+            if stamp is not None:
+                requests.append(stamp / 1000)
+            elif r.get("tick_to_present_request_ms") is not None:
+                requests.append(r["retired_ms"] - r["latency_ms"] + r["tick_to_present_request_ms"])
+        def intervals(times):
+            values = [b - a for a, b in zip(times, times[1:])]
+            return {**distribution(values), "over_budget": sum(t > budget for t in values),
+                    "over_two_periods": sum(t > 2 * budget for t in values)}
+        return {"frames": len(rows), "retirement_interval_ms": intervals(retired),
+                "present_return_interval_ms": intervals(sorted(requests)),
+                "present_tail_stages": present_tail_stages(rows, budget),
+                "render_build_and_compile_ms": distribution(r["build_ms"] + r["compile_ms"] for r in rows),
+                "gpu_ms": distribution(r["gpu_ms"] for r in rows)}
+
+    result = {"budget_ms": budget, "whole_run": timings(frames)}
+    if all("target_slot" in r for r in frames):
+        split = min(2 * hz, slots)
+        for name, first, end in [("first_two_seconds", 0, split), ("tour_after_two_seconds", split, slots)]:
+            rows = [r for r in frames if first <= r["target_slot"] < end]
+            result[name] = {**timings(rows), "slots": end - first, "missing_slots": end - first - len(rows)}
+    return result
 
 
 def pacing(path, expected_mode="offscreen"):
@@ -293,7 +429,31 @@ def pacing(path, expected_mode="offscreen"):
     # Retirement timestamps measure actual completions even if the collector returns an ordered batch.
     retired = sorted(nonnegative(r["retired_ms"], "retirement timestamp") for r in frames)
     intervals = [b - a for a, b in zip(retired, retired[1:])]
+    ordered = sorted(frames, key=lambda row: row["retired_ms"])
+    ranked = sorted(zip(intervals, ordered[1:]), key=lambda item: item[0], reverse=True)
+    tail_count = max(1, math.ceil(len(ranked) * 0.01))
+    groups = {}
+    for name, group in (("slowest_1pct", ranked[:tail_count]), ("other", ranked[tail_count:])):
+        if group:
+            groups[name] = {
+                "frames": len(group),
+                "interval_ms": distribution(delta for delta, _ in group),
+                "phase_medians_ms": {
+                    key: statistics.median(r[key] for _, r in group if r.get(key) is not None)
+                    for key in PACING_TIMINGS if any(r.get(key) is not None for _, r in group)
+                },
+            }
+    phase_timings = {}
+    for channel in ("gpu_pass_ms", "cpu_system_ms", "schedule_ms"):
+        names = {key for r in frames for key in r.get(channel, {})}
+        if names:
+            phase_timings[channel] = {
+                key: distribution(r.get(channel, {}).get(key, 0) for r in frames)
+                for key in sorted(names)
+            }
     return {
+        "frame_budget": frame_budget(frames, summary),
+        "completion_groups": groups, **phase_timings,
         **summary, "retirement_interval_ms": distribution(intervals),
         "intervals_above_50ms": sum(v > 50 for v in intervals),
         "completion_latency_ms": distribution(r["latency_ms"] for r in frames),

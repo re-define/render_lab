@@ -133,13 +133,14 @@ impl World {
 
 impl Serialize for World {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        self.serialize_with_clocks(&self.clocks, serializer)
+        self.serialize_with_clocks(&self.clocks, self.regions.as_deref(), serializer)
     }
 }
 impl World {
     pub(super) fn serialize_with_clocks<S: Serializer>(
         &self,
         clocks: &BTreeMap<String, super::ClockCheckpoint>,
+        regions: Option<&super::regions::WorldIndex>,
         serializer: S,
     ) -> std::result::Result<S::Ok, S::Error> {
         struct SavedRows<'a>(&'a World);
@@ -153,7 +154,11 @@ impl World {
                     self.0
                         .entities
                         .iter()
-                        .filter(|(id, _)| !self.0.region_live.contains_key(id))
+                        .filter(|(id, _)| {
+                            **id < super::regions::FIRST
+                                || (!self.0.region_owned_row(**id)
+                                    && !self.0.visual_rows.contains(id))
+                        })
                         .map(|(&id, entity)| (id, EntityWithPool { id, entity, pool })),
                 )
             }
@@ -181,7 +186,7 @@ impl World {
             clocks,
             control_target: self.control_selection(),
             entities: SavedRows(self),
-            regions: self.regions.as_deref(),
+            regions,
             region_origin: self.region_origin,
             region_dirty_cells: &self.region_dirty_cells,
             region_changes: self

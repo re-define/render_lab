@@ -14,7 +14,12 @@ struct Cell {
 }
 #[derive(Serialize, Deserialize)]
 struct Page {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(alias = "terrain_ids")]
+    contact_ids: Vec<u32>,
     count: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    contact_only: bool,
     contact: bool,
     #[serde(default)]
     actors: bool,
@@ -40,7 +45,9 @@ impl Serialize for Packed<'_> {
                         pages: cell
                             .iter()
                             .map(|r| Page {
+                                contact_ids: r.contact_ids.clone(),
                                 count: r.count,
+                                contact_only: r.contact_only,
                                 contact: r.contact,
                                 actors: r.actors,
                                 bounds: r.bounds,
@@ -80,7 +87,11 @@ impl Directory {
                 }
                 pages.extend(cell.pages.into_iter().map(|page| Region {
                     tile,
+                    contact_ids: page.contact_ids,
+                    has_coarse: false,
+                    local_templates: Default::default(),
                     count: page.count,
+                    contact_only: page.contact_only,
                     contact: page.contact,
                     actors: page.actors,
                     bounds: page.bounds,

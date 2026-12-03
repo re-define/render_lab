@@ -18,6 +18,20 @@ impl MeshTemplate {
         }
     }
 
+    /// Conservative homogeneous clip test for rigid, undeformed geometry.
+    pub(crate) fn intersects_view(&self, clip: Mat4) -> bool {
+        let [x, y, z, w] = clip
+            .transpose()
+            .to_cols_array_2d()
+            .map(glam::Vec4::from_array);
+        let center = (self.min + self.max) * 0.5;
+        let half = (self.max - self.min) * 0.5;
+        [w + x, w - x, w + y, w - y, z, w - z].into_iter().all(|p| {
+            let normal = p.truncate();
+            normal.dot(center) + p.w + normal.abs().dot(half) >= -0.001
+        })
+    }
+
     pub(crate) fn new(mesh: &Mesh) -> Self {
         let mut min = Vec3::splat(f32::INFINITY);
         let mut max = Vec3::splat(f32::NEG_INFINITY);

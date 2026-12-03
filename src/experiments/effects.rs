@@ -382,8 +382,11 @@ impl Effects {
                 s,
                 &surface,
                 item,
-                Shader::Mesh(spv!("dissolve.mesh"), spv!("dissolve.frag")),
-                bytemuck::bytes_of(&mat.params[3]),
+                (
+                    Shader::Mesh(spv!("dissolve.mesh"), spv!("dissolve.frag")),
+                    bytemuck::bytes_of(&mat.params[3]),
+                    None,
+                ),
             );
         }
 

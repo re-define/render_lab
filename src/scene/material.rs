@@ -15,7 +15,6 @@ impl PbrMap {
             Self::MetallicRoughness(id) | Self::SurfacePalette(id) => id,
         }
     }
-    #[cfg(test)]
     pub(crate) fn remap(&mut self, lookup: impl FnOnce(Id) -> Id) {
         let (Self::MetallicRoughness(id) | Self::SurfacePalette(id)) = self;
         *id = lookup(*id);

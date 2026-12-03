@@ -146,8 +146,7 @@ impl System for Morphs {
 pub(super) fn register(w: &World, schedule: &mut Schedule) -> Result<()> {
     let has_morphs = !w.entities.component_owners(SURFACE).is_empty()
         || w.regions.as_ref().is_some_and(|r| {
-            r.prototypes
-                .iter()
+            r.templates()
                 .any(|p| p.interactive && p.entity.components.contains_key(SURFACE))
         });
     if has_morphs {

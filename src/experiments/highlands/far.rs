@@ -1,14 +1,19 @@
 //! Far-field (`640..2,800 m`) per-cell HLOD silhouettes (`district.mesh`) and outer-belt
 //! Cluster-LOD forest crowns beyond the `±640 m` streamed corridor so high-altitude vistas
 //! show continuous woodland and monuments with zero pop-in.
-use super::{Form, Settings, cells::CoarseMap, terrain};
+use super::{
+    Form, Settings,
+    scenery::{part, sector},
+    terrain,
+};
+use crate::scene::regions::{VisualAsset, VisualSector};
 use crate::{
     assets::primitives::spawn_mesh,
     experiments::windward::coast::buildings,
     render::clusters::archive,
     scene::{
-        Entity, Id, Instance, Mesh, World,
-        regions::{CELL, REGIONAL_HLOD, RegionalHlod, pack_hlod_cell},
+        Id, Mesh, World,
+        regions::{CELL, REGIONAL_HLOD, RegionalHlod, WorldIndex, pack_hlod_cell},
     },
 };
 use anyhow::Result;
@@ -148,7 +153,7 @@ const OUTER_BELT_VERSION: u32 = 1;
 
 /// Cook an outer-belt forest canopy mesh per `1,024 m` district outside the `±640 m` streamed band
 /// so high-altitude aerial shots see continuous forest clothing the lower mountain slopes.
-fn outer_belt_canopy(x0: f32, length: f32) -> Mesh {
+fn outer_belt_canopy(x0: f32, length: f32, side: f32) -> Mesh {
     let mut out = Mesh {
         positions: vec![],
         normals: vec![],
@@ -159,7 +164,7 @@ fn outer_belt_canopy(x0: f32, length: f32) -> Mesh {
     };
     let mut step_x = 0.0f32;
     while step_x < length {
-        for side in [-1.0f32, 1.0] {
+        {
             let mut depth = 668.0f32;
             while depth < 1420.0 {
                 let seed = ((x0 + step_x) as i32 as u32).wrapping_mul(0x9e37_79b9)
@@ -204,119 +209,132 @@ fn outer_belt_canopy(x0: f32, length: f32) -> Mesh {
     out
 }
 
-pub(super) fn spawn(
-    w: &mut World,
+pub(super) fn road_mesh(w: &mut World, cfg: &Settings) -> Id {
+    let mut mesh = crate::assets::primitives::cube();
+    let n = f32::from(cfg.sector_cells);
+    mesh.uv = [[0., 0.], [n, 0.], [n, 1.], [0., 1.]].repeat(6);
+    spawn_mesh(w, "Highland horizon granite highway", mesh)
+}
+#[allow(clippy::too_many_arguments)]
+pub(super) fn cook(
+    w: &World,
     cfg: &Settings,
     dir: &Path,
     bindings: &[(Id, Id)],
-    coarse: &CoarseMap,
-    harbor_palette_mat: Id,
+    index: &WorldIndex,
+    distant_material: Id,
     foliage_mat: Id,
-) -> Result<()> {
+    horizon_road_mesh: Id,
+) -> Result<Vec<VisualSector>> {
+    let scratch = tempfile::tempdir_in(dir)?;
     let district_cells = u32::from(cfg.sector_cells);
     let silhouettes = distant_assets(w, bindings);
-    let distant_material = w.spawn(Entity {
-        name: "Highland far-field silhouettes".into(),
-        material: w.entities[&harbor_palette_mat].material.clone(),
-        ..Default::default()
-    });
     let hlod_setting = serde_json::to_value(RegionalHlod {
-        horizon: (cfg.haze.end_m * 1.65).max(2800.0),
+        horizon: (cfg.haze.end_m * 1.65).max(2800.),
     })?;
-
     let (_, road_mat) = bindings[Form::Deck as usize];
-    let mut road_ribbon = crate::assets::primitives::cube();
-    let tiles_x = district_cells as f32;
-    road_ribbon.uv = [[0., 0.], [tiles_x, 0.], [tiles_x, 1.], [0., 1.]].repeat(6);
-    let horizon_road_mesh = spawn_mesh(w, "Highland horizon granite highway", road_ribbon);
-
+    let mut sectors = Vec::new();
     for start in (0..cfg.length_cells).step_by(district_cells as usize) {
         let end = (start + district_cells).min(cfg.length_cells);
         let west = start as f32 * CELL;
         let length = (end - start) as f32 * CELL;
-        w.spawn(Entity {
-            name: format!("Highland horizon highway @ {west} m"),
-            local: Mat4::from_scale_rotation_translation(
-                Vec3::new(length, 1.20, 15.8),
-                Quat::IDENTITY,
-                Vec3::new(west + length * 0.5, -0.64, terrain::ROAD_Z),
-            ),
-            instance: Some(Instance::new(horizon_road_mesh, Some(road_mat))),
-            components: [(crate::render::vsm::RECEIVER_ONLY.into(), true.into())].into(),
-            ..Default::default()
-        });
-        let mut scenery = buildings::Builder::new().0;
-        for x in start..end {
-            for z in -cfg.half_width_cells..=cfg.half_width_cells {
-                let cell = [cfg.origin[0] + i64::from(x), cfg.origin[1] + z];
-                let Some(parts) = coarse.get(&cell) else {
-                    continue;
-                };
-                let cell_base = Vec3::new((x - start) as f32 * CELL, 0., z as f32 * CELL);
-                let key = pack_hlod_cell((x - start) as i32, z as i32);
-                for &(tag, xf, _) in parts {
-                    let Some(idx) = (tag as usize).checked_sub(1) else {
-                        continue;
-                    };
-                    let Some(Some(asset)) = silhouettes.get(idx) else {
-                        continue;
-                    };
-                    let first = scenery.positions.len() as u32;
-                    let normal = Mat3::from_mat4(xf).inverse().transpose();
-                    for ((p, n), uv) in asset.positions.iter().zip(&asset.normals).zip(&asset.uv) {
+        sectors.push(sector(
+            cfg,
+            west,
+            terrain::ROAD_Z,
+            [0., -8., length, 8.],
+            vec![part(
+                "Highland horizon highway",
+                VisualAsset::Shared(horizon_road_mesh),
+                road_mat,
+                Mat4::from_scale_rotation_translation(
+                    Vec3::new(length, 1.20, 15.8),
+                    Quat::IDENTITY,
+                    Vec3::new(length * 0.5, -0.64, 0.),
+                ),
+            )],
+        ));
+        let width = i64::from(district_cells);
+        for sz in (-cfg.half_width_cells).div_euclid(width)..=cfg.half_width_cells.div_euclid(width)
+        {
+            let z0 = sz * width;
+            let mut scenery = buildings::Builder::new().0;
+            for x in start..end {
+                for z in z0.max(-cfg.half_width_cells)..=(z0 + width - 1).min(cfg.half_width_cells)
+                {
+                    let cell = [cfg.origin[0] + i64::from(x), cfg.origin[1] + z];
+                    let cell_base =
+                        Vec3::new((x - start) as f32 * CELL, 0., (z - z0) as f32 * CELL);
+                    let key = pack_hlod_cell((x - start) as i32, (z - z0) as i32);
+                    for (tag, xf, _) in index.authored_coarse_cell(cell) {
+                        let Some(idx) = (tag as usize).checked_sub(1) else {
+                            continue;
+                        };
+                        let Some(Some(asset)) = silhouettes.get(idx) else {
+                            continue;
+                        };
+                        let first = scenery.positions.len() as u32;
+                        let normal = Mat3::from_mat4(xf).inverse().transpose();
+                        for ((p, n), uv) in
+                            asset.positions.iter().zip(&asset.normals).zip(&asset.uv)
+                        {
+                            scenery
+                                .positions
+                                .push((cell_base + xf.transform_point3((*p).into())).into());
+                            scenery
+                                .normals
+                                .push((normal * Vec3::from(*n)).normalize_or_zero().into());
+                            scenery.uv.push([uv[0], key]);
+                        }
                         scenery
-                            .positions
-                            .push((cell_base + xf.transform_point3((*p).into())).into());
-                        scenery
-                            .normals
-                            .push((normal * Vec3::from(*n)).normalize_or_zero().into());
-                        scenery.uv.push([uv[0], key]);
+                            .indices
+                            .extend(asset.indices.iter().map(|&i| i + first));
                     }
-                    scenery
-                        .indices
-                        .extend(asset.indices.iter().map(|&i| i + first));
                 }
             }
-        }
-        if !scenery.indices.is_empty() {
-            let distant_mesh = spawn_mesh(w, "Highland district silhouettes", scenery);
-            w.spawn(Entity {
-                name: format!("Highland horizon district @ {west} m"),
-                local: Mat4::from_translation(Vec3::X * west),
-                instance: Some(Instance::new(distant_mesh, Some(distant_material))),
-                components: [
-                    (crate::render::vsm::RECEIVER_ONLY.into(), true.into()),
-                    (REGIONAL_HLOD.into(), hlod_setting.clone()),
-                ]
-                .into(),
-                ..Default::default()
-            });
-        }
-
-        let belt_path = dir.join(format!(
-            "outer-canopy-v{OUTER_BELT_VERSION}-{}.clod",
-            west as i32
-        ));
-        if !belt_path.try_exists()? {
-            let belt_mesh = outer_belt_canopy(west, length);
-            if !belt_mesh.indices.is_empty() {
-                archive::cook_and_save(&belt_path, belt_mesh, None, false)?;
+            if !scenery.indices.is_empty() {
+                let asset = VisualAsset::cook_mesh(dir, &scenery)?;
+                let mut p = part(
+                    "Highland horizon district",
+                    asset,
+                    distant_material,
+                    Mat4::IDENTITY,
+                );
+                p.components
+                    .insert(REGIONAL_HLOD.into(), hlod_setting.clone());
+                sectors.push(sector(
+                    cfg,
+                    west,
+                    z0 as f32 * CELL,
+                    [0., 0., length, width as f32 * CELL],
+                    vec![p],
+                ));
             }
         }
-        if belt_path.try_exists()? {
-            let belt_id = archive::load(&belt_path)?.spawn_archived(
-                w,
-                "Outer mountain forest belt",
-                &belt_path,
+        for side in [-1., 1.] {
+            let mesh = outer_belt_canopy(west, length, side);
+            if mesh.indices.is_empty() {
+                continue;
+            }
+            let file = scratch
+                .path()
+                .join(format!("outer-v{OUTER_BELT_VERSION}-{west}-{side}.clod"));
+            archive::cook_and_save(&file, mesh, None, false)?;
+            let z = terrain::ROAD_Z + 1044. * side;
+            let part = part(
+                "Outer mountain forest",
+                VisualAsset::cook_cluster(dir, &file)?,
+                foliage_mat,
+                Mat4::from_translation(Vec3::NEG_Z * z),
             );
-            w.spawn(Entity {
-                name: format!("Outer mountain forest @ {west} m"),
-                local: Mat4::from_translation(Vec3::X * west),
-                instance: Some(Instance::new(belt_id, Some(foliage_mat))),
-                components: [(crate::render::vsm::RECEIVER_ONLY.into(), true.into())].into(),
-                ..Default::default()
-            });
+            sectors.push(sector(
+                cfg,
+                west,
+                z,
+                [-32., -430., length + 32., 430.],
+                vec![part],
+            ));
         }
     }
-    Ok(())
+    Ok(sectors)
 }

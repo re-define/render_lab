@@ -1,6 +1,53 @@
 //! Expand stable scene slots on the GPU into the ABI shared with ordinary visibility draws.
 use super::*;
 use crate::render::SurfacePrefix;
+pub(super) enum ClusterHistory {
+    Indexed,
+    Remapped(crate::rdg::rows::Rows),
+    Promoted,
+}
+impl ClusterHistory {
+    pub(super) fn for_view(s: &Snapshot) -> Result<Self> {
+        let Some((frame, prior)) = s
+            .temporal
+            .as_ref()
+            .and_then(|f| Some((f, f.previous_scene.as_ref()?)))
+        else {
+            return Ok(Self::Indexed);
+        };
+        if Arc::ptr_eq(&s.scene.meshes, &prior.meshes)
+            && (s.scene.instances.same_layout(&prior.instances)
+                || Arc::ptr_eq(&s.scene.routes.bindings, &prior.routes.bindings))
+        {
+            return Ok(Self::Indexed);
+        }
+        // The new compact draw indices can differ from both snapshots' stable model slots.
+        // Copy old rows in current dispatch order, preserving the previous identity token.
+        let mut rows = Vec::new();
+        for slots in s.scene.routes.groups.values() {
+            for &index in slots {
+                let now = &s.scene.instances[index];
+                let prior_row =
+                    if let Some((old_index, old)) = frame.previous_instance(&s.scene, now) {
+                        let mut row: [u32; 20] = bytemuck::pod_read_unaligned(
+                            prior.models.record(prior.routes.model_slots[&old.id]),
+                        );
+                        row[19] = crate::render::motion::token(old_index)?;
+                        row
+                    } else if frame.previous_proxy_for_instance(&s.scene, now).is_some() {
+                        // A promoted placement obtains its prior pose from the sector rather
+                        // than the persistent model table. Use the existing per-object path.
+                        return Ok(Self::Promoted);
+                    } else {
+                        [0; 20]
+                    };
+                rows.push(prior_row);
+            }
+        }
+        Ok(Self::Remapped(crate::rdg::rows::Rows::new(&rows)))
+    }
+}
+#[allow(clippy::too_many_arguments)]
 pub(super) fn prepare(
     g: &mut FrameGraph,
     t: &mut Targets,
@@ -9,13 +56,17 @@ pub(super) fn prepare(
     count: u32,
     extra_instances: u32,
     wind: Option<Resource>,
+    history: &ClusterHistory,
 ) -> Result<(Resource, Option<Resource>)> {
     let routes = &s.scene.routes;
     let layout = g.resident_input("Cluster slot bindings", routes.bindings.clone());
     let (current, mat) = t.scene_tables(g, s)?;
     let temporal = s.temporal.as_ref();
     let previous = temporal.and_then(|f| f.previous_scene.as_ref());
-    let prior = previous.map(|p| &p.models);
+    let prior = match history {
+        ClusterHistory::Remapped(rows) => Some(rows),
+        _ => previous.map(|p| &p.models),
+    };
     let old = if let Some(prior) = prior {
         g.table("Prior instance slots", prior)
     } else {
@@ -52,7 +103,11 @@ pub(super) fn prepare(
     let push = [
         count,
         u32::from(temporal.is_some()),
-        u32::from(previous.is_some()),
+        if matches!(history, ClusterHistory::Remapped(_)) {
+            2
+        } else {
+            u32::from(previous.is_some())
+        },
         u32::from(wind.is_some()),
         palette,
     ];

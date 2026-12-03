@@ -64,12 +64,17 @@ impl Trace {
                 parent = e.parent;
             }
             let resolved = world.resolved_motion(id)?;
-            actors.push(serde_json::json!({
+            let mut actor = serde_json::json!({
                 "id":id,"name":entity.name,"position":transform.w_axis.truncate(),
                 "owner_cell":world.region_actor_cell(id),
                 "support":resolved.as_ref().and_then(|r|r.support),
                 "step":resolved.as_ref().map(|r|r.step),"ready":world.region_contact_ready(id)
-            }));
+            });
+            let members: Vec<_> = world.placement_members(id).collect();
+            if !members.is_empty() {
+                actor["owned_members"] = serde_json::to_value(members)?;
+            }
+            actors.push(actor);
         }
         let p = &f.profile;
         let mut gpu_pass_ms = BTreeMap::new();

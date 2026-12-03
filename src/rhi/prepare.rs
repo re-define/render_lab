@@ -665,6 +665,12 @@ impl Backend {
                     sample.size_mismatches += 1;
                 }
                 // Destroy any prior aliased VkImage before creating a replacement on the arena.
+                if retained && quantum != 0 {
+                    let bytes = self.retired_buffers.take(&mut slot.resources[i])?;
+                    if let Some(sample) = timing.as_deref_mut() {
+                        sample.deferred_release_bytes += bytes;
+                    }
+                }
                 release_and_bind(&mut timing, &mut slot.resources[i], Physical::Vacant);
                 let item = profiled(
                     &mut timing,
@@ -978,9 +984,11 @@ impl Backend {
                 if error.is::<memory::BudgetExceeded>()
                     || (self.transient_buffer_quantum != 0
                         && slot::memory_pressure(&error)
-                        && (!plan.graph.retained_capacity.is_empty()
+                        && (self.retired_buffers.has_pending()
+                            || !plan.graph.retained_capacity.is_empty()
                             || self.slots.iter().any(FrameSlot::has_spare_buffer_capacity))) =>
             {
+                self.retired_buffers.drain()?;
                 self.release_idle_resources();
                 // An earlier rounded allocation can leave too little room for a later
                 // exact request. The recovery pass must not consume that slack again.

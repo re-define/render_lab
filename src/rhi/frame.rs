@@ -51,6 +51,7 @@ pub struct BufferPreparation {
     pub reuses: usize,
     pub releases: usize,
     pub released_bytes: u64,
+    pub deferred_release_bytes: u64,
     pub release_ms: f64,
     pub uploaded_bytes: u64,
     pub zeroed_bytes: u64,
@@ -115,6 +116,10 @@ pub struct FrameProfile {
     pub build_ms: f64,
     pub compile_ms: f64,
     pub rdg_template_hit: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rdg_template_miss: Option<serde_json::Value>,
+    pub surface_create_ms: f64,
+    pub swapchain_recreate_ms: f64,
     pub rhi_prepare_ms: f64,
     /// CPU subsets of RHI preparation; exclude GPU execution and command recording.
     pub rhi_queue_plan_ms: f64,

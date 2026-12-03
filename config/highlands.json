@@ -3,6 +3,7 @@
   "length_cells": 256,
   "half_width_cells": 20,
   "sector_cells": 32,
+  "terrain_sector_cells": 64,
   "startup_refinement_frames": 180,
   "visual_radius": 864.0,
   "prefetch_margin": 192.0,

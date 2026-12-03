@@ -148,6 +148,8 @@ impl std::fmt::Display for NoCompatibleMemoryType {
 }
 impl std::error::Error for NoCompatibleMemoryType {}
 
+pub(super) const MAX_POOLED_BUFFER: u64 = 8 << 20;
+
 impl Allocator {
     pub fn allocate(
         &mut self,
@@ -247,7 +249,7 @@ impl Allocator {
                 class,
                 Class::Transient | Class::History | Class::Asset | Class::StreamPage
             )
-            && req.size <= 8 << 20;
+            && req.size <= MAX_POOLED_BUFFER;
         let compatible = (0..g.memory.memory_type_count).filter(|&ty| {
             req.memory_type_bits & (1 << ty) != 0
                 && g.memory.memory_types[ty as usize]
@@ -441,30 +443,35 @@ impl Allocator {
         Ok(self.blocks.last_mut().unwrap())
     }
 
+    pub(super) fn finish_dedicated_release(&mut self, backing: Backing, info: &AllocationInfo) {
+        let row = self.tracker.row(backing.purpose);
+        let class = row.class;
+        row.unbind(info.allocated_bytes, backing.capacity, backing.used);
+        row.driver_freed(info.allocated_bytes);
+        if class == Class::StreamPage {
+            self.stats.stream_dedicated_bytes -= info.allocated_bytes;
+        }
+        self.stats
+            .free(class, info.device_local, info.allocated_bytes);
+    }
+
     pub fn release(&mut self, g: &Gpu, backing: Backing, info: &AllocationInfo) {
         if backing.memory.is_null() {
             return;
         }
-        let row = self.tracker.row(backing.purpose);
-        let class = row.class;
-        row.unbind(info.allocated_bytes, backing.capacity, backing.used);
         if !info.pooled {
-            if class == Class::StreamPage {
-                self.stats.stream_dedicated_bytes -= info.allocated_bytes;
-            }
             unsafe {
                 driver_profile::measure(
                     |t| &mut t.free_memory_ms,
                     || g.dev.free_memory(backing.memory, None),
                 );
             }
-            self.stats
-                .free(class, info.device_local, info.allocated_bytes);
-            self.tracker
-                .row(backing.purpose)
-                .driver_freed(info.allocated_bytes);
+            self.finish_dedicated_release(backing, info);
             return;
         }
+        let row = self.tracker.row(backing.purpose);
+        let class = row.class;
+        row.unbind(info.allocated_bytes, backing.capacity, backing.used);
         let i = self
             .blocks
             .iter()

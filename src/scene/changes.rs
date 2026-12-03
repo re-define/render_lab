@@ -576,6 +576,9 @@ impl Entities {
         }
         let mut row = Arc::make_mut(&mut self.rows).remove(id)?;
         self.pool.demote_entity(*id, &mut row.components);
+        if self.incarnations.contains_key(id) {
+            Arc::make_mut(&mut self.incarnations).remove(id);
+        }
         self.structure_changed(*id, Some(&row));
         Some(row)
     }

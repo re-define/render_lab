@@ -13,6 +13,7 @@ pub(crate) struct RayShadowHints {
 
 #[derive(Default)]
 pub struct FrameProducts {
+    pub(crate) district_holes: Option<Resource>,
     pub(crate) stream_reads: usize,
     pub(crate) stream_copies: usize,
     pub(crate) shadow_updates_reserved: u32,

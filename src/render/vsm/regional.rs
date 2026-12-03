@@ -212,7 +212,7 @@ impl RegionalCasters {
         for e in w.entities.values().filter(|e| !receiver_only(e)).chain(
             w.regions
                 .iter()
-                .flat_map(|i| i.prototypes.iter().map(|p| &p.entity)),
+                .flat_map(|i| i.templates().map(|p| &p.entity)),
         ) {
             if let Some(instance) = &e.instance {
                 meshes.insert(MeshId(instance.mesh));

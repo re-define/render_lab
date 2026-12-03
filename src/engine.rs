@@ -139,7 +139,7 @@ impl Engine {
     }
 
     /// Start the pipeline before the caller applies its scene-specific camera and systems.
-    pub(crate) fn start_workers(world: World, technique: Arc<dyn Technique>) -> Result<Self> {
+    pub(crate) fn start_workers(mut world: World, technique: Arc<dyn Technique>) -> Result<Self> {
         world.validate()?;
         crate::movement::validate_configuration()?;
         let settings = EngineSettings::load()?;
@@ -173,7 +173,7 @@ impl Engine {
             world_loader: None,
             window: None,
             materials: Default::default(),
-            residency: crate::scene::regions::Residency::open(&world)?,
+            residency: crate::scene::regions::Residency::open_runtime(&mut world)?,
             route_origin: world.region_origin,
             world: Arc::new(world),
             camera: Camera::default(),
@@ -245,7 +245,7 @@ impl Engine {
         world.validate()?;
         loader.restore(&mut world)?;
         let config = loader.configure(&world, &self.transition_context())?;
-        let residency = crate::scene::regions::Residency::open(&world)?;
+        let residency = crate::scene::regions::Residency::open_runtime(&mut world)?;
         self.cancel_transition();
         transition::commit_prepared(
             self,
@@ -324,7 +324,7 @@ impl Engine {
         mut secondary_camera: Option<Camera>,
     ) -> Result<glam::Vec3> {
         let mut total_shift = glam::Vec3::ZERO;
-        if transition::poll_and_commit(self)? {
+        if !self.transition.spatial_request() && transition::poll_and_commit(self)? {
             secondary_camera = None;
         }
         self.audio.update();
@@ -456,13 +456,10 @@ impl Engine {
                 thread::sleep(std::time::Duration::from_millis(1));
             };
             initial.frames += 1;
-            let pages_ready = self.residency.as_ref().is_none_or(|r| {
-                let c = r.counts();
-                c.missing_visual == 0
-                    && c.uncovered_cells == 0
-                    && c.blocked_actors == 0
-                    && c.pending == 0
-            });
+            let pages_ready = self
+                .residency
+                .as_ref()
+                .is_none_or(|r| r.spawn_ready(&self.world, self.movement.target(&self.world)));
             let uploads_idle = [
                 "Virtual cluster deferred units",
                 "Virtual cluster page uploads",
@@ -527,6 +524,7 @@ impl Engine {
                 .snapshot(&self.world, self.camera, extent, self.materials.clone())?;
         if let Some(residency) = &self.residency {
             snapshot.region_proxies = residency.proxies();
+            snapshot.region_holes = Some(residency.coverage_holes());
         }
         self.snapshot_id += 1;
         let frame = Input {

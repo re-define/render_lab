@@ -1,11 +1,13 @@
 //! One analytic height function drives the persistent district meshes, their height-field
 //! colliders, every streamed placement and the camera route, so all of them agree exactly.
 use super::Settings;
+use super::scenery::{part, sector};
+use crate::scene::regions::{VisualAsset, VisualSector};
 use crate::{
     assets::primitives::spawn_mesh,
     physics::HeightField,
     render::clusters::archive,
-    scene::{Entity, Id, Instance, MotionPolicy, World, regions::CELL},
+    scene::{Id, World, regions::CELL},
 };
 use anyhow::Result;
 use glam::{Mat4, Vec2, Vec3};
@@ -19,8 +21,7 @@ pub(crate) const WATER_Y: f32 = -1.45;
 pub(crate) const GRID: f32 = 8.;
 /// Persistent terrain reaches this far across the road so ridgelines hide the world edge.
 const TERRAIN_HALF_DEPTH: f32 = 2048.;
-/// Height fields cover the streamed band plus a margin for walkers that leave it.
-const COLLIDER_HALF_DEPTH: f32 = 704.;
+
 const DISTRICT: f32 = 1024.;
 
 pub(crate) const LAKES: [(f32, f32, f32); 4] = [
@@ -145,7 +146,7 @@ pub(crate) fn in_lake(x: f32, z: f32, margin: f32) -> bool {
 }
 
 /// Ground shape and silhouette cost scale with these values; bump to re-cook district assets.
-const TERRAIN_VERSION: u32 = 4;
+pub(super) const TERRAIN_VERSION: u32 = 4;
 
 struct DistrictMeshes {
     meadow: crate::scene::Mesh,
@@ -153,7 +154,7 @@ struct DistrictMeshes {
 }
 
 /// Triangulate one district on the collider diagonal. Steep or high faces take rock.
-fn district_meshes(x0: f32) -> DistrictMeshes {
+fn district_meshes(x0: f32, z0: f32, width: f32, depth: f32) -> DistrictMeshes {
     let empty = || crate::scene::Mesh {
         positions: vec![],
         indices: vec![],
@@ -166,9 +167,8 @@ fn district_meshes(x0: f32) -> DistrictMeshes {
         meadow: empty(),
         rock: empty(),
     };
-    let cols = (DISTRICT / GRID) as i32;
-    let rows = (2. * TERRAIN_HALF_DEPTH / GRID) as i32;
-    let z0 = ROAD_Z - TERRAIN_HALF_DEPTH;
+    let cols = (width / GRID) as i32;
+    let rows = (depth / GRID) as i32;
     let vertex = |i: i32, j: i32| {
         let (x, z) = (x0 + i as f32 * GRID, z0 + j as f32 * GRID);
         Vec3::new(x, height(x, z), z)
@@ -184,7 +184,7 @@ fn district_meshes(x0: f32) -> DistrictMeshes {
         if *slot == u32::MAX {
             let p = vertex(i, j);
             *slot = m.positions.len() as u32;
-            m.positions.push((p - Vec3::X * x0).into());
+            m.positions.push((p - Vec3::new(x0, 0., z0)).into());
             m.normals.push(normal(p.x, p.z).into());
             m.uv.push([p.x / 24., p.z / 24.]);
         }
@@ -222,7 +222,7 @@ fn district_meshes(x0: f32) -> DistrictMeshes {
     let push = |m: &mut crate::scene::Mesh, tri: [Vec3; 3], n: Vec3| {
         let first = m.positions.len() as u32;
         for p in tri {
-            m.positions.push((p - Vec3::X * x0).into());
+            m.positions.push((p - Vec3::new(x0, 0., z0)).into());
             m.normals.push(n.into());
             m.uv.push([p.x / 24., p.z / 24.]);
         }
@@ -242,103 +242,153 @@ fn district_meshes(x0: f32) -> DistrictMeshes {
             }
         }
     }
+    for (j, outward) in [(0, -Vec3::Z), (rows, Vec3::Z)] {
+        for i in 0..cols {
+            let (a, b) = (vertex(i, j), vertex(i + 1, j));
+            let (c, d) = (a - Vec3::Y * 6., b - Vec3::Y * 6.);
+            let tris = if j == 0 {
+                [[a, c, d], [a, d, b]]
+            } else {
+                [[a, b, d], [a, d, c]]
+            };
+            for tri in tris {
+                push(&mut out.meadow, tri, outward);
+            }
+        }
+    }
     out
 }
 
-pub(crate) struct Districts {
-    /// `(local x of the district origin, meadow mesh, rock mesh)`.
-    pub entities: Vec<(f32, Id, Id)>,
-}
-
-/// Cook (once per terrain version) and spawn clustered district meshes with height fields.
-pub(super) fn spawn(
-    w: &mut World,
+pub(super) fn cook_visuals(
     cfg: &Settings,
     dir: &Path,
-    meadow_material: Id,
-    rock_material: Id,
-) -> Result<Districts> {
-    std::fs::create_dir_all(dir)?;
-    let span = cfg.length_cells as f32 * CELL;
-    let first = -DISTRICT;
-    let count = ((span + 2. * DISTRICT) / DISTRICT).ceil() as i32;
-    let jobs: Vec<f32> = (0..count).map(|k| first + k as f32 * DISTRICT).collect();
-    let paths: Vec<_> = jobs
-        .iter()
-        .map(|x0| {
-            let tag = format!("v{TERRAIN_VERSION}-{}", *x0 as i32);
-            (
-                dir.join(format!("terrain-meadow-{tag}.clod")),
-                dir.join(format!("terrain-rock-{tag}.clod")),
-            )
-        })
-        .collect();
+    meadow: Id,
+    rock: Id,
+    water: Id,
+    sea: Id,
+) -> Result<Vec<VisualSector>> {
     use rayon::prelude::*;
-    jobs.par_iter()
-        .zip(&paths)
-        .try_for_each(|(&x0, (meadow, rock))| -> Result<()> {
-            if meadow.try_exists()? && rock.try_exists()? {
-                return Ok(());
-            }
-            let meshes = district_meshes(x0);
-            archive::cook_and_save(meadow, meshes.meadow, None, false)?;
-            archive::cook_and_save(rock, meshes.rock, None, false)?;
-            Ok(())
-        })?;
-    let mut entities = Vec::new();
-    for (&x0, (meadow, rock)) in jobs.iter().zip(&paths) {
-        let mut ids = [0; 2];
-        for (slot, (path, material, name)) in [
-            (meadow, meadow_material, "Highland meadow district"),
-            (rock, rock_material, "Highland rock district"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let mesh = archive::load(path)?.spawn_archived(w, format!("{name} mesh"), path);
-            ids[slot] = w.spawn(Entity {
-                name: format!("{name} @ {x0} m"),
-                local: Mat4::from_translation(Vec3::X * x0),
-                instance: Some(Instance::new(mesh, Some(material))),
-                components: [(crate::render::vsm::RECEIVER_ONLY.into(), true.into())].into(),
-                ..Default::default()
-            });
+    let scratch = tempfile::tempdir_in(dir)?;
+    let size = f32::from(cfg.terrain_sector_cells) * CELL;
+    let mut jobs = Vec::new();
+    let span = cfg.length_cells as f32 * CELL;
+    let mut x = -DISTRICT;
+    while x < span + DISTRICT {
+        let mut z = ROAD_Z - TERRAIN_HALF_DEPTH;
+        while z < ROAD_Z + TERRAIN_HALF_DEPTH {
+            jobs.push((
+                x,
+                z,
+                size.min(span + DISTRICT - x),
+                size.min(ROAD_Z + TERRAIN_HALF_DEPTH - z),
+            ));
+            z += size;
         }
-        entities.push((x0, ids[0], ids[1]));
-        spawn_collider(w, x0)?;
+        x += size;
     }
-    Ok(Districts { entities })
+    let mut sectors: Vec<_> = jobs
+        .par_iter()
+        .map(|&(x, z, width, depth)| -> Result<_> {
+            let m = district_meshes(x, z, width, depth);
+            let mut parts = Vec::new();
+            for (label, mesh, material) in [("meadow", m.meadow, meadow), ("rock", m.rock, rock)] {
+                if mesh.indices.is_empty() {
+                    continue;
+                }
+                let file = scratch
+                    .path()
+                    .join(format!("terrain-v{TERRAIN_VERSION}-{label}-{x}-{z}.clod"));
+                archive::cook_and_save(&file, mesh, None, false)?;
+                parts.push(part(
+                    format!("Highland {label} @ {x},{z}"),
+                    VisualAsset::cook_cluster(dir, &file)?,
+                    material,
+                    Mat4::IDENTITY,
+                ));
+            }
+            Ok(sector(cfg, x, z, [0., 0., width, depth], parts))
+        })
+        .collect::<Result<_>>()?;
+    let mut x = -DISTRICT;
+    while x < span + DISTRICT {
+        sectors.push(sector(
+            cfg,
+            x,
+            ROAD_Z,
+            [0., -704., DISTRICT, 704.],
+            vec![part(
+                "Highland lake water",
+                VisualAsset::Shared(water),
+                sea,
+                Mat4::from_translation(Vec3::Y * WATER_Y),
+            )],
+        ));
+        x += DISTRICT;
+    }
+    Ok(sectors)
 }
 
-fn spawn_collider(w: &mut World, x0: f32) -> Result<()> {
-    let cols = (DISTRICT / GRID) as u32 + 1;
-    let rows = (2. * COLLIDER_HALF_DEPTH / GRID) as u32 + 1;
-    let z0 = ROAD_Z - COLLIDER_HALF_DEPTH;
-    let mut heights = Vec::with_capacity((cols * rows) as usize);
-    for j in 0..rows {
-        for i in 0..cols {
-            heights.push(height(x0 + i as f32 * GRID, z0 + j as f32 * GRID));
+/// Cook collision across the full rendered valley, with duplicated border samples for identical seams.
+pub(super) fn cook_contacts(
+    cfg: &Settings,
+    dir: &Path,
+    prototypes: &mut Vec<crate::scene::regions::Prototype>,
+    placements: &mut Vec<crate::scene::regions::Placement>,
+) -> Result<()> {
+    use crate::scene::regions::{Placement, Prototype};
+    const CELLS: i32 = 4;
+    let step = (CELL as i32) * CELLS;
+    let samples = (step as f32 / GRID) as u32 + 1;
+    let extent_x = cfg.length_cells as i32 * CELL as i32;
+    let x_start = -(DISTRICT as i32);
+    let z_start = ROAD_Z as i32 - TERRAIN_HALF_DEPTH as i32;
+    for x in (x_start..extent_x + DISTRICT as i32).step_by(step as usize) {
+        for z in (z_start..ROAD_Z as i32 + TERRAIN_HALF_DEPTH as i32).step_by(step as usize) {
+            let field = HeightField {
+                size: [samples; 2],
+                spacing: Vec2::splat(GRID),
+                layers: u32::MAX,
+                heights: (0..samples * samples)
+                    .map(|i| {
+                        height(
+                            x as f32 + (i % samples) as f32 * GRID,
+                            z as f32 + (i / samples) as f32 * GRID,
+                        )
+                    })
+                    .collect(),
+            };
+            let proto = prototypes.len() as u32;
+            prototypes.push(Prototype::heightfield(
+                dir,
+                format!("Ground {x},{z}"),
+                &field,
+            )?);
+            let cell = [
+                cfg.origin[0] + i64::from(x.div_euclid(CELL as i32)),
+                cfg.origin[1] + i64::from(z.div_euclid(CELL as i32)),
+            ];
+            let local = Vec3::new(
+                x.rem_euclid(CELL as i32) as f32,
+                0.,
+                z.rem_euclid(CELL as i32) as f32,
+            );
+            // Tile identities are independent of the dimensions and of decorative placement order.
+            let id = (1u64 << 44)
+                + ((x - x_start) / step) as u64 * 65536
+                + ((z - z_start) / step) as u64;
+            placements.push(Placement::in_cell(
+                id,
+                proto,
+                cell,
+                Mat4::from_translation(local),
+            ));
         }
     }
-    let id = w.spawn(Entity {
-        name: format!("Highland ground collider @ {x0} m"),
-        local: Mat4::from_translation(Vec3::new(x0, 0., z0)),
-        ..Default::default()
-    });
-    w.set_motion_policy(id, MotionPolicy::FIXED_COLLIDER)?;
-    w.set_heightfield(
-        id,
-        HeightField {
-            size: [cols, rows],
-            spacing: Vec2::splat(GRID),
-            heights: heights.into(),
-            layers: u32::MAX,
-        },
-    )
+    Ok(())
 }
 
 /// One tiled ripple water mesh shared across districts; terrain above the surface hides it outside lakes.
-pub(super) fn spawn_water(w: &mut World, cfg: &Settings, sea: Id) {
+pub(super) fn water_mesh(w: &mut World) -> Id {
     let nx = 32u32;
     let nz = 44u32;
     let span_z = 1408.0f32;
@@ -373,19 +423,7 @@ pub(super) fn spawn_water(w: &mut World, cfg: &Settings, sea: Id) {
             water.indices.extend([a, c, d, a, d, b]);
         }
     }
-    let water_mesh = spawn_mesh(w, "Highland rippling lake tile", water);
-    let span = cfg.length_cells as f32 * CELL;
-    let mut x0 = -DISTRICT;
-    while x0 < span + DISTRICT {
-        w.spawn(Entity {
-            name: format!("Highland lake water @ {x0} m"),
-            local: Mat4::from_translation(Vec3::new(x0, WATER_Y, ROAD_Z)),
-            instance: Some(Instance::new(water_mesh, Some(sea))),
-            components: [(crate::render::vsm::RECEIVER_ONLY.into(), true.into())].into(),
-            ..Default::default()
-        });
-        x0 += DISTRICT;
-    }
+    spawn_mesh(w, "Highland rippling lake tile", water)
 }
 
 #[cfg(test)]
@@ -394,11 +432,12 @@ mod tests {
 
     #[test]
     fn collider_grid_reproduces_render_vertices_and_terraces_are_flat() {
-        let m = district_meshes(0.);
+        let z0 = ROAD_Z - TERRAIN_HALF_DEPTH;
+        let m = district_meshes(0., z0, DISTRICT, DISTRICT);
         assert!(!m.meadow.indices.is_empty() && !m.rock.indices.is_empty());
         // Every render vertex is a sample of the analytic surface on the collider grid.
         for p in m.meadow.positions.iter().step_by(997) {
-            let (x, z) = (p[0], p[2]);
+            let (x, z) = (p[0], p[2] + z0);
             assert_eq!((x / GRID).fract(), 0.);
             assert!((p[1] - height(x, z)).abs() < 1e-4 || p[1] < height(x, z) - 5.9);
         }

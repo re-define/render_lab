@@ -86,6 +86,15 @@ fn ladder_checkpoint_carries_velocity_and_sensor_history_across_workers() -> Res
     let path = dir.path().join("ladder.scene.json");
     w.save(&path)?;
     let mut loaded = Arc::new(World::load(&path)?);
+    assert!(
+        loaded
+            .character_body(actor)?
+            .unwrap()
+            .sensors
+            .unwrap()
+            .events
+            .is_empty()
+    );
     let mut ss = schedule(&loaded)?;
     for (sim, clock, pool) in [(&mut w, &mut s, &one), (&mut loaded, &mut ss, &four)] {
         Arc::make_mut(sim).set_local(ladder, Mat4::from_translation(Vec3::X * 0.04))?;

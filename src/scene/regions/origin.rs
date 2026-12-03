@@ -43,7 +43,7 @@ impl World {
             m
         };
         // set_local discards the old interpolation sample; transform both ends of the interval.
-        let mut history = next.substep_history.clone();
+        let mut history = std::mem::take(&mut next.substep_history);
         let history_mut = Arc::make_mut(&mut history);
         for &id in &roots {
             next.set_local(id, move_model(next.entities[&id].local))?;
@@ -73,29 +73,9 @@ impl World {
             })
             .collect();
         for id in clips {
-            let clip = next
-                .entities
-                .get_mut(&id)
-                .unwrap()
-                .animation
-                .as_mut()
-                .unwrap();
-            for track in Arc::make_mut(clip)
-                .iter_mut()
-                .filter(|t| roots.contains(&t.target))
-            {
-                if let crate::scene::TrackValues::Translation(values) = &mut track.values {
-                    let cubic = matches!(
-                        track.interpolation,
-                        crate::scene::Interpolation::CubicSpline
-                    );
-                    for (i, v) in values.iter_mut().enumerate() {
-                        if !cubic || i % 3 == 1 {
-                            *v = (Vec3::from(*v) - shift).to_array();
-                        }
-                    }
-                }
-            }
+            shift_track_keys(next.entities.get_mut(&id).unwrap(), shift, |id| {
+                roots.contains(&id)
+            });
         }
         crate::animation::playback::rebase(&mut next, shift)?;
         for resource in next.simulation_resources.values_mut() {
@@ -108,5 +88,34 @@ impl World {
         next.region_origin = origin;
         *self = next;
         Ok(shift)
+    }
+}
+
+/// Slide root translation samples into the new coordinate frame, preserving cubic tangents.
+pub(super) fn shift_track_keys(entity: &mut Entity, shift: Vec3, target: impl Fn(Id) -> bool) {
+    if shift == Vec3::ZERO {
+        return;
+    }
+    let Some(clip) = &mut entity.animation else {
+        return;
+    };
+    if !clip
+        .iter()
+        .any(|t| target(t.target) && matches!(t.values, crate::scene::TrackValues::Translation(_)))
+    {
+        return;
+    }
+    for track in Arc::make_mut(clip).iter_mut().filter(|t| target(t.target)) {
+        if let crate::scene::TrackValues::Translation(values) = &mut track.values {
+            let cubic = matches!(
+                track.interpolation,
+                crate::scene::Interpolation::CubicSpline
+            );
+            for (i, v) in values.iter_mut().enumerate() {
+                if !cubic || i % 3 == 1 {
+                    *v = (Vec3::from(*v) - shift).to_array();
+                }
+            }
+        }
     }
 }

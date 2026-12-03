@@ -9,16 +9,18 @@ pub(crate) enum Order {
 }
 
 pub(crate) struct Compiler {
-    entry: Option<Entry>,
+    entries: std::collections::VecDeque<Entry>,
     pub(super) order: Order,
     enabled: bool,
+    profile: bool,
 }
 impl Compiler {
     pub(crate) fn new(order: Order, enabled: bool) -> Self {
         Self {
-            entry: None,
+            entries: Default::default(),
             order,
             enabled,
+            profile: std::env::var_os("RENDER_LAB_PROFILE_GRAPH").is_some(),
         }
     }
     pub(crate) fn for_view() -> Self {
@@ -34,14 +36,86 @@ impl Compiler {
         )
     }
 
-    pub(super) fn lookup(&self, graph: &Graph) -> Option<&Template> {
-        let entry = self.entry.as_ref()?;
-        entry.matches(graph).then_some(&entry.template)
+    pub(super) fn lookup(&mut self, graph: &Graph) -> Option<&Template> {
+        let index = self.entries.iter().position(|entry| entry.matches(graph))?;
+        if index != 0 {
+            let entry = self.entries.remove(index)?;
+            self.entries.push_front(entry);
+        }
+        Some(&self.entries.front()?.template)
+    }
+
+    pub(super) fn describe_miss(&self, g: &Graph) -> Option<serde_json::Value> {
+        if !self.profile {
+            return None;
+        }
+        let Some(prev) = self.entries.front() else {
+            return Some(serde_json::json!({"reason":"cold"}));
+        };
+        let names = prev.names.as_ref()?;
+        fn changes<'a>(
+            old: &[String],
+            now: impl Iterator<Item = &'a str>,
+        ) -> BTreeMap<String, i32> {
+            let mut delta = BTreeMap::new();
+            for n in old {
+                *delta.entry(n.as_str()).or_insert(0) -= 1;
+            }
+            for n in now {
+                *delta.entry(n).or_insert(0) += 1;
+            }
+            delta
+                .into_iter()
+                .filter(|(_, v)| *v != 0)
+                .map(|(n, v)| (n.to_owned(), v))
+                .collect()
+        }
+        let pass_changes = changes(&names.0, g.passes.iter().map(|p| p.name.as_str()));
+        let resource_changes = changes(&names.1, g.resources.iter().map(|p| p.0.as_str()));
+        let reason = prev.mismatch(g).unwrap_or("cold");
+        let first = match reason {
+            "pass count" | "pass structure" | "bindings" => g
+                .passes
+                .iter()
+                .enumerate()
+                .find(|(i, p)| {
+                    names.0.get(*i) != Some(&p.name)
+                        || prev.passes.get(*i).is_none_or(|(q, op, deps)| {
+                            *q != p.queue
+                                || *op != std::mem::discriminant(&p.op)
+                                || *deps != p.after
+                        })
+                        || prev.bindings.get(*i).is_none_or(|v| *v != p.op.uses())
+                })
+                .map(|(_, p)| p.name.as_str()),
+            "resource count" | "resource type" => g
+                .resources
+                .iter()
+                .enumerate()
+                .find(|(i, (n, s))| {
+                    names.1.get(*i) != Some(n)
+                        || prev.resources.get(*i) != Some(&ResourceShape::from(s))
+                })
+                .map(|(_, p)| p.0.as_str()),
+            "addresses" => g
+                .addresses
+                .iter()
+                .find(|(k, v)| {
+                    prev.addresses
+                        .get(k)
+                        .is_none_or(|a| !a.iter().copied().eq(v.iter().map(|b| b.resource)))
+                })
+                .map(|(r, _)| g.resources[r.0].0.as_str()),
+            _ => None,
+        };
+        Some(
+            serde_json::json!({"reason":reason,"first":first,"passes":pass_changes,"resources":resource_changes}),
+        )
     }
 
     pub(super) fn remember(&mut self, plan: &Plan) {
         let graph = &plan.graph;
-        // Keep at most one recently used shape per view. Bound the metadata retained between frames.
+        // Bound each shape and the number of variants retained per view.
         if !self.enabled
             || graph.passes.len() > 4096
             || graph.resources.len() > 32768
@@ -56,10 +130,18 @@ impl Compiler {
                 > 131072
             || graph.addresses.values().map(Vec::len).sum::<usize>() > 65536
         {
-            self.entry = None;
             return;
         }
-        self.entry = Some(Entry {
+        if self.entries.len() == 4 {
+            self.entries.pop_back();
+        }
+        self.entries.push_front(Entry {
+            names: self.profile.then(|| {
+                (
+                    graph.passes.iter().map(|p| p.name.clone()).collect(),
+                    graph.resources.iter().map(|r| r.0.clone()).collect(),
+                )
+            }),
             extent: graph.extent,
             output_extent: graph.output_extent(),
             resources: graph
@@ -129,6 +211,7 @@ impl From<&Storage> for ResourceShape {
     }
 }
 struct Entry {
+    names: Option<(Vec<String>, Vec<String>)>,
     extent: [u32; 2],
     output_extent: [u32; 2],
     resources: Vec<ResourceShape>,
@@ -147,49 +230,90 @@ struct Entry {
 }
 impl Entry {
     fn matches(&self, g: &Graph) -> bool {
-        self.extent == g.extent
-            && self.output_extent == g.output_extent()
-            && self.passes.len() == g.passes.len()
-            && self.resources.len() == g.resources.len()
-            && self.ranges == g.subranges
-            && self.range_sizes.iter().copied().eq(g.range_sizes())
-            && self.addresses.len() == g.addresses.len()
-            && self
-                .addresses
-                .iter()
-                .zip(&g.addresses)
-                .all(|((ka, va), (kb, vb))| {
-                    ka == kb
-                        && va.len() == vb.len()
-                        && va.iter().zip(vb).all(|(&a, b)| a == b.resource)
-                })
-            && self.address_overrides == g.address_overrides
-            && self.children == g.cluster_children
-            && self.resident == g.resident_inputs
-            && self.histories.iter().eq(g.histories.keys())
-            && self.tables.iter().eq(g.tables.keys())
-            && self
-                .versions
-                .iter()
-                .copied()
-                .eq(g.cluster_caches.iter().map(|(&v, c)| (v, c.output)))
-            && self
-                .resources
-                .iter()
-                .zip(&g.resources)
-                .all(|(a, (_, b))| *a == ResourceShape::from(b))
-            && self
-                .passes
-                .iter()
-                .zip(&g.passes)
-                .all(|((queue, op, after), p)| {
-                    *queue == p.queue && *op == std::mem::discriminant(&p.op) && *after == p.after
-                })
-            && self
-                .bindings
-                .iter()
-                .zip(&g.passes)
-                .all(|(uses, p)| *uses == p.op.uses())
+        self.mismatch(g).is_none()
+    }
+    fn mismatch(&self, g: &Graph) -> Option<&'static str> {
+        if self.extent != g.extent {
+            return Some("extent");
+        }
+        if self.output_extent != g.output_extent() {
+            return Some("output extent");
+        }
+        if self.passes.len() != g.passes.len() {
+            return Some("pass count");
+        }
+        if self.resources.len() != g.resources.len() {
+            return Some("resource count");
+        }
+        if self.ranges != g.subranges {
+            return Some("ranges");
+        }
+        if !self.range_sizes.iter().copied().eq(g.range_sizes()) {
+            return Some("range sizes");
+        }
+        if self.addresses.len() != g.addresses.len() {
+            return Some("addresses");
+        }
+        if !self
+            .addresses
+            .iter()
+            .zip(&g.addresses)
+            .all(|((ka, va), (kb, vb))| {
+                ka == kb && va.len() == vb.len() && va.iter().zip(vb).all(|(&a, b)| a == b.resource)
+            })
+        {
+            return Some("addresses");
+        }
+        if self.address_overrides != g.address_overrides {
+            return Some("address modes");
+        }
+        if self.children != g.cluster_children {
+            return Some("cluster children");
+        }
+        if self.resident != g.resident_inputs {
+            return Some("resident inputs");
+        }
+        if !self.histories.iter().eq(g.histories.keys()) {
+            return Some("histories");
+        }
+        if !self.tables.iter().eq(g.tables.keys()) {
+            return Some("tables");
+        }
+        if !self
+            .versions
+            .iter()
+            .copied()
+            .eq(g.cluster_caches.iter().map(|(&v, c)| (v, c.output)))
+        {
+            return Some("cluster caches");
+        }
+        if !self
+            .resources
+            .iter()
+            .zip(&g.resources)
+            .all(|(a, (_, b))| *a == ResourceShape::from(b))
+        {
+            return Some("resource type");
+        }
+        if !self
+            .passes
+            .iter()
+            .zip(&g.passes)
+            .all(|((queue, op, after), p)| {
+                *queue == p.queue && *op == std::mem::discriminant(&p.op) && *after == p.after
+            })
+        {
+            return Some("pass structure");
+        }
+        if !self
+            .bindings
+            .iter()
+            .zip(&g.passes)
+            .all(|(uses, p)| *uses == p.op.uses())
+        {
+            return Some("bindings");
+        }
+        None
     }
 }
 
@@ -235,6 +359,20 @@ mod tests {
         g.passes[pass].queue = queue;
         g.pass("read", Op::HostRead(dst));
         Ok(g)
+    }
+
+    #[test]
+    fn alternating_frame_shapes_keep_exact_barriers_and_validate_each_dispatch() -> Result<()> {
+        let mut compiler = Compiler::new(Order::Local, true);
+        for (frame, end) in [8, 12, 8, 12].into_iter().enumerate() {
+            let graph = || dispatch_graph(frame as u8, 0, end, Queue::Compute);
+            let reference = graph()?.compile()?;
+            let plan = graph()?.compile_with(Some(&mut compiler))?;
+            assert_eq!(plan.template_hit, frame >= 2);
+            assert_eq!(plan.steps, reference.steps);
+            assert_eq!(plan.pass_uses, reference.pass_uses);
+        }
+        Ok(())
     }
 
     #[test]

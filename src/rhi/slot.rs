@@ -116,13 +116,18 @@ fn tier(bytes: u64, limit: u64) -> u64 {
 }
 
 /// Use the configured quantum for large requests. Requests below a quarter quantum stay exact,
-/// then grow by at most a quarter of their size. Never round a valid request past the device limit.
+/// and dedicated-sized buffers reserve growth headroom to amortize expensive driver frees.
 pub(super) fn transient_capacity(bytes: u64, quantum: u64, limit: u64) -> u64 {
     if quantum == 0 || bytes < quantum.div_ceil(4) || bytes >= limit {
         return bytes;
     }
     let step = quantum.min((1u64 << bytes.ilog2()).div_ceil(4));
-    bytes
+    let target = if bytes > allocator::MAX_POOLED_BUFFER {
+        bytes.saturating_add(bytes / 4)
+    } else {
+        bytes
+    };
+    target
         .checked_next_multiple_of(step)
         .filter(|&n| n <= limit)
         .unwrap_or(bytes)
@@ -206,7 +211,7 @@ mod tests {
             (16, u64::MAX, 16),
             (MIB - 1, u64::MAX, MIB - 1),
             (MIB + 1, u64::MAX, MIB + MIB / 4),
-            (16 * MIB + 1, u64::MAX, 20 * MIB),
+            (16 * MIB + 1, u64::MAX, 24 * MIB),
             (16 * MIB + 1, 17 * MIB, 16 * MIB + 1),
             (u64::MAX - 1, u64::MAX, u64::MAX - 1),
         ] {

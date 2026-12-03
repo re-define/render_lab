@@ -21,6 +21,7 @@ mod record;
 #[cfg(test)]
 mod retained_buffer_tests;
 mod retire;
+mod retired_buffers;
 mod slot;
 mod streaming;
 pub mod timeline;
@@ -119,6 +120,7 @@ pub(crate) fn device_lost(e: &anyhow::Error) -> bool {
 pub struct Backend {
     gpu: Arc<Gpu>,
     transient_buffer_quantum: u64,
+    retired_buffers: retired_buffers::RetiredBuffers,
     slots: [FrameSlot; 2],
     pending: VecDeque<Submitted>,
     completed: VecDeque<Frame>,
@@ -175,7 +177,8 @@ impl Backend {
     }
 
     pub fn open() -> Result<Self> {
-        let transient_buffer_quantum = crate::config::rhi()?.transient_buffer_quantum_bytes;
+        let config = crate::config::rhi()?;
+        let transient_buffer_quantum = config.transient_buffer_quantum_bytes;
         let gpu = Gpu::open()?;
         if let Some(value) = std::env::var_os("RENDER_LAB_GPU_BUDGET_MIB") {
             let mib: u64 = value
@@ -206,6 +209,9 @@ impl Backend {
         let (page_retirement, retired_pages) = std::sync::mpsc::channel();
         Ok(Self {
             transient_buffer_quantum,
+            retired_buffers: retired_buffers::RetiredBuffers::new(
+                u64::from(config.retired_buffer_mib) << 20,
+            )?,
             gpu,
             slots,
             pending: VecDeque::new(),
@@ -350,10 +356,13 @@ impl Backend {
             None => self.prewarm_plan(&plan, tasks)?,
         };
         let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.;
+        let mut surface_create_ms = 0.;
         if let Some(hwnd) = window
             && self.surface.as_ref().is_none_or(|s| s.window != hwnd)
         {
+            let start = Instant::now();
             self.surface = Some(present::Surface::new(&self.gpu, hwnd)?);
+            surface_create_ms = ms(start);
         }
         let stage = Instant::now();
         let queue_count = self.timelines.cost_history.choose_queue_count(
@@ -404,11 +413,13 @@ impl Backend {
         );
         let prepare_ms = ms(frame_start);
         let acquire_start = Instant::now();
+        let mut swapchain_recreate_ms = 0.;
         let image = if window.is_some() {
-            self.surface
-                .as_mut()
-                .unwrap()
-                .acquire(plan.graph.output_extent(), index)?
+            self.surface.as_mut().unwrap().acquire(
+                plan.graph.output_extent(),
+                index,
+                &mut swapchain_recreate_ms,
+            )?
         } else {
             None
         };
@@ -531,6 +542,9 @@ impl Backend {
             build_ms: plan.build_ms,
             compile_ms: plan.compile_ms,
             rdg_template_hit: plan.template_hit,
+            rdg_template_miss:plan.commands.template_miss.take(),
+            surface_create_ms,
+            swapchain_recreate_ms,
             physical_queue_limit: plan.queue_limit,
             physical_queues: queue_mask.count_ones() as usize,
             culled_passes: plan.culled_passes,

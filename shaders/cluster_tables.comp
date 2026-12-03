@@ -29,7 +29,16 @@ void main() {
     uvec4 slot = slots[2u*i];
     SceneModel now = current[slot.x];
     SceneModel old = now;
-    if (p.valid != 0u) old = previous[slot.x];
+    uint token = slots[2u*i + 1u].x;
+    uint priorToken = 0u;
+    if (p.valid == 1u) {
+        old = previous[slot.x];
+        priorToken = token;
+    } else if (p.valid == 2u) {
+        SceneModel remapped = previous[i];
+        priorToken = remapped.data.w;
+        if (priorToken != 0u) old = remapped;
+    }
     Asset asset = assets[slot.y];
     SceneMaterial m = materials[slot.z];
 
@@ -42,7 +51,7 @@ void main() {
     obj.tex = m.tex;
     obj.tex.w |= asset.flags.x | now.data.w;
     obj.routing = uvec4(m.routing.x, i, slot.y, slot.w);
-    if (p.temporal != 0u && p.valid != 0u && any(notEqual(now.data.yz, old.data.yz))) {
+    if (p.temporal != 0u && p.valid != 0u && (priorToken == 0u || any(notEqual(now.data.yz, old.data.yz)))) {
         obj.tex.w |= TEMPORAL_REACTIVE;
     }
     instances[i] = obj;
@@ -52,11 +61,10 @@ void main() {
     items[i] = Item(obj, asset.refs);
     if (p.temporal == 0u) return;
 
-    uint token = slots[2u*i + 1u].x;
     Previous motion;
     motion.transform = mat4(1.);
-    motion.info = uvec4(token, p.valid != 0u ? token : 0u, 4u, 0u);
-    if (p.valid != 0u) {
+    motion.info = uvec4(token, priorToken, 4u, 0u);
+    if (priorToken != 0u) {
         if (p.oldWind != 0u && (obj.tex.w & PLANT) != 0u) {
             motion.transform = old.model;
             motion.info.zw = uvec2(3, p.motionPalette);

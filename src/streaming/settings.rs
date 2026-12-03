@@ -20,9 +20,17 @@ pub(crate) struct Regions {
     pub activate_radius: f32,
     pub retain_radius: f32,
     pub max_pending_pages: usize,
+    #[serde(default = "default_visual_pending")]
+    pub visual_pending_sectors: usize,
+    #[serde(default = "default_cpu_staging")]
+    pub cpu_staging_mib: usize,
+    #[serde(default = "default_contact_prefetch")]
+    pub contact_prefetch_m: f32,
     pub rows_per_tick: usize,
     pub row_budget_ms: u64,
     pub retry_ms: u64,
+    #[serde(default = "default_handoff_timeout_ms")]
+    pub handoff_timeout_ms: u64,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -50,6 +58,20 @@ pub(crate) struct Settings {
     pub cluster_pages: StreamBudgetConfig,
     pub cluster_pixel_error: f32,
     pub woodland: Woodland,
+}
+
+const fn default_cpu_staging() -> usize {
+    96
+}
+const fn default_contact_prefetch() -> f32 {
+    24.
+}
+const fn default_visual_pending() -> usize {
+    8
+}
+
+const fn default_handoff_timeout_ms() -> u64 {
+    5_000
 }
 
 /// Transfers consume 64 KiB pages. Shadow updates consume GPU-rendered tiles.
@@ -97,7 +119,14 @@ impl Settings {
             "invalid region activation or retention radius"
         );
         ensure!(
-            r.max_pending_pages > 0 && r.rows_per_tick > 0 && r.row_budget_ms > 0 && r.retry_ms > 0,
+            r.max_pending_pages > 0
+                && (1..=1024).contains(&r.visual_pending_sectors)
+                && (1..=2048).contains(&r.cpu_staging_mib)
+                && (0.0..=1024.).contains(&r.contact_prefetch_m)
+                && r.rows_per_tick > 0
+                && r.row_budget_ms > 0
+                && r.retry_ms > 0
+                && (1..=300_000).contains(&r.handoff_timeout_ms),
             "region I/O, row, time and retry budgets must be positive"
         );
         self.pages.validate()?;

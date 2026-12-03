@@ -6,6 +6,7 @@ impl Graph {
     pub(super) fn validate_pass(
         &self,
         p: &Pass,
+        uses: &[(Resource, Access)],
         defined: &[bool],
         tlas_sources: &mut BTreeMap<Resource, BTreeSet<Resource>>,
     ) -> Result<()> {
@@ -62,7 +63,7 @@ impl Graph {
         };
         let fits = |r: Resource, bytes: u64| matches!(self.resources.get(r.0),Some((_,Storage::Buffer{bytes:size,..})) if *size as u64>=bytes);
         if !self.physical_pages.is_empty() || !self.upload_sources.is_empty() {
-            for (r, a) in self.uses(&p.op) {
+            for &(r, a) in uses {
                 ensure!(
                     !self.physical_pages.contains_key(&r)
                         || !a.writes()
@@ -471,7 +472,12 @@ mod tests {
                     },
                 },
             );
-            let result = graph.validate_pass(&graph.passes[index], &[true; 2], &mut sources);
+            let result = graph.validate_pass(
+                &graph.passes[index],
+                &graph.expanded_uses().unwrap()[index],
+                &[true; 2],
+                &mut sources,
+            );
             assert_eq!(result.is_ok(), shader.supports_clusters());
         }
     }

@@ -1,6 +1,6 @@
 use super::*;
 
-const MACHINE: &str = "animation.clip_state_machine";
+pub(super) const MACHINE: &str = "animation.clip_state_machine";
 
 pub(super) fn restore(w: &mut World) -> Result<()> {
     w.hydrate_components::<Machine>(MACHINE)

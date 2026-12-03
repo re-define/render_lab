@@ -614,7 +614,7 @@ fn build(cfg: Settings, dir: &Path) -> Result<World> {
                 WorldIndex::cook_with_sector_size(dir, prototypes, rows, cfg.sector_cells)?;
             index.startup_refinement_frames = cfg.startup_refinement_frames;
             for (cell, parts) in coarse {
-                index.set_cell_proxies_identified(cell, parts);
+                index.set_cell_proxies_identified(cell, parts)?;
             }
             Ok(index)
         },

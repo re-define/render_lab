@@ -81,6 +81,7 @@ fn push_coalesced_image_barrier(
 
 pub struct Plan {
     pub(crate) template_hit: bool,
+    pub(crate) template_miss: Option<serde_json::Value>,
     pub(crate) compile_ms: f64,
     pub(crate) queue_limit: usize,
     pub(crate) graph: Graph,
@@ -133,7 +134,7 @@ impl Graph {
     fn compile_plan(
         self,
         cache: Option<&range_cache::Cache>,
-        compiler: Option<&mut Compiler>,
+        mut compiler: Option<&mut Compiler>,
     ) -> Result<Plan> {
         let started = std::time::Instant::now();
         ensure!(
@@ -231,12 +232,12 @@ impl Graph {
                 _ => {}
             }
         }
-        if let Some(template) = compiler.as_ref().and_then(|c| c.lookup(&self)) {
+        if let Some(template) = compiler.as_deref_mut().and_then(|c| c.lookup(&self)) {
             // Dispatch parameters, shader kinds and AS inputs belong to this frame even
             // when its order and barriers are identical. Never skip their validation.
             let mut tlas = BTreeMap::new();
             for (p, uses) in self.passes.iter().zip(&template.uses) {
-                self.validate_pass(p, &defined, &mut tlas)?;
+                self.validate_pass(p, uses, &defined, &mut tlas)?;
                 for &(r, a) in uses {
                     if a.writes() {
                         let root = self.root_resource(r);
@@ -247,6 +248,7 @@ impl Graph {
             }
             let mut plan = Plan {
                 template_hit: true,
+                template_miss: None,
                 queue_limit: usize::MAX,
                 graph: self,
                 steps: template.steps.clone(),
@@ -260,14 +262,7 @@ impl Graph {
             plan.compile_ms = started.elapsed().as_secs_f64() * 1000.;
             return Ok(plan);
         }
-        let pass_uses: Vec<_> = self.passes.iter().map(|pass| self.uses(&pass.op)).collect();
-        ensure!(
-            pass_uses
-                .iter()
-                .flatten()
-                .all(|(r, _)| r.0 < self.resources.len()),
-            "unknown resource"
-        );
+        let pass_uses = self.expanded_uses()?;
         let mut image_usage = vec![ImageUsage::default(); self.resources.len()];
         for uses in &pass_uses {
             for &(handle, a) in uses {
@@ -316,23 +311,30 @@ impl Graph {
         };
         let mut deps = vec![BTreeSet::new(); self.passes.len()];
         let mut writers = vec![None; physical.len()];
-        let mut readers = vec![BTreeSet::new(); physical.len()];
+        let mut readers = vec![Vec::new(); physical.len()];
+        let mut reads_only = vec![true; physical.len()];
+        for &(r, access) in track_uses.iter().flatten() {
+            if access.writes() {
+                reads_only[r.0] = false;
+            }
+        }
+        let mut visited = vec![usize::MAX; physical.len()];
         for r in &physical[self.resources.len()..] {
             defined.push(defined[r.0]);
         }
         let mut tlas_sources = BTreeMap::new();
         let mut image_read_epoch: Vec<Option<(Access, Vec<usize>)>> = vec![None; physical.len()];
         for (i, p) in self.passes.iter().enumerate() {
-            self.validate_pass(p, &defined, &mut tlas_sources)?;
-            let mut seen = BTreeSet::new();
+            self.validate_pass(p, &pass_uses[i], &defined, &mut tlas_sources)?;
             for &(r, a) in &track_uses[i] {
                 let physical = *physical.get(r.0).context("unknown resource")?;
                 let (name, s) = &self.resources[physical.0];
                 ensure!(
-                    seen.insert(r),
+                    visited[r.0] != i,
                     "{}: duplicate access to {name}, declare one read/write use",
                     p.name
                 );
+                visited[r.0] = i;
                 ensure!(s.permits(a), "incompatible access to {name}");
                 ensure!(
                     !a.writes() || !self.tables.contains_key(&physical),
@@ -343,6 +345,9 @@ impl Graph {
                     "{} reads uninitialized {name}",
                     p.name
                 );
+                if reads_only[r.0] && s.image(self.extent).is_none() {
+                    continue;
+                }
                 if s.image(self.extent).is_some() {
                     let epoch = &mut image_read_epoch[r.0];
                     if a.writes() {
@@ -351,7 +356,7 @@ impl Graph {
                         // Every reader in this layout must follow the preceding incompatible
                         // readers. An explicit edge may reorder readers within the same layout.
                         if epoch.as_ref().is_none_or(|(usage, _)| *usage != a) {
-                            *epoch = Some((a, readers[r.0].iter().copied().collect()));
+                            *epoch = Some((a, readers[r.0].clone()));
                         }
                         deps[i].extend(&epoch.as_ref().unwrap().1);
                     }
@@ -362,11 +367,11 @@ impl Graph {
                     deps[i].insert(w);
                 }
                 if a.writes() {
-                    deps[i].append(&mut readers[r.0]);
+                    deps[i].extend(readers[r.0].drain(..));
                     writers[r.0] = Some(i);
                     defined[r.0] = true;
                 } else {
-                    readers[r.0].insert(i);
+                    readers[r.0].push(i);
                 }
             }
             for &j in &p.after {
@@ -392,6 +397,12 @@ impl Graph {
         }
         for (i, source) in physical.iter().enumerate().skip(self.resources.len()) {
             history[i].uses = history[source.0].uses.clone();
+        }
+        // Imported histories may carry last frame's GPU writes even if this graph
+        // only reads them. Ordinary read-only buffers never need an intra-frame barrier.
+        for (track, &resource) in physical.iter().enumerate() {
+            reads_only[track] &=
+                history[track].uses.is_empty() && self.image_desc(resource).is_none();
         }
         let mut dependents = vec![Vec::new(); deps.len()];
         let mut remaining = Vec::with_capacity(deps.len());
@@ -431,6 +442,9 @@ impl Graph {
             previous_queue = Some(q);
             let mut barriers = Vec::new();
             for &(track, a) in &track_uses[i] {
+                if reads_only[track.0] {
+                    continue;
+                }
                 let r = physical[track.0];
                 let image = self.image_desc(r).is_some();
                 if image {
@@ -493,6 +507,7 @@ impl Graph {
         );
         let mut plan = Plan {
             template_hit: false,
+            template_miss: compiler.as_ref().and_then(|c| c.describe_miss(&self)),
             queue_limit: usize::MAX,
             compile_ms: 0.,
             graph: self,

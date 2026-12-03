@@ -581,16 +581,59 @@ impl<'a> SurfaceGeometry<'a> {
             }
         }
         if instance.regional_hlod.is_some() {
+            let template = asset.ordinary_draw_template(
+                s.scene.products_for(instance).and_then(|a| a.local_bounds),
+            );
+            if !template.intersects_view(s.view_projection() * instance.model) {
+                return Ok(Some(surface));
+            }
             let eye_local = instance.model.inverse().transform_point3(eye);
-            let radius = s.region_visual_radius.unwrap_or(0.0);
+            let origin = instance.model.w_axis.truncate() / crate::scene::regions::CELL;
+            let aligned = instance.model
+                == Mat4::from_translation(instance.model.w_axis.truncate())
+                && origin.x == origin.x.round()
+                && origin.z == origin.z.round();
+            let holes = s.region_holes.as_deref().unwrap_or_default();
+            let radius = s
+                .region_visual_radius
+                .filter(|_| aligned && s.region_holes.is_some())
+                .unwrap_or(-1.);
+            let mut params = vec![
+                eye_local.x.to_bits(),
+                eye_local.z.to_bits(),
+                radius.to_bits(),
+            ];
+            let (shader, holes) = if radius >= 0. && !holes.is_empty() {
+                let buffer = if let Some(resource) = g.products.district_holes {
+                    resource
+                } else {
+                    let resource = g.input(
+                        "Incomplete regional cells",
+                        bytemuck::cast_slice(holes).to_vec(),
+                    );
+                    g.products.district_holes = Some(resource);
+                    resource
+                };
+                params.extend([
+                    origin.x as i32 as u32,
+                    origin.z as i32 as u32,
+                    u32::try_from(holes.len())?,
+                ]);
+                (spirv!("district_partial.mesh").as_slice(), Some(buffer))
+            } else {
+                (spirv!("district.mesh").as_slice(), None)
+            };
             super::raster_surface(
                 g,
                 t,
                 s,
                 &surface,
                 item,
-                Shader::Mesh(spirv!("district.mesh"), spirv!("visibility.frag")),
-                bytemuck::cast_slice(&[eye_local.x, eye_local.z, radius]),
+                (
+                    Shader::Mesh(shader, spirv!("visibility.frag")),
+                    bytemuck::cast_slice(&params),
+                    holes,
+                ),
             );
             return Ok(Some(surface));
         }
@@ -700,5 +743,66 @@ impl<'a> SurfaceGeometry<'a> {
             },
         );
         Ok(output)
+    }
+}
+
+#[cfg(test)]
+mod district_tests {
+    use super::*;
+    #[test]
+    #[ignore = "requires Vulkan mesh shaders and VK_EXT_descriptor_heap"]
+    fn gpu_district_keeps_only_the_missing_cell_before_and_after_rebase() -> Result<()> {
+        use crate::scene::regions::{CELL, REGIONAL_HLOD, pack_hlod_cell};
+        let mut world = World::demo();
+        let mut instances = world
+            .entities
+            .iter()
+            .filter_map(|(&id, e)| e.instance.as_ref().map(|i| (id, i.mesh)))
+            .collect::<Vec<_>>();
+        let (district, mesh) = instances.remove(0);
+        for (id, _) in instances {
+            world.entities.get_mut(&id).unwrap().instance = None;
+        }
+        let geometry = Arc::make_mut(
+            world
+                .entities
+                .get_mut(&mesh)
+                .unwrap()
+                .mesh
+                .as_mut()
+                .unwrap(),
+        );
+        geometry.uv = vec![[0., pack_hlod_cell(0, 0)]; geometry.positions.len()];
+        let row = world.entities.get_mut(&district).unwrap();
+        row.components.insert(REGIONAL_HLOD.into(), 1000.0.into());
+        row.instance.as_mut().unwrap().outline = false;
+        let mut gpu = crate::rhi::Backend::open()?;
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
+        let renderer = Forward::default();
+        for anchor in [[-1, 2], [0, 0]] {
+            let p = Vec3::new(anchor[0] as f32 * CELL, 0., anchor[1] as f32 * CELL);
+            world.set_local(district, Mat4::from_translation(p))?;
+            let camera = Camera {
+                target: p,
+                ..Camera::default()
+            };
+            let mut snap = Snapshot::new(&world, camera, [96, 96], Default::default())?;
+            snap.region_visual_radius = Some(128.);
+            let mut draw = |holes: Option<Arc<[[i32; 2]]>>| -> Result<Vec<u8>> {
+                snap.region_holes = holes;
+                Ok(gpu
+                    .execute(renderer.build(&snap)?.compile()?, &pool)?
+                    .pixels)
+            };
+            let full = draw(None)?;
+            let covered = draw(Some(Arc::from([])))?;
+            assert_ne!(full, covered);
+            assert_eq!(draw(Some(Arc::from([anchor])))?, full);
+            assert_eq!(
+                draw(Some(Arc::from([[anchor[0] - 1, anchor[1] + 1]])))?,
+                covered
+            );
+        }
+        Ok(())
     }
 }

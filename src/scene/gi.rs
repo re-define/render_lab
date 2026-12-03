@@ -111,7 +111,6 @@ impl GiHitMaterial {
         }
         Ok(())
     }
-    #[cfg(test)]
     pub(crate) fn remap_textures(&mut self, lookup: impl Fn(Id) -> Id) {
         let remap = |t: &mut GiTexture| {
             if let GiTexture::Texture(id) = t {

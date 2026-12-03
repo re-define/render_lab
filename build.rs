@@ -225,6 +225,11 @@ fn main() {
         ("alpha_mask.mesh", "plain.mesh", &["-DALPHA_MASK"]),
         ("district.mesh", "plain.mesh", &["-DDISTRICT_HLOD"]),
         (
+            "district_partial.mesh",
+            "plain.mesh",
+            &["-DDISTRICT_HLOD", "-DPARTIAL_COVERAGE"],
+        ),
+        (
             "blend_resolve_hdr.comp",
             "blend_resolve.comp",
             &["-DHDR_OUTPUT"],
