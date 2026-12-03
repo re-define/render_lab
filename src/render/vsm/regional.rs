@@ -2,11 +2,43 @@
 //! Light-space bins include off-camera casters and survive a placement's coarse/fine ID change.
 use super::*;
 use crate::{
-    render::{MeshId, SceneLayers, post::ColorEncoding, vertex_matrix},
-    scene::{Id, Mesh},
+    render::{MeshId, SceneLayers, clusters, post::ColorEncoding, vertex_matrix},
+    scene::{Entity, Id, LightKind, Mesh, World},
 };
+use anyhow::ensure;
 use meshoptimizer_rs::{Positions, Workspace, simplify_sloppy};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+
+/// Engine-wide component key enabling sun Virtual Shadow Maps across both regional proxies and live instances.
+pub const REGIONAL_VSM: &str = "engine.vsm.regional";
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegionalVsmSettings {
+    pub finest_page_metres: f32,
+    pub silhouette_triangles: usize,
+}
+
+impl RegionalVsmSettings {
+    pub fn validate(self) -> Result<()> {
+        ensure!(
+            self.finest_page_metres.is_finite()
+                && self.finest_page_metres > 0.
+                && (8..=4096).contains(&self.silhouette_triangles),
+            "invalid regional shadow resolution"
+        );
+        Ok(())
+    }
+}
+
+fn receiver_only(entity: &Entity) -> bool {
+    entity
+        .components
+        .get(RECEIVER_ONLY)
+        .and_then(|v| v.as_bool())
+        == Some(true)
+}
 
 struct Shape {
     range: [u32; 2],
@@ -38,6 +70,64 @@ fn mix(mut h: u32, word: u32) -> u32 {
     h ^ (h >> 16)
 }
 
+fn append_octahedron(c: Vec3, r: Vec3, out: &mut Vec<[f32; 4]>) {
+    let px = (c + Vec3::X * r.x).extend(1.).to_array();
+    let nx = (c - Vec3::X * r.x).extend(1.).to_array();
+    let py = (c + Vec3::Y * r.y).extend(1.).to_array();
+    let ny = (c - Vec3::Y * r.y).extend(1.).to_array();
+    let pz = (c + Vec3::Z * r.z).extend(1.).to_array();
+    let nz = (c - Vec3::Z * r.z).extend(1.).to_array();
+    for tri in [
+        [px, py, pz],
+        [pz, py, nx],
+        [nx, py, nz],
+        [nz, py, px],
+        [pz, ny, px],
+        [nx, ny, pz],
+        [nz, ny, nx],
+        [px, ny, nz],
+    ] {
+        out.extend_from_slice(&tri);
+    }
+}
+
+fn append_foliage_crown_hull(mesh: &Mesh, lo: Vec3, hi: Vec3, out: &mut Vec<[f32; 4]>) {
+    const NX: usize = 6;
+    const NY: usize = 5;
+    const NZ: usize = 6;
+    let span = (hi - lo).max(Vec3::splat(0.1));
+    let cell_size = span / Vec3::new(NX as f32, NY as f32, NZ as f32);
+    let mut cells = [(
+        0usize,
+        Vec3::splat(f32::INFINITY),
+        Vec3::splat(f32::NEG_INFINITY),
+    ); NX * NY * NZ];
+    for &raw in &mesh.positions {
+        let p = Vec3::from(raw);
+        let rel = ((p - lo) / span).clamp(Vec3::ZERO, Vec3::splat(0.999_9));
+        let ix = (rel.x * NX as f32) as usize;
+        let iy = (rel.y * NY as f32) as usize;
+        let iz = (rel.z * NZ as f32) as usize;
+        let slot = &mut cells[(iy * NZ + iz) * NX + ix];
+        slot.0 += 1;
+        slot.1 = slot.1.min(p);
+        slot.2 = slot.2.max(p);
+    }
+    let min_count = (mesh.positions.len() / 800).clamp(1, 10);
+    let before = out.len();
+    for &(count, c_lo, c_hi) in &cells {
+        if count < min_count {
+            continue;
+        }
+        let c = (c_lo + c_hi) * 0.5;
+        let r = ((c_hi - c_lo) * 0.72).max(cell_size * 0.56);
+        append_octahedron(c, r, out);
+    }
+    if out.len() == before {
+        append_octahedron((lo + hi) * 0.5, (hi - lo) * 0.48, out);
+    }
+}
+
 struct PageBins {
     origins: [IVec2; LEVELS],
     pages: Vec<Bin>,
@@ -57,8 +147,12 @@ impl PageBins {
 
     fn push(&mut self, cfg: VsmConfig, caster: Caster, rect: (Vec2, Vec2), signature: u32) {
         let index = self.casters.len() as u32;
+        let diameter = (rect.1 - rect.0).max_element();
         let mut used = false;
         for (level, &origin) in self.origins.iter().enumerate() {
+            if level + 1 == LEVELS && diameter < 0.85 {
+                continue;
+            }
             let lo = (cfg.page_xy(rect.0, level) - origin).max(IVec2::ZERO);
             let hi = (cfg.page_xy(rect.1, level) - origin).min(IVec2::splat(GRID as i32 - 1));
             for y in lo.y..=hi.y {
@@ -78,6 +172,74 @@ impl PageBins {
 }
 
 impl RegionalCasters {
+    pub fn from_world(w: &World, settings: RegionalVsmSettings) -> Result<Self> {
+        settings.validate()?;
+        let (&id, sun) = w
+            .entities
+            .iter()
+            .find(|(_, e)| e.light.is_some_and(|l| l.kind == LightKind::Directional))
+            .context("missing regional sun")?;
+        let world_xf = if sun.parent.is_some() {
+            w.transforms()?[&id]
+        } else {
+            sun.local
+        };
+        let sun_dir = world_xf.transform_vector3(Vec3::Z).normalize();
+        let cfg = VsmConfig {
+            sun_direction: sun_dir,
+            base_metres: settings.finest_page_metres,
+            history_seed: 0x5749_4e44_5653_4d00,
+            max_updates: crate::streaming::settings::Settings::load()?.vsm_updates,
+        };
+        let bindings: Vec<clusters::RegionClusterBinding> = w
+            .first_raw_component(clusters::REGION_BINDINGS_SETTING)
+            .map(|(_, v)| serde_json::from_value(v.clone()))
+            .transpose()?
+            .unwrap_or_default();
+
+        let tags = bindings
+            .iter()
+            .filter(|b| {
+                b.cast_shadows
+                    && w.entities[&b.material]
+                        .material
+                        .as_ref()
+                        .is_none_or(|m| m.solid_caster())
+            })
+            .map(|b| (b.tag, MeshId(b.mesh)))
+            .collect::<BTreeMap<_, _>>();
+        let mut meshes = tags.values().copied().collect::<BTreeSet<_>>();
+        for e in w.entities.values().filter(|e| !receiver_only(e)).chain(
+            w.regions
+                .iter()
+                .flat_map(|i| i.prototypes.iter().map(|p| &p.entity)),
+        ) {
+            if let Some(instance) = &e.instance {
+                meshes.insert(MeshId(instance.mesh));
+            }
+        }
+        let meshes = meshes
+            .into_iter()
+            .map(|id| {
+                Ok((
+                    id,
+                    w.entities[&id.0]
+                        .mesh
+                        .clone()
+                        .context("missing regional shadow mesh")?,
+                ))
+            })
+            .collect::<Result<_>>()?;
+        // Receiver-only backdrops (horizon hills/water/quay/forest belts) own their own
+        // distant coverage and may share primitive meshes (such as cubes) with active props.
+        let backdrop = w
+            .entities
+            .iter()
+            .filter_map(|(&id, e)| (e.instance.is_some() && receiver_only(e)).then_some(id))
+            .collect();
+        Self::new(cfg, tags, backdrop, meshes, settings.silhouette_triangles)
+    }
+
     pub fn new(
         cfg: VsmConfig,
         tags: BTreeMap<Id, MeshId>,
@@ -90,41 +252,69 @@ impl RegionalCasters {
         let mut vertices = Vec::<[f32; 4]>::new();
         let mut workspace = Workspace::default();
         for (id, mesh) in meshes {
-            let indices = if mesh.indices.len() > triangle_target * 3 {
-                let reduced = simplify_sloppy(
-                    &mesh.indices,
-                    Positions::from_packed(&mesh.positions),
-                    None,
-                    triangle_target * 3,
-                    1.0,
-                    &mut workspace,
-                )?;
-                if reduced.indices.is_empty() {
-                    mesh.indices.clone()
-                } else {
-                    reduced.indices
-                }
-            } else {
-                mesh.indices.clone()
-            };
-            if indices.is_empty() {
+            if mesh.positions.is_empty() || mesh.indices.is_empty() {
                 continue;
             }
-            let range = [vertices.len().try_into()?, (indices.len() / 3).try_into()?];
             let mut lo = Vec3::splat(f32::INFINITY);
             let mut hi = Vec3::splat(f32::NEG_INFINITY);
-            for &i in &indices {
-                let p = Vec3::from(mesh.positions[i as usize]);
+            for &raw in &mesh.positions {
+                let p = Vec3::from(raw);
                 lo = lo.min(p);
                 hi = hi.max(p);
-                vertices.push(p.extend(1.).to_array());
+            }
+            let start_vertex: u32 = vertices.len().try_into()?;
+            let mut kept_indices = Vec::new();
+            if mesh.indices.len() <= triangle_target * 3 {
+                kept_indices = mesh.indices.clone();
+                for &i in &kept_indices {
+                    vertices.push(Vec3::from(mesh.positions[i as usize]).extend(1.).to_array());
+                }
+            } else {
+                let pos = Positions::from_packed(&mesh.positions);
+                let mut reduced = simplify_sloppy(
+                    &mesh.indices,
+                    pos,
+                    None,
+                    triangle_target * 3,
+                    0.08,
+                    &mut workspace,
+                )?
+                .indices;
+                if reduced.len() > triangle_target * 12 {
+                    let coarser = simplify_sloppy(
+                        &mesh.indices,
+                        Positions::from_packed(&mesh.positions),
+                        None,
+                        triangle_target * 3,
+                        0.25,
+                        &mut workspace,
+                    )?
+                    .indices;
+                    if coarser.len() >= 24 {
+                        reduced = coarser;
+                    }
+                }
+                if reduced.len() >= 24 && reduced.len() <= triangle_target * 24 {
+                    for &i in &reduced {
+                        vertices.push(Vec3::from(mesh.positions[i as usize]).extend(1.).to_array());
+                    }
+                    kept_indices = reduced;
+                } else {
+                    // Disconnected botanical leaf cards collapse under edge/grid simplification;
+                    // build a tight 6x5x6 volumetric octahedral hull over occupied canopy boughs.
+                    append_foliage_crown_hull(&mesh, lo, hi, &mut vertices);
+                }
+            }
+            let tri_count: u32 = ((vertices.len() as u32) - start_vertex) / 3;
+            if tri_count == 0 {
+                continue;
             }
             shapes.insert(
                 id,
                 Shape {
-                    range,
+                    range: [start_vertex, tri_count],
                     bounds: (lo, hi),
-                    indices,
+                    indices: kept_indices,
                     mesh,
                 },
             );
@@ -210,15 +400,10 @@ impl RegionalCasters {
         );
         // A region may use a transition proxy or a promoted instance. Each logical placement
         // contributes once even during handoff. Immutable templates are independent of fine pages.
-        let ordinary_ids = s
-            .scene
-            .instances
-            .iter()
-            .map(|i| i.id)
-            .collect::<BTreeSet<_>>();
+        let instances = &s.scene.instances;
         for proxy in s.region_proxies.iter().flat_map(|p| p.iter()) {
             if let Some(&id) = self.tags.get(&proxy.mesh)
-                && !ordinary_ids.contains(&proxy.id)
+                && instances.binary_search_by_key(&proxy.id, |i| i.id).is_err()
             {
                 self.rigid(&mut bins, id, proxy.model, world_offset, basis);
             }

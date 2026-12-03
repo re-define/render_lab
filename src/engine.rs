@@ -41,10 +41,15 @@ impl EngineSettings {
 pub use crate::movement::{MoveIntent, MovementControls, MovementDriver};
 use pipeline::Pipeline;
 mod schedule;
+pub mod transition;
 pub use schedule::{
     BindingCheck, BoundSystems, Edit, FixedDomain, Schedule, SimulationData, SimulationSystem,
     System, SystemAccess, SystemContext, SystemOrder, SystemProfile, TickProfile, TickRate,
     TransformBindings, TransformTargets,
+};
+pub use transition::{
+    ConfiguredWorld, MAP_PORTAL, MapPortal, TransitionContext, TransitionDestination,
+    TransitionOutcome, TransitionPhase, TransitionStatus, WorldLoader, spawn_portal,
 };
 
 pub type FrameResult = Result<Frame, String>;
@@ -94,7 +99,8 @@ pub struct Engine {
     opening_settled: bool,
     pub world_epoch: u64,
     pub auto_rebase_cells: u32,
-    pub(crate) transition: crate::experiments::transition::MapTransition,
+    pub(crate) transition: transition::MapTransition,
+    pub(crate) world_loader: Option<Arc<dyn WorldLoader>>,
     // Stop the workers before releasing scene, technique and device-facing state.
     pipeline: Pipeline,
     pub(crate) pipelines: Arc<crate::rhi::PipelineLibrary>,
@@ -164,6 +170,7 @@ impl Engine {
             world_epoch: 1,
             auto_rebase_cells: 32,
             transition: Default::default(),
+            world_loader: None,
             window: None,
             materials: Default::default(),
             residency: crate::scene::regions::Residency::open(&world)?,
@@ -201,11 +208,58 @@ impl Engine {
         self.opening_settled = false;
         self.world_epoch = self.world_epoch.wrapping_add(1).max(1);
     }
-    pub fn transition_status(&self) -> Option<crate::experiments::transition::TransitionStatus> {
+    pub fn set_world_loader(&mut self, loader: Arc<dyn WorldLoader>) {
+        self.world_loader = Some(loader);
+    }
+    pub(crate) fn effective_world_loader(&self) -> Arc<dyn WorldLoader> {
+        self.world_loader
+            .clone()
+            .unwrap_or_else(|| Arc::new(transition::DefaultWorldLoader))
+    }
+    pub fn transition_status(&self) -> Option<TransitionStatus> {
         self.transition.status()
     }
     pub fn cancel_transition(&mut self) {
         self.transition.cancel();
+    }
+    pub fn preload_map(&mut self, target: &str, dest: TransitionDestination) -> Result<()> {
+        transition::preload(self, target, dest)
+    }
+    pub fn begin_map_switch(
+        &mut self,
+        target: &str,
+        dest: TransitionDestination,
+    ) -> Result<TransitionOutcome> {
+        transition::begin_switch(self, target, dest)
+    }
+    pub(crate) fn transition_context(&self) -> TransitionContext {
+        TransitionContext {
+            tasks: self.tasks.clone(),
+            ray_caps: self.ray_caps,
+            pipelines: self.pipelines.clone(),
+            pager: Some(self.cluster_pager.clone()),
+        }
+    }
+    pub fn replace_world(&mut self, mut world: World) -> Result<()> {
+        let loader = self.effective_world_loader();
+        world.validate()?;
+        loader.restore(&mut world)?;
+        let config = loader.configure(&world, &self.transition_context())?;
+        let residency = crate::scene::regions::Residency::open(&world)?;
+        self.cancel_transition();
+        transition::commit_prepared(
+            self,
+            transition::PreparedScene {
+                world,
+                residency,
+                config,
+            },
+        )
+    }
+    pub fn replace_target(&mut self, target: &str) -> Result<()> {
+        let loader = self.effective_world_loader();
+        let world = loader.load_target(target)?;
+        self.replace_world(world)
     }
     /// Save committed component state and the clock phase needed to resume at the next substep.
     pub fn save_scene(&self, path: &std::path::Path) -> Result<()> {
@@ -270,7 +324,7 @@ impl Engine {
         mut secondary_camera: Option<Camera>,
     ) -> Result<glam::Vec3> {
         let mut total_shift = glam::Vec3::ZERO;
-        if crate::experiments::transition::poll_and_commit(self)? {
+        if transition::poll_and_commit(self)? {
             secondary_camera = None;
         }
         self.audio.update();
@@ -287,15 +341,27 @@ impl Engine {
                 dt,
             )?;
         }
-        self.sim_lod.camera_eye = self.camera.eye();
-        self.sim_lod.focused_actor = self.movement.target(&self.world);
-        let lod_changed = self
+        if self.sim_lod.enabled {
+            self.sim_lod.camera_eye = self.camera.eye();
+            self.sim_lod.focused_actor = self.movement.target(&self.world);
+            let lod_changed = self
+                .world
+                .simulation_resources
+                .get(crate::animation::SIM_LOD_CONFIG)
+                .and_then(|v| v.downcast_ref::<crate::animation::SimLodConfig>())
+                .is_none_or(|cur| *cur != self.sim_lod);
+            if lod_changed {
+                Arc::make_mut(&mut self.world)
+                    .simulation_resources
+                    .insert(crate::animation::SIM_LOD_CONFIG, Arc::new(self.sim_lod));
+            }
+        } else if self
             .world
             .simulation_resources
             .get(crate::animation::SIM_LOD_CONFIG)
             .and_then(|v| v.downcast_ref::<crate::animation::SimLodConfig>())
-            .is_none_or(|cur| *cur != self.sim_lod);
-        if lod_changed {
+            .is_some_and(|cur| cur.enabled)
+        {
             Arc::make_mut(&mut self.world)
                 .simulation_resources
                 .insert(crate::animation::SIM_LOD_CONFIG, Arc::new(self.sim_lod));
@@ -305,17 +371,20 @@ impl Engine {
             rt.complete_actor_step(Arc::make_mut(&mut self.world));
         }
         self.tick_id += 1;
-        if !crate::experiments::transition::step_portals(self)?
+        if !transition::step_portals(self)?
             && self.auto_rebase_cells > 0
             && self.world.regions.is_some()
         {
+            let threshold = self.auto_rebase_cells as f32 * crate::scene::regions::CELL;
+            let camera_anchor = self.camera.target;
             let anchor = self
                 .movement
                 .target(&self.world)
                 .and_then(|id| self.world.entities.get(&id))
                 .filter(|e| e.parent.is_none())
-                .map_or(self.camera.target, |e| e.local.w_axis.truncate());
-            let threshold = self.auto_rebase_cells as f32 * crate::scene::regions::CELL;
+                .map(|e| e.local.w_axis.truncate())
+                .filter(|pos| pos.distance_squared(camera_anchor) <= (threshold * 0.75).powi(2))
+                .unwrap_or(camera_anchor);
             if anchor.x.abs() >= threshold || anchor.z.abs() >= threshold {
                 let next_origin = self.world.region_cell_at(anchor);
                 if next_origin != self.world.region_origin {

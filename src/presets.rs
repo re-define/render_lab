@@ -1,6 +1,8 @@
 //! Named experiments and file-backed scenes accepted by the executable and runtime map transitions.
 use crate::{
-    experiments::{citadel, city, effects, gaussian, hair, motion, texture, vegetation, windward},
+    experiments::{
+        citadel, city, effects, gaussian, hair, highlands, motion, texture, vegetation, windward,
+    },
     import,
     render::clusters,
     scene::World,
@@ -12,6 +14,7 @@ pub type SceneBuilder = fn() -> Result<World>;
 
 pub const PRESETS: &[(&str, SceneBuilder)] = &[
     ("citadel", citadel::scene),
+    ("highlands", highlands::scene),
     ("windward-reach", windward::scene),
     ("city", city::scene),
     ("city-gi", city::gi_scene),

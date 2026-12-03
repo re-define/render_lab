@@ -37,9 +37,6 @@ fn main() -> Result<()> {
         .audio
         .set_scene_cues(matches!(output, Output::Window { benchmark: None }));
     let mut console = render_lab::console::Console::default();
-    if experiment == "citadel" {
-        console.execute(&mut engine, &[], "post taa")?;
-    }
     for line in commands {
         println!("{}", console.execute(&mut engine, &[], &line)?);
     }

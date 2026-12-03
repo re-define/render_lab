@@ -5,6 +5,7 @@ use serde::Deserialize;
 use std::sync::LazyLock;
 
 const BUILTIN: &str = include_str!("../../config/streaming.json");
+pub const MAX_WOODLAND_NPCS: usize = 128;
 pub(crate) static EMBEDDED: LazyLock<Settings> =
     LazyLock::new(|| serde_json::from_str(BUILTIN).expect("built-in streaming.json"));
 
@@ -63,7 +64,7 @@ pub(crate) struct SharedLimits {
 
 pub(crate) fn view_range(visual: f32, prefetch: f32) -> Result<()> {
     ensure!(
-        visual.is_finite() && visual > 0. && prefetch >= 0. && visual + prefetch <= 1024.,
+        visual.is_finite() && visual > 0. && prefetch >= 0. && visual + prefetch <= 2048.,
         "invalid region view range"
     );
     Ok(())
@@ -117,7 +118,7 @@ impl Settings {
         ensure!(
             forest.pixel_error.is_finite()
                 && forest.pixel_error > 0.
-                && forest.default_npcs <= crate::experiments::vegetation::streaming::MAX_NPCS,
+                && forest.default_npcs <= MAX_WOODLAND_NPCS,
             "invalid woodland pixel error or default NPC count"
         );
         ensure!(

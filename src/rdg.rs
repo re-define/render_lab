@@ -339,6 +339,7 @@ impl Graph {
 
     pub fn address_slice_table(&mut self, refs: Vec<AddressEntry>) -> Resource {
         let r = self.input("Geometry addresses", vec![0; 8 * refs.len().max(1)]);
+        self.prefer_local_buffer(r);
         self.addresses.insert(r, refs);
         r
     }
@@ -402,6 +403,7 @@ impl Graph {
                 initial: None,
             },
         );
+        self.prefer_local_buffer(r);
         self.histories.insert(r, key);
         r
     }

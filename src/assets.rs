@@ -48,6 +48,24 @@ pub fn content_key(kind: &str, version: u32, source: &[u8]) -> [u8; 32] {
 pub(crate) fn key_name(key: &[u8; 32]) -> String {
     key.iter().map(|x| format!("{x:02x}")).collect()
 }
+/// Decode an RGBA texture file (PNG, JPEG, ...) into a texture entity.
+pub(crate) fn spawn_image_texture(
+    world: &mut crate::scene::World,
+    name: &str,
+    path: &str,
+) -> Result<crate::scene::Id> {
+    let img = image::open(path)?.into_rgba8();
+    let (width, height) = img.dimensions();
+    Ok(world.spawn(crate::scene::Entity {
+        name: name.into(),
+        texture: Some(Arc::new(crate::scene::Texture {
+            width,
+            height,
+            rgba: img.into_raw(),
+        })),
+        ..Default::default()
+    }))
+}
 type Slots = HashMap<[u8; 32], Arc<SharedAsset<[u8]>>>;
 static BLOBS: LazyLock<Mutex<Slots>> = LazyLock::new(Default::default);
 pub fn cooked_bytes(

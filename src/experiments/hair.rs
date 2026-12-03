@@ -215,7 +215,7 @@ pub(crate) fn command(w: &mut World, arg: &str) -> Result<String> {
                 "missing groom display mesh"
             );
             for (id, hide) in instances {
-                let key = super::composition::HIDDEN;
+                let key = crate::scene::HIDDEN;
                 if hide {
                     w.set_setting(id, key, true.into());
                 } else {

@@ -5,8 +5,8 @@ use super::*;
 #[derive(Clone, Copy)]
 pub(crate) struct MeshTemplate {
     vertices: usize,
-    min: Vec3,
-    max: Vec3,
+    pub(crate) min: Vec3,
+    pub(crate) max: Vec3,
 }
 
 impl MeshTemplate {

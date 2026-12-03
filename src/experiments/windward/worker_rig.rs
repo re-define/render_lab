@@ -9,8 +9,8 @@ use anyhow::{Result, ensure};
 use glam::{Mat4, Quat, Vec3};
 use std::sync::Arc;
 
-pub(super) const RIG: &str = "lab.windward.worker_rig";
-pub(super) struct Rig {
+pub(crate) const RIG: &str = "lab.windward.worker_rig";
+pub(crate) struct Rig {
     pub mesh: Id,
     pub rest_mesh: Id,
     pub material: Id,
@@ -38,7 +38,7 @@ fn local(i: usize) -> Vec3 {
     rest(i) - BONES[i].1.map_or(Vec3::ZERO, rest)
 }
 
-pub(super) fn build(world: &mut World) -> Result<Rig> {
+pub(crate) fn build(world: &mut World) -> Result<Rig> {
     let skin = world.spawn(Entity {
         name: "Inspector skin palette".into(),
         ..Default::default()
@@ -94,7 +94,7 @@ pub(super) fn build(world: &mut World) -> Result<Rig> {
     })
 }
 
-pub(super) fn uniform(world: &mut World, name: &str, swatches: [[u8; 3]; 8]) -> Id {
+pub(crate) fn uniform(world: &mut World, name: &str, swatches: [[u8; 3]; 8]) -> Id {
     let tex = world.spawn(Entity {
         name: format!("{name} swatches"),
         texture: Some(Arc::new(Texture {
@@ -120,7 +120,7 @@ pub(super) fn uniform(world: &mut World, name: &str, swatches: [[u8; 3]; 8]) -> 
     })
 }
 
-pub(super) fn workwear_mesh(sphere: &Mesh, coat: bool) -> Mesh {
+pub(crate) fn workwear_mesh(sphere: &Mesh, coat: bool) -> Mesh {
     let block = primitives::cube();
     let mut mesh = Mesh {
         positions: vec![],
@@ -194,7 +194,7 @@ pub(super) fn workwear_mesh(sphere: &Mesh, coat: bool) -> Mesh {
     mesh
 }
 
-pub(super) fn pose(
+pub(crate) fn pose(
     cx: &mut SystemContext<'_>,
     anchor: Id,
     joints: &[Id],
@@ -237,7 +237,7 @@ fn stride_locals(phase: f32, weight: f32) -> [Mat4; BONES.len()] {
 }
 
 /// Crowds share the inspector's skeletal gait, sampled once in rig space for instanced draws.
-pub(super) fn bake_stride(bind: &Mesh, phase: f32) -> Mesh {
+pub(crate) fn bake_stride(bind: &Mesh, phase: f32) -> Mesh {
     let mut bones = stride_locals(phase, 1.);
     for (i, &(_, parent, _)) in BONES.iter().enumerate() {
         if let Some(parent) = parent {

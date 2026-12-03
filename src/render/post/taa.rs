@@ -38,6 +38,9 @@ impl Backend for Taa {
             },
             count * if output_hdr { 16 } else { 4 },
         );
+        if output_hdr {
+            graph.prefer_local_buffer(output);
+        }
         let groups = [width.div_ceil(8), height.div_ceil(8), 1];
         if debug == DebugView::Motion {
             let extent = graph.extent;

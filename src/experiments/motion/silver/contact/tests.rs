@@ -1032,10 +1032,10 @@ fn rotating_deck_restores_a_low_frequency_clock_without_reversing_its_drive() ->
 #[test]
 fn file_backed_forest_advances_world_time_while_character_waits_for_colliders() -> Result<()> {
     use crate::{
-        experiments::vegetation::streaming::{DEFAULT_PIXEL_ERROR, woodland_population},
+        experiments::vegetation::streaming::{woodland_defaults, woodland_population},
         scene::regions::Residency,
     };
-    let mut world = woodland_population(DEFAULT_PIXEL_ERROR, 1)?;
+    let mut world = woodland_population(woodland_defaults()?.0, 1)?;
     let id = actor(&world).unwrap();
     let lane = world.entities[&id].parent.unwrap();
     world.set_local(lane, Mat4::from_translation(Vec3::new(0., 0., 31.2)))?;

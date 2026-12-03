@@ -5,7 +5,7 @@ use crate::{
 };
 use std::sync::Arc;
 
-pub(super) fn build(world: &mut World) -> (Id, Id) {
+pub(crate) fn build(world: &mut World) -> (Id, Id) {
     let mut mesh = primitives::cube();
     for _ in 0..6 {
         mesh.uv.extend([[0., 1.], [1., 1.], [1., 0.], [0., 0.]]);

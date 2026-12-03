@@ -1,10 +1,5 @@
 use super::*;
-
-/// Built-in preset values retained for existing callers; new launchers should use `woodland_defaults`.
-pub use crate::config::builtin_presets::{
-    FOREST_NPCS as DEFAULT_NPCS, FOREST_PIXEL_ERROR as DEFAULT_PIXEL_ERROR,
-};
-pub const MAX_NPCS: usize = 128;
+pub use crate::streaming::settings::MAX_WOODLAND_NPCS as MAX_NPCS;
 /// Resolved (pixel error, NPC count) for UI and headless launchers.
 pub fn woodland_defaults() -> Result<(f32, usize)> {
     let forest = crate::streaming::settings::Settings::load()?.woodland;

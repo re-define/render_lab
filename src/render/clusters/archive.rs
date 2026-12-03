@@ -38,6 +38,12 @@ const FLAG_STREAMS: u8 = 1 << 1;
 const FLAG_PAGED: u8 = 1 << 2;
 const FLAG_MIXED: u8 = 1 << 3;
 
+/// Engine-wide component key storing a pre-cooked `.clod` path or logical URI so serialized
+/// `World` files omit raw mesh/DAG payloads and rehydrate automatically on load.
+pub const ARCHIVE: &str = "engine.clusters.archive";
+const LEGACY_ARCHIVES: &[&str] = &["lab.windward_reach.clod", "lab.highlands.clod"];
+const LEGACY_BASALT: &str = "lab.windward_reach.basalt";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CookedSummary {
     pub vertices: usize,
@@ -76,6 +82,71 @@ impl CookedAsset {
     pub fn spawn_into(self, world: &mut World, name: impl Into<String>) -> Id {
         world.spawn(self.into_entity(name))
     }
+
+    pub fn spawn_archived(
+        self,
+        world: &mut World,
+        name: impl Into<String>,
+        archive_uri: impl AsRef<Path>,
+    ) -> Id {
+        let mut entity = self.into_entity(name);
+        let normalized = archive_uri.as_ref().to_string_lossy().replace('\\', "/");
+        entity.components.insert(ARCHIVE.into(), normalized.into());
+        world.spawn(entity)
+    }
+}
+
+/// Rehydrate all entities carrying `engine.clusters.archive` (or legacy archive markers) whose
+/// cooked Cluster-LOD geometry was stripped during scene serialization.
+pub fn restore_world(world: &mut World) -> Result<()> {
+    let ids: Vec<Id> = world.entities.keys().copied().collect();
+    for id in ids {
+        let uri_opt = {
+            let ent = &mut world.entities.get_mut(&id).unwrap();
+            if ent.hierarchy.is_some() && ent.mesh.is_some() {
+                continue;
+            }
+            if ent.components.remove(LEGACY_BASALT).is_some() {
+                ent.components.insert(
+                    ARCHIVE.into(),
+                    crate::assets::primitives::BASALT_ARCHIVE_URI.into(),
+                );
+            }
+            for &legacy in LEGACY_ARCHIVES {
+                if let Some(val) = ent.components.remove(legacy)
+                    && !ent.components.contains_key(ARCHIVE)
+                {
+                    ent.components.insert(ARCHIVE.into(), val);
+                }
+            }
+            ent.components
+                .get(ARCHIVE)
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .context("invalid engine.clusters.archive string")
+                })
+                .transpose()?
+        };
+        let Some(uri) = uri_opt else {
+            continue;
+        };
+        let asset = if uri == crate::assets::primitives::DRAGON_ARCHIVE_URI {
+            crate::assets::primitives::load_or_cook_dragon()?
+        } else if uri == crate::assets::primitives::BASALT_ARCHIVE_URI {
+            crate::assets::primitives::load_or_cook_basalt_ridge()?
+        } else if uri.starts_with("assets/citadel/") {
+            crate::assets::citadel::load_or_cook(&uri)?
+        } else {
+            load(Path::new(&uri))?
+        };
+        let row = world.entities.get_mut(&id).unwrap();
+        row.mesh = Some(asset.mesh);
+        row.meshlets = Some(asset.meshlets);
+        row.hierarchy = Some(asset.hierarchy);
+        row.plant = asset.plant;
+    }
+    Ok(())
 }
 
 /// Cook a raw `Mesh` (and optional `PlantGeometry` wind/voxel recipe) through Cluster LOD

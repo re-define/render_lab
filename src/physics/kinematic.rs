@@ -7,9 +7,6 @@ use super::{
 use crate::scene::Id;
 use glam::{Quat, Vec3};
 
-/// Built-in walkability preset. New movers use the project's threshold.
-pub use crate::config::builtin_presets::WALKABLE_NORMAL_Y;
-
 /// Walkable faces among `candidates` in the actor's parent frame, with linear and angular
 /// platform velocities from swept history, turntable drives and predicted spring plates.
 /// `prior` supplies a saved face pose when the snapshot has no history (first step after loading).

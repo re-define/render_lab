@@ -1,9 +1,9 @@
 use anyhow::Result;
 use glam::{Mat4, Vec3};
 use render_lab::{
-    experiments::clusters,
     render::{
         Camera, Forward, GeometrySelection, MaterialPrograms, SceneExtractor, Snapshot, Technique,
+        clusters,
     },
     rhi::Backend,
     scene::*,

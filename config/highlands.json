@@ -1,0 +1,22 @@
+{
+  "origin": [-20480, 17408],
+  "length_cells": 256,
+  "half_width_cells": 20,
+  "sector_cells": 32,
+  "startup_refinement_frames": 180,
+  "visual_radius": 864.0,
+  "prefetch_margin": 192.0,
+  "haze": { "start_m": 250.0, "end_m": 920.0, "max_opacity": 0.88 },
+  "walk_speed_m_s": 6.5,
+  "tour_seconds": 60.0,
+  "road_walkers_per_cell": 14,
+  "shadow_finest_page_metres": 11.0,
+  "shadow_silhouette_triangles": 240,
+  "cluster_pages": {
+    "requests": 192,
+    "upload_pages": 144,
+    "in_flight": 192,
+    "pool_pages": 3584,
+    "cache_frames": 150
+  }
+}

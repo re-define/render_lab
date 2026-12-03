@@ -1,15 +1,15 @@
 //! Region-owned causeway worker and cargo. The root and AI clock live in the region
 //! overlay, while the shared render assets and an invisible skin palette remain resident.
 #[path = "cargo.rs"]
-mod cargo;
+pub(crate) mod cargo;
 #[path = "crowd.rs"]
-mod crowd;
+pub(crate) mod crowd;
 pub(super) fn register_proxy_motion(w: &mut World) {
     crowd::register_proxy_motion(w);
 }
 pub use crowd::{CROWD, census, is_crowd_mesh};
 #[path = "worker_rig.rs"]
-mod worker_rig;
+pub(crate) mod worker_rig;
 use crate::movement::character::control::{PLANAR_INTENT, PlanarIntent};
 use crate::{
     engine::{
@@ -95,16 +95,8 @@ pub(super) fn build(w: &mut World) -> Result<Residents> {
         crowd::TAG_RANGE,
     );
     bindings.extend([
-        RegionClusterBinding {
-            tag: WORKER_TAG,
-            mesh: rig.rest_mesh,
-            material: rig.material,
-        },
-        RegionClusterBinding {
-            tag: CARGO_TAG,
-            mesh: crate_mesh,
-            material: crate_material,
-        },
+        RegionClusterBinding::new(WORKER_TAG, rig.rest_mesh, rig.material),
+        RegionClusterBinding::new(CARGO_TAG, crate_mesh, crate_material),
     ]);
     let crowd_meshes = crowd::build_assets(w, &mut bindings);
     clusters::set_region_bindings(w, &bindings)?;

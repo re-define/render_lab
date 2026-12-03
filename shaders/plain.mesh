@@ -28,11 +28,11 @@ void main(){
     if(lane>=count)return;
     uint tri=first+lane;
 #ifdef DISTRICT_HLOD
-    // The cell key is constant over one silhouette primitive. Use the same cell/eye test
-    // as the streamed representation, independently of the triangle size and view angle.
+    // Each silhouette primitive carries its packed 2D cell offset in vertex uv.y.
+    // Cull cells already inside the streamed region radius independently of triangle span.
     uint k=2u*(p.vertexOffset+faces[tri].x);
-    int cell=int(data[k+1u].w);
-    vec2 lo=32.*vec2(cell/65,cell%65-32), eye=vec2(p.eyeX,p.eyeZ);
+    int packed=int(data[k+1u].w);
+    vec2 lo=32.*vec2(float((packed>>12)-2048),float((packed&4095)-2048)), eye=vec2(p.eyeX,p.eyeZ);
     vec2 delta=max(max(lo-eye,eye-lo-32.),vec2(0.));
     gl_MeshPrimitivesEXT[lane].gl_CullPrimitiveEXT=dot(delta,delta)<=p.radius*p.radius;
 #endif

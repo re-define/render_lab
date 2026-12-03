@@ -18,13 +18,13 @@ pub use tour::{DURATION, camera};
 
 use super::{
     assembly::{Primary, Registration},
-    cartoon, composition, effects, ibl,
+    cartoon, composition, effects,
     motion::silver::contact::citadel_population,
     restir, vegetation,
 };
 use crate::{
     config::citadel::{Settings, View},
-    render::{CameraRoute, clusters},
+    render::{CameraRoute, clusters, ibl, post},
     scene::{Entity, World},
 };
 use anyhow::{Result, ensure};
@@ -101,6 +101,7 @@ fn build(npcs: usize, cfg: Settings) -> Result<World> {
                 serde_json::to_value(cfg.vegetation)?,
             ),
             (clusters::SETTING.into(), cfg.cluster_pixel_error.into()),
+            (post::POST_MODE.into(), "taa".into()),
             (ibl::SETTING.into(), serde_json::to_value(cfg.ibl)?),
             (
                 effects::SETTING.into(),

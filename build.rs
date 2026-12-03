@@ -465,40 +465,11 @@ fn export_builtin_presets() {
         serde_json::from_slice(&bytes).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()))
     }
     let city = module("citadel.json");
-    let streaming = module("streaming.json");
-    let movement = module("movement.json");
-    let animation = module("animation.json");
-    let physics = module("physics.json");
-    let forest = &streaming["woodland"];
     let constants = format!(
         "pub const CITADEL_NPCS: usize = {city_npcs};\n\
-         pub const CITADEL_SECONDS: f32 = {seconds}f32;\n\
-         pub const FOREST_NPCS: usize = {forest_npcs};\n\
-         pub const FOREST_PIXEL_ERROR: f32 = {pixels}f32;\n\
-         pub const WALKABLE_NORMAL_Y: f32 = {slope}f32;\n\
-         pub const DEFAULT_DECAY_RATE: f32 = {decay}f32;\n\
-         pub const DEFAULT_HORIZON_SECONDS: f32 = {horizon}f32;\n\
-         pub const PLATE_MASS: f32 = {plate_mass}f32;\n",
-        slope = movement["walkable_normal_y"]
-            .as_f64()
-            .expect("movement.walkable_normal_y"),
-        decay = animation["inertial_decay_per_s"]
-            .as_f64()
-            .expect("animation.inertial_decay_per_s"),
-        horizon = animation["inertial_horizon_s"]
-            .as_f64()
-            .expect("animation.inertial_horizon_s"),
-        plate_mass = physics["spring"]["mass_kg"]
-            .as_f64()
-            .expect("physics.spring.mass_kg"),
+         pub const CITADEL_SECONDS: f32 = {seconds}f32;\n",
         city_npcs = city["default_npcs"].as_u64().expect("citadel.default_npcs"),
         seconds = city["tour_seconds"].as_f64().expect("citadel.tour_seconds"),
-        forest_npcs = forest["default_npcs"]
-            .as_u64()
-            .expect("woodland.default_npcs"),
-        pixels = forest["pixel_error"]
-            .as_f64()
-            .expect("woodland.pixel_error"),
     );
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     fs::write(out.join("builtin_presets.rs"), constants).expect("write built-in preset constants");

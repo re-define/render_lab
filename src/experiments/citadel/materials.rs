@@ -1,12 +1,9 @@
 //! Materials spanning all 6 shading models in the Citadel flagship scene.
 use crate::{
     assets::citadel::spawn_surface_palette,
-    scene::{
-        Entity, GiHitMaterial, GiHitModel, GiTexture, Id, Material, PbrMap, Shading, Texture, World,
-    },
+    scene::{Entity, GiHitMaterial, GiHitModel, GiTexture, Id, Material, PbrMap, Shading, World},
 };
 use anyhow::Result;
-use std::sync::Arc;
 
 pub(super) struct CitadelMaterials {
     pub monument_pbr: Id,
@@ -99,12 +96,12 @@ pub(super) fn spawn_materials(w: &mut World) -> Result<CitadelMaterials> {
     let banyan_bark = gi_plant_material(w, "Sacred banyan bark", [0.36, 0.28, 0.21], false);
     let pine_bark = gi_plant_material(w, "Imperial pine bark", [0.30, 0.20, 0.14], false);
 
-    let rock_tex = load_jpeg_texture(
+    let rock_tex = crate::assets::spawn_image_texture(
         w,
         "Citadel limestone texture",
         "assets/environments/rock_face_03_diff_1k.jpg",
     )?;
-    let soil_tex = load_jpeg_texture(
+    let soil_tex = crate::assets::spawn_image_texture(
         w,
         "Citadel woodland terrain texture",
         "assets/environments/rocky_terrain_diff_1k.jpg",
@@ -212,18 +209,4 @@ fn emitter_material(w: &mut World, name: &str, rgb: [f32; 3]) -> Id {
         }),
         ..Default::default()
     })
-}
-
-fn load_jpeg_texture(w: &mut World, name: &str, path: &str) -> Result<Id> {
-    let img = image::open(path)?.into_rgba8();
-    let (width, height) = img.dimensions();
-    Ok(w.spawn(Entity {
-        name: name.into(),
-        texture: Some(Arc::new(Texture {
-            width,
-            height,
-            rgba: img.into_raw(),
-        })),
-        ..Default::default()
-    }))
 }

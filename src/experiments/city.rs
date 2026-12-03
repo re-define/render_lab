@@ -212,7 +212,7 @@ pub fn scene() -> Result<World> {
         "block_faces":faces[0],"plant_faces":faces[1],"skin_faces":faces[2],"background_faces":faces[3],"terrain_faces":faces[4],
         "facade_faces":facade_faces,"facade_bays":facade_counts.iter().sum::<u64>()
     }));
-    super::clusters::prepare_selected(&mut w, |id, e| {
+    crate::render::clusters::prepare_selected(&mut w, |id, e| {
         e.plant.is_some() || blocks.contains(&id) || terrain.contains(&id)
     })?;
     Ok(w)

@@ -14,8 +14,6 @@ use std::collections::BTreeMap;
 
 pub const TURNTABLE: &str = "lab.physics.turntable";
 pub const SPRING: &str = "lab.physics.spring_plate";
-/// Built-in spring preset mass. New plates use the project's physics defaults.
-pub use crate::config::builtin_presets::PLATE_MASS;
 
 fn default_plate_mass() -> f32 {
     crate::config::simulation::physics().spring.mass_kg
@@ -169,10 +167,6 @@ impl SpringSet {
 
     pub fn get(&self, id: Id) -> Option<&PredictedSpring> {
         self.plates.get(&id)
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = (&Id, &PredictedSpring)> {
-        self.plates.iter()
     }
 
     pub fn is_active(&self, id: Id) -> bool {

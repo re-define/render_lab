@@ -24,6 +24,25 @@ pub use overlays::{Changes, Override};
 pub(super) const FIRST: Id = 1 << 48;
 const PAGE_ROWS: usize = 128;
 pub const CELL: f32 = 32.;
+/// Opt-out tag for self-contained persistent rigid bodies inside walled persistent arenas
+/// that do not roam across regional cells or require `actor_radius` NPC/contact promotion.
+pub const LOCAL_SIMULATION: &str = "engine.regions.local_simulation";
+/// Per-instance horizon cull & 2D cell-coverage cutover setting for distant regional HLOD meshes
+/// whose vertex `uv.y` carries [`pack_hlod_cell`].
+pub const REGIONAL_HLOD: &str = "engine.regions.hlod";
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegionalHlod {
+    pub horizon: f32,
+}
+
+/// Pack 2D cell coordinates `(dx, dz)` relative to an HLOD mesh's local origin (`[-2048, 2047]`,
+/// i.e. `±65.5 km` at `32 m` cells) into an exact non-negative 24-bit integer float for `uv.y`.
+pub const fn pack_hlod_cell(dx: i32, dz: i32) -> f32 {
+    debug_assert!(dx >= -2048 && dx < 2048 && dz >= -2048 && dz < 2048);
+    (((dx + 2048) << 12) | ((dz + 2048) & 0xfff)) as f32
+}
 use crate::streaming::settings::{self, Regions};
 
 pub fn cell_offset(cell: [i64; 2], origin: [i64; 2]) -> Vec3 {
@@ -269,6 +288,7 @@ pub struct Residency {
     failures: BTreeMap<usize, (Instant, anyhow::Error)>,
     pages: BTreeMap<usize, Arc<[Placement]>>,
     proxy_pages: BTreeMap<usize, ProxyPage>,
+    coarse_pages: BTreeMap<[i64; 2], ProxyPage>,
     overrides: Arc<[Proxy]>,
     proxies: ProxySet,
     counts: Counts,
@@ -537,6 +557,7 @@ impl Residency {
             failures: Default::default(),
             pages: Default::default(),
             proxy_pages: Default::default(),
+            coarse_pages: Default::default(),
             overrides: Default::default(),
             proxies: Default::default(),
             counts: Default::default(),
@@ -577,7 +598,11 @@ impl Residency {
             *p -= shift;
         }
         self.origin = origin;
-        for page in self.proxy_pages.values_mut() {
+        for page in self
+            .proxy_pages
+            .values_mut()
+            .chain(self.coarse_pages.values_mut())
+        {
             let mut rows: Vec<Proxy> = page.rows.iter().copied().collect();
             for p in &mut rows {
                 shift_proxy(p);
@@ -648,6 +673,12 @@ impl Residency {
         );
         ids.sort_unstable();
         ids.dedup();
+        ids.retain(|&id| {
+            !world
+                .raw_component(id, LOCAL_SIMULATION)
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        });
         let sources = ids
             .into_iter()
             .map(|id| (id, actor_position(world, id)))
@@ -1146,7 +1177,6 @@ impl Residency {
             .filter(|i| !self.pages.contains_key(i))
             .count();
         let mut coarse = BTreeSet::new();
-        let mut fallback = Vec::new();
         let motions = &world.region_proxy_motion;
         let now_s = world.time_seconds();
         let simulation_radius =
@@ -1189,15 +1219,14 @@ impl Residency {
                 continue;
             }
             coarse.insert(tile);
-            for (n, proxy) in self.index.coarse[first..]
-                .iter()
-                .take_while(|p| p.tile == tile)
-                .enumerate()
-            {
-                let id = proxy
-                    .key
-                    .map_or((1u64 << 63) + (first + n) as u64, |key| FIRST + key);
-                if proxy.key.is_some()
+        }
+        let before_coarse = self.coarse_pages.len();
+        self.coarse_pages.retain(|t, _| coarse.contains(t));
+        let mut coarse_rebuild = before_coarse != self.coarse_pages.len();
+        for &tile in &coarse {
+            let first = self.index.coarse.partition_point(|p| p.tile < tile);
+            let omitted_coarse = |id: Id, key_present: bool| {
+                key_present
                     && (world.region_changes.records.get(&id).is_some_and(|delta| {
                         delta.as_ref().is_none_or(|d| {
                             regional_actor(&self.index.prototypes[d.prototype as usize])
@@ -1209,24 +1238,68 @@ impl Residency {
                                 .get(&id)
                                 .is_some_and(|e| e.instance.is_some())
                     }))
-                {
+            };
+            let mut omitted: Vec<_> = self.index.coarse[first..]
+                .iter()
+                .take_while(|p| p.tile == tile)
+                .enumerate()
+                .filter_map(|(n, proxy)| {
+                    let id = proxy
+                        .key
+                        .map_or((1u64 << 63) + (first + n) as u64, |key| FIRST + key);
+                    omitted_coarse(id, proxy.key.is_some()).then_some(id)
+                })
+                .collect();
+            omitted.sort_unstable();
+            if self
+                .coarse_pages
+                .get(&tile)
+                .is_some_and(|p| p.omitted == omitted)
+            {
+                continue;
+            }
+            let c = cell_offset(tile, self.origin);
+            let interest_cell = Some([c.x, c.z]);
+            let cell_xf = Mat4::from_translation(c);
+            let mut proxies = Vec::new();
+            let mut animated = Vec::new();
+            for (n, proxy) in self.index.coarse[first..]
+                .iter()
+                .take_while(|p| p.tile == tile)
+                .enumerate()
+            {
+                let id = proxy
+                    .key
+                    .map_or((1u64 << 63) + (first + n) as u64, |key| FIRST + key);
+                if omitted.binary_search(&id).is_ok() {
                     continue;
                 }
-                fallback.push(sample_dormant(Proxy {
-                    interest_cell: Some({
-                        let c = cell_offset(tile, self.origin);
-                        [c.x, c.z]
-                    }),
+                let p = Proxy {
+                    interest_cell,
                     id,
                     mesh: proxy.mesh,
-                    model: Mat4::from_translation(cell_offset(tile, self.origin)) * proxy.local,
-                }));
+                    model: cell_xf * proxy.local,
+                };
+                if let Some(&motion) = motions.iter().find(|m| (m.accepts)(p.mesh)) {
+                    animated.push((p, motion));
+                } else {
+                    proxies.push(p);
+                }
             }
+            self.coarse_pages.insert(
+                tile,
+                ProxyPage {
+                    omitted,
+                    rows: proxies.into(),
+                    animated,
+                },
+            );
+            coarse_rebuild = true;
         }
         visual.retain(|&i| !coarse.contains(&self.index.regions[i].tile));
         let before = self.proxy_pages.len();
         self.proxy_pages.retain(|i, _| visual.contains(i));
-        let mut rebuild = before != self.proxy_pages.len();
+        let mut rebuild = coarse_rebuild || before != self.proxy_pages.len();
         for &i in &visual {
             let Some(rows) = self.pages.get(&i) else {
                 continue;
@@ -1336,7 +1409,7 @@ impl Residency {
                 .map(sample_dormant)
             })
             .collect();
-        for page in self.proxy_pages.values() {
+        for page in self.proxy_pages.values().chain(self.coarse_pages.values()) {
             overrides.extend(page.animated.iter().map(|&(p, m)| sample(p, m)));
         }
         for (&id, row) in &world.region_live {
@@ -1352,13 +1425,17 @@ impl Residency {
                 overrides.push(proxy);
             }
         }
-        overrides.extend(fallback);
         if self.overrides.as_ref() != overrides.as_slice() {
             self.overrides = overrides.into();
             rebuild = true;
         }
         if rebuild {
-            let mut blocks: Vec<_> = self.proxy_pages.values().map(|p| p.rows.clone()).collect();
+            let mut blocks: Vec<_> = self
+                .proxy_pages
+                .values()
+                .chain(self.coarse_pages.values())
+                .map(|p| p.rows.clone())
+                .collect();
             if !self.overrides.is_empty() {
                 blocks.push(self.overrides.clone());
             }

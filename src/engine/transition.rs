@@ -1,15 +1,13 @@
 //! Seamless asynchronous map preloading, atomic world handoff, and spatial `MapPortal` triggers.
-use super::assembly::SceneConfiguration;
 use crate::{
-    engine::Engine,
+    engine::{Engine, MovementControls, Schedule},
     movement::character::CHARACTER_BODY,
     physics::{BoxCollider, BoxSurface, SensorPhase, SensorTracker},
-    presets,
-    render::clusters::SharedPagePool,
+    render::{Camera, CameraRoute, MaterialPrograms, Technique, clusters::SharedPagePool, post},
     rhi::{PipelineLibrary, RayCapabilities},
     scene::{Entity, Id, MotionPolicy, World, regions::Residency},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use glam::{Mat4, Quat, Vec3};
 use rayon::ThreadPool;
 use serde::{Deserialize, Serialize};
@@ -23,7 +21,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const MAP_PORTAL: &str = "lab.map_portal";
+pub const MAP_PORTAL: &str = "engine.map_portal";
+const LEGACY_MAP_PORTAL: &str = "lab.map_portal";
 
 fn default_preload_distance() -> f32 {
     96.0
@@ -31,6 +30,99 @@ fn default_preload_distance() -> f32 {
 
 fn default_preserve_motion() -> bool {
     true
+}
+
+/// Assembled runtime state prepared for a `World` before atomic publication into [`Engine`].
+pub struct ConfiguredWorld {
+    pub camera: Camera,
+    pub camera_route: Option<CameraRoute>,
+    pub materials: Arc<MaterialPrograms>,
+    pub schedule: Schedule,
+    pub movement: MovementControls,
+    pub technique: Arc<dyn Technique>,
+    pub post_mode: Option<post::Mode>,
+}
+
+impl ConfiguredWorld {
+    pub fn apply_layers(mut self, e: &mut Engine) {
+        self.camera = e.camera;
+        self.post_mode = None;
+        self.apply(e);
+    }
+
+    pub fn apply(self, e: &mut Engine) {
+        e.movement = self.movement;
+        e.camera = self.camera;
+        e.set_camera_route(self.camera_route);
+        e.materials = self.materials;
+        e.schedule = self.schedule;
+        e.technique = self.technique;
+        if let Some(mode) = self.post_mode {
+            let effective = if mode.uses_ngx() && e.dlss_unavailable().is_some() {
+                post::Mode::Taa
+            } else {
+                mode
+            };
+            let _ = e.select_post(effective);
+        }
+    }
+}
+
+/// Shared GPU/worker context passed to [`WorldLoader::configure`] during synchronous and background transitions.
+#[derive(Clone)]
+pub struct TransitionContext {
+    pub tasks: Arc<ThreadPool>,
+    pub ray_caps: RayCapabilities,
+    pub(crate) pipelines: Arc<PipelineLibrary>,
+    pub(crate) pager: Option<SharedPagePool>,
+}
+
+/// Application-supplied world loader and assembler invoked on background transition threads.
+pub trait WorldLoader: Send + Sync {
+    fn load_target(&self, target: &str) -> Result<World>;
+    fn restore(&self, world: &mut World) -> Result<()>;
+    fn configure(&self, world: &World, ctx: &TransitionContext) -> Result<ConfiguredWorld>;
+}
+
+/// Built-in engine-only loader used when [`Engine::new`] runs without an experiment host.
+pub(crate) struct DefaultWorldLoader;
+
+impl WorldLoader for DefaultWorldLoader {
+    fn load_target(&self, target: &str) -> Result<World> {
+        if target == "demo" {
+            Ok(World::demo())
+        } else {
+            World::load(std::path::Path::new(target))
+        }
+    }
+
+    fn restore(&self, world: &mut World) -> Result<()> {
+        crate::animation::playback::restore(world)?;
+        crate::render::clusters::archive::restore_world(world)?;
+        hydrate_portals(world)
+    }
+
+    fn configure(&self, world: &World, ctx: &TransitionContext) -> Result<ConfiguredWorld> {
+        let mut schedule = Schedule::default();
+        crate::animation::playback::register(world, &mut schedule)?;
+        schedule.restore_clocks(world)?;
+        schedule.bind_transforms(world)?;
+        let technique: Arc<dyn Technique> = Arc::new(crate::render::Forward::default());
+        let materials = Arc::new(MaterialPrograms::default());
+        let mut shaders = Vec::new();
+        technique.prewarm_shaders(&mut shaders);
+        materials.prewarm_shaders(&mut shaders);
+        ctx.pipelines.warm_shaders(&shaders, &ctx.tasks)?;
+        Ok(ConfiguredWorld {
+            camera: Camera::fit(world)?,
+            camera_route: None,
+            materials,
+            schedule,
+            movement: MovementControls::default(),
+            technique,
+            post_mode: post::configured_mode(world)?,
+        })
+    }
 }
 
 /// Authored spatial sensor volume that preloads a target map on approach and switches seamlessly on entry.
@@ -118,6 +210,29 @@ pub fn spawn_portal(
     Ok(id)
 }
 
+/// Hydrate and validate serialized `MapPortal` components (including legacy `"lab.map_portal"` keys).
+pub fn hydrate_portals(world: &mut World) -> Result<()> {
+    let legacy_ids = world.entities.component_owners(LEGACY_MAP_PORTAL).to_vec();
+    for id in legacy_ids {
+        if let Some(raw) = world
+            .entities
+            .get_mut(&id)
+            .and_then(|e| e.components.remove(LEGACY_MAP_PORTAL))
+        {
+            let portal: MapPortal = serde_json::from_value(raw)?;
+            world.set_typed_component(id, MAP_PORTAL, portal);
+        }
+    }
+    world.hydrate_components::<MapPortal>(MAP_PORTAL)?;
+    for &id in world.entities.component_owners(MAP_PORTAL) {
+        if let Some(portal) = world.typed_component::<MapPortal>(id, MAP_PORTAL)? {
+            portal.validate()?;
+        }
+    }
+    enable_character_sensors_if_portals(world)?;
+    Ok(())
+}
+
 pub(crate) fn enable_character_sensors(world: &mut World) -> Result<()> {
     let actors = world.entities.component_owners(CHARACTER_BODY).to_vec();
     for actor in actors {
@@ -174,26 +289,12 @@ struct CarriedTraveler {
 pub(crate) struct PreparedScene {
     pub world: World,
     pub residency: Option<Residency>,
-    pub config: SceneConfiguration,
-}
-
-enum TransitionSource {
-    Target(String),
-    World(String, Box<World>),
-}
-
-impl TransitionSource {
-    fn label(&self) -> &str {
-        match self {
-            Self::Target(s) | Self::World(s, _) => s,
-        }
-    }
+    pub config: ConfiguredWorld,
 }
 
 struct SharedJob {
     target: String,
     dest: TransitionDestination,
-    from_named_target: bool,
     started: Instant,
     cancelled: AtomicBool,
     phase: Mutex<TransitionPhase>,
@@ -203,7 +304,7 @@ struct SharedJob {
 #[derive(Default)]
 pub(crate) struct MapTransition {
     job: Option<Arc<SharedJob>>,
-    commit_when_ready: bool,
+    pub(crate) commit_when_ready: bool,
     camera_inside_portals: BTreeSet<Id>,
 }
 
@@ -237,90 +338,35 @@ impl MapTransition {
 
     pub fn begin_preload(
         &mut self,
-        tasks: Arc<ThreadPool>,
-        ray_caps: RayCapabilities,
-        pipelines: Arc<PipelineLibrary>,
-        cluster_pager: SharedPagePool,
+        loader: Arc<dyn WorldLoader>,
+        ctx: TransitionContext,
         target: &str,
         dest: TransitionDestination,
     ) -> Result<()> {
         let target = target.trim();
         ensure!(!target.is_empty(), "missing target map name or path");
         if let Some(existing) = &self.job
-            && existing.from_named_target
             && existing.target == target
             && existing.dest == dest
             && !matches!(*existing.phase.lock().unwrap(), TransitionPhase::Failed(_))
         {
             return Ok(());
         }
-        self.spawn_worker(
-            tasks,
-            ray_caps,
-            pipelines,
-            cluster_pager,
-            TransitionSource::Target(target.to_owned()),
-            dest,
-            false,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn begin_world_switch(
-        &mut self,
-        tasks: Arc<ThreadPool>,
-        ray_caps: RayCapabilities,
-        pipelines: Arc<PipelineLibrary>,
-        cluster_pager: SharedPagePool,
-        label: impl Into<String>,
-        world: World,
-        dest: TransitionDestination,
-    ) -> Result<()> {
-        self.spawn_worker(
-            tasks,
-            ray_caps,
-            pipelines,
-            cluster_pager,
-            TransitionSource::World(label.into(), Box::new(world)),
-            dest,
-            true,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn spawn_worker(
-        &mut self,
-        tasks: Arc<ThreadPool>,
-        ray_caps: RayCapabilities,
-        pipelines: Arc<PipelineLibrary>,
-        cluster_pager: SharedPagePool,
-        source: TransitionSource,
-        dest: TransitionDestination,
-        commit_when_ready: bool,
-    ) -> Result<()> {
         self.cancel();
-        let from_named_target = matches!(source, TransitionSource::Target(_));
         let job = Arc::new(SharedJob {
-            target: source.label().to_owned(),
+            target: target.to_owned(),
             dest,
-            from_named_target,
             started: Instant::now(),
             cancelled: AtomicBool::new(false),
             phase: Mutex::new(TransitionPhase::Preloading),
             ready: Mutex::new(None),
         });
         let worker_job = job.clone();
+        let target_owned = target.to_owned();
         thread::Builder::new()
             .name("lab-map-load".into())
             .spawn(move || {
-                let outcome = prepare_background(
-                    &worker_job,
-                    source,
-                    &tasks,
-                    ray_caps,
-                    &pipelines,
-                    cluster_pager,
-                );
+                let outcome = prepare_background(&worker_job, loader.as_ref(), &target_owned, &ctx);
                 if worker_job.cancelled.load(Ordering::Acquire) {
                     return;
                 }
@@ -336,30 +382,24 @@ impl MapTransition {
                 }
             })?;
         self.job = Some(job);
-        self.commit_when_ready = commit_when_ready;
+        self.commit_when_ready = false;
         Ok(())
     }
 }
 
 fn prepare_background(
     job: &SharedJob,
-    source: TransitionSource,
-    tasks: &ThreadPool,
-    ray_caps: RayCapabilities,
-    pipelines: &PipelineLibrary,
-    cluster_pager: SharedPagePool,
+    loader: &dyn WorldLoader,
+    target: &str,
+    ctx: &TransitionContext,
 ) -> Result<PreparedScene> {
-    let mut world = match source {
-        TransitionSource::Target(ref target) => presets::load_target(target)?,
-        TransitionSource::World(_, world) => *world,
-    };
+    let mut world = loader.load_target(target)?;
     if job.cancelled.load(Ordering::Acquire) {
-        anyhow::bail!("cancelled");
+        bail!("cancelled");
     }
     world.validate()?;
-    SceneConfiguration::restore(&mut world)?;
-    let mut config =
-        SceneConfiguration::for_context(&world, tasks, ray_caps, pipelines, Some(cluster_pager))?;
+    loader.restore(&mut world)?;
+    let mut config = loader.configure(&world, ctx)?;
     apply_spawn_placement(&mut world, &mut config, &job.dest)?;
     let mut residency = Residency::open(&world)?;
     if let Some(rt) = &mut residency {
@@ -368,7 +408,7 @@ fn prepare_background(
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if job.cancelled.load(Ordering::Acquire) {
-                anyhow::bail!("cancelled");
+                bail!("cancelled");
             }
             rt.advance_drivers(&mut world, &views, &config.movement, 0.0)?;
             let c = rt.counts();
@@ -395,7 +435,7 @@ fn prepare_background(
 
 fn apply_spawn_placement(
     world: &mut World,
-    config: &mut SceneConfiguration,
+    config: &mut ConfiguredWorld,
     dest: &TransitionDestination,
 ) -> Result<()> {
     if let Some(origin) = dest.spawn_origin
@@ -457,7 +497,7 @@ fn capture_traveler(engine: &Engine) -> CarriedTraveler {
 
 fn apply_carried_traveler(
     world: &mut World,
-    config: &mut SceneConfiguration,
+    config: &mut ConfiguredWorld,
     dest: &TransitionDestination,
     traveler: CarriedTraveler,
 ) -> Result<()> {
@@ -481,14 +521,9 @@ fn apply_carried_traveler(
 }
 
 pub fn preload(engine: &mut Engine, target: &str, dest: TransitionDestination) -> Result<()> {
-    engine.transition.begin_preload(
-        engine.tasks.clone(),
-        engine.ray_caps,
-        engine.pipelines.clone(),
-        engine.cluster_pager.clone(),
-        target,
-        dest,
-    )
+    let loader = engine.effective_world_loader();
+    let ctx = engine.transition_context();
+    engine.transition.begin_preload(loader, ctx, target, dest)
 }
 
 pub fn begin_switch(
@@ -498,28 +533,6 @@ pub fn begin_switch(
 ) -> Result<TransitionOutcome> {
     preload(engine, target, dest)?;
     engine.transition.commit_when_ready = true;
-    if poll_and_commit(engine)? {
-        Ok(TransitionOutcome::Committed)
-    } else {
-        Ok(TransitionOutcome::Pending)
-    }
-}
-
-pub fn begin_world_switch(
-    engine: &mut Engine,
-    label: impl Into<String>,
-    world: World,
-    dest: TransitionDestination,
-) -> Result<TransitionOutcome> {
-    engine.transition.begin_world_switch(
-        engine.tasks.clone(),
-        engine.ray_caps,
-        engine.pipelines.clone(),
-        engine.cluster_pager.clone(),
-        label,
-        world,
-        dest,
-    )?;
     if poll_and_commit(engine)? {
         Ok(TransitionOutcome::Committed)
     } else {
@@ -560,7 +573,7 @@ pub(crate) fn poll_and_commit(engine: &mut Engine) -> Result<bool> {
         TransitionPhase::Failed(err) => {
             engine.transition.job = None;
             engine.transition.commit_when_ready = false;
-            anyhow::bail!(
+            bail!(
                 "background map transition to {:?} failed: {err}",
                 job.target
             )
@@ -575,8 +588,11 @@ pub(crate) fn commit_prepared(engine: &mut Engine, prepared: PreparedScene) -> R
     engine.audio.stop_all();
     engine.residency = prepared.residency;
     engine.world = Arc::new(world);
-    prepared.config.apply(engine);
     engine.reset_for_new_world();
+    if prepared.config.post_mode.is_none() {
+        engine.post.select(post::Mode::Off);
+    }
+    prepared.config.apply(engine);
     Ok(())
 }
 
@@ -704,11 +720,9 @@ mod tests {
         crate::render::clusters::prepare(&mut w)?;
         crate::render::clusters::set_region_bindings(
             &mut w,
-            &[crate::render::clusters::RegionClusterBinding {
-                tag: 1,
-                mesh: cube,
-                material: mat,
-            }],
+            &[crate::render::clusters::RegionClusterBinding::new(
+                1, cube, mat,
+            )],
         )?;
         let ground = Entity {
             name: "Ground".into(),
@@ -808,7 +822,7 @@ mod tests {
         )?;
         let _ = engine.tick(1. / 60., [64, 64])?;
         assert!(
-            engine.transition.status().is_some(),
+            engine.transition_status().is_some(),
             "outer portal radius must start background map preloading"
         );
 

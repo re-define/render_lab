@@ -3,9 +3,6 @@ use super::pose::TransformTRS;
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
-/// Built-in values for callers that need compile-time constants. Runtime transitions use the project defaults.
-pub use crate::config::builtin_presets::{DEFAULT_DECAY_RATE, DEFAULT_HORIZON_SECONDS};
-
 /// Critically damped spring offset preserving position and first-derivative velocity across a pose cut.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct InertialOffset {

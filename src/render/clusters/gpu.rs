@@ -1534,14 +1534,7 @@ mod region_tests {
         for id in instance_ids {
             world.entities.get_mut(&id).unwrap().instance = None;
         }
-        set_region_bindings(
-            &mut world,
-            &[RegionClusterBinding {
-                tag: 4,
-                mesh,
-                material,
-            }],
-        )?;
+        set_region_bindings(&mut world, &[RegionClusterBinding::new(4, mesh, material)])?;
         let camera = Camera::default();
         let mut snap = Snapshot::new(&world, camera, [96, 96], Default::default())?;
         assert_eq!(snap.scene.instances.len(), 0);

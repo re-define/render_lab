@@ -5,6 +5,7 @@ mod tests;
 mod triangles;
 
 pub(crate) use regional::RegionalCasters;
+pub use regional::{REGIONAL_VSM, RegionalVsmSettings};
 pub use triangles::TriangleCasters;
 
 use crate::{
@@ -191,6 +192,9 @@ impl VsmCore {
         let dirty = g.local_buffer("Dirty virtual shadow pages", SLOTS * 8);
         let args = g.input("Shadow page indirect commands", vec![0; 24]);
         let stats = stats.unwrap_or_else(|| g.input("VSM internal counters", vec![0; 116]));
+        for r in [requests, args, stats] {
+            g.prefer_local_buffer(r);
+        }
         let key = cfg.history_seed ^ generation.rotate_left(1);
         let tags = g.geometry_history("Physical shadow page identities", key, SLOTS * 16);
         let pool = g.geometry_history("Physical shadow depths", key ^ 1, SLOTS * TILE * TILE * 4);

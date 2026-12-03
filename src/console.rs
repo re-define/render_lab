@@ -1,10 +1,10 @@
 //! Shared debug commands for the GPUI console and integration tests.
 use crate::{
-    engine::Engine,
-    experiments::{self, cartoon, clusters, gaussian, ibl, motion, restir, texture, vegetation},
+    engine::{Engine, TransitionOutcome},
+    experiments::{self, cartoon, gaussian, motion, restir, texture, vegetation},
     import,
     render::{
-        Camera,
+        Camera, clusters, ibl,
         post::{DebugView, Mode},
     },
     rhi::PassReport,
@@ -308,10 +308,12 @@ impl Console {
             }
             "save" => engine.save_scene(Path::new(arg))?,
             "load" => {
+                experiments::ensure_world_loader(engine);
                 let world = World::load(Path::new(arg))?;
-                experiments::replace(engine, world)?;
+                engine.replace_world(world)?;
             }
             "open" | "map" => {
+                experiments::ensure_world_loader(engine);
                 let words: Vec<_> = arg.split_whitespace().collect();
                 match words.as_slice() {
                     [] | ["status"] => {
@@ -343,24 +345,24 @@ impl Console {
                     }
                     ["preload", rest @ ..] if !rest.is_empty() => {
                         let target = rest.join(" ");
-                        experiments::preload(engine, &target, Default::default())?;
+                        engine.preload_map(&target, Default::default())?;
                         return Ok(format!("Preloading map {target:?} in background"));
                     }
                     ["--sync", rest @ ..] if !rest.is_empty() => {
                         let target = rest.join(" ");
-                        experiments::replace_target(engine, &target)?;
+                        engine.replace_target(&target)?;
                         return Ok(format!(
                             "Opened {target:?} synchronously (epoch {})",
                             engine.world_epoch
                         ));
                     }
                     _ => {
-                        let outcome = experiments::begin_switch(engine, arg, Default::default())?;
+                        let outcome = engine.begin_map_switch(arg, Default::default())?;
                         return Ok(match outcome {
-                            experiments::TransitionOutcome::Committed => {
+                            TransitionOutcome::Committed => {
                                 format!("Switched to {arg:?} (epoch {})", engine.world_epoch)
                             }
-                            experiments::TransitionOutcome::Pending => {
+                            TransitionOutcome::Pending => {
                                 format!("Streaming transition to {arg:?} in background")
                             }
                         });

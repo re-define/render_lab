@@ -302,7 +302,7 @@ pub(super) fn build() -> Result<World> {
         Vec3::ONE,
     );
     w.entities.get_mut(&display).unwrap().skin_binding = Some(skin);
-    w.set_setting(display, super::super::composition::HIDDEN, true.into());
+    w.set_setting(display, crate::scene::HIDDEN, true.into());
     w.set_typed_component(
         owner,
         SETTING,

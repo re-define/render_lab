@@ -11,7 +11,6 @@ use crate::{
                 REGIONS_DIR, STREAM_MESH_TAG_BASE, estate_ground_height, regions_with_range,
             },
         },
-        library::dragon_mesh,
         primitives,
     },
     experiments::motion::silver::contact,
@@ -38,18 +37,56 @@ pub(super) struct CitadelPrototypes {
 
 pub(super) fn load_prototypes(w: &mut World) -> Result<CitadelPrototypes> {
     Ok(CitadelPrototypes {
-        spire: load_or_cook(ASTRAL_SPIRE_CLOD)?.spawn_into(w, "Astral Armillary Spire"),
-        arch: load_or_cook(CORINTHIAN_ARCH_CLOD)?.spawn_into(w, "Corinthian Colonnade Arch"),
-        obelisk: load_or_cook(RUNIC_OBELISK_CLOD)?.spawn_into(w, "Helical Runic Obelisk"),
-        shrine: load_or_cook(SANCTUARY_SHRINE_CLOD)?.spawn_into(w, "Sanctuary Sundial Shrine"),
-        medallion: load_or_cook(RELIEF_MEDALLION_CLOD)?
-            .spawn_into(w, "Corinthian Relief Medallion"),
-        banyan_wood: load_or_cook(SACRED_BANYAN_WOOD_CLOD)?.spawn_into(w, "Sacred Banyan Wood"),
-        banyan_canopy: load_or_cook(SACRED_BANYAN_CANOPY_CLOD)?
-            .spawn_into(w, "Sacred Banyan Canopy"),
-        pine_wood: load_or_cook(IMPERIAL_PINE_WOOD_CLOD)?.spawn_into(w, "Imperial Pine Wood"),
-        pine_canopy: load_or_cook(IMPERIAL_PINE_CANOPY_CLOD)?.spawn_into(w, "Imperial Pine Canopy"),
-        fern: load_or_cook(BLOSSOM_FERN_CLOD)?.spawn_into(w, "Multi-Pinnate Blossom Fern"),
+        spire: load_or_cook(ASTRAL_SPIRE_CLOD)?.spawn_archived(
+            w,
+            "Astral Armillary Spire",
+            ASTRAL_SPIRE_CLOD,
+        ),
+        arch: load_or_cook(CORINTHIAN_ARCH_CLOD)?.spawn_archived(
+            w,
+            "Corinthian Colonnade Arch",
+            CORINTHIAN_ARCH_CLOD,
+        ),
+        obelisk: load_or_cook(RUNIC_OBELISK_CLOD)?.spawn_archived(
+            w,
+            "Helical Runic Obelisk",
+            RUNIC_OBELISK_CLOD,
+        ),
+        shrine: load_or_cook(SANCTUARY_SHRINE_CLOD)?.spawn_archived(
+            w,
+            "Sanctuary Sundial Shrine",
+            SANCTUARY_SHRINE_CLOD,
+        ),
+        medallion: load_or_cook(RELIEF_MEDALLION_CLOD)?.spawn_archived(
+            w,
+            "Corinthian Relief Medallion",
+            RELIEF_MEDALLION_CLOD,
+        ),
+        banyan_wood: load_or_cook(SACRED_BANYAN_WOOD_CLOD)?.spawn_archived(
+            w,
+            "Sacred Banyan Wood",
+            SACRED_BANYAN_WOOD_CLOD,
+        ),
+        banyan_canopy: load_or_cook(SACRED_BANYAN_CANOPY_CLOD)?.spawn_archived(
+            w,
+            "Sacred Banyan Canopy",
+            SACRED_BANYAN_CANOPY_CLOD,
+        ),
+        pine_wood: load_or_cook(IMPERIAL_PINE_WOOD_CLOD)?.spawn_archived(
+            w,
+            "Imperial Pine Wood",
+            IMPERIAL_PINE_WOOD_CLOD,
+        ),
+        pine_canopy: load_or_cook(IMPERIAL_PINE_CANOPY_CLOD)?.spawn_archived(
+            w,
+            "Imperial Pine Canopy",
+            IMPERIAL_PINE_CANOPY_CLOD,
+        ),
+        fern: load_or_cook(BLOSSOM_FERN_CLOD)?.spawn_archived(
+            w,
+            "Multi-Pinnate Blossom Fern",
+            BLOSSOM_FERN_CLOD,
+        ),
     })
 }
 
@@ -222,23 +259,8 @@ pub(super) fn spawn_monuments(
         }
     }
 
-    let dragon_raw = dragon_mesh()?;
-    let (d_min, d_max) = dragon_raw.positions.iter().fold(
-        (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
-        |(lo, hi), &p| (lo.min(Vec3::from(p)), hi.max(Vec3::from(p))),
-    );
-    let dragon_scale = 4.2 / (d_max.y - d_min.y).max(0.01);
-    let dragon_base_pivot = Vec3::new(
-        (d_min.x + d_max.x) * 0.5,
-        d_min.y,
-        (d_min.z + d_max.z) * 0.5,
-    );
-    let dragon_id = w.spawn(Entity {
-        name: "Stanford Dragon Guardian geometry".into(),
-        mesh: Some(Arc::new(dragon_raw)),
-        ..Default::default()
-    });
-    meshes_to_cluster.insert(dragon_id);
+    let (dragon_id, dragon_scale, dragon_base_pivot) =
+        primitives::spawn_dragon_clod(w, "Stanford Dragon Guardian geometry")?;
 
     let pedestal_mesh = w.spawn(Entity {
         name: "Dragon guardian pedestal mesh".into(),
@@ -346,10 +368,8 @@ pub(super) fn attach_streaming(
     let bindings: Vec<_> = prototypes
         .into_iter()
         .enumerate()
-        .map(|(index, (mesh, material))| RegionClusterBinding {
-            tag: STREAM_MESH_TAG_BASE + index as u64,
-            mesh,
-            material,
+        .map(|(index, (mesh, material))| {
+            RegionClusterBinding::new(STREAM_MESH_TAG_BASE + index as u64, mesh, material)
         })
         .collect();
     clusters::set_region_bindings(w, &bindings)?;

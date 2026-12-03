@@ -437,11 +437,7 @@ fn mixed_lighting_combines_material_bins_and_keeps_live_scene_on_failed_load() -
     let env = invalid
         .entities
         .values_mut()
-        .find_map(|entity| {
-            entity
-                .components
-                .get_mut(render_lab::experiments::ibl::SETTING)
-        })
+        .find_map(|entity| entity.components.get_mut(render_lab::render::ibl::SETTING))
         .unwrap();
     *env = serde_json::json!("invalid environment settings");
     assert!(render_lab::experiments::replace(&mut engine, invalid).is_err());
@@ -508,7 +504,7 @@ fn mixed_lighting_combines_material_bins_and_keeps_live_scene_on_failed_load() -
     let saved = tempfile::tempdir()?;
     let path = saved.path().join("lighting.scene");
     for (remove, expected_direct) in [
-        (render_lab::experiments::ibl::SETTING, true),
+        (render_lab::render::ibl::SETTING, true),
         (render_lab::experiments::restir::SETTING, false),
     ] {
         let mut candidate = (*world).clone();

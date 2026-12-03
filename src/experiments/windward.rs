@@ -1,15 +1,21 @@
 //! Windward Reach, a continuous tidal causeway with cell-local terrain, signals and a walking character.
-mod coast;
+pub(crate) mod coast;
 pub mod residents;
-mod shadows;
 use super::assembly::{Primary, Registration};
 use crate::{
-    assets::{citadel as heritage, primitives},
+    assets::{
+        citadel as heritage,
+        primitives::{
+            self, BASALT_ARCHIVE_URI, load_or_cook_basalt_ridge, model, spawn_material, spawn_mesh,
+            stone_pattern, surface_texture, taper,
+        },
+    },
     movement::character::CharacterBody,
     physics::BoxCollider,
     render::{
         Camera, CameraRoute,
-        clusters::{self, RegionClusterBinding, archive},
+        clusters::{self, RegionClusterBinding},
+        vsm::{REGIONAL_VSM, RegionalVsmSettings},
     },
     scene::{
         Entity, Id, Instance, Interpolation, Light, Material, Mesh, MotionPolicy, Track,
@@ -23,9 +29,6 @@ use serde::{Deserialize, Serialize};
 use std::{path::Path, sync::Arc};
 
 const SETTING: &str = "lab.windward_reach";
-const RIDGE: &str = "lab.windward_reach.basalt";
-const ARCHIVE: &str = "lab.windward_reach.clod";
-pub(super) const FAR_DISTRICTS: &str = "lab.windward.far_districts";
 #[derive(Serialize, Deserialize, Clone, Copy)]
 #[serde(deny_unknown_fields)]
 struct Settings {
@@ -80,8 +83,6 @@ pub(super) const MODULE: Registration = Registration {
         )?;
         cfg.validate()?;
         residents::install(&mut a.schedule)?;
-        shadows::install(w, a)?;
-        coast::install(a);
         a.camera = Some(camera(0.));
         a.camera_route = Some(CameraRoute {
             seconds: cfg.tour_seconds,
@@ -126,90 +127,6 @@ pub fn camera(progress: f32) -> Camera {
         near_floor: 0.12,
     }
 }
-fn model(center: Vec3, size: Vec3) -> Mat4 {
-    Mat4::from_scale_rotation_translation(size, Quat::IDENTITY, center)
-}
-fn material(w: &mut World, name: &str, color: [f32; 3], metal: f32, rough: f32) -> Id {
-    w.spawn(Entity {
-        name: name.into(),
-        material: Some(Material {
-            base_color: [color[0], color[1], color[2], 1.],
-            metallic: metal,
-            roughness: rough,
-            ..Default::default()
-        }),
-        ..Default::default()
-    })
-}
-fn mesh(w: &mut World, name: &str, source: Mesh) -> Id {
-    w.spawn(Entity {
-        name: name.into(),
-        mesh: Some(Arc::new(source)),
-        ..Default::default()
-    })
-}
-fn surface_texture(w: &mut World, id: Id, name: &str, pixels: impl Fn(f32, f32) -> [u8; 3]) {
-    const N: u32 = 512;
-    let mut rgba = Vec::with_capacity((N * N * 4) as usize);
-    for y in 0..N {
-        for x in 0..N {
-            rgba.extend(pixels(
-                (x as f32 + 0.5) / N as f32,
-                (y as f32 + 0.5) / N as f32,
-            ));
-            rgba.push(255);
-        }
-    }
-    let texture = w.spawn(Entity {
-        name: name.into(),
-        texture: Some(Arc::new(crate::scene::Texture {
-            width: N,
-            height: N,
-            rgba,
-        })),
-        ..Default::default()
-    });
-    w.entities
-        .get_mut(&id)
-        .unwrap()
-        .material
-        .as_mut()
-        .unwrap()
-        .texture = Some(texture);
-}
-
-fn stone(u: f32, v: f32) -> [u8; 3] {
-    let row = (v * 52.).floor() as u32;
-    let x = u * 36. + if row.is_multiple_of(2) { 0. } else { 0.5 };
-    let y = v * 52.;
-    let seed = (x.floor() as u32 % 36).wrapping_mul(1973) ^ row.wrapping_mul(9277);
-    let grain = (u * 1_431. + v * 3_277.).sin() * (v * 4_715. - u * 591.).cos();
-    let weather = (u * std::f32::consts::TAU * 3. + (v * std::f32::consts::TAU * 2.).sin()).cos();
-    let edge = x
-        .fract()
-        .min(1. - x.fract())
-        .min(0.5 * y.fract().min(1. - y.fract()));
-    let mortar = (edge / 0.055).clamp(0., 1.);
-    let shade = 151. + (seed.wrapping_mul(2654435761) >> 27) as f32 + grain * 4. + weather * 5.;
-    let shoulder = u.min(1. - u);
-    let track = (u - 0.095).abs().min((u - 0.142).abs());
-    if track < 0.0026 {
-        return [83, 84, 80];
-    }
-    if (0.073..0.162).contains(&u) && (v * 19.).fract() < 0.11 {
-        return [105, 95, 82];
-    }
-    if (shoulder - 0.19).abs() < 0.004 {
-        return [193, 183, 153];
-    }
-    let shade = shade - if shoulder < 0.19 { 15. } else { 0. };
-    [
-        (shade + 10.) * mortar + 116. * (1. - mortar),
-        (shade + 6.) * mortar + 118. * (1. - mortar),
-        shade * mortar + 116. * (1. - mortar),
-    ]
-    .map(|v| v as u8)
-}
 
 fn sea_height(x: f32, z: f32) -> f32 {
     let a = std::f32::consts::TAU / 32.;
@@ -218,7 +135,7 @@ fn sea_height(x: f32, z: f32) -> f32 {
         + 0.022 * (a * (11. * x + 2. * z)).cos()
 }
 
-fn water_tile(n: u32) -> Mesh {
+pub(crate) fn water_tile(n: u32) -> Mesh {
     let mut m = Mesh {
         positions: vec![],
         indices: vec![],
@@ -250,99 +167,6 @@ fn water_tile(n: u32) -> Mesh {
         }
     }
     m
-}
-
-/// Revolved profile with flat caps, centered at the origin and one metre high and wide.
-fn taper(top_radius: f32) -> Mesh {
-    let mut m = Mesh {
-        positions: vec![],
-        indices: vec![],
-        normals: vec![],
-        uv: vec![],
-        joints: vec![],
-        weights: vec![],
-    };
-    let n = 24u32;
-    for i in 0..=n {
-        let a = std::f32::consts::TAU * i as f32 / n as f32;
-        let (s, c) = a.sin_cos();
-        for (radius, y) in [(0.5, -0.5), (top_radius, 0.5)] {
-            m.positions.push([radius * c, y, radius * s]);
-            m.normals
-                .push(Vec3::new(c, 0.5 - top_radius, s).normalize().into());
-        }
-        if i < n {
-            let k = i * 2;
-            m.indices.extend([k, k + 1, k + 2, k + 2, k + 1, k + 3]);
-        }
-    }
-    for (y, r, up) in [(-0.5, 0.5, false), (0.5, top_radius, true)] {
-        let center = m.positions.len() as u32;
-        m.positions.push([0., y, 0.]);
-        m.normals.push([0., if up { 1. } else { -1. }, 0.]);
-        for i in 0..=n {
-            let a = std::f32::consts::TAU * i as f32 / n as f32;
-            m.positions.push([r * a.cos(), y, r * a.sin()]);
-            m.normals.push(m.normals[center as usize]);
-            if i < n {
-                let k = center + 1 + i;
-                m.indices.extend(if up {
-                    [center, k + 1, k]
-                } else {
-                    [center, k, k + 1]
-                });
-            }
-        }
-    }
-    m
-}
-fn ridge_height(x: f32, z: f32) -> f32 {
-    let a = x * std::f32::consts::TAU;
-    let hill = (std::f32::consts::PI * z).sin().max(0.);
-    hill * (0.48
-        + 0.16 * (a + 3. * z).sin()
-        + 0.09 * (3. * a - 6. * z).cos()
-        + 0.055 * (11. * a + 26. * z).sin()
-        + 0.025 * (23. * a - 49. * z).cos())
-}
-fn rocky_tile(n: u32) -> Mesh {
-    let height = ridge_height;
-    let mut geom = primitives::cube();
-    geom.positions.clear();
-    geom.normals.clear();
-    geom.indices.clear();
-    geom.uv.clear();
-    for j in 0..=n {
-        for i in 0..=n {
-            let (x, z) = (i as f32 / n as f32, j as f32 / n as f32);
-            let h = 0.0005;
-            geom.positions.push([x - 0.5, height(x, z), z - 0.5]);
-            geom.normals.push(
-                Vec3::new(
-                    height(x - h, z) - height(x + h, z),
-                    2. * h,
-                    height(x, z - h) - height(x, z + h),
-                )
-                .normalize()
-                .into(),
-            );
-            geom.uv.push([x, z]);
-            if i < n && j < n {
-                let a = j * (n + 1) + i;
-                geom.indices
-                    .extend([a, a + n + 1, a + 1, a + 1, a + n + 1, a + n + 2]);
-            }
-        }
-    }
-    geom
-}
-fn ridge_asset(dir: &Path) -> Result<archive::CookedAsset> {
-    std::fs::create_dir_all(dir)?;
-    let path = dir.join("basalt-v2.clod");
-    if !path.try_exists()? {
-        archive::cook_and_save(&path, rocky_tile(64), None, false)?;
-    }
-    archive::load(&path)
 }
 
 // Prototype indices match the regional bindings below. The coarse pass receives independent material parts.
@@ -524,29 +348,6 @@ impl CoastCell<'_> {
 }
 fn restore(w: &mut World) -> Result<()> {
     residents::register_proxy_motion(w);
-    for id in w.entities.component_owners(ARCHIVE).to_vec() {
-        let path = w.entities[&id].components[ARCHIVE]
-            .as_str()
-            .context("invalid Windward asset archive")?;
-        ensure!(
-            COAST_ARCHIVES.contains(&path),
-            "unknown Windward asset archive {path}"
-        );
-        let asset = heritage::load_or_cook(path)?;
-        let row = w.entities.get_mut(&id).unwrap();
-        row.mesh = Some(asset.mesh);
-        row.meshlets = Some(asset.meshlets);
-        row.hierarchy = Some(asset.hierarchy);
-        row.plant = asset.plant;
-    }
-    let Some((id, _)) = w.first_raw_component(RIDGE) else {
-        anyhow::bail!("causeway has no basalt asset")
-    };
-    let asset = ridge_asset(&crate::assets::cache_dir().join("windward-reach"))?;
-    let e = w.entities.get_mut(&id).unwrap();
-    e.mesh = Some(asset.mesh);
-    e.hierarchy = Some(asset.hierarchy);
-    e.meshlets = Some(asset.meshlets);
     Ok(())
 }
 const COAST_ARCHIVES: [&str; 6] = [
@@ -566,35 +367,48 @@ pub fn scene() -> Result<World> {
     build(cfg, &crate::assets::cache_dir().join("windward-reach"))
 }
 fn build(cfg: Settings, dir: &Path) -> Result<World> {
+    let shadow_cfg: RegionalVsmSettings = crate::config::module(
+        "windward-shadows.json",
+        include_str!("../../config/windward-shadows.json"),
+    )?;
+    shadow_cfg.validate()?;
     let mut w = World::default();
     w.region_origin = cfg.origin;
     w.spawn(Entity {
         name: "Windward Reach".into(),
-        components: [(SETTING.into(), serde_json::to_value(cfg)?)].into(),
+        components: [
+            (SETTING.into(), serde_json::to_value(cfg)?),
+            (REGIONAL_VSM.into(), serde_json::to_value(shadow_cfg)?),
+        ]
+        .into(),
         ..Default::default()
     });
     let mut block = primitives::cube();
     block.uv = [[0., 0.], [1., 0.], [1., 1.], [0., 1.]].repeat(6);
-    let cube = mesh(&mut w, "Causeway masonry", block);
-    let water_mesh = mesh(&mut w, "Wind ruffles, 32 m wave tile", water_tile(28));
-    let tower = mesh(&mut w, "Tapered lighthouse masonry", taper(0.425));
-    let rim = mesh(&mut w, "Lighthouse gallery", taper(0.5));
-    let roof = mesh(&mut w, "Conical lantern roof", taper(0.065));
-    let high = ridge_asset(dir)?.spawn_into(&mut w, "Stratified basalt headland");
-    w.entities
-        .get_mut(&high)
-        .unwrap()
-        .components
-        .insert(RIDGE.into(), true.into());
-    let road = material(
+    let cube = spawn_mesh(&mut w, "Causeway masonry", block);
+    let water_mesh = spawn_mesh(&mut w, "Wind ruffles, 32 m wave tile", water_tile(28));
+    let tower = spawn_mesh(&mut w, "Tapered lighthouse masonry", taper(0.425));
+    let rim = spawn_mesh(&mut w, "Lighthouse gallery", taper(0.5));
+    let roof = spawn_mesh(&mut w, "Conical lantern roof", taper(0.065));
+    let high = load_or_cook_basalt_ridge()?.spawn_archived(
+        &mut w,
+        "Stratified basalt headland",
+        BASALT_ARCHIVE_URI,
+    );
+    let road = spawn_material(
         &mut w,
         "Weathered granite pavers",
         [0.75, 0.76, 0.69],
         0.,
         0.82,
     );
-    surface_texture(&mut w, road, "Salt-worn staggered granite sets", stone);
-    let sea = material(&mut w, "Tidal inlet", [0.045, 0.37, 0.48], 0.15, 0.22);
+    surface_texture(
+        &mut w,
+        road,
+        "Salt-worn staggered granite sets",
+        stone_pattern,
+    );
+    let sea = spawn_material(&mut w, "Tidal inlet", [0.045, 0.37, 0.48], 0.15, 0.22);
     surface_texture(&mut w, sea, "Tidal wavelets", |u, v| {
         let a = std::f32::consts::TAU;
         let swell = (a * (11. * u + 29. * v) + 2. * (a * (4. * v - u)).sin()).sin();
@@ -606,26 +420,26 @@ fn build(cfg: Settings, dir: &Path) -> Result<World> {
         ]
         .map(|v| v as u8)
     });
-    let basalt = material(&mut w, "Weathered basalt", [0.21, 0.28, 0.26], 0., 0.82);
-    let copper = material(
+    let basalt = spawn_material(&mut w, "Weathered basalt", [0.21, 0.28, 0.26], 0., 0.82);
+    let copper = spawn_material(
         &mut w,
         "Oxide-red navigation steel",
         [0.78, 0.18, 0.055],
         0.36,
         0.45,
     );
-    let enamel = material(&mut w, "Ivory limewash", [0.92, 0.82, 0.59], 0.04, 0.59);
-    let dark = material(&mut w, "Cast-iron gallery", [0.09, 0.13, 0.16], 0.44, 0.46);
-    let amber = material(&mut w, "Amber lantern glass", [1., 0.64, 0.18], 0.18, 0.22);
-    let wood = material(&mut w, "Maritime pine bark", [0.26, 0.19, 0.12], 0., 0.88);
-    let needle = material(
+    let enamel = spawn_material(&mut w, "Ivory limewash", [0.92, 0.82, 0.59], 0.04, 0.59);
+    let dark = spawn_material(&mut w, "Cast-iron gallery", [0.09, 0.13, 0.16], 0.44, 0.46);
+    let amber = spawn_material(&mut w, "Amber lantern glass", [1., 0.64, 0.18], 0.18, 0.22);
+    let wood = spawn_material(&mut w, "Maritime pine bark", [0.26, 0.19, 0.12], 0., 0.88);
+    let needle = spawn_material(
         &mut w,
         "Blue-green pine needles",
         [0.09, 0.26, 0.175],
         0.,
         0.83,
     );
-    let leaf = material(
+    let leaf = spawn_material(
         &mut w,
         "Saltwind banyan foliage",
         [0.23, 0.37, 0.13],
@@ -659,16 +473,10 @@ fn build(cfg: Settings, dir: &Path) -> Result<World> {
         .iter()
         .zip([wood, needle, wood, leaf, carved, carved])
     {
-        let asset = heritage::load_or_cook(path)?;
-        let id = asset.spawn_into(&mut w, path);
-        w.entities
-            .get_mut(&id)
-            .unwrap()
-            .components
-            .insert(ARCHIVE.into(), path.into());
+        let id = heritage::load_or_cook(path)?.spawn_archived(&mut w, path, path);
         bindings.push((id, mat));
     }
-    let earth = material(
+    let earth = spawn_material(
         &mut w,
         "Salt meadow and weathered sandstone",
         [0.78, 0.83, 0.76],
@@ -704,10 +512,14 @@ fn build(cfg: Settings, dir: &Path) -> Result<World> {
         &bindings
             .iter()
             .enumerate()
-            .map(|(i, &(mesh, material))| RegionClusterBinding {
-                tag: i as u64 + 1,
-                mesh,
-                material,
+            .map(|(i, &(mesh, material))| {
+                let tag = i as u64 + 1;
+                RegionClusterBinding {
+                    tag,
+                    mesh,
+                    material,
+                    cast_shadows: !terrain_tag(tag),
+                }
             })
             .collect::<Vec<_>>(),
     )?;

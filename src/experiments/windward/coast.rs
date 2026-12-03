@@ -1,7 +1,7 @@
 //! Shared harbor prototypes, cell placement and the coastal horizon.
 use super::*;
 
-mod buildings;
+pub(crate) mod buildings;
 
 fn hash(x: u32, z: i64, n: u32) -> u32 {
     let mut h = x.wrapping_mul(0x7feb352d)
@@ -16,7 +16,7 @@ fn unit(h: u32) -> f32 {
     (h >> 8) as f32 / 16_777_216.
 }
 
-pub(super) fn heath(u: f32, v: f32) -> [u8; 3] {
+pub(crate) fn heath(u: f32, v: f32) -> [u8; 3] {
     // Periodic noise keeps both triangles and neighboring cells on the same texture seam.
     let noise = |scale: i32| {
         let (x, y) = (u * scale as f32, v * scale as f32);
@@ -296,7 +296,7 @@ pub(super) fn assets(w: &mut World, ground_material: Id) -> Vec<(Id, Id)> {
         ),
     ]
     .into_iter()
-    .map(|(name, source, material)| (mesh(w, name, source), material))
+    .map(|(name, source, material)| (spawn_mesh(w, name, source), material))
     .collect()
 }
 
@@ -321,9 +321,9 @@ pub(super) fn horizon(
             .clone(),
         ..Default::default()
     });
-    w.spawn(Entity {name:"Harbor far-field visibility".into(),components:[(FAR_DISTRICTS.into(),
-        serde_json::json!({"material":distant_material,"radius":cfg.visual_radius,"length":district_cells as f32*32.,
-                "horizon":cfg.haze.end_m * 3.}))].into(),..Default::default()});
+    let hlod_setting = serde_json::to_value(crate::scene::regions::RegionalHlod {
+        horizon: cfg.haze.end_m * 3.,
+    })?;
     for start in (0..cfg.length_cells).step_by(district_cells as usize) {
         let end = (start + district_cells).min(cfg.length_cells);
         let nx = end - start;
@@ -377,7 +377,8 @@ pub(super) fn horizon(
                     if let Some(asset) = &silhouettes[tag as usize - 1] {
                         let first = scenery.positions.len() as u32;
                         let normal = glam::Mat3::from_mat4(xf).inverse().transpose();
-                        let key = ((x - start) * 65 + (z + 32) as u32) as f32;
+                        let key =
+                            crate::scene::regions::pack_hlod_cell((x - start) as i32, z as i32);
                         for ((p, n), uv) in
                             asset.positions.iter().zip(&asset.normals).zip(&asset.uv)
                         {
@@ -410,20 +411,22 @@ pub(super) fn horizon(
                 }
             }
         }
-        let heightfield = mesh(w, "Coast horizon land", surface);
-        let distant_props = mesh(w, "Coast horizon silhouette geometry", scenery);
-        for (name, m, material, transform) in [
+        let heightfield = spawn_mesh(w, "Coast horizon land", surface);
+        let distant_props = spawn_mesh(w, "Coast horizon silhouette geometry", scenery);
+        for (name, m, material, transform, is_hlod) in [
             (
                 "Coast horizon hills",
                 heightfield,
                 earth,
                 Mat4::from_translation(Vec3::X * west),
+                false,
             ),
             (
                 "Coast horizon settlement and woodland",
                 distant_props,
                 distant_material,
                 Mat4::from_translation(Vec3::X * west),
+                true,
             ),
             (
                 "Coast horizon water",
@@ -433,6 +436,7 @@ pub(super) fn horizon(
                     Vec3::new(west + length / 2., -1.80, 16.),
                     Vec3::new(length, 0.1, (2 * cfg.half_width_cells + 1) as f32 * 32.),
                 ),
+                false,
             ),
             (
                 "Coast horizon quay",
@@ -442,13 +446,22 @@ pub(super) fn horizon(
                     Vec3::new(west + length / 2., -0.90, 16.),
                     Vec3::new(length, 1.4, 32.),
                 ),
+                false,
             ),
         ] {
+            let mut components: crate::scene::ComponentSet =
+                [(crate::render::vsm::RECEIVER_ONLY.into(), true.into())].into();
+            if is_hlod {
+                components.insert(
+                    crate::scene::regions::REGIONAL_HLOD.into(),
+                    hlod_setting.clone(),
+                );
+            }
             w.spawn(Entity {
                 name: name.into(),
                 local: transform,
                 instance: Some(Instance::new(m, Some(material))),
-                components: [(crate::render::vsm::RECEIVER_ONLY.into(), true.into())].into(),
+                components,
                 ..Default::default()
             });
         }
@@ -530,82 +543,6 @@ pub(super) fn check_tour_clearance(world: &World) -> Result<()> {
     ensure!(nearest >= 0.38, "camera intersects shore");
     eprintln!("Windward route closest static mesh bound/terrain: {nearest:.3} m");
     Ok(())
-}
-
-pub(super) fn install(a: &mut super::super::assembly::Assembly) {
-    use super::super::composition::SurfaceRoute;
-    use crate::rdg::Shader;
-    use crate::render::{self, Forward, Geometry, MotionSource, SurfaceBuffers};
-    a.visibility.route(
-        Arc::new(Forward::default()),
-        SurfaceRoute {
-            name: "Coastal district silhouettes",
-            owns: |s, i| {
-                i.material.is_some_and(|m| {
-                    s.scene
-                        .setting(FAR_DISTRICTS)
-                        .and_then(|v| v["material"].as_u64())
-                        == Some(m.0)
-                })
-            },
-            draw: |g, t, s, i, _| {
-                let cfg = s
-                    .scene
-                    .setting(FAR_DISTRICTS)
-                    .context("missing far district setting")?;
-                let eye = i.model.inverse().transform_point3(s.camera.eye());
-                let length = cfg["length"].as_f64().context("missing district length")? as f32;
-                let horizon = cfg["horizon"]
-                    .as_f64()
-                    .context("missing horizon distance")? as f32;
-                if eye.x < -horizon || eye.x > length + horizon {
-                    return Ok(());
-                }
-                let radius = cfg["radius"].as_f64().context("missing district radius")? as f32;
-                let source = &s.scene.meshes[&i.mesh].mesh;
-                let (vertices, faces) = s.scene.mesh_cache.rigid_streams(i.mesh, source, g);
-                let surface = SurfaceBuffers::new(
-                    vertices,
-                    faces,
-                    (source.indices.len() / 3).try_into()?,
-                    i.model,
-                );
-                let material = t.material(s, i, i.model)?;
-                let history = s.surface_history(i)?;
-                let motion = history
-                    .as_ref()
-                    .and_then(|h| h.previous_model)
-                    .map_or(MotionSource::Unavailable, |prev| {
-                        MotionSource::rigid(i.model, prev)
-                    });
-                let item = t.register_scene(
-                    s,
-                    i,
-                    material,
-                    Geometry {
-                        vertices: surface.vertex_address(),
-                        indices: faces,
-                        clusters: None,
-                        pages: None,
-                    },
-                    history.map(|h| (h, motion)),
-                )?;
-                render::raster_surface(
-                    g,
-                    t,
-                    s,
-                    &surface,
-                    item,
-                    Shader::Mesh(
-                        render::spirv!("district.mesh"),
-                        render::spirv!("visibility.frag"),
-                    ),
-                    bytemuck::cast_slice(&[eye.x, eye.z, radius]),
-                );
-                Ok(())
-            },
-        },
-    );
 }
 
 #[cfg(test)]

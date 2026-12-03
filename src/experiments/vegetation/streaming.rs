@@ -76,10 +76,7 @@ pub(in crate::experiments) const MODULE: Registration = Registration {
     },
 };
 mod world;
-pub use world::{
-    DEFAULT_NPCS, DEFAULT_PIXEL_ERROR, MAX_NPCS, woodland, woodland_camera, woodland_defaults,
-    woodland_population,
-};
+pub use world::{MAX_NPCS, woodland, woodland_camera, woodland_defaults, woodland_population};
 #[derive(Clone, Copy)]
 struct OakView {
     frame: Resource,

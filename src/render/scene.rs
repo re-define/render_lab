@@ -114,6 +114,19 @@ pub enum GeometryPath {
     ClusterLod,
 }
 
+pub(super) fn parse_regional_hlod(entity: &Entity) -> Option<f32> {
+    entity
+        .components
+        .get(crate::scene::regions::REGIONAL_HLOD)
+        .and_then(|v| {
+            v.get("horizon")
+                .and_then(Value::as_f64)
+                .or_else(|| v.as_f64())
+        })
+        .map(|h| h as f32)
+        .filter(|h| h.is_finite() && *h > 0.)
+}
+
 #[derive(Clone)]
 pub struct RenderInstance {
     pub id: Id,
@@ -126,6 +139,7 @@ pub struct RenderInstance {
     pub palette: Option<Arc<[Mat4]>>,
     pub palette_root: Mat4,
     pub(crate) emitter: bool,
+    pub(crate) regional_hlod: Option<f32>,
     skinned: bool,
     /// Revision of the resolved world matrix as seen by this extractor.
     pub transform_version: u64,
@@ -153,6 +167,7 @@ impl RenderInstance {
             palette,
             palette_root,
             emitter: entities.has_component(transform.id, crate::scene::EMITTER),
+            regional_hlod: parse_regional_hlod(entity),
             skinned: entity.skin_binding.is_some(),
             transform_version: transform.version,
         }
@@ -162,7 +177,11 @@ impl RenderInstance {
     }
 
     pub fn geometry_path(&self, asset: &MeshAsset, cluster_lod: bool) -> GeometryPath {
-        if cluster_lod && !self.skinned && asset.clustered(self.outline) {
+        if cluster_lod
+            && !self.skinned
+            && self.regional_hlod.is_none()
+            && asset.clustered(self.outline)
+        {
             GeometryPath::ClusterLod
         } else {
             GeometryPath::Ordinary
@@ -507,6 +526,7 @@ impl SceneExtractor {
                         && prior.transform_version == next.transform_version
                         && prior.outline == next.outline
                         && prior.emitter == next.emitter
+                        && prior.regional_hlod == next.regional_hlod
                         && prior.skinned == next.skinned
                         && prior.palette_root == next.palette_root
                         && same_arc(&prior.palette, &next.palette)

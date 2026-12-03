@@ -86,7 +86,7 @@ fn reload_and_different_outer_cadences_preserve_pose_and_history() -> Result<()>
     let owner = w.first_raw_component(SETTING).unwrap().0;
     let binding = Binding::new(&w, owner)?;
     command(&mut w, "view guides")?;
-    let hidden = super::super::composition::HIDDEN;
+    let hidden = crate::scene::HIDDEN;
     assert!(
         !w.entities[&binding.mount.display]
             .components

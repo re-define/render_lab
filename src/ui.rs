@@ -409,7 +409,7 @@ impl Render for Studio {
                 details = details.child(format!("{name}   {n}"));
             }
         }
-        let key = render_lab::experiments::clusters::VISUALIZE;
+        let key = render_lab::render::clusters::VISUALIZE;
         let entities = &self.engine.world.entities;
         let visualize = entities.component_owners(key).iter().any(|&id| {
             self.engine
@@ -471,10 +471,7 @@ impl Render for Studio {
             }
         }
         if visualize {
-            for (i, &color) in render_lab::experiments::clusters::LOD_COLORS
-                .iter()
-                .enumerate()
-            {
+            for (i, &color) in render_lab::render::clusters::LOD_COLORS.iter().enumerate() {
                 let name = if i == 9 {
                     "L9+".to_owned()
                 } else {

@@ -3,7 +3,7 @@ use super::*;
 // UV.x selects a physical paint/wood/stone entry, so each landmark is a single cluster instance.
 #[derive(Clone, Copy)]
 #[repr(usize)]
-enum Finish {
+pub(crate) enum Finish {
     Plaster,
     Timber,
     Tile,
@@ -32,7 +32,7 @@ const COLORS: [[f32; 3]; 12] = [
     [0.45, 0.63, 0.69],
     [0.11, 0.22, 0.13],
 ];
-pub(super) fn palette(w: &mut World) -> Id {
+pub(crate) fn palette(w: &mut World) -> Id {
     let entries = COLORS
         .iter()
         .enumerate()
@@ -47,7 +47,7 @@ pub(super) fn palette(w: &mut World) -> Id {
         .collect::<Vec<_>>();
     primitives::spawn_surface_palette(w, "Windward harbor surfaces", COLORS.len(), &entries)
 }
-pub(super) struct Builder(pub Mesh);
+pub(crate) struct Builder(pub Mesh);
 impl Builder {
     pub fn new() -> Self {
         Self(Mesh {
@@ -59,7 +59,7 @@ impl Builder {
             weights: vec![],
         })
     }
-    fn polygon(&mut self, p: &[Vec3], f: Finish) {
+    pub(crate) fn polygon(&mut self, p: &[Vec3], f: Finish) {
         let normal = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
         let first = self.0.positions.len() as u32;
         for &v in p {
@@ -73,10 +73,10 @@ impl Builder {
                 .extend([first, first + i as u32, first + i as u32 + 1]);
         }
     }
-    fn block(&mut self, at: Vec3, size: Vec3, f: Finish) {
+    pub(crate) fn block(&mut self, at: Vec3, size: Vec3, f: Finish) {
         self.oriented(at, size, Quat::IDENTITY, f);
     }
-    fn oriented(&mut self, at: Vec3, size: Vec3, r: Quat, f: Finish) {
+    pub(crate) fn oriented(&mut self, at: Vec3, size: Vec3, r: Quat, f: Finish) {
         for (n, a, b) in [
             (Vec3::X, Vec3::Y, Vec3::Z),
             (-Vec3::X, Vec3::Y, -Vec3::Z),
@@ -91,7 +91,7 @@ impl Builder {
             );
         }
     }
-    fn beam(&mut self, a: Vec3, b: Vec3, w: f32, f: Finish) {
+    pub(crate) fn beam(&mut self, a: Vec3, b: Vec3, w: f32, f: Finish) {
         self.oriented(
             (a + b) * 0.5,
             Vec3::new(w, (b - a).length(), w),
@@ -99,7 +99,7 @@ impl Builder {
             f,
         );
     }
-    fn roof(&mut self, x: f32, z: f32, y: f32, h: f32, f: Finish) {
+    pub(crate) fn roof(&mut self, x: f32, z: f32, y: f32, h: f32, f: Finish) {
         for s in [-1., 1.] {
             let pts = [
                 Vec3::new(-x, y, s * z),
@@ -131,7 +131,7 @@ impl Builder {
 fn v(x: f32, y: f32, z: f32) -> Vec3 {
     Vec3::new(x, y, z)
 }
-pub(super) fn house(loft: bool) -> Mesh {
+pub(crate) fn house(loft: bool) -> Mesh {
     let mut b = Builder::new();
     let (x, z, y) = if loft {
         (5.6, 3.5, 5.0)
@@ -205,7 +205,7 @@ pub(super) fn house(loft: bool) -> Mesh {
     }
     b.0
 }
-pub(super) fn jetty() -> Mesh {
+pub(crate) fn jetty() -> Mesh {
     let mut b = Builder::new();
     for i in -8..=8 {
         b.block(v(0., 0., i as f32 * 0.74), v(4.4, 0.25, 0.73), Timber);
@@ -220,7 +220,7 @@ pub(super) fn jetty() -> Mesh {
     b.block(v(-0.6, 0.53, -1.9), v(1.1, 0.8, 1.14), SeaGreen);
     b.0
 }
-pub(super) fn sloop() -> Mesh {
+pub(crate) fn sloop() -> Mesh {
     let mut b = Builder::new();
     let stations = [
         (-4.9, 0.12, 0.24),
@@ -276,7 +276,7 @@ pub(super) fn sloop() -> Mesh {
     b.block(v(1.9, 1.07, 0.), v(1.95, 0.48, 1.65), Plaster);
     b.0
 }
-pub(super) fn crane() -> Mesh {
+pub(crate) fn crane() -> Mesh {
     let mut b = Builder::new();
     b.block(v(0., 0.2, 0.), v(2.6, 0.4, 2.5), Slate);
     for x in [-0.74, 0.74] {
@@ -288,7 +288,7 @@ pub(super) fn crane() -> Mesh {
     b.block(v(0., 1.86, 4.4), v(1.6, 1.1, 1.4), Ochre);
     b.0
 }
-pub(super) fn market() -> Mesh {
+pub(crate) fn market() -> Mesh {
     let mut b = Builder::new();
     for x in [-2.4, 2.4] {
         for z in [-1.15, 1.15] {
@@ -323,7 +323,7 @@ pub(super) fn market() -> Mesh {
     }
     b.0
 }
-pub(super) fn bell_tower() -> Mesh {
+pub(crate) fn bell_tower() -> Mesh {
     let mut b = Builder::new();
     b.block(v(0., -0.2, 0.), v(4.6, 2., 4.6), Slate);
     b.block(v(0., 5.15, 0.), v(3.8, 9.9, 3.8), Plaster);
@@ -350,7 +350,7 @@ pub(super) fn bell_tower() -> Mesh {
 }
 
 /// A narrow row of piled shipping cases, fish racks, rope drums and a pennant pole.
-pub(super) fn goods() -> Mesh {
+pub(crate) fn goods() -> Mesh {
     let mut b = Builder::new();
     for i in 0..5 {
         let x = i as f32 * 1.41 - 2.6;
@@ -387,7 +387,7 @@ pub(super) fn goods() -> Mesh {
 }
 
 /// Quarry-stone lane with retaining walls and planted gaps between cottages.
-pub(super) fn courtyard() -> Mesh {
+pub(crate) fn courtyard() -> Mesh {
     let mut b = Builder::new();
     b.block(v(0., -0.17, 0.), v(31.92, 0.64, 4.8), Brick);
     for i in 0..=15 {
@@ -404,7 +404,7 @@ pub(super) fn courtyard() -> Mesh {
     }
     b.0
 }
-pub(super) fn scrub() -> Mesh {
+pub(crate) fn scrub() -> Mesh {
     let mut b = Builder::new();
     for i in 0..24u32 {
         let h = hash(i, 3, 27);
@@ -438,7 +438,7 @@ pub(super) fn scrub() -> Mesh {
 
 /// Each distant landmark uses the origin and measured extents of the detailed prototype.
 /// Two low crowns / trunk preserve the stepped silhouettes and open space below wind-bent trees.
-pub(super) fn distant_assets(w: &World, bindings: &[(Id, Id)]) -> Vec<Option<Mesh>> {
+pub(crate) fn distant_assets(w: &World, bindings: &[(Id, Id)]) -> Vec<Option<Mesh>> {
     bindings
         .iter()
         .enumerate()

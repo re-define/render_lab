@@ -103,6 +103,7 @@ impl RenderScene {
                     && old.mesh == MeshId(instance.mesh)
                     && old.material == instance.material.map(MaterialId)
                     && old.outline == instance.outline
+                    && old.regional_hlod == super::parse_regional_hlod(entity)
             }
             (None, None) => true,
             _ => false,

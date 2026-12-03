@@ -37,26 +37,6 @@ impl Default for LimbDrive {
     }
 }
 impl LimbDrive {
-    /// Anthropometric segment-mass preset for an adult human arm (`~1.3 kg` upper arm, `~1.0 kg` forearm+hand).
-    pub fn human_arm() -> Self {
-        Self {
-            compliance: 0.004,
-            damping: 8.,
-            masses: [1.3, 1.0],
-            bend: None,
-        }
-    }
-
-    /// Anthropometric segment-mass preset for an adult human leg (`~4.8 kg` thigh, `~2.4 kg` shank+foot).
-    pub fn human_leg() -> Self {
-        Self {
-            compliance: 0.002,
-            damping: 8.,
-            masses: [4.8, 2.4],
-            bend: None,
-        }
-    }
-
     pub fn validate(self) -> Result<()> {
         ensure!(
             self.compliance.is_finite()

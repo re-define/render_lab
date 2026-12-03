@@ -2,36 +2,57 @@ mod assembly;
 pub mod cartoon;
 pub mod citadel;
 pub mod city;
-pub use crate::render::clusters;
 pub mod composition;
 pub mod effects;
 pub mod gaussian;
 pub mod hair;
-pub use crate::render::ibl;
+pub mod highlands;
 use assembly::SceneConfiguration;
 pub mod motion;
 pub mod restir;
 pub mod texture;
-pub mod transition;
 pub mod vegetation;
 pub mod windward;
-pub use transition::{
+pub use crate::engine::transition::{
     MAP_PORTAL, MapPortal, TransitionDestination, TransitionOutcome, TransitionPhase,
-    TransitionStatus, begin_switch, begin_world_switch, preload, spawn_portal,
+    TransitionStatus, begin_switch, preload, spawn_portal,
 };
 #[cfg(test)]
 #[path = "windward/streaming_acceptance.rs"]
 mod windward_acceptance;
 use crate::{
-    engine::{Engine, Schedule},
+    engine::{ConfiguredWorld, Engine, Schedule, TransitionContext, WorldLoader},
     rdg::Resource,
     render::{
         Camera, Forward, FrameGraph, MaterialPrograms, Snapshot, SnapshotComponent, Technique,
+        clusters,
     },
     scene::World,
 };
 use anyhow::Result;
 use std::sync::Arc;
+
+struct ExperimentWorldLoader;
+
+impl WorldLoader for ExperimentWorldLoader {
+    fn load_target(&self, target: &str) -> Result<World> {
+        crate::presets::load_target(target)
+    }
+
+    fn restore(&self, world: &mut World) -> Result<()> {
+        SceneConfiguration::restore(world)
+    }
+
+    fn configure(&self, world: &World, ctx: &TransitionContext) -> Result<ConfiguredWorld> {
+        SceneConfiguration::for_context(
+            world,
+            &ctx.tasks,
+            ctx.ray_caps,
+            &ctx.pipelines,
+            ctx.pager.clone(),
+        )
+    }
+}
 
 /// Render-time deformations are extracted with the scene, then registered before surface consumers.
 struct Deformer {
@@ -85,7 +106,6 @@ pub(crate) fn snapshot_components() -> impl Iterator<Item = SnapshotComponent> {
         cartoon::SNAPSHOT,
         SnapshotComponent::setting(effects::SETTING),
         SnapshotComponent::setting(composition::SETTING),
-        SnapshotComponent::setting(windward::FAR_DISTRICTS),
         clusters::SNAPSHOT,
         SnapshotComponent::setting(clusters::REGION_BINDINGS_SETTING),
         SnapshotComponent::setting(clusters::COUNTED_REGION_TAGS),
@@ -116,31 +136,27 @@ pub(crate) fn configure_candidate(engine: &mut Engine, mut candidate: World) -> 
     Ok(())
 }
 
+pub(crate) fn ensure_world_loader(engine: &mut Engine) {
+    if engine.world_loader.is_none() {
+        engine.set_world_loader(Arc::new(ExperimentWorldLoader));
+    }
+}
+
 /// Validate and configure the candidate before replacing any live scene state.
-pub fn replace(engine: &mut Engine, mut world: World) -> Result<()> {
-    world.validate()?;
-    SceneConfiguration::restore(&mut world)?;
-    let prepared = SceneConfiguration::for_engine(&world, engine)?;
-    let residency = crate::scene::regions::Residency::open(&world)?;
-    engine.cancel_transition();
-    transition::commit_prepared(
-        engine,
-        transition::PreparedScene {
-            world,
-            residency,
-            config: prepared,
-        },
-    )
+pub fn replace(engine: &mut Engine, world: World) -> Result<()> {
+    ensure_world_loader(engine);
+    engine.replace_world(world)
 }
 
 pub fn replace_target(engine: &mut Engine, target: &str) -> Result<()> {
-    let world = crate::presets::load_target(target)?;
-    replace(engine, world)
+    ensure_world_loader(engine);
+    engine.replace_target(target)
 }
 
 pub fn open(mut world: World) -> Result<Engine> {
     SceneConfiguration::restore(&mut world)?;
     let mut engine = Engine::start_workers(world, Arc::new(Forward::default()))?;
+    engine.set_world_loader(Arc::new(ExperimentWorldLoader));
     let prepared = SceneConfiguration::for_engine(&engine.world, &engine)?;
     prepared.apply(&mut engine);
     Ok(engine)

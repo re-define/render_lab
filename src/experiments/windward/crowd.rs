@@ -101,11 +101,11 @@ impl Settings {
     }
 }
 
-pub(super) const TAG_RANGE: [Id; 2] = [TAG, TAG + (ROLES.len() * STRIDE_FRAMES) as u64];
+pub(crate) const TAG_RANGE: [Id; 2] = [TAG, TAG + (ROLES.len() * STRIDE_FRAMES) as u64];
 pub fn is_crowd_mesh(tag: Id) -> bool {
     (TAG_RANGE[0]..TAG_RANGE[1]).contains(&tag)
 }
-pub(super) fn register_proxy_motion(w: &mut World) {
+pub(crate) fn register_proxy_motion(w: &mut World) {
     w.register_proxy_motion(ProxyMotion {
         key: CROWD,
         accepts: is_crowd_mesh,
@@ -160,7 +160,7 @@ fn tag(role: usize, phase: f32) -> Id {
     TAG + (role * STRIDE_FRAMES + pose) as u64
 }
 
-pub(super) fn build_assets(
+pub(crate) fn build_assets(
     world: &mut World,
     bindings: &mut Vec<RegionClusterBinding>,
 ) -> BTreeSet<Id> {
@@ -179,11 +179,11 @@ pub(super) fn build_assets(
             });
             meshes.insert(mesh);
             for &role in &[2 * silhouette, 2 * silhouette + 1] {
-                bindings.push(RegionClusterBinding {
-                    tag: tag(role, phase),
+                bindings.push(RegionClusterBinding::new(
+                    tag(role, phase),
                     mesh,
-                    material: materials[role],
-                });
+                    materials[role],
+                ));
             }
         }
     }
@@ -222,35 +222,42 @@ fn mix(mut v: u32) -> u32 {
     v ^ (v >> 16)
 }
 
-pub(super) fn append(
-    prototypes: &mut Vec<Prototype>,
-    rows: &mut Vec<Placement>,
-    coarse: &mut [CellParts],
-    origin: [i64; 2],
-    length: u32,
-    settings: Settings,
-) -> Result<()> {
-    if settings.residents_per_cell == 0 {
-        return Ok(());
+/// Number of walker templates appended by [`push_prototypes`].
+pub(crate) const VARIANTS: u32 = 32;
+
+/// Heading of a template: even groups of four walk toward +X, odd groups toward -X.
+pub(crate) fn variant_yaw(variant: u32) -> f32 {
+    if (variant / 4).is_multiple_of(2) {
+        0.
+    } else {
+        std::f32::consts::PI
     }
+}
+
+/// Append [`VARIANTS`] interactive walker templates covering gait phase, speed, occupation and
+/// direction. Returns the index of the first template.
+pub(crate) fn push_prototypes(
+    prototypes: &mut Vec<Prototype>,
+    speed_range_m_s: [f32; 2],
+    patrol_half_span_m: f32,
+) -> Result<u32> {
     let base = u32::try_from(prototypes.len())?;
-    // Light-weight templates cover varied gait phases, speeds, occupations, and directions.
-    for variant in 0..32 {
+    for variant in 0..VARIANTS as usize {
         let role = variant % ROLES.len();
         let phase = ((variant * 7) % STRIDE_FRAMES) as f32 / STRIDE_FRAMES as f32;
         let speed_fraction = ((variant * 13) % 32) as f32 / 31.;
-        let [low, high] = settings.speed_range_m_s;
+        let [low, high] = speed_range_m_s;
         let walk = Walk {
             role,
             phase,
-            direction: if (variant / 4).is_multiple_of(2) {
+            direction: if variant_yaw(variant as u32) == 0. {
                 1.
             } else {
                 -1.
             },
             speed_m_s: low + (high - low) * speed_fraction,
             stride_m: 1.22 + 0.28 * speed_fraction,
-            limit_m: settings.patrol_half_span_m * (0.6 + 0.4 * speed_fraction),
+            limit_m: patrol_half_span_m * (0.6 + 0.4 * speed_fraction),
             travelled: 0.,
         };
         let mesh = tag(role, phase);
@@ -277,10 +284,29 @@ pub(super) fn append(
             },
         });
     }
+    Ok(base)
+}
+
+pub(super) fn append(
+    prototypes: &mut Vec<Prototype>,
+    rows: &mut Vec<Placement>,
+    coarse: &mut [CellParts],
+    origin: [i64; 2],
+    length: u32,
+    settings: Settings,
+) -> Result<()> {
+    if settings.residents_per_cell == 0 {
+        return Ok(());
+    }
+    let base = push_prototypes(
+        prototypes,
+        settings.speed_range_m_s,
+        settings.patrol_half_span_m,
+    )?;
     for x in 0..length {
         for n in 0..settings.residents_per_cell {
             let h = mix(x.wrapping_mul(61) + n);
-            let variant = (h >> 16) % 32;
+            let variant = (h >> 16) % VARIANTS;
             let proto = base + variant;
             let off = |v: u32| ((v & 255) as f32 + 0.5) / 256.;
             let fraction = (n as f32 + 0.15 + 0.7 * off(h)) / settings.residents_per_cell as f32;
@@ -301,11 +327,7 @@ pub(super) fn append(
                 0.,
                 lane + (off(h >> 8) - 0.5) * 1.65,
             );
-            let yaw = if (variant / 4).is_multiple_of(2) {
-                0.
-            } else {
-                std::f32::consts::PI
-            };
+            let yaw = variant_yaw(variant);
             let scale = 0.92 + off(h >> 20) * 0.16;
             let local = Mat4::from_scale_rotation_translation(
                 Vec3::splat(scale),
@@ -327,7 +349,7 @@ pub(super) fn append(
     Ok(())
 }
 
-pub(super) fn install(schedule: &mut Schedule) -> Result<()> {
+pub(crate) fn install(schedule: &mut Schedule) -> Result<()> {
     schedule.add_fixed_system(
         crate::movement::character::control::clock(),
         Arc::new(Pedestrians),

@@ -404,17 +404,7 @@ impl WorldIndex {
     }
     /// Assign a cell-local, premerged mesh. Its fine pages take visibility as one group.
     pub fn set_cell_proxy(&mut self, tile: [i64; 2], mesh: Id, local: Mat4) {
-        self.set_cell_proxies(tile, vec![(mesh, local)]);
-    }
-    /// Author a material-separated coarse representation. All its draws hand over as one group.
-    pub fn set_cell_proxies(&mut self, tile: [i64; 2], parts: Vec<(Id, Mat4)>) {
-        self.set_cell_proxies_identified(
-            tile,
-            parts
-                .into_iter()
-                .map(|(mesh, local)| (mesh, local, None))
-                .collect(),
-        );
+        self.set_cell_proxies_identified(tile, vec![(mesh, local, None)]);
     }
     /// A one-to-one coarse part can retain its authored placement ID across page handovers.
     pub fn set_cell_proxies_identified(

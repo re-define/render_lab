@@ -45,7 +45,7 @@ impl Heap {
             g,
             size + align,
             vk::BufferUsageFlags::DESCRIPTOR_HEAP_EXT,
-            false,
+            true,
             Purpose {
                 slot: Some(slot),
                 ..Class::Infrastructure.named("Resource descriptor heap")

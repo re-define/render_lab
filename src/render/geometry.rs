@@ -359,6 +359,21 @@ impl<'a> SurfaceGeometry<'a> {
             )
         });
         let eye = s.camera.eye();
+        if let Some(horizon) = instance.regional_hlod {
+            let template = asset.ordinary_draw_template(
+                s.scene.products_for(instance).and_then(|a| a.local_bounds),
+            );
+            let eye_local = instance.model.inverse().transform_point3(eye);
+            let dx = (template.min.x - eye_local.x)
+                .max(eye_local.x - template.max.x)
+                .max(0.0);
+            let dz = (template.min.z - eye_local.z)
+                .max(eye_local.z - template.max.z)
+                .max(0.0);
+            if dx * dx + dz * dz > horizon * horizon {
+                return Ok(None);
+            }
+        }
         let nearest = view
             .world_bounds
             .map_or(self.palette_root.w_axis.truncate(), |(lo, hi)| {
@@ -564,6 +579,20 @@ impl<'a> SurfaceGeometry<'a> {
                     return Ok(Some(surface));
                 }
             }
+        }
+        if instance.regional_hlod.is_some() {
+            let eye_local = instance.model.inverse().transform_point3(eye);
+            let radius = s.region_visual_radius.unwrap_or(0.0);
+            super::raster_surface(
+                g,
+                t,
+                s,
+                &surface,
+                item,
+                Shader::Mesh(spirv!("district.mesh"), spirv!("visibility.frag")),
+                bytemuck::cast_slice(&[eye_local.x, eye_local.z, radius]),
+            );
+            return Ok(Some(surface));
         }
         draws.push(
             surface,

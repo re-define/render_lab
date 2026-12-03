@@ -102,6 +102,9 @@ pub(crate) fn resolve(
             initial: None,
         },
     );
+    if lighting.linear_hdr {
+        g.prefer_local_buffer(output);
+    }
     let models = &s.materials.kernels;
     let bins = g.input("Material shading bins", vec![0; 16 * models.len()]);
     // Classification and scattering contend on these counters for every
@@ -203,6 +206,7 @@ pub(super) fn tone_map(g: &mut FrameGraph, output: Resource) -> Resource {
         },
     );
     g.prefer_local_buffer(output);
+    g.prefer_local_buffer(ldr);
     g.pass_in(
         PassPhase::Post,
         "Tone map linear scene color",

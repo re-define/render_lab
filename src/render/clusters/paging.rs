@@ -73,12 +73,38 @@ impl From<StreamBudgetConfig> for Budget {
     }
 }
 
+fn default_cast_shadows() -> bool {
+    true
+}
+
 /// Binds a `WorldIndex` regional prototype tag (`u64`) directly to a `ClusterLod` mesh & material entity.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct RegionClusterBinding {
     pub tag: u64,
     pub mesh: Id,
     pub material: Id,
+    #[serde(default = "default_cast_shadows")]
+    pub cast_shadows: bool,
+}
+
+impl RegionClusterBinding {
+    pub const fn new(tag: u64, mesh: Id, material: Id) -> Self {
+        Self {
+            tag,
+            mesh,
+            material,
+            cast_shadows: true,
+        }
+    }
+
+    pub const fn receiver_only(tag: u64, mesh: Id, material: Id) -> Self {
+        Self {
+            tag,
+            mesh,
+            material,
+            cast_shadows: false,
+        }
+    }
 }
 
 /// Serializable manifest stored inside `.clod` v2 files so `archive::load` can bind `.pages` + `.index`

@@ -3,11 +3,13 @@ use super::{Camera, RenderInstance, RenderScene, Snapshot, Technique};
 use crate::render::FrameGraph;
 use crate::{rdg::Resource, scene::Id};
 use anyhow::Result;
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 mod ngx;
 mod taa;
 use ngx::Nvidia;
 use taa::Taa;
+
+pub const POST_MODE: &str = "engine.post_mode";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
@@ -22,6 +24,28 @@ impl Mode {
     pub fn uses_ngx(self) -> bool {
         matches!(self, Self::Dlss | Self::Dlaa)
     }
+
+    pub fn parse_setting(raw: &str) -> Result<Self> {
+        match raw {
+            "off" => Ok(Self::Off),
+            "taa" => Ok(Self::Taa),
+            "dlss" => Ok(Self::Dlss),
+            "dlaa" => Ok(Self::Dlaa),
+            other => {
+                anyhow::bail!("unknown engine.post_mode {other:?} (expected off/taa/dlss/dlaa)")
+            }
+        }
+    }
+}
+
+pub fn configured_mode(world: &crate::scene::World) -> Result<Option<Mode>> {
+    let Some((_, val)) = world.first_raw_component(POST_MODE) else {
+        return Ok(None);
+    };
+    let s = val
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("{POST_MODE} must be a string"))?;
+    Mode::parse_setting(s).map(Some)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -233,8 +257,8 @@ struct Previous {
 struct RegionHistory {
     owners: crate::scene::regions::ProxySet,
     base: usize,
-    rows: BTreeMap<(Id, Id), (usize, glam::Mat4)>,
-    by_id: BTreeMap<Id, (Id, usize, glam::Mat4)>,
+    rows: std::collections::HashMap<(Id, Id), (usize, glam::Mat4)>,
+    by_id: std::collections::HashMap<Id, (Id, usize, glam::Mat4)>,
 }
 impl RegionHistory {
     fn capture(view: &Snapshot, prior: Option<&Previous>) -> Arc<Self> {
@@ -245,8 +269,9 @@ impl RegionHistory {
         {
             return p.regions.clone();
         }
-        let mut rows = BTreeMap::new();
-        let mut by_id = BTreeMap::new();
+        let total: usize = view.region_proxies.iter().map(|p| p.len()).sum();
+        let mut rows = std::collections::HashMap::with_capacity(total);
+        let mut by_id = std::collections::HashMap::with_capacity(total);
         for (i, p) in view
             .region_proxies
             .iter()

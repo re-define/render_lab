@@ -56,7 +56,7 @@ cargo test --release --locked --lib windward_streaming_acceptance -- --ignored -
 
 几何资产集合变化时，后台读盘使用每次打开包时分配的身份。GPU 反馈使用当前目录的紧凑编号。切换目录或地图后，共同资产保留同一 64 KiB 物理页租约与已校验的 `.clod` 归档，已发出的读取仍可提交到正确的新编号，退役帧的反馈只进入旧目录。短时间离开的包可保留到 `cache_frames`，压力下优先回收冷页。物理池容量或在途上限变化时原地扩缩容，不重建流送器或丢弃驻留页。[簇页池](../../src/render/clusters/paging.rs) · [归档缓存](../../src/render/clusters/archive.rs) · [异步文件源](../../src/streaming/disk.rs)
 
-运行时地图切换通过后台工作线程 `lab-map-load` 完成新世界的加载、模拟装配、着色器预热以及出生点周围区域可视/接触页的预取，当前地图在此期间继续全速更新与渲染；就绪后在帧边界原子交换世界、提取器与调度器（递增 `world_epoch`）。场景内也可放置 `MapPortal` 空间传感器，在外圈 `preload_distance` 自动启动后台预热，进入内圈触发体时无缝完成切换并继承行进速度与视角朝向。同一地图内远离局部原点超过 `auto_rebase_cells`（默认 32 格，即 1,024 米）时，引擎自动触发浮动原点平移，同步平移时域历史（TAA/DLSS、ReSTIR、GI-1.2 世界体素原点、GPU 发丝）、双阶段 Hi-Z 投影、锚定 VSM Clipmap、风动相位以及碰撞 BVH 与区域驻留代理，避免画面或物理跳变。[地图切换与传送门](../../src/experiments/transition.rs) · [控制台命令 `open` / `regions` / `rebase`](../../src/console.rs)
+运行时地图切换通过后台工作线程 `lab-map-load` 完成新世界的加载、模拟装配、着色器预热以及出生点周围区域可视/接触页的预取，当前地图在此期间继续全速更新与渲染；就绪后在帧边界原子交换世界、提取器与调度器（递增 `world_epoch`）。场景内也可放置 `MapPortal` 空间传感器，在外圈 `preload_distance` 自动启动后台预热，进入内圈触发体时无缝完成切换并继承行进速度与视角朝向。同一地图内远离局部原点超过 `auto_rebase_cells`（默认 32 格，即 1,024 米）时，引擎自动触发浮动原点平移，同步平移时域历史（TAA/DLSS、ReSTIR、GI-1.2 世界体素原点、GPU 发丝）、双阶段 Hi-Z 投影、锚定 VSM Clipmap、风动相位以及碰撞 BVH 与区域驻留代理，避免画面或物理跳变。[地图切换与传送门](../../src/engine/transition.rs) · [控制台命令 `open` / `regions` / `rebase`](../../src/console.rs) · [大世界边界与演进路线](seamless-large-world.md)
 
 区域实例按稳定对象 ID 绑定独立 GPU 行。当前视图用紧凑列表索引这些行，前一帧的变换与时域标识来自同一对象。主、副视图分别保存自己的表，材质可以只被区域原型引用。[区域渲染](../../src/render/clusters/gpu.rs) · [帧历史](../../src/render/post.rs)
 

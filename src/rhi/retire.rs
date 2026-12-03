@@ -348,7 +348,12 @@ impl Backend {
                 }
             }
         }
-        self.timelines.cost_history.observe(&passes);
+        let cost_sink = if profile.secondary_view == self.secondary_active {
+            &mut self.timelines.cost_history
+        } else {
+            &mut self.parked_costs
+        };
+        cost_sink.observe(&passes);
         profile.recording_workers = workers.len();
         profile.recording_chunks = recorders.len();
         profile.overlapping_recordings = peak as usize;

@@ -41,7 +41,10 @@ impl Trace {
         let crowd = engine
             .residency
             .as_ref()
-            .filter(|_| world.first_raw_component("lab.windward_reach").is_some())
+            .filter(|_| {
+                world.first_raw_component("lab.windward_reach").is_some()
+                    || world.first_raw_component("lab.highlands").is_some()
+            })
             .map(|r| {
                 render_lab::experiments::windward::residents::census(
                     world,

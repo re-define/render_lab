@@ -14,7 +14,9 @@ pub(super) const MODULE: SceneModule = SceneModule {
             if !matches!(read(world)?.1.preset, Preset::City) {
                 a.visibility.layers.scene.push((
                     super::composition::SceneStage::Atmosphere,
-                    Box::new(|g, s, view, _| super::clusters::ClusterLod::atmosphere(g, s, view)),
+                    Box::new(|g, s, view, _| {
+                        crate::render::clusters::ClusterLod::atmosphere(g, s, view)
+                    }),
                 ));
             }
         }

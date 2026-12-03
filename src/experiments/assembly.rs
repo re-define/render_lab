@@ -47,19 +47,14 @@ const MODULES: &[Registration] = &[
     vegetation::streaming::MODULE,
     super::city::MODULE,
     super::citadel::MODULE,
+    super::highlands::MODULE,
     super::windward::MODULE,
     gaussian::MODULE,
     texture::MODULE,
 ];
 
-pub(crate) struct SceneConfiguration {
-    pub(crate) camera: Camera,
-    pub(crate) camera_route: Option<crate::render::CameraRoute>,
-    pub(crate) materials: Arc<MaterialPrograms>,
-    pub(crate) schedule: Schedule,
-    pub(crate) movement: crate::engine::MovementControls,
-    pub(crate) technique: Arc<dyn Technique>,
-}
+pub(crate) type SceneConfiguration = crate::engine::ConfiguredWorld;
+
 impl SceneConfiguration {
     /// All live scene transitions must finish setup before replacing the published world.
     pub(super) fn for_engine(world: &World, engine: &Engine) -> Result<Self> {
@@ -88,19 +83,8 @@ impl SceneConfiguration {
     pub fn restore(world: &mut World) -> Result<()> {
         world.install_motion_providers(&ROOT_PROVIDERS)?;
         crate::animation::playback::restore(world)?;
-        world.hydrate_components::<super::transition::MapPortal>(super::transition::MAP_PORTAL)?;
-        for &id in world
-            .entities
-            .component_owners(super::transition::MAP_PORTAL)
-        {
-            if let Some(portal) = world.typed_component::<super::transition::MapPortal>(
-                id,
-                super::transition::MAP_PORTAL,
-            )? {
-                portal.validate()?;
-            }
-        }
-        super::transition::enable_character_sensors_if_portals(world)?;
+        crate::render::clusters::archive::restore_world(world)?;
+        crate::engine::transition::hydrate_portals(world)?;
         for m in MODULES {
             if let Some(restore) = m.restore
                 && world.first_raw_component(m.key).is_some()
@@ -167,6 +151,7 @@ impl SceneConfiguration {
                 "hardware inspection requires VK_KHR_ray_tracing_pipeline"
             );
         }
+        let post_mode = crate::render::post::configured_mode(world)?;
         let mut a = Assembly {
             materials: MaterialPrograms::default(),
             schedule: Schedule::default(),
@@ -211,7 +196,7 @@ impl SceneConfiguration {
             }
         } else if !world
             .entities
-            .component_owners(super::transition::MAP_PORTAL)
+            .component_owners(crate::engine::MAP_PORTAL)
             .is_empty()
         {
             crate::physics::world::queries::register_queries(&mut a.schedule, control::clock())?;
@@ -223,6 +208,15 @@ impl SceneConfiguration {
         }
         if has_clusters && composition::enabled(world, "forest") {
             a.visibility.clustered()?;
+        }
+        if let Some((_, raw)) = world.first_raw_component(crate::render::vsm::REGIONAL_VSM) {
+            let settings: crate::render::vsm::RegionalVsmSettings =
+                serde_json::from_value(raw.clone())?;
+            let casters = crate::render::vsm::RegionalCasters::from_world(world, settings)?;
+            a.visibility.layers.scene.push((
+                composition::SceneStage::Shadows,
+                Box::new(move |g, s, layers, _| casters.draw(g, s, layers)),
+            ));
         }
         for m in active {
             (m.install)(world, &mut a)?;
@@ -245,19 +239,8 @@ impl SceneConfiguration {
             schedule: a.schedule,
             movement: a.movement,
             technique,
+            post_mode,
         })
-    }
-    pub fn apply_layers(mut self, e: &mut Engine) {
-        self.camera = e.camera;
-        self.apply(e);
-    }
-    pub fn apply(self, e: &mut Engine) {
-        e.movement = self.movement;
-        e.camera = self.camera;
-        e.set_camera_route(self.camera_route);
-        e.materials = self.materials;
-        e.schedule = self.schedule;
-        e.technique = self.technique;
     }
 }
 

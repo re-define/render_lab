@@ -21,7 +21,6 @@ pub(super) use light_stack::{COMPOSITION_SETTING as SETTING, enabled_in_world as
 use scene::scene;
 use std::sync::Arc;
 const LAYER: &str = "lab.composition.layer";
-pub(crate) const HIDDEN: &str = "lab.render.hidden";
 
 pub(super) fn install_skinned_vsm(
     a: &mut super::assembly::Assembly,
@@ -749,8 +748,8 @@ mod tests {
     #[test]
     #[ignore = "requires the imported character assets and IBL environment"]
     fn river_uses_scene_radiance_and_ink_uses_reconstructed_display_pixels() -> Result<()> {
-        use crate::experiments::ibl;
         use crate::rdg::{Op, Resource};
+        use crate::render::ibl;
         let mut world = cartoon::scene()?;
         effects::river::install(&mut world);
         let env = ibl::Settings {
@@ -817,8 +816,8 @@ mod tests {
     #[test]
     #[ignore = "requires Vulkan and the IBL environment"]
     fn toggling_hidden_water_preserves_linear_radiance_through_reload() -> Result<()> {
-        use crate::experiments::ibl;
         use crate::rdg::Resource;
+        use crate::render::ibl;
         let mut world = World::demo();
         scene::append_scenery(&mut world, effects::water()?, "water", Vec3::X * 2000.)?;
         let mut env = serde_json::to_value(ibl::Settings::default())?;

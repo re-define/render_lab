@@ -1,5 +1,5 @@
 use super::*;
-use crate::experiments::ibl;
+use crate::render::ibl;
 use glam::Mat4;
 use std::collections::BTreeMap;
 
