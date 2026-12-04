@@ -148,6 +148,8 @@ fn main() -> Result<()> {
         if let Some(change) = p.rdg_template_miss {
             record["template_miss"] = change;
         }
+        record["region_model_rows"] = serde_json::json!(p.region_model_rows);
+        record["shadow_proxy_pages"] = serde_json::json!(p.shadow_proxy_pages);
         record["cpu_times_us"] = serde_json::json!(p.cpu_times_us);
         record["swapchain_recreate_ms"] = serde_json::json!(p.swapchain_recreate_ms);
         record["surface_create_ms"] = serde_json::json!(p.surface_create_ms);

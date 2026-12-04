@@ -101,6 +101,10 @@ pub struct FrameProfile {
     pub skin_pose_upload_bytes: u64,
     /// CPU visits to instances during geometry routing and packet preparation.
     pub geometry_instance_visits: usize,
+    /// Regional model rows packed on the CPU when pages change or their backing compacts.
+    pub region_model_rows: usize,
+    /// Source proxy pages whose light-space bin membership was recomputed on the CPU.
+    pub shadow_proxy_pages: usize,
     pub extraction_full_rebuild: bool,
     pub updated_transforms: usize,
     pub updated_palettes: usize,

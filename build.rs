@@ -143,8 +143,8 @@ fn main() {
     ];
     let variants: &[(&str, &str, &[&str])] = &[
         (
-            "regional_surface_tail.comp",
-            "surface_tail.comp",
+            "regional_cluster_tables.comp",
+            "cluster_tables.comp",
             &["-DREGIONAL_SLOTS"],
         ),
         (

@@ -458,7 +458,7 @@ def pacing(path, expected_mode="offscreen"):
         "intervals_above_50ms": sum(v > 50 for v in intervals),
         "completion_latency_ms": distribution(r["latency_ms"] for r in frames),
         **{key: distribution(r.get(key) for r in frames)
-           for key in PACING_TIMINGS if any(key in r for r in frames)},
+           for key in (*PACING_TIMINGS, "region_model_rows", "shadow_proxy_pages") if any(key in r for r in frames)},
     }
 
 

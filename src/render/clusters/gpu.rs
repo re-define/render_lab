@@ -10,8 +10,10 @@ mod bricks;
 mod hiz;
 mod mega;
 pub(super) mod proxy;
+mod regions;
 mod tables;
 use hiz::Pyramid;
+pub(super) use regions::RegionTables;
 const LABELS: &[&str] = &[
     "Frustum instances",
     "BVH visits",
@@ -165,118 +167,6 @@ fn upload_streams(
     }
 }
 
-struct Placement<'a> {
-    proxy: &'a crate::scene::regions::Proxy,
-    material: MaterialId,
-    scale: f32,
-    location: [usize; 2],
-}
-type RegionGroupMap<'a> = BTreeMap<MeshId, Vec<Placement<'a>>>;
-type ProxyPage = std::sync::Weak<[crate::scene::regions::Proxy]>;
-
-fn lod_scale(model: Mat4) -> f32 {
-    cl::cut::max_scale(glam::Mat3::from_mat4(model).transpose().to_cols_array_2d())
-}
-
-/// Keep a placement's source row when other cells enter or leave. The dense view order is
-/// separate because cluster traversal still groups instances by mesh.
-#[derive(Default)]
-pub(super) struct RegionTables {
-    scales: std::collections::HashMap<usize, (ProxyPage, Vec<f32>)>,
-    ids: Vec<Id>,
-    order: Arc<[u32]>,
-    order_rows: Option<crate::rdg::rows::Rows>,
-    slots: crate::scene::IdMap<usize>,
-    rows: Option<crate::rdg::rows::Rows>,
-    wind: Option<crate::rdg::rows::Rows>,
-}
-impl RegionTables {
-    fn assign(&mut self, ids: &[Id]) -> Result<Arc<[u32]>> {
-        if self.ids == ids {
-            return Ok(self.order.clone());
-        }
-        // Keep the slots of surviving placements, then fill holes in draw order.
-        let bound = ids.len().saturating_mul(2).max(64);
-        let mut occupied = vec![false; bound];
-        let mut next_slots = crate::scene::IdMap::default();
-        next_slots.reserve(ids.len());
-        for id in ids {
-            if let Some(&slot) = self.slots.get(id)
-                && slot < bound
-            {
-                occupied[slot] = true;
-                next_slots.insert(*id, slot);
-            }
-        }
-        let mut free = occupied
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &used)| (!used).then_some(i));
-        self.order = ids
-            .iter()
-            .map(|id| {
-                let slot = next_slots
-                    .entry(*id)
-                    .or_insert_with(|| free.next().expect("at most one slot per placement"));
-                u32::try_from(*slot)
-            })
-            .collect::<Result<Vec<_>, _>>()?
-            .into();
-        self.slots = next_slots;
-        self.ids.clear();
-        self.ids.extend_from_slice(ids);
-        self.order_rows = Some(crate::rdg::rows::Rows::new(&self.order));
-        Ok(self.order.clone())
-    }
-    fn update<T: Pod>(
-        cache: &mut Option<crate::rdg::rows::Rows>,
-        slots: &[u32],
-        values: &[T],
-    ) -> crate::rdg::rows::Rows {
-        let rows = cache.get_or_insert_with(|| crate::rdg::rows::Rows::new::<T>(&[]));
-        rows.resize_records(slots.iter().max().map_or(0, |n| *n as usize + 1));
-        for (&slot, value) in slots.iter().zip(values) {
-            rows.set(slot as usize, value);
-        }
-        rows.clone()
-    }
-}
-
-fn collect_region_objects<'a>(s: &'a Snapshot, cache: &mut RegionTables) -> RegionGroupMap<'a> {
-    let mut out = RegionGroupMap::new();
-    let by_tag = &s.scene.routes.region_assets;
-    cache.scales.retain(|_, (page, _)| page.strong_count() > 0);
-    if s.region_proxies.is_empty() || by_tag.is_empty() {
-        return out;
-    }
-    let eye = s.camera.eye();
-    for (page_index, page) in s.region_proxies.iter().enumerate() {
-        // Immutable page identity also covers changes to the linear transform. A weak
-        // reference prevents address reuse while resident without keeping a sector loaded.
-        let key = page.as_ptr() as usize;
-        let (_, scales) = cache.scales.entry(key).or_insert_with(|| {
-            (
-                Arc::downgrade(page),
-                page.iter().map(|p| lod_scale(p.model)).collect(),
-            )
-        });
-        for (row, (proxy, &scale)) in page.iter().zip(scales.iter()).enumerate() {
-            if let Some(&(mesh_id, mat_id)) = by_tag.get(&proxy.mesh)
-                && s.region_visual_radius
-                    .is_none_or(|radius| proxy.visible_from(eye, radius))
-            {
-                out.entry(mesh_id).or_default().push(Placement {
-                    proxy,
-                    material: mat_id,
-                    scale,
-                    location: [page_index, row],
-                });
-            }
-        }
-    }
-    out
-}
-
 impl ClusterScene {
     #[allow(clippy::too_many_arguments)]
     fn upload(
@@ -285,15 +175,13 @@ impl ClusterScene {
         s: &Snapshot,
         view: ClusterView,
         objects: &BTreeMap<MeshId, Vec<usize>>,
-        region_objects: &RegionGroupMap,
+        region_objects: &BTreeMap<MeshId, regions::VisibleGroup>,
         history_layout: &tables::ClusterHistory,
         cache: &mut BTreeMap<MeshId, Arc<bvh::Packed>>,
         pager: &mut super::paging::ScenePagePool,
-        regional: &mut RegionTables,
+        regional: &RegionTables,
     ) -> Result<(Self, super::paging::FramePaging)> {
-        let resident_slots = !matches!(history_layout, tables::ClusterHistory::Promoted);
         let mut addresses = Vec::new();
-        let mut instances = Vec::<SurfaceInstance>::new();
         let mut level_widths = Vec::<u32>::new();
         let mut capacity = 0u32;
         let mut voxel_capacity = 0u32;
@@ -374,7 +262,7 @@ impl ClusterScene {
         let persistent_palette_matrices =
             count_palettes(s, objects.iter().map(|(&id, v)| (id, v.len())))?;
         let region_palette_matrices =
-            count_palettes(s, region_objects.iter().map(|(&id, v)| (id, v.len())))?;
+            count_palettes(s, region_objects.iter().map(|(&id, v)| (id, v.count)))?;
         let palette_matrices = persistent_palette_matrices
             .checked_add(region_palette_matrices)
             .context("plant palette capacity overflow")?;
@@ -399,19 +287,34 @@ impl ClusterScene {
             .previous_wind
             .zip(palette)
             .map(|(camera, _)| (camera, create_palette(g, "Previous wind joint palettes")));
-        #[derive(Clone, Copy, Pod, Zeroable)]
-        #[repr(C)]
-        struct PreviousPlant {
-            model: [f32; 16],
-            scale: [f32; 4],
-        }
-        let mut previous_models = Vec::new();
         let palette_address = palette.map(|r| t.address(r)).transpose()?;
         let mut resolve_assets = Vec::new();
         let mut proxies = Vec::new();
+        let persistent_count: u32 = objects.values().map(Vec::len).sum::<usize>().try_into()?;
+        let region_count: u32 = region_objects
+            .values()
+            .map(|group| group.count)
+            .sum::<usize>()
+            .try_into()?;
+        let instance_count = persistent_count
+            .checked_add(region_count)
+            .context("cluster instance count overflow")?;
+
         let mut first_instance = 0u32;
-        let mut first_bone = 0u32;
-        for (id, objects) in objects {
+        enum Placements<'a> {
+            Scene(&'a [usize]),
+            Regional(&'a regions::VisibleGroup),
+        }
+        let groups = objects
+            .iter()
+            .map(|(id, rows)| (id, Placements::Scene(rows)))
+            .chain(
+                region_objects
+                    .iter()
+                    .map(|(id, rows)| (id, Placements::Regional(rows))),
+            );
+        let mut draws = regions::Draws::new(persistent_count, persistent_palette_matrices);
+        for (id, group) in groups {
             let e = &s.scene.meshes[id];
             let packed = &cache[id];
             let streams = if view.mega {
@@ -419,10 +322,6 @@ impl ClusterScene {
             } else {
                 &packed.streams
             };
-            voxel_replacements = voxel_replacements
-                .checked_add(packed.voxel_replacements)
-                .context("DAG replacement counter overflow")?;
-            let asset_index = (addresses.len() / 7).try_into()?;
             let bones = packed
                 .bones
                 .as_ref()
@@ -441,7 +340,11 @@ impl ClusterScene {
                 bones,
                 &mut addresses,
             );
-            let n: u32 = objects.len().try_into()?;
+            let n: u32 = match group {
+                Placements::Scene(slots) => slots.len(),
+                Placements::Regional(g) => g.count,
+            }
+            .try_into()?;
             // A winning pixel carries one compact handle. Each prototype owns a
             // contiguous interval of instances and only its physical voxel pages
             // consume handle space. The table has one entry per asset, not per tree.
@@ -457,22 +360,6 @@ impl ClusterScene {
                 raster_instance = raster_instance
                     .checked_add(n)
                     .context("cluster instance overflow")?;
-            }
-            if g.products.request_ray_proxies && !view.skip_proxies {
-                let data = packed.proxy.get_or_init(|| proxy::prototype(e)).clone();
-                if e.plant.is_some() && !settings.coarse_shadows {
-                    let detail = packed
-                        .shadow_detail
-                        .get_or_init(|| proxy::Detail::new(e, packed.paging.is_some()));
-                    let verts_res = detail.vertices_resource(g, geometry.vertices.resource);
-                    let batches = detail.batches(g, s, objects, first_instance, verts_res, data);
-                    proxies.extend(batches.into_iter().map(|batch| (*id, batch)));
-                } else {
-                    proxies.push((*id, proxy::Batch::coarse(data, first_instance, n)));
-                }
-                first_instance = first_instance
-                    .checked_add(n)
-                    .context("ray instance overflow")?;
             }
             for (total, per) in shadow_elements.iter_mut().zip(streams.shadow_elements) {
                 *total = total.saturating_add(per.saturating_mul(u64::from(n)));
@@ -516,338 +403,56 @@ impl ClusterScene {
                     .and_then(|v| width.checked_add(v))
                     .context("global BVH frontier exceeds 32-bit indexing")?;
             }
-            if resident_slots {
-                let mut flags = u32::from(view.visualize_lod) << 5;
-                if let Some(plant) = &e.plant {
-                    flags |= PLANT;
-                    if settings.wind > 0. {
-                        flags |= WIND_DEFORM;
-                    }
-                    if settings.visualize {
-                        flags |= GEOMETRY_VIEW;
-                    }
-                    if plant.voxel_cell_size.is_some() {
-                        flags |= HAS_VOXEL;
-                    }
-                    if s.temporal.is_some() && settings.wind > 0. && plant.displacement_bound > 0. {
-                        flags |= SurfaceInstance::TEMPORAL_REACTIVE;
-                    }
-                }
-                let cluster_word = match geometry.pages {
-                    None => 1,
-                    Some(pages) => 2u32
-                        .checked_add(t.address(pages)?)
-                        .context("page table address slot overflow")?,
-                };
-                resolve_assets.push([
-                    t.address(geometry.vertices)?,
-                    t.address(geometry.indices)?,
-                    t.address(geometry.clusters.unwrap())?,
-                    cluster_word,
-                    flags,
-                    palette_address.unwrap_or(0),
-                    0,
-                    0,
-                ]);
-                continue;
-            }
-            g.products.instance_visits += objects.len();
-            for &slot in objects {
-                let i = &s.scene.instances[slot];
-                let model = i.model;
-                let mut obj = t.material(s, i, model)?;
-                obj.params[2] =
-                    cl::cut::max_scale(glam::Mat3::from_mat4(model).transpose().to_cols_array_2d());
-                obj.tex[3] |= u32::from(view.visualize_lod) << 5;
-                obj.routing[2] = asset_index;
-                if let Some(plant) = &e.plant {
-                    apply_plant_flags(
-                        &mut obj,
-                        plant,
-                        &settings,
-                        view.plants.is_some_and(|s| s.visualize),
-                        s.temporal.is_some(),
-                        &mut first_bone,
-                    );
-                }
-                let history = s.surface_history(i)?;
-                let prior_model = history.as_ref().and_then(|h| h.previous_model);
-                if previous_palette.is_some() {
-                    let old = prior_model.unwrap_or(model);
-                    let scale = if old == model {
-                        obj.params[2]
-                    } else {
-                        cl::cut::max_scale(
-                            glam::Mat3::from_mat4(old).transpose().to_cols_array_2d(),
-                        )
-                    };
-                    previous_models.push(PreviousPlant {
-                        model: old.to_cols_array(),
-                        scale: [scale, 0., 0., 0.],
-                    });
-                }
-                let motion = history.map(|history| {
-                    let source = match (prior_model, previous_palette) {
-                        (Some(previous_model), Some((_, palette))) if e.plant.is_some() => {
-                            MotionSource::Wind {
-                                previous_model,
-                                palette,
-                            }
+            let asset_index = u32::try_from(resolve_assets.len())?;
+            resolve_assets.push(view.asset(t, s, e, geometry, palette_address)?);
+            match group {
+                Placements::Scene(objects) => {
+                    voxel_replacements = voxel_replacements
+                        .checked_add(packed.voxel_replacements)
+                        .context("DAG replacement counter overflow")?;
+                    if g.products.request_ray_proxies && !view.skip_proxies {
+                        let data = packed.proxy.get_or_init(|| proxy::prototype(e)).clone();
+                        if e.plant.is_some() && !settings.coarse_shadows {
+                            let detail = packed
+                                .shadow_detail
+                                .get_or_init(|| proxy::Detail::new(e, packed.paging.is_some()));
+                            let verts_res = detail.vertices_resource(g, geometry.vertices.resource);
+                            let batches =
+                                detail.batches(g, s, objects, first_instance, verts_res, data);
+                            proxies.extend(batches.into_iter().map(|batch| (*id, batch)));
+                        } else {
+                            proxies.push((*id, proxy::Batch::coarse(data, first_instance, n)));
                         }
-                        (Some(previous_model), _) => MotionSource::rigid(model, previous_model),
-                        (None, _) => MotionSource::Unavailable,
-                    };
-                    (history, source)
-                });
-                let mut resolve = obj;
-                if obj.tex[3] & PLANT != 0 {
-                    resolve.routing[2] = palette_address.unwrap();
-                }
-                obj.routing[1] = t.register(resolve, geometry, motion)?;
-                instances.push(obj);
-            }
-        }
-
-        let persistent_count: u32 = objects.values().map(Vec::len).sum::<usize>().try_into()?;
-        let region_count: u32 = region_objects
-            .values()
-            .map(Vec::len)
-            .sum::<usize>()
-            .try_into()?;
-        let instance_count = persistent_count
-            .checked_add(region_count)
-            .context("cluster instance count overflow")?;
-
-        let (mut instances_res, gpu_previous) = if resident_slots {
-            let (cull, prev_plants) = tables::prepare(
-                g,
-                t,
-                s,
-                &resolve_assets,
-                persistent_count,
-                region_count,
-                previous_palette.map(|(_, p)| p),
-                history_layout,
-            )?;
-            (Some(cull), prev_plants)
-        } else {
-            (None, None)
-        };
-
-        // Append CPU-streamed `WorldIndex` regional placements directly into the unified `ClusterScene`.
-        let mut region_instances = Vec::<SurfaceInstance>::with_capacity(region_count as usize);
-        let mut region_prev_models = Vec::<PreviousPlant>::new();
-        if resident_slots {
-            first_bone = persistent_palette_matrices;
-        }
-        for (id, placements) in region_objects {
-            let e = &s.scene.meshes[id];
-            let packed = &cache[id];
-            let asset_index = (addresses.len() / 7).try_into()?;
-            let streams = if view.mega {
-                shadow_roots.add(packed)?
-            } else {
-                &packed.streams
-            };
-            let bones = packed
-                .bones
-                .as_ref()
-                .map(|data| g.resident_input("Plant rest skeleton", data.clone()));
-            let (page_table, groups_override) = packed
-                .paging
-                .as_deref()
-                .and_then(|vp| frame_paging.asset_binding(vp))
-                .map_or((None, None), |(pt, gb)| (Some(pt), Some(gb)));
-            let geometry = upload_streams(
-                g,
-                streams,
-                groups_override,
-                page_table,
-                frame_paging.placeholder,
-                bones,
-                &mut addresses,
-            );
-            let n: u32 = placements.len().try_into()?;
-            if s.buffer_atomic64 && settings.raster != BrickRaster::Mesh {
-                let stride = (packed.streams.shadow_count - packed.streams.count) * 64;
-                hit_ranges.push([
-                    raster_instance,
-                    hit_slots as u32,
-                    stride,
-                    packed.streams.count,
-                ]);
-                hit_slots += u64::from(stride) * u64::from(n);
-                raster_instance = raster_instance
-                    .checked_add(n)
-                    .context("cluster instance overflow")?;
-            }
-            for (total, per) in shadow_elements.iter_mut().zip(streams.shadow_elements) {
-                *total = total.saturating_add(per.saturating_mul(u64::from(n)));
-            }
-            if view.mega {
-                shadow_ranges.push([
-                    shadow_first,
-                    shadow_capacity,
-                    streams.shadow_count,
-                    (id.0 as u32).wrapping_mul(0x9e37_79b9) | 1,
-                ]);
-                shadow_capacity =
-                    shadow_capacity.saturating_add(streams.shadow_count.saturating_mul(n));
-                shadow_first = shadow_first
-                    .checked_add(n)
-                    .context("shadow instance overflow")?;
-            }
-            capacity = packed
-                .streams
-                .count
-                .checked_mul(n)
-                .and_then(|v| capacity.checked_add(v))
-                .context("global cluster list exceeds 32-bit indexing")?;
-            voxel_capacity += packed.streams.voxel_count * n;
-            brick_draw_capacity = packed
-                .streams
-                .brick_draws
-                .checked_mul(n)
-                .and_then(|v| brick_draw_capacity.checked_add(v))
-                .context("brick draw list exceeds 32-bit indexing")?;
-            let widths = &packed.streams.level_widths;
-            if level_widths.len() < widths.len() {
-                level_widths.resize(widths.len(), 0);
-            }
-            for (width, &asset_width) in level_widths.iter_mut().zip(widths) {
-                *width = n
-                    .checked_mul(asset_width)
-                    .and_then(|v| width.checked_add(v))
-                    .context("global BVH frontier exceeds 32-bit indexing")?;
-            }
-            g.products.instance_visits += placements.len();
-            let geometry_refs = t.geometry_addresses(geometry)?;
-            let mut last_material = None;
-            for &Placement {
-                proxy,
-                material: mat_id,
-                scale,
-                location,
-            } in placements
-            {
-                let model = proxy.model;
-                let history = s
-                    .temporal
-                    .as_ref()
-                    .map(|frame| frame.region_history_at(location))
-                    .transpose()?;
-                let previous_model = history.as_ref().and_then(|(_, m)| *m).unwrap_or(model);
-                let (material_slot, mut obj) = match last_material {
-                    Some((id, slot, template)) if id == mat_id => (slot, template),
-                    _ => {
-                        let slot = s.scene.routes.material_slots[&mat_id];
-                        let template = t.material_value(s, &s.scene.materials[&mat_id], slot)?;
-                        last_material = Some((mat_id, slot, template));
-                        (slot, template)
-                    }
-                };
-                obj.model = model.to_cols_array();
-                obj.params[2] = scale;
-                obj.tex[3] |= u32::from(view.visualize_lod) << 5;
-                obj.routing[2] = asset_index;
-                if let Some(plant) = &e.plant {
-                    apply_plant_flags(
-                        &mut obj,
-                        plant,
-                        &settings,
-                        view.plants.is_some_and(|s| s.visualize),
-                        s.temporal.is_some(),
-                        &mut first_bone,
-                    );
-                }
-                if previous_palette.is_some() {
-                    let record = PreviousPlant {
-                        model: previous_model.to_cols_array(),
-                        scale: [
-                            if model.x_axis == previous_model.x_axis
-                                && model.y_axis == previous_model.y_axis
-                                && model.z_axis == previous_model.z_axis
-                            {
-                                scale
-                            } else {
-                                lod_scale(previous_model)
-                            },
-                            0.,
-                            0.,
-                            0.,
-                        ],
-                    };
-                    if resident_slots {
-                        region_prev_models.push(record);
-                    } else {
-                        previous_models.push(record);
+                        first_instance = first_instance
+                            .checked_add(n)
+                            .context("ray instance overflow")?;
                     }
                 }
-                let motion = history.map(|(h, _)| {
-                    let source = match previous_palette {
-                        Some((_, palette)) if e.plant.is_some() => MotionSource::Wind {
-                            previous_model,
-                            palette,
-                        },
-                        _ => MotionSource::rigid(model, previous_model),
-                    };
-                    (h, source)
-                });
-                let mut resolve = obj;
-                if obj.tex[3] & PLANT != 0 {
-                    resolve.routing[2] = palette_address.unwrap();
-                }
-                obj.routing[1] =
-                    t.register_region(s, material_slot, resolve, geometry_refs, motion)?;
-                if let Some(counted) = &mut g.products.counted_region_surfaces {
-                    counted.register(proxy.mesh, obj.routing[1]);
-                }
-                if resident_slots {
-                    region_instances.push(obj);
-                } else {
-                    instances.push(obj);
+                Placements::Regional(placements) => {
+                    let bones = e.plant.as_ref().map_or(0, |p| p.bones.len()) as u32;
+                    g.products.instance_visits += draws.append(
+                        s,
+                        regional,
+                        placements,
+                        asset_index,
+                        bones,
+                        &mut g.products.counted_region_surfaces,
+                    )?;
                 }
             }
         }
-
-        if resident_slots && !region_instances.is_empty() {
-            let cull = instances_res.unwrap();
-            let words_per_inst = (size_of::<SurfaceInstance>() / 4) as u32;
-            let ids: Vec<_> = region_objects
-                .values()
-                .flatten()
-                .map(|p| p.proxy.id)
-                .collect();
-            let slots = regional.assign(&ids)?;
-            let order = g.table(
-                "Regional placement slots",
-                regional.order_rows.as_ref().unwrap(),
-            );
-            let rows = RegionTables::update(&mut regional.rows, &slots, &region_instances);
-            let source = g.table("Regional cluster instances", &rows);
-            append_surface_tail(
-                g,
-                "Append regional cluster instances",
-                source,
-                order,
-                cull,
-                [persistent_count, region_count, words_per_inst],
-            );
-            if let Some(old_plants_buf) = gpu_previous
-                && !region_prev_models.is_empty()
-            {
-                let rows = RegionTables::update(&mut regional.wind, &slots, &region_prev_models);
-                let source = g.table("Regional previous plant transforms", &rows);
-                append_surface_tail(
-                    g,
-                    "Append regional previous plant transforms",
-                    source,
-                    order,
-                    old_plants_buf,
-                    [persistent_count, region_count, 20],
-                );
-            }
-        }
+        let (instances, gpu_previous) = tables::prepare(
+            g,
+            t,
+            s,
+            &resolve_assets,
+            persistent_count,
+            region_count,
+            previous_palette.map(|(_, p)| p),
+            history_layout,
+            &draws,
+            regional,
+        )?;
 
         let mut counts = [0u32; 27];
         for (_, batch) in &proxies {
@@ -862,13 +467,6 @@ impl ClusterScene {
         let stats = g.input("Cluster counters", bytemuck::bytes_of(&counts).to_vec());
         g.prefer_local_buffer(stats);
         let assets = g.address_table(addresses);
-        let instances = match instances_res.take() {
-            Some(cull) => cull,
-            None => g.input(
-                "Cluster instances",
-                bytemuck::cast_slice(&instances).to_vec(),
-            ),
-        };
         if let Some(palette) = palette {
             let wind_stats = g.input("Vegetation wind counters", vec![0; 8]);
             if settings.wind > 0. {
@@ -909,13 +507,7 @@ impl ClusterScene {
                 batch.publish(g, mesh, instances, layout, palette)?;
             }
         }
-        if let Some((camera, palette)) = previous_palette {
-            let models = gpu_previous.unwrap_or_else(|| {
-                g.input(
-                    "Previous plant transforms",
-                    bytemuck::cast_slice(&previous_models).to_vec(),
-                )
-            });
+        if let Some(((camera, palette), models)) = previous_palette.zip(gpu_previous) {
             let groups = instance_count.div_ceil(64);
             g.pass_in(
                 PassPhase::Animation,
@@ -1169,55 +761,37 @@ impl ClusterScene {
         }
     }
 }
-fn apply_plant_flags(
-    obj: &mut SurfaceInstance,
-    plant: &crate::scene::PlantGeometry,
-    settings: &PlantSettings,
-    visualize_plant: bool,
-    has_temporal: bool,
-    first_bone: &mut u32,
-) {
-    obj.tex[3] |= PLANT;
-    if settings.wind > 0. {
-        obj.tex[3] |= WIND_DEFORM;
-    }
-    if visualize_plant {
-        obj.tex[3] |= GEOMETRY_VIEW;
-    }
-    obj.routing[3] = *first_bone;
-    *first_bone += plant.bones.len() as u32;
-    if plant.voxel_cell_size.is_some() {
-        obj.tex[3] |= HAS_VOXEL;
-    }
-    if has_temporal && settings.wind > 0. && plant.displacement_bound > 0. {
-        obj.tex[3] |= SurfaceInstance::TEMPORAL_REACTIVE;
+impl ClusterView {
+    fn asset(
+        &self,
+        t: &mut Targets,
+        s: &Snapshot,
+        e: &MeshAsset,
+        geometry: Geometry,
+        palette: Option<u32>,
+    ) -> Result<[u32; 8]> {
+        let mut flags = u32::from(self.visualize_lod) << 5;
+        if let Some(plant) = &e.plant {
+            flags |= PLANT;
+            let wind = self.plants.unwrap_or_default().wind;
+            if wind > 0. {
+                flags |= WIND_DEFORM;
+            }
+            if self.plants.is_some_and(|p| p.visualize) {
+                flags |= GEOMETRY_VIEW;
+            }
+            if plant.voxel_cell_size.is_some() {
+                flags |= HAS_VOXEL;
+            }
+            if s.temporal.is_some() && wind > 0. && plant.displacement_bound > 0. {
+                flags |= SurfaceInstance::TEMPORAL_REACTIVE;
+            }
+        }
+
+        let [v, i, c, p] = t.geometry_addresses(geometry)?;
+        Ok([v, i, c, p, flags, palette.unwrap_or(0), 0, 0])
     }
 }
-
-fn append_surface_tail(
-    g: &mut FrameGraph,
-    pass_name: &str,
-    src: Resource,
-    order: Resource,
-    dst: Resource,
-    [base, count, stride]: [u32; 3],
-) {
-    let count_words = count * stride;
-    let groups = count_words.div_ceil(64);
-    g.pass_in(
-        PassPhase::Raster,
-        pass_name,
-        Op::Compute {
-            program: compute(
-                spirv!("regional_surface_tail.comp"),
-                &[(src, R), (dst, RW), (order, R)],
-                bytemuck::bytes_of(&[base * stride, count_words, stride]).to_vec(),
-            ),
-            groups: [groups.min(32768), groups.div_ceil(32768), 1],
-        },
-    );
-}
-
 impl ClusterLod {
     pub(crate) fn draw_with(
         &self,
@@ -1243,24 +817,13 @@ impl ClusterLod {
             .transpose()?;
         let pixel_error = self.pixel_error(s)?;
         let history_layout = tables::ClusterHistory::for_view(s)?;
-        let fast = !matches!(history_layout, tables::ClusterHistory::Promoted);
-        t.full_upload = !fast;
-        let mut full = BTreeMap::new();
-        let groups = if fast {
-            s.scene.routes.groups.as_ref()
-        } else {
-            g.products.instance_visits += s.scene.instances.len();
-            for (idx, i) in s.scene.instances.iter().enumerate() {
-                if Self::owns(s, i) {
-                    full.entry(i.mesh).or_insert_with(Vec::new).push(idx);
-                }
-            }
-            &full
-        };
+        let groups = s.scene.routes.groups.as_ref();
         let mut regional = self.region_tables[usize::from(s.secondary_view)]
             .lock()
             .unwrap();
-        let region_objects = collect_region_objects(s, &mut regional);
+        g.products.region_model_rows = regional.sync(&s.region_proxies)?;
+        g.products.instance_visits += g.products.region_model_rows;
+        let region_objects = regional.visible(s, &mut g.products.instance_visits);
         if groups.is_empty() && region_objects.is_empty() {
             self.pager.lock().unwrap().idle(s.secondary_view);
             return ordinary(g, t);
@@ -1363,7 +926,7 @@ impl ClusterLod {
             &history_layout,
             &mut self.cache.lock().unwrap(),
             &mut pager,
-            &mut regional,
+            &regional,
         )?;
         let selected = scene.cull(g, frame_paging.feedback)?;
         frame_paging.finish(&mut pager, g, s.secondary_view);
@@ -1439,10 +1002,6 @@ impl ClusterLod {
         pyramid.build(g, t.depth, history, view, "History Hi-Z")?;
         Ok(())
     }
-    pub(crate) fn owns(s: &Snapshot, i: &RenderInstance) -> bool {
-        !i.requires_alpha_coverage(&s.scene.materials)
-            && i.geometry_path(&s.scene.meshes[&i.mesh], true) == GeometryPath::ClusterLod
-    }
     pub(crate) fn atmosphere(
         g: &mut FrameGraph,
         s: &Snapshot,
@@ -1472,6 +1031,7 @@ impl Technique for ClusterLod {
             Shader::Compute(spirv!("bvh_last.comp")),
             Shader::Compute(spirv!("cluster_cull.comp")),
             Shader::Compute(spirv!("cluster_tables.comp")),
+            Shader::Compute(spirv!("regional_cluster_tables.comp")),
             Shader::Compute(spirv!("instances.comp")),
             Shader::Compute(spirv!("occlusion.comp")),
             Shader::Compute(spirv!("occlusion_post.comp")),
@@ -1665,9 +1225,13 @@ mod region_tests {
             model: Mat4::from_translation(camera.eye() + Vec3::X * x),
         };
         snap.region_proxies = Arc::new(vec![Arc::from([proxy(220.), proxy(290.)])]);
-        let primary = collect_region_objects(&snap, &mut RegionTables::default());
-        assert_eq!(primary[&MeshId(mesh)].len(), 1);
-        assert_eq!(primary[&MeshId(mesh)][0].proxy.model, proxy(220.).model);
+        let mut tables = RegionTables::default();
+        assert_eq!(tables.sync(&snap.region_proxies)?, 2);
+        let mut visited = 0;
+        let primary = tables.visible(&snap, &mut visited);
+        assert_eq!(visited, 2);
+        assert_eq!(primary[&MeshId(mesh)].count, 1);
+        assert_eq!(tables.sync(&snap.region_proxies)?, 0);
         let secondary = snap.for_camera(
             Camera {
                 target: camera.target + Vec3::X * 50.,
@@ -1676,24 +1240,9 @@ mod region_tests {
             snap.extent,
         );
         assert_eq!(
-            collect_region_objects(&secondary, &mut RegionTables::default())[&MeshId(mesh)].len(),
+            tables.visible(&secondary, &mut visited)[&MeshId(mesh)].count,
             2
         );
-        Ok(())
-    }
-
-    #[test]
-    fn regional_rows_reuse_shared_placements_and_keep_old_frames_immutable() -> Result<()> {
-        let mut tables = RegionTables::default();
-        let first = tables.assign(&[1, 2, 3])?;
-        let previous = RegionTables::update(&mut tables.rows, &first, &[10u32, 20, 30]);
-        let next = tables.assign(&[3, 2, 4])?;
-        assert_eq!([next[0], next[1]], [first[2], first[1]]);
-        let current = RegionTables::update(&mut tables.rows, &next, &[30u32, 20, 40]);
-        let mut bytes = vec![0; previous.bytes()];
-        previous.upload(None, &mut bytes);
-        assert_eq!(current.upload(Some(&previous), &mut bytes), 4);
-        assert_eq!(previous.record(first[0] as usize), &10u32.to_ne_bytes());
         Ok(())
     }
 }

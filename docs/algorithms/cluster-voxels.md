@@ -8,7 +8,7 @@
 
 ## 一帧的选择与绘制
 
-1. 收集场景实例和 `WorldIndex` 区域原型绑定，按快照的可视半径、包围体及视锥生成候选。GPU 以模型尺度、到边界的距离、投影焦距和组误差决定是否细化；细组及必需祖先均驻留时才替换父层。缺页会发出未来帧的请求。[实例与遍历](../../src/render/clusters/gpu.rs) · [页状态](../../src/render/clusters/paging.rs)
+1. 收集场景实例和 `WorldIndex` 区域原型绑定，区域模型随不可变代理页驻留。CPU 按视图可视半径提交最长 64 行的连续范围，GPU 展开实例表并执行视锥和簇剔除。遍历簇层级时，GPU 根据模型尺度、到边界的距离、投影焦距和组误差决定是否细化。细组及必需祖先均驻留时才替换父层。缺页会发出未来帧的请求。[实例与遍历](../../src/render/clusters/gpu.rs) · [区域范围](../../src/render/clusters/gpu/regions.rs) · [页状态](../../src/render/clusters/paging.rs)
 2. 上一帧的层次深度用于首轮剔除。新的可见三角写入本帧 Reverse-Z 深度后，可重新检验并补绘被遮挡的候选。常规三角几何与簇几何都能贡献场景的可见表面。[两阶段绘制](../../src/render/clusters/gpu.rs)
 3. Compute 砖路径以已完成的不透明三角深度初始化竞争缓冲。着色器投影砖、裁剪屏幕矩形，在像素射线进入砖后按 DDA 检查占用掩码。深度和紧凑命中标识组成 64 位原子比较值，最后解析胜者。引擎另有网格着色器砖路径和对比模式。[绘制装配](../../src/render/clusters/gpu/bricks.rs) · [DDA](../../shaders/brick_trace.glsl) · [像素光栅](../../shaders/brick_raster.comp)
 

@@ -6,7 +6,12 @@ layout(local_size_x=64) in;
 struct Asset { uvec4 refs; uvec4 flags; };
 struct Item { Instance obj; uvec4 refs; };
 struct Previous { mat4 transform; uvec4 info; };
+#ifdef REGIONAL_SLOTS
+struct RegionSpan { uvec4 range; uvec4 materialAndBones; uvec4 history; };
+layout(set=0,binding=0,std430) readonly buffer Layout { RegionSpan spans[]; };
+#else
 layout(set=0,binding=0,std430) readonly buffer Layout { uvec4 slots[]; };
+#endif
 layout(set=0,binding=1,std430) readonly buffer Transforms { SceneModel current[]; };
 layout(set=0,binding=2,std430) readonly buffer OldTransforms { SceneModel previous[]; };
 layout(set=0,binding=3,std430) readonly buffer Materials { SceneMaterial materials[]; };
@@ -24,6 +29,26 @@ layout(push_constant) uniform Params {
 } p;
 
 void main() {
+#ifdef REGIONAL_SLOTS
+    uint block = gl_WorkGroupID.x + gl_WorkGroupID.y * 32768u;
+    if (block >= p.count) return;
+    RegionSpan span = spans[block];
+    uint lane = gl_LocalInvocationID.x;
+    if (lane >= span.range.z) return;
+    uint i = span.range.y + lane;
+    uvec4 slot = uvec4(span.range.x + lane, span.range.w, span.materialAndBones.x,
+                       span.materialAndBones.y + lane * span.materialAndBones.z);
+    SceneModel now = current[slot.x];
+    SceneModel old = now;
+    uint token = span.materialAndBones.w + 4u * now.data.y;
+    uint priorToken = 0u;
+    if (span.history.y != 0xffffffffu) {
+        old = previous[span.history.y + lane];
+        priorToken = old.data.w;
+    } else if (span.history.x != 0u) {
+        priorToken = span.history.x + 4u * now.data.y;
+    }
+#else
     uint i = gl_GlobalInvocationID.x + gl_WorkGroupID.y * 32768u * 64u;
     if (i >= p.count) return;
     uvec4 slot = slots[2u*i];
@@ -39,6 +64,7 @@ void main() {
         priorToken = remapped.data.w;
         if (priorToken != 0u) old = remapped;
     }
+#endif
     Asset asset = assets[slot.y];
     SceneMaterial m = materials[slot.z];
 
@@ -49,11 +75,14 @@ void main() {
     obj.mr = m.mr;
     obj.params.z = uintBitsToFloat(now.data.x);
     obj.tex = m.tex;
-    obj.tex.w |= asset.flags.x | now.data.w;
     obj.routing = uvec4(m.routing.x, i, slot.y, slot.w);
+    obj.tex.w |= asset.flags.x;
+#ifndef REGIONAL_SLOTS
+    obj.tex.w |= now.data.w;
     if (p.temporal != 0u && p.valid != 0u && (priorToken == 0u || any(notEqual(now.data.yz, old.data.yz)))) {
         obj.tex.w |= TEMPORAL_REACTIVE;
     }
+#endif
     instances[i] = obj;
 
     obj.routing.y = 0u;

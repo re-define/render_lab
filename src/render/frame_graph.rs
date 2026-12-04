@@ -40,6 +40,8 @@ pub struct FrameProducts {
     pub(crate) cluster_shadow: Option<rays::ClusterShadow>,
     pub(crate) material_atlas: Option<Resource>,
     pub(crate) atlas_build: (u64, usize),
+    pub(crate) region_model_rows: usize,
+    pub(crate) shadow_proxy_pages: usize,
     pub(crate) instance_visits: usize,
 }
 
@@ -129,6 +131,8 @@ impl FrameGraph {
             commands: self.graph.compile_frame_with(compiler)?,
             output,
             skin_pages,
+            region_model_rows: self.products.region_model_rows,
+            shadow_proxy_pages: self.products.shadow_proxy_pages,
             instance_visits: self.products.instance_visits,
             material_atlas: self.products.material_atlas,
             atlas_build: self.products.atlas_build,
@@ -170,6 +174,8 @@ pub struct FramePlan {
     pub(crate) commands: Plan,
     pub(crate) output: Resource,
     pub(crate) skin_pages: Vec<Resource>,
+    pub(crate) region_model_rows: usize,
+    pub(crate) shadow_proxy_pages: usize,
     pub(crate) instance_visits: usize,
     pub(crate) material_atlas: Option<Resource>,
     pub(crate) atlas_build: (u64, usize),

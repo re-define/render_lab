@@ -87,13 +87,10 @@ impl Targets {
         &mut self,
         s: &Snapshot,
         i: &RenderInstance,
-        instance: SurfaceInstance,
+        mut instance: SurfaceInstance,
         geometry: Geometry,
         motion: Option<(motion::SurfaceHistory<'_>, MotionSource)>,
     ) -> Result<u32> {
-        if self.full_upload {
-            return self.register(instance, geometry, motion);
-        }
         let slot = i.material.map_or(0, |m| s.scene.routes.material_slots[&m]);
         let model_slot = if instance.model == Mat4::IDENTITY.to_cols_array() && i.palette.is_some()
         {
@@ -107,36 +104,6 @@ impl Targets {
             self.placed_model(instance.model)?
         };
         let refs = self.geometry_addresses(geometry)?;
-        self.register_slots(s, (model_slot, slot), instance, refs, motion)
-    }
-    fn placed_model(&mut self, model: [f32; 16]) -> Result<u32> {
-        let slot = u32::try_from(self.ordinary.placed_models.len())?;
-        ensure!(slot < (1 << 31) - 1, "placed model slot overflow");
-        self.ordinary.placed_models.push(model);
-        Ok(slot | (1 << 31))
-    }
-    pub(crate) fn register_region(
-        &mut self,
-        s: &Snapshot,
-        material_slot: usize,
-        instance: SurfaceInstance,
-        geom: [u32; 4],
-        motion: Option<(motion::SurfaceHistory<'_>, MotionSource)>,
-    ) -> Result<u32> {
-        if self.full_upload {
-            return self.register_item(instance, geom, motion);
-        }
-        let model = self.placed_model(instance.model)?;
-        self.register_slots(s, (model, material_slot), instance, geom, motion)
-    }
-    fn register_slots(
-        &mut self,
-        s: &Snapshot,
-        (model_slot, slot): (u32, usize),
-        mut instance: SurfaceInstance,
-        geom: [u32; 4],
-        motion: Option<(motion::SurfaceHistory<'_>, MotionSource)>,
-    ) -> Result<u32> {
         let flags = std::mem::take(&mut instance.tex[3]);
         let payload = &bytemuck::bytes_of(&instance)[SurfaceInstance::MATERIAL_OFFSET..];
         let extra = if payload == self.material_rows(s)?.record(slot) {
@@ -157,19 +124,23 @@ impl Targets {
         }
         self.ordinary
             .draws
-            .push([[model_slot, slot.try_into()?, flags, extra], geom]);
+            .push([[model_slot, slot.try_into()?, flags, extra], refs]);
         Ok(id)
+    }
+    fn placed_model(&mut self, model: [f32; 16]) -> Result<u32> {
+        let slot = u32::try_from(self.ordinary.placed_models.len())?;
+        ensure!(slot < (1 << 31) - 1, "placed model slot overflow");
+        self.ordinary.placed_models.push(model);
+        Ok(slot | (1 << 31))
     }
     pub(super) fn shading_table(&mut self, g: &mut FrameGraph, s: &Snapshot) -> Result<Resource> {
         if self.ordinary.draws.is_empty() {
-            return Ok(visibility::surface_table(
-                g,
-                "Surface instances",
-                &self.items,
-                self.prefix.as_ref().map(|p| (p.shade, p.count)),
-            ));
+            return Ok(self
+                .prefix
+                .as_ref()
+                .map(|p| p.shade)
+                .unwrap_or_else(|| g.input("Surface instances", vec![])));
         }
-        ensure!(self.items.is_empty(), "surface registration modes overlap");
         let (models, materials) = self.scene_tables(g, s)?;
         let slots = g.table("Ordinary draw slots", &Rows::new(&self.ordinary.draws));
         let overrides = g.table(

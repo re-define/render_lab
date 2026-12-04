@@ -52,10 +52,6 @@ pub(crate) enum MotionSource {
     Camera,
     Rigid(Mat4),
     Skinned(AddressEntry),
-    Wind {
-        previous_model: Mat4,
-        palette: Resource,
-    },
     Unavailable,
 }
 
@@ -106,10 +102,6 @@ impl Table {
             MotionSource::Camera => (0, 0, Mat4::IDENTITY),
             MotionSource::Rigid(transform) => (1, 0, transform),
             MotionSource::Skinned(vertices) => (2, self.address(vertices)?, Mat4::IDENTITY),
-            MotionSource::Wind {
-                previous_model,
-                palette,
-            } => (3, self.address(palette)?, previous_model),
             MotionSource::Unavailable => (4, 0, Mat4::IDENTITY),
         };
         self.objects.push(Object {

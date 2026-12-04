@@ -50,6 +50,9 @@ impl InstancePages {
         }
         self.len -= 1;
     }
+    pub(crate) fn layout_key(&self) -> std::sync::Weak<()> {
+        Arc::downgrade(&self.layout)
+    }
     pub(crate) fn same_layout(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.layout, &other.layout)
     }

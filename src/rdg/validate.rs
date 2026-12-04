@@ -65,13 +65,14 @@ impl Graph {
         if !self.physical_pages.is_empty() || !self.upload_sources.is_empty() {
             for &(r, a) in uses {
                 ensure!(
-                    !self.physical_pages.contains_key(&r)
-                        || !a.writes()
+                    !a.writes()
+                        || !self.physical_pages.contains_key(&r)
                         || matches!(p.op, Op::CopyStreamPage {dst,..} if dst==r),
                     "stream pages are immutable after upload"
                 );
                 ensure!(
-                    !self.upload_sources.contains_key(&r)
+                    self.upload_sources.is_empty()
+                        || !self.upload_sources.contains_key(&r)
                         || matches!(p.op,Op::CopyStreamPage{src,..} if src==r),
                     "page staging is transfer-only"
                 );

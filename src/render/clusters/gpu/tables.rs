@@ -4,7 +4,6 @@ use crate::render::SurfacePrefix;
 pub(super) enum ClusterHistory {
     Indexed,
     Remapped(crate::rdg::rows::Rows),
-    Promoted,
 }
 impl ClusterHistory {
     pub(super) fn for_view(s: &Snapshot) -> Result<Self> {
@@ -27,20 +26,22 @@ impl ClusterHistory {
         for slots in s.scene.routes.groups.values() {
             for &index in slots {
                 let now = &s.scene.instances[index];
-                let prior_row =
-                    if let Some((old_index, old)) = frame.previous_instance(&s.scene, now) {
-                        let mut row: [u32; 20] = bytemuck::pod_read_unaligned(
-                            prior.models.record(prior.routes.model_slots[&old.id]),
-                        );
-                        row[19] = crate::render::motion::token(old_index)?;
-                        row
-                    } else if frame.previous_proxy_for_instance(&s.scene, now).is_some() {
-                        // A promoted placement obtains its prior pose from the sector rather
-                        // than the persistent model table. Use the existing per-object path.
-                        return Ok(Self::Promoted);
-                    } else {
-                        [0; 20]
-                    };
+                let prior_row = if let Some((old_index, old)) =
+                    frame.previous_instance(&s.scene, now)
+                {
+                    let mut row: [u32; 20] = bytemuck::pod_read_unaligned(
+                        prior.models.record(prior.routes.model_slots[&old.id]),
+                    );
+                    row[19] = crate::render::motion::token(old_index)?;
+                    row
+                } else if let Some((slot, model)) = frame.previous_proxy_for_instance(&s.scene, now)
+                {
+                    let mut row = regions::model_record(model);
+                    row[19] = crate::render::motion::token(slot)?;
+                    row
+                } else {
+                    [0; 20]
+                };
                 rows.push(prior_row);
             }
         }
@@ -57,6 +58,8 @@ pub(super) fn prepare(
     extra_instances: u32,
     wind: Option<Resource>,
     history: &ClusterHistory,
+    regional: &regions::Draws,
+    sources: &RegionTables,
 ) -> Result<(Resource, Option<Resource>)> {
     let routes = &s.scene.routes;
     let layout = g.resident_input("Cluster slot bindings", routes.bindings.clone());
@@ -100,45 +103,77 @@ pub(super) fn prepare(
         },
     );
     let palette = wind.map(|r| t.motion_address(r)).transpose()?.unwrap_or(0);
-    let push = [
-        count,
-        u32::from(temporal.is_some()),
-        if matches!(history, ClusterHistory::Remapped(_)) {
-            2
-        } else {
-            u32::from(previous.is_some())
-        },
-        u32::from(wind.is_some()),
-        palette,
-    ];
-    g.pass_in(
-        PassPhase::Raster,
-        "Resolve resident cluster slots",
-        Op::Compute {
-            program: compute(
-                spirv!("cluster_tables.comp"),
-                &[
-                    (layout, R),
-                    (current, R),
-                    (old, R),
-                    (mat, R),
-                    (metadata, R),
-                    (cull, W),
-                    (shading, W),
-                    (motion, W),
-                    (old_plants, W),
-                ],
-                bytemuck::bytes_of(&push).to_vec(),
-            ),
-            groups: [
-                count.div_ceil(64).min(32768),
-                count.div_ceil(64).div_ceil(32768),
-                1,
-            ],
-        },
-    );
+    let valid = if matches!(history, ClusterHistory::Remapped(_)) {
+        2
+    } else {
+        u32::from(previous.is_some())
+    };
+    let emit = |g: &mut FrameGraph,
+                name: &str,
+                shader: &'static [u8],
+                inputs: [Resource; 3],
+                access: Access,
+                n: u32,
+                groups: u32| {
+        let [layout, models, prior] = inputs;
+        let push = [
+            n,
+            u32::from(temporal.is_some()),
+            valid,
+            u32::from(wind.is_some()),
+            palette,
+        ];
+        g.pass_in(
+            PassPhase::Raster,
+            name,
+            Op::Compute {
+                program: compute(
+                    shader,
+                    &[
+                        (layout, R),
+                        (models, R),
+                        (prior, R),
+                        (mat, R),
+                        (metadata, R),
+                        (cull, access),
+                        (shading, access),
+                        (motion, access),
+                        (old_plants, access),
+                    ],
+                    bytemuck::bytes_of(&push).to_vec(),
+                ),
+                groups: [groups.min(32768), groups.div_ceil(32768), 1],
+            },
+        );
+    };
+    if count > 0 {
+        emit(
+            g,
+            "Resolve resident cluster slots",
+            spirv!("cluster_tables.comp"),
+            [layout, current, old],
+            W,
+            count,
+            count.div_ceil(64),
+        );
+    }
+    if extra_instances > 0 {
+        let inputs = regional.inputs(g, sources);
+        let blocks = regional.groups_count();
+        emit(
+            g,
+            "Resolve resident regional slots",
+            spirv!("regional_cluster_tables.comp"),
+            inputs,
+            if count > 0 { RW } else { W },
+            blocks,
+            blocks,
+        );
+    }
     t.prefix = Some(SurfacePrefix {
-        count,
+        count: count
+            .checked_add(extra_instances)
+            .context("surface count overflow")?,
         shade: shading,
         motion: temporal.map(|_| motion),
     });

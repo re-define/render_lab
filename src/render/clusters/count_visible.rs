@@ -22,13 +22,19 @@ impl CountedSurfaces {
         })
     }
 
-    pub(super) fn register(&mut self, tag: Id, surface: u32) {
-        if self.tags.contains(&tag) {
-            let word = surface as usize / 32;
-            if self.eligible.len() <= word {
-                self.eligible.resize(word + 1, 0);
-            }
-            self.eligible[word] |= 1 << (surface % 32);
+    pub(super) fn register_range(&mut self, tag: Id, first: u32, count: u32) {
+        if !self.tags.contains(&tag) || count == 0 {
+            return;
+        }
+        let start = first as usize;
+        let end = start + count as usize;
+        if self.eligible.len() < end.div_ceil(32) {
+            self.eligible.resize(end.div_ceil(32), 0);
+        }
+        for word in start / 32..end.div_ceil(32) {
+            let lo = start.saturating_sub(word * 32);
+            let hi = (end - word * 32).min(32);
+            self.eligible[word] |= (u32::MAX << lo) & (u32::MAX >> (32 - hi));
         }
     }
 
@@ -105,7 +111,7 @@ mod tests {
         );
         let mut counted = CountedSurfaces::decode(&serde_json::json!([10, 12]))?;
         for (tag, surface) in [(10, 0), (11, 31), (12, 32), (11, 33)] {
-            counted.register(tag, surface);
+            counted.register_range(tag, surface, 1);
         }
         counted.count(&mut graph, visibility);
         let output = graph.input("Unused display", vec![0; ids.len() * 4]);

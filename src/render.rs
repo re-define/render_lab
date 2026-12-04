@@ -498,11 +498,9 @@ pub(crate) struct Targets {
     texture: Resource,
     pub(crate) background: u32,
     atlas: Arc<Atlas>,
-    items: Vec<ShadeItem>,
     ordinary: tables::OrdinarySlots,
     shared_materials: Option<crate::rdg::rows::Rows>,
     tables: Option<(Resource, Resource)>,
-    pub(crate) full_upload: bool,
     pub(crate) prefix: Option<SurfacePrefix>,
     motion: Option<motion::Table>,
     addresses: Vec<AddressEntry>,
@@ -567,33 +565,6 @@ impl Targets {
     }
     pub(crate) fn texture_region(&self, id: Id) -> Option<[u32; 3]> {
         self.atlas.locations.get(&id).copied()
-    }
-    pub fn register(
-        &mut self,
-        instance: SurfaceInstance,
-        geometry: Geometry,
-        motion: Option<(motion::SurfaceHistory<'_>, MotionSource)>,
-    ) -> Result<u32> {
-        let refs = self.geometry_addresses(geometry)?;
-        self.register_item(instance, refs, motion)
-    }
-
-    fn register_item(
-        &mut self,
-        instance: SurfaceInstance,
-        refs: [u32; 4],
-        motion: Option<(motion::SurfaceHistory<'_>, MotionSource)>,
-    ) -> Result<u32> {
-        let id = u32::try_from(self.items.len())?
-            .checked_add(self.prefix.as_ref().map_or(0, |p| p.count))
-            .ok_or_else(|| anyhow::anyhow!("surface ID overflow"))?;
-        if let Some(table) = &mut self.motion {
-            let (history, source) =
-                motion.ok_or_else(|| anyhow::anyhow!("missing temporal surface registration"))?;
-            table.register(history, source)?;
-        }
-        self.items.push(ShadeItem { instance, refs });
-        Ok(id)
     }
     fn geometry_addresses(&mut self, geometry: Geometry) -> Result<[u32; 4]> {
         let cluster_word = match (geometry.clusters, geometry.pages) {
@@ -811,11 +782,9 @@ pub(crate) fn build_frame_with_lighting(
         visibility: g.resource("Visibility IDs", Storage::Color),
         depth: g.resource("Scene depth", Storage::Depth),
         clear: true,
-        items: vec![],
         ordinary: Default::default(),
         tables: None,
         shared_materials: None,
-        full_upload: false,
         prefix: None,
         motion: s.temporal.as_ref().map(|_| motion::Table::default()),
         addresses: vec![],

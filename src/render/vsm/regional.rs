@@ -1,6 +1,7 @@
 //! Fixed low-detail caster silhouettes shared by both representations of a streamed region.
 //! Light-space bins include off-camera casters and survive a placement's coarse/fine ID change.
 use super::*;
+mod cache;
 use crate::{
     render::{MeshId, SceneLayers, clusters, vertex_matrix},
     scene::{Entity, Id, LightKind, Mesh, World},
@@ -50,6 +51,7 @@ struct Shape {
 pub(crate) struct RegionalCasters {
     cfg: VsmConfig,
     generation: u64,
+    proxies: [std::sync::Mutex<cache::ProxyCache>; 2],
     anchor: std::sync::Mutex<Option<[i64; 2]>>,
     tags: BTreeMap<Id, MeshId>,
     excluded_instances: BTreeSet<Id>,
@@ -130,6 +132,7 @@ fn append_foliage_crown_hull(mesh: &Mesh, lo: Vec3, hi: Vec3, out: &mut Vec<[f32
 
 struct PageBins {
     origins: [IVec2; LEVELS],
+    touched: Vec<usize>,
     pages: Vec<Bin>,
     casters: Vec<Caster>,
 }
@@ -140,6 +143,7 @@ impl PageBins {
             origins: std::array::from_fn(|l| {
                 cfg.page_xy(center, l) - IVec2::splat(GRID as i32 / 2)
             }),
+            touched: Vec::new(),
             pages: (0..PAGES).map(|_| Bin::default()).collect(),
             casters: Vec::new(),
         }
@@ -157,7 +161,11 @@ impl PageBins {
             let hi = (cfg.page_xy(rect.1, level) - origin).min(IVec2::splat(GRID as i32 - 1));
             for y in lo.y..=hi.y {
                 for x in lo.x..=hi.x {
-                    let bin = &mut self.pages[level * GRID * GRID + y as usize * GRID + x as usize];
+                    let page_index = level * GRID * GRID + y as usize * GRID + x as usize;
+                    let bin = &mut self.pages[page_index];
+                    if bin.members.is_empty() {
+                        self.touched.push(page_index);
+                    }
                     bin.members.push(index);
                     // Add a hash for each silhouette. Streaming can reorder identical shapes.
                     bin.revision = bin.revision.wrapping_add(signature);
@@ -326,6 +334,7 @@ impl RegionalCasters {
             cfg,
             generation: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             anchor: Default::default(),
+            proxies: Default::default(),
             tags,
             excluded_instances,
             shapes,
@@ -333,10 +342,14 @@ impl RegionalCasters {
         })
     }
 
-    fn rigid(&self, bins: &mut PageBins, id: MeshId, model: Mat4, world_offset: Vec3, basis: Mat4) {
-        let Some(shape) = self.shapes.get(&id) else {
-            return;
-        };
+    fn project(
+        &self,
+        id: MeshId,
+        model: Mat4,
+        world_offset: Vec3,
+        basis: Mat4,
+    ) -> Option<cache::Projected> {
+        let shape = self.shapes.get(&id)?;
         let anchored_model = Mat4::from_translation(world_offset) * model;
         let to_sun = basis * anchored_model;
         let (lo, hi) = shape.bounds;
@@ -347,28 +360,18 @@ impl RegionalCasters {
             + to_sun.z_axis.abs() * half.z)
             .truncate()
             .truncate();
-        let outer = LEVELS - 1;
-        let origin = bins.origins[outer].as_vec2() * self.cfg.page_width(outer);
-        if (center + radius).cmplt(origin).any()
-            || (center - radius)
-                .cmpgt(origin + Vec2::splat(GRID as f32 * self.cfg.page_width(outer)))
-                .any()
-        {
-            return;
-        }
         let sig = anchored_model
             .to_cols_array()
             .iter()
             .fold(mix(2166136261, id.0 as u32), |h, x| mix(h, x.to_bits()));
-        bins.push(
-            self.cfg,
-            Caster {
+        Some(cache::Projected {
+            caster: Caster {
                 to_sun: to_sun.to_cols_array(),
                 range: [shape.range[0], shape.range[1], 0, 0],
             },
-            (center - radius, center + radius),
-            sig,
-        );
+            rect: (center - radius, center + radius),
+            signature: sig,
+        })
     }
 
     pub(super) fn map(
@@ -400,14 +403,10 @@ impl RegionalCasters {
         );
         // A region may use a transition proxy or a promoted instance. Each logical placement
         // contributes once even during handoff. Immutable templates are independent of fine pages.
-        let instances = &s.scene.instances;
-        for proxy in s.region_proxies.iter().flat_map(|p| p.iter()) {
-            if let Some(&id) = self.tags.get(&proxy.mesh)
-                && instances.binary_search_by_key(&proxy.id, |i| i.id).is_err()
-            {
-                self.rigid(&mut bins, id, proxy.model, world_offset, basis);
-            }
-        }
+        g.products.shadow_proxy_pages = self.proxies[usize::from(s.secondary_view)]
+            .lock()
+            .unwrap()
+            .append(self, s, anchor, world_offset, basis, &mut bins);
         let mut posed = Vec::<[f32; 4]>::new();
         for inst in s.scene.instances.iter() {
             if self.excluded_instances.contains(&inst.id) {
@@ -423,7 +422,9 @@ impl RegionalCasters {
                 continue;
             };
             let Some(palette) = inst.palette.as_ref() else {
-                self.rigid(&mut bins, inst.mesh, inst.model, world_offset, basis);
+                if let Some(shape) = self.project(inst.mesh, inst.model, world_offset, basis) {
+                    shape.bin(&mut bins, self.cfg);
+                }
                 continue;
             };
             let anchored_root = Mat4::from_translation(world_offset) * inst.palette_root;

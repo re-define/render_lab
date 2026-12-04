@@ -581,6 +581,8 @@ impl Backend {
             scene_table_upload_bytes: uploads.tables,
             skin_pose_upload_bytes: uploads.skin_poses,
             geometry_instance_visits: plan.instance_visits,
+            region_model_rows: plan.region_model_rows,
+            shadow_proxy_pages: plan.shadow_proxy_pages,
             extraction_full_rebuild: plan.extraction.full_rebuild,
             updated_transforms: plan.extraction.transforms_updated,
             updated_palettes: plan.extraction.palettes_updated,

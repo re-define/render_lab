@@ -152,19 +152,57 @@ pub(crate) struct TemporalFrame {
 
 impl TemporalFrame {
     #[cfg(test)]
-    fn region_history(
-        &self,
-        id: Id,
-        tag: Id,
-    ) -> Result<(super::motion::SurfaceHistory<'_>, Option<glam::Mat4>)> {
+    fn region_history(&self, id: Id, tag: Id) -> Result<super::motion::SurfaceHistory<'_>> {
         let location = self.regions.index().rows[&(id, tag)];
         self.region_history_at(location)
     }
 
+    /// Token of row zero in a shared immutable page. A moved/rebased or replaced page
+    /// resolves its prior model by placement identity using the regular handoff path.
+    pub(super) fn region_page_tokens(&self, page: usize, tag: Id) -> Result<(u32, Option<u32>)> {
+        let now = &self.regions;
+        let token = super::motion::token(now.base + now.pages.offsets[page])?;
+        super::motion::token(
+            now.base + now.pages.offsets[page] + now.pages.owners[page].len() - 1,
+        )?;
+        let prior = match &self.previous_regions {
+            None => Some(0),
+            Some(_) if self.changed_region_assets.contains(&tag) => Some(0),
+            Some(old) if old.shift == glam::Vec3::ZERO => {
+                let owner = &now.pages.owners[page];
+                let previous = if old
+                    .pages
+                    .owners
+                    .get(page)
+                    .is_some_and(|p| Arc::ptr_eq(p, owner))
+                {
+                    Some(page)
+                } else {
+                    old.pages
+                        .positions
+                        .get_or_init(|| {
+                            old.pages
+                                .owners
+                                .iter()
+                                .enumerate()
+                                .map(|(i, p)| (p.as_ptr() as usize, i))
+                                .collect()
+                        })
+                        .get(&(owner.as_ptr() as usize))
+                        .copied()
+                };
+                previous
+                    .map(|i| super::motion::token(old.base + old.pages.offsets[i]))
+                    .transpose()?
+            }
+            Some(_) => None,
+        };
+        Ok((token, prior))
+    }
     pub(super) fn region_history_at(
         &self,
         [page, row]: [usize; 2],
-    ) -> Result<(super::motion::SurfaceHistory<'_>, Option<glam::Mat4>)> {
+    ) -> Result<super::motion::SurfaceHistory<'_>> {
         let current = &self.regions.pages.owners[page][row];
         let (id, tag) = (current.id, current.mesh);
         let slot = self.regions.base + self.regions.pages.offsets[page] + row;
@@ -199,20 +237,17 @@ impl TemporalFrame {
                 let inst = &scene.instances[idx];
                 (!inst.is_skinned() && inst.mesh == expected_mesh).then_some((idx, inst.model))
             });
-        Ok((
-            super::motion::SurfaceHistory {
-                previous: None,
-                previous_model: prior.map(|v| v.1),
-                tokens: [
-                    super::motion::token(slot)?,
-                    prior
-                        .map(|v| super::motion::token(v.0))
-                        .transpose()?
-                        .unwrap_or(0),
-                ],
-            },
-            prior.map(|v| v.1),
-        ))
+        Ok(super::motion::SurfaceHistory {
+            previous: None,
+            previous_model: prior.map(|v| v.1),
+            tokens: [
+                super::motion::token(slot)?,
+                prior
+                    .map(|v| super::motion::token(v.0))
+                    .transpose()?
+                    .unwrap_or(0),
+            ],
+        })
     }
 
     pub(super) fn previous_proxy_for_instance(
@@ -295,6 +330,7 @@ struct RegionIndex {
 struct HistoryPages {
     owners: crate::scene::regions::ProxySet,
     offsets: Vec<usize>,
+    positions: std::sync::OnceLock<std::collections::HashMap<usize, usize>>,
     index: std::sync::OnceLock<RegionIndex>,
 }
 struct RegionHistory {
@@ -328,6 +364,7 @@ impl RegionHistory {
             Arc::new(HistoryPages {
                 owners: view.region_proxies.clone(),
                 offsets,
+                positions: Default::default(),
                 index: Default::default(),
             })
         });
@@ -592,15 +629,15 @@ mod tests {
         };
         snapshot.region_proxies = Arc::new(vec![Arc::from([proxy(1, 1.), proxy(2, 2.)])]);
         sequence.assign(settings, &technique, &mut snapshot);
-        let (first, _) = snapshot.temporal.as_ref().unwrap().region_history(2, 7)?;
+        let first = snapshot.temporal.as_ref().unwrap().region_history(2, 7)?;
         let prev_token = first.tokens[0];
         snapshot.region_proxies = Arc::new(vec![Arc::from([proxy(2, 3.), proxy(3, 1.)])]);
         sequence.assign(settings, &technique, &mut snapshot);
         let history = snapshot.temporal.as_ref().unwrap();
-        let (kept, matrix) = history.region_history(2, 7)?;
+        let kept = history.region_history(2, 7)?;
         assert_eq!(kept.tokens[1], prev_token);
-        assert_eq!(matrix, Some(proxy(2, 2.).model));
-        assert_eq!(history.region_history(3, 7)?.0.tokens[1], 0);
+        assert_eq!(kept.previous_model, Some(proxy(2, 2.).model));
+        assert_eq!(history.region_history(3, 7)?.tokens[1], 0);
         Ok(())
     }
 
@@ -1044,7 +1081,9 @@ mod tests {
                 .abs_diff_eq(Vec3::new(6., 1., 2.), 1e-5),
             "previous instance transform must sit in the rebased frame"
         );
-        let (_, prev_proxy) = temporal.region_history((1u64 << 48) + 42, 1)?;
+        let prev_proxy = temporal
+            .region_history((1u64 << 48) + 42, 1)?
+            .previous_model;
         assert!(
             prev_proxy
                 .expect("rebased proxy history")
