@@ -8,6 +8,7 @@ pub mod effects;
 pub mod gaussian;
 pub mod hair;
 pub mod highlands;
+pub mod mistwood;
 use assembly::SceneConfiguration;
 pub mod motion;
 pub mod restir;

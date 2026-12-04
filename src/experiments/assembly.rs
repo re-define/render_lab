@@ -48,6 +48,7 @@ const MODULES: &[Registration] = &[
     super::city::MODULE,
     super::citadel::MODULE,
     super::highlands::MODULE,
+    super::mistwood::MODULE,
     super::windward::MODULE,
     gaussian::MODULE,
     texture::MODULE,

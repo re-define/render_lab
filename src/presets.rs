@@ -1,7 +1,8 @@
 //! Named experiments and file-backed scenes accepted by the executable and runtime map transitions.
 use crate::{
     experiments::{
-        citadel, city, effects, gaussian, hair, highlands, motion, texture, vegetation, windward,
+        citadel, city, effects, gaussian, hair, highlands, mistwood, motion, texture, vegetation,
+        windward,
     },
     import,
     render::clusters,
@@ -19,7 +20,7 @@ pub const PRESETS: &[(&str, SceneBuilder)] = &[
     ("city", city::scene),
     ("city-gi", city::gi_scene),
     ("forest-library", vegetation::streaming::woodland),
-    ("river-forest", vegetation::river_forest),
+    ("mistwood", mistwood::scene),
     ("silver-contact-duo", motion::silver::contact::duo_scene),
     ("hair", hair::scene),
     ("destruction", effects::destruction),
@@ -47,11 +48,12 @@ pub fn load_target(target: &str) -> Result<World> {
 pub fn load(name: &str, path: Option<&Path>, npcs: Option<usize>) -> Result<World> {
     if let Some(npcs) = npcs {
         ensure!(
-            path.is_none() && matches!(name, "citadel" | "forest-library"),
-            "--npcs applies to a new citadel or forest-library world"
+            path.is_none() && matches!(name, "citadel" | "forest-library" | "mistwood"),
+            "--npcs applies to a new citadel, forest-library or mistwood world"
         );
         return match name {
             "citadel" => citadel::scene_with_npcs(npcs),
+            "mistwood" => mistwood::scene_with_population(Some(npcs)),
             "forest-library" => vegetation::streaming::woodland_population(
                 vegetation::streaming::woodland_defaults()?.0,
                 npcs,

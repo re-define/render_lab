@@ -187,6 +187,34 @@ pub(in crate::experiments) fn reflections(
     );
 }
 
+pub(in crate::experiments) fn camera(name: &str) -> crate::render::Camera {
+    let point = |z: f32, offset: f32, lift: f32| {
+        let x = center(z) + width(z) * offset;
+        Vec3::new(x, level(z).max(ground(x, z)) + lift, z)
+    };
+    let meadow_point = |z: f32, dx: f32, lift: f32| {
+        let x = center(z) + width(z) + dx;
+        Vec3::new(x, ground(x, z) + lift, z)
+    };
+    let (eye, target) = match name {
+        "glade" => (
+            meadow_point(-59., 10.5, 1.28),
+            meadow_point(-68., 8.6, 0.50),
+        ),
+        "basin" => (point(-47., 1.7, 117.), point(-225., 0., 1.)),
+        "grass" => (point(-14., 0.95, 1.05), point(-19.6, 1.37, 0.36)),
+        _ => (point(-13., 0.28, 4.7), point(-45., 0., 1.2)),
+    };
+    let delta = eye - target;
+    crate::render::Camera {
+        target,
+        distance: delta.length(),
+        yaw: delta.x.atan2(delta.z),
+        pitch: (delta.y / delta.length()).asin(),
+        near_floor: 0.,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

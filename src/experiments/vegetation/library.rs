@@ -133,10 +133,8 @@ const GRASSES: [Grass; 6] = [
     },
 ];
 
-pub(super) fn grasses(river: bool) -> impl Iterator<Item = Grass> {
-    GRASSES
-        .into_iter()
-        .filter(move |grass| grass.river == river)
+pub(super) fn meadow_grasses() -> impl Iterator<Item = Grass> {
+    GRASSES.into_iter().filter(|grass| !grass.river)
 }
 
 /// Shared prototypes used by the urban planting layout. Each mesh keeps its authored wind rig and voxel recipe.

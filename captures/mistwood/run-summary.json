@@ -1,0 +1,65 @@
+{
+  "gpu": "NVIDIA GeForce RTX 5070",
+  "size": [
+    1280,
+    720
+  ],
+  "layout": {
+    "packs": 144,
+    "cells": 9216,
+    "placements": 538553,
+    "sector_cells": 8,
+    "visual_radius_m": 112.0,
+    "prefetch_margin_m": 48.0
+  },
+  "species": {
+    "spruce": 80929,
+    "broad": 1162,
+    "scan": 51460,
+    "fern": 49404,
+    "rocks": 10111,
+    "stumps": 6720,
+    "sedge_patches": 153612
+  },
+  "length_m": 1356.86,
+  "sectors_crossed": 9,
+  "npc_crossed": 3,
+  "failed_pages_peak": 0,
+  "max_pending_visual_after_warmup": 0,
+  "pending_visual_ticks_after_warmup": 0,
+  "gpu_over_budget": 5,
+  "metrics": {
+    "gpu_ms": {
+      "p50": 2.9,
+      "p95": 3.569,
+      "p99": 6.576,
+      "max": 31.241
+    },
+    "readback_wall_ms": {
+      "p50": 11.914,
+      "p95": 32.298,
+      "p99": 39.118,
+      "max": 47.788
+    },
+    "main_ms": {
+      "p50": 1.544,
+      "p95": 11.993,
+      "p99": 15.452,
+      "max": 19.122
+    },
+    "build_ms": {
+      "p50": 2.231,
+      "p95": 6.666,
+      "p99": 9.48,
+      "max": 16.473
+    },
+    "rhi_prepare_ms": {
+      "p50": 1.144,
+      "p95": 1.835,
+      "p99": 3.549,
+      "max": 8.052
+    }
+  },
+  "frames": 1080,
+  "warmup_excluded": 60
+}

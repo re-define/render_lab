@@ -40,7 +40,6 @@ pub(super) use crate::assets::foliage as generate;
 mod karst;
 mod landscape;
 pub(in crate::experiments) mod library;
-mod river_forest;
 pub mod streaming;
 pub(crate) use crate::render::clusters::plant::{
     AtmospherePreset as Preset, BrickRaster, DEFAULT_SUN_DIRECTION as SUN_DIRECTION,
@@ -53,7 +52,6 @@ use crate::{
 };
 use anyhow::{Result, bail};
 use glam::{Mat4, Quat, Vec3};
-pub use river_forest::river_forest;
 use std::sync::Arc;
 
 fn read(world: &World) -> Result<(Id, Settings)> {
@@ -92,7 +90,7 @@ pub(super) fn configure(world: &World, registry: &mut MaterialPrograms) -> Resul
     )?;
     if matches!(read(world)?.1.preset, Preset::River) {
         registry.register_scene_lit(
-            river_forest::GROUND,
+            "Riverbank soil",
             material_code!("river_ground.comp"),
             material_code!("river_ground_scene.comp"),
         )?;
@@ -108,7 +106,7 @@ pub(super) fn configure(world: &World, registry: &mut MaterialPrograms) -> Resul
 
 pub(super) fn camera(preset: &str) -> Result<Camera> {
     if matches!(preset, "river" | "basin" | "grass" | "glade") {
-        return Ok(river_forest::camera(preset));
+        return Ok(super::effects::river::camera(preset));
     }
     let (target, distance, yaw, pitch) = match preset {
         "overview" => ([0., 3.2, -8.], 32., 0.035, 0.13),
@@ -250,8 +248,8 @@ fn tree_prototypes(world: &mut World) -> Vec<[Part; 2]> {
         .collect()
 }
 
-fn prototypes(world: &mut World, river: bool) -> (Vec<[Part; 2]>, Vec<Part>) {
-    let grass = library::grasses(river).map(|g| g.part(world)).collect();
+fn prototypes(world: &mut World) -> (Vec<[Part; 2]>, Vec<Part>) {
+    let grass = library::meadow_grasses().map(|g| g.part(world)).collect();
     (tree_prototypes(world), grass)
 }
 fn environment(world: &mut World, preset: Preset) -> Result<()> {
@@ -293,7 +291,7 @@ fn environment(world: &mut World, preset: Preset) -> Result<()> {
 
 fn generate_scene(preset: Preset) -> Result<World> {
     let mut world = World::default();
-    let (trees, grass) = prototypes(&mut world, false);
+    let (trees, grass) = prototypes(&mut world);
     let mut rng = generate::Random::new(0xf82c_98a1);
     let mut crowns = Vec::new();
     for (x, z, variant) in [

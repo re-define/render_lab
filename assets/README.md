@@ -22,6 +22,7 @@
 | [Modern Hall](scenes/modern-hall/modern_hall_core.gltf) | NewSee2l035，CC BY 3.0。用于室内混合光照、神经特征网格与 2D Gaussian 纹理压缩实验；衍生数据沿用原署名与许可。[原作](https://blendswap.com/blend/6304) |
 | [Cornell Box](scenes/cornell-box/cornell_box_core.gltf) | Benedikt Bitterli，CC0（基于 Rendering Resources 的 glTF 转换）。用于直接光与间接漫反射验证。[场景集](https://benedikt-bitterli.me/resources/) |
 | [银狼](characters/silver-wolf/scene.gltf) | 基于 X9_YT 的 “Star Rail - Silver Wolf”，CC BY 4.0。用于卡通描边、骨骼重定向、UAF 姿态图与物理接触测试。[原作](https://sketchfab.com/3d-models/star-rail-silver-wolf-7fc76dd8fe5444ccb559cc497d4bfb23) · [作者](https://sketchfab.com/X9_YT) · [许可](https://creativecommons.org/licenses/by/4.0/) |
+| [Mistwood 扫描树和林地表面](environments/mistwood/README.md) | Poly Haven 的 Tree Small 02 紧凑派生版和 Forest Floor 基色、ARM，均按 CC0 分发。 |
 | [Boulder 01](environments/boulder_01/) | Rico Cilliers，Poly Haven，CC0。Highlands 公路旁的扫描岩石。仓库中的 glTF 为 66,122 三角形，使用 1K 贴图，细层共 99 页。[原作](https://polyhaven.com/a/boulder_01) · [许可](https://polyhaven.com/license) |
 | [Tree Stump 01](environments/tree_stump_01/) | Rob Tuytel，Poly Haven，CC0。Highlands 林缘树桩。仓库中的 glTF 为 41,046 三角形，使用 1K 贴图，细层共 50 页。[原作](https://polyhaven.com/a/tree_stump_01) · [许可](https://polyhaven.com/license) |
 | [Studio Small 02](environments/studio_small_02_1k.hdr) | Greg Zaal，Poly Haven，CC0。用作 IBL 环境光输入。[来源](https://polyhaven.com/a/studio_small_02) |

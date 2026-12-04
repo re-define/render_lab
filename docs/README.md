@@ -12,5 +12,6 @@
 | 谁决定角色移动、碰撞和姿态？ | [世界与时钟](architecture/world-runtime.md) · [角色运动架构](architecture/character-motion.md) · [动画与物理解算](algorithms/animation-physics.md) |
 | Mover、动画与物理距离通用框架还缺哪些能力？ | [设计缺口、优先级与验收场景](architecture/motion-extensibility.md) |
 | 如何核对光照、阴影和特效？ | [算法索引](algorithms/README.md) |
+| 如何巡游完整森林，观察近处叶簇、远景树冠和流式地形？ | [雾溪森林](mistwood.md) |
 | 怎么运行实验并复现测量？ | [预设与命令](experiment-catalog.md) · [Citadel 基准](citadel-benchmark.md) · [Citadel 与公开引擎对照](citadel-rendering-comparison.md) · [City](city-tour.md) · [Forest Library](forest-library.md) |
 | 其余运行时接口在哪里？ | [音频](architecture/audio.md) · [与 Unreal 术语的对应](unreal/README.md) · [资产署名](../assets/README.md) |

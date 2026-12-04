@@ -4,6 +4,8 @@ Render Lab 是 Windows x64 上的 Rust 2024 与 Vulkan 1.4 渲染实验框架。
 
 Highlands 用一条 60 秒路线验证原生分区流送、角色跨格和浮动原点。引擎与实验模块的职责、已测帧时间及当前限制见[大世界架构](docs/architecture/seamless-large-world.md)。
 
+森林大世界可从 [雾溪森林](docs/mistwood.md) 启动，支持窗口巡游、固定路线录制和巡逻人口覆盖。
+
 ## 构建与运行
 
 准备 Rust MSVC 工具链、C++ 构建工具、提供 `glslc` 的 Vulkan SDK 和 Vulkan 1.4 驱动。设备选择要求描述符堆、网格着色器、设备缓冲地址、时间线信号量、动态渲染和 synchronization2。硬件光追、簇级加速结构按设备能力选择。构建器接受 `GLSLC` 路径；可选 NGX 和 DirectStorage 集成分别读取 `RENDER_LAB_NGX_SDK`、`RENDER_LAB_DSTORAGE_SDK`。[构建脚本](build.rs) · [设备选择](src/rhi/device.rs)

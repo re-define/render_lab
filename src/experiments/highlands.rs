@@ -437,8 +437,8 @@ fn build(cfg: Settings, dir: &Path) -> Result<World> {
         (courtyard, village_mat),         // 22: Courtyard
         (scrub, village_mat),             // 23: Scrub
         (roof_mesh, copper_mat),          // 24: Pavilion
-        scans::spawn(&mut w, "boulder_01")?,
-        scans::spawn(&mut w, "tree_stump_01")?,
+        crate::assets::scans::spawn(&mut w, "boulder_01")?,
+        crate::assets::scans::spawn(&mut w, "tree_stump_01")?,
     ];
 
     // Persistent Cluster-LOD mountain/lake terrain districts + water + kinetic plazas + windmills.

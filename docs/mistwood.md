@@ -1,0 +1,40 @@
+# 雾溪森林 · Mistwood Creek
+
+`mistwood` 是一个可直接运行的连续森林世界。默认范围为 3,072 × 3,072 米，由 12 × 12 个 256 米分区构成，每个分区包含 8 × 8 个 32 米格。随仓库分发扫描树、地表贴图和共用原型；首次启动在本机烘焙植被归档和区域数据。缓存目录由 `RENDER_LAB_ASSET_CACHE` 指定。[预设](../src/experiments/mistwood.rs) · [配置](../config/mistwood.json)
+
+![雾溪森林的林下、溪岸、冠层和返回河谷机位](../captures/mistwood/mistwood-views.jpg)
+
+## 运行与观察
+
+```powershell
+cargo run --release --locked -- --experiment mistwood --tour
+cargo run --release --locked -- --experiment mistwood --npcs 0 --capture clearing.png --size 1280x720 --warmup 120
+cargo run --release --locked -- --experiment mistwood --record mistwood.mp4 --tour --duration 36 --fps 30 --size 1280x720 --frame-log forest.jsonl
+```
+
+默认巡游约 36 秒，从林下步道出发，靠近溪岸，再升过冠层，最后返回河谷。默认生成 8 名使用动作匹配与 Mover 的巡逻角色，`--npcs` 支持 0 至 32。固定步长录像依赖 FFmpeg，可通过 PATH 或 `RENDER_LAB_FFMPEG` 指定。日志含 GPU 时间、各线程阶段、流送和角色格坐标，编码帧率由录制参数给定。[运行入口](../src/presets.rs) · [角色模拟](../src/experiments/motion/silver/contact/population.rs)
+
+## 林分、地形与分区边界
+
+- 根据河岸距离、地形、林窗和步道净空布置树木。高地以云杉为主，谷地以扫描阔叶树为主，辅以现有的宽冠树。林下另布置蕨类、成片莎草、扫描树桩和岩块。格坐标与种子决定局部布局，加载次序不会改变树的位置。[群落布置](../src/experiments/mistwood/districts.rs)
+- 每个区域烘焙静态放置、树干碰撞、视觉网格及树冠代理。近处使用引擎通用区域簇绑定和有预算的几何分页，叶冠混合三角形及体素。远景从各树种真实叶片的空间分布拟合成组枝冠，带上所属格坐标；细节就绪后，区域 HLOD 通道在对应格剔除代理。共享原型、渲染策略和驻留算法分别归资产、渲染与流送模块管理。[植物资产](../src/experiments/mistwood/flora.rs) · [树冠生成](../src/experiments/mistwood/crowns.rs) · [区域接口](../src/scene/regions.rs)
+- 地表网格与区域碰撞高度场共用 4 米采样及相同的三角形对角线。步道、林下植物与巡游相机沿该表面采样。中央 600 米河段沿用 GPU 水面变形与屏幕空间反射，外围使用按分区裁切的溪水带。两端共享河道中心线、宽度和水位。[地形与水带](../src/experiments/mistwood/terrain.rs) · [动态水面](../src/experiments/effects/river.rs)
+- 默认近区视觉半径 112 米，预取外延 48 米，远景半径 880 米。世界密度、人口、风和叶冠像素阈值可在场景配置中调整。仓库测试覆盖负坐标区块接缝、动态与静态河段的边界、多个真实烘焙分区及其体素植物原型。[场景配置](../config/mistwood.json) · [回归测试](../src/experiments/mistwood.rs)
+
+## 巡游实测
+
+默认烘焙生成 133,551 株树，其中云杉 80,929 株、扫描阔叶树 51,460 株、宽冠树 1,162 株。另有 49,404 株蕨类和 153,612 块莎草，每块含 16 丛。538,553 个分区放置条目包含同一株树的不同几何部件及地形碰撞，树木按树干计数。
+
+Ryzen 7 9700X、RTX 5070、Release，1280 × 720，默认 8 名巡逻角色。轨迹长度 1,357 米，经过 9 个视觉分区，8 名角色中有 3 名换过所属 32 米格。36 秒录像共 1,080 帧。日志全程加载失败页数为 0，从第 61 帧开始，未就绪视觉分区计数在每个采样帧均为 0。场景冷启动需要等待首批区块到达。
+
+排除开头 60 帧后，GPU 中位数为 2.90 ms，P95 为 3.57 ms，P99 为 6.58 ms，最大值为 31.24 ms，5 帧超过 16.67 ms。该轮为含输出读回的固定步长录制，同机另有构建任务，不能据此确定交互窗口能够稳定 60 帧。[测量摘要](../captures/mistwood/run-summary.json)
+
+## 参考与资产
+
+Epic 的 Electric Dreams 使用地形规则、程序化群落与手工组合构建环境，官方 4 × 4 公里样例地图注明关闭流送。《巫师 4》引擎演示展示了密集植被与快速几何流送。雾溪森林使用项目自身的区域系统；几何、布置、路线和测量来自本项目。[Electric Dreams](https://dev.epicgames.com/documentation/unreal-engine/electric-dreams-environment-in-unreal-engine) · [Epic 演示介绍](https://www.unrealengine.com/news/all-the-big-news-and-announcements-from-the-state-of-unreal-2025)
+
+扫描树源数据约 206 万三角形。分发的紧凑版保留树枝、叶冠和树干三种表面，共 117,998 三角形，包含基色、切线空间法线和 ARM 纹理。地区实例共享派生几何。地表使用 Forest Floor 的 1K 基色和 ARM 图。署名、下载源和重新处理方法见[资产说明](../assets/environments/mistwood/README.md)。
+
+## 范围
+
+近处动态树叶、远景枝冠代理、局部地形碰撞和巡逻角色可在同一段巡游观察。地形按 4 米采样，区域外围的水面采用静态近似。树种来自少数复用原型，远处不会保留逐叶细节。本场景的观测值只适用于所列设备、质量设置和路线。
