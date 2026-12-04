@@ -276,7 +276,8 @@ mod tests {
     fn switches_contributors_independently_and_preserves_the_camera() -> Result<()> {
         let mut engine = super::super::open(scene()?)?;
         let camera = engine.camera;
-        let mut extractor = crate::render::SceneExtractor::default();
+        let mut extractor =
+            crate::render::SceneExtractor::from_registry(crate::experiments::snapshot_registry());
         let mut sequence = Sequence::default();
         let mut settings = Settings::default();
         settings.select(Mode::Taa);
@@ -476,7 +477,10 @@ mod tests {
         });
         let engine = super::super::open(world)?;
         for mode in [Mode::Taa, Mode::Dlss] {
-            let mut view = Snapshot::new(
+            let mut view = crate::render::SceneExtractor::from_registry(
+                crate::experiments::snapshot_registry(),
+            )
+            .snapshot(
                 &engine.world,
                 engine.camera,
                 [320, 180],
@@ -553,7 +557,10 @@ mod tests {
         let mut gpu = crate::rhi::Backend::open()?;
         let capture = |engine: &Engine, gpu: &mut crate::rhi::Backend| -> Result<Vec<u8>> {
             let [w, h] = [128, 80];
-            let view = Snapshot::new(
+            let view = crate::render::SceneExtractor::from_registry(
+                crate::experiments::snapshot_registry(),
+            )
+            .snapshot(
                 &engine.world,
                 engine.camera,
                 [w, h],

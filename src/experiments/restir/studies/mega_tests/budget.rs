@@ -197,7 +197,7 @@ fn add_rays(
 #[ignore = "requires VK_NV_cluster_acceleration_structure"]
 fn shadow_budget_preserves_complete_cuts_and_retries_nearer_instances_first() -> Result<()> {
     let (mut engine, policy, far_id) = split_triangles()?;
-    let mut extractor = SceneExtractor::default();
+    let mut extractor = SceneExtractor::from_registry(crate::experiments::snapshot_registry());
     let mut gpu = Backend::open()?;
     for (budget, far, near) in [
         (8, FINE, FINE),
@@ -309,7 +309,7 @@ fn voxel_shadow_budget_charges_all_native_pages_before_admitting_a_cut() -> Resu
     ] {
         console.execute(&mut engine, &[], cmd)?;
     }
-    let mut extractor = SceneExtractor::default();
+    let mut extractor = SceneExtractor::from_registry(crate::experiments::snapshot_registry());
     let mut gpu = Backend::open()?;
     let mut run = |budget: u32| -> Result<(crate::rhi::Frame, [u32; 2])> {
         Arc::make_mut(&mut engine.world).set_setting(

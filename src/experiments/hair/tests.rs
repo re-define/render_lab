@@ -178,7 +178,7 @@ fn vulkan_particles_and_display_palettes_match_reference() -> Result<()> {
     let mut backend = crate::rhi::Backend::open()?;
     let workers = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
     let mut seq = post::Sequence::default();
-    let mut extract = SceneExtractor::default();
+    let mut extract = SceneExtractor::from_registry(crate::experiments::snapshot_registry());
     let tech: Arc<dyn Technique> = Arc::new(Forward::default());
     let materials = Arc::new(MaterialPrograms::default());
     let n = GUIDES * POINTS;

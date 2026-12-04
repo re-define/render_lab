@@ -46,6 +46,8 @@ pub struct FrameProducts {
 }
 
 pub struct FrameGraph {
+    pub(crate) residency: super::stream_resources::FrameResidency,
+    pub(super) page_refs: std::collections::HashMap<(u64, usize), Resource>,
     pub(crate) graph: Graph,
     pub(super) skins: SkinBatches,
     pub(crate) products: FrameProducts,
@@ -56,15 +58,20 @@ impl FrameGraph {
     pub fn new(extent: [u32; 2]) -> Self {
         Self {
             graph: Graph::new(extent),
+            residency: Default::default(),
+            page_refs: Default::default(),
             skins: SkinBatches::default(),
             products: FrameProducts::default(),
             gpu_poses: Default::default(),
             present: None,
         }
     }
-    pub(crate) fn for_scene(s: &super::Snapshot) -> Result<Self> {
+    /// Create a scene graph and prepare the geometry deformations carried by its snapshot.
+    pub fn for_scene(s: &super::Snapshot) -> Result<Self> {
         let mut g = Self::new(s.extent);
-        crate::experiments::prepare_deformations(&mut g, s)?;
+        for prepare in s.scene.components.deformers.values() {
+            prepare(&mut g, s)?;
+        }
         Ok(g)
     }
     pub fn products(&self) -> &FrameProducts {
@@ -125,7 +132,9 @@ impl FrameGraph {
         if let Some(atlas) = self.products.material_atlas {
             self.graph.prefer_local_buffer(atlas);
         }
+        self.residency.validate(&self.graph)?;
         Ok(FramePlan {
+            residency: self.residency,
             stamp: Default::default(),
             pipeline_warmup: None,
             commands: self.graph.compile_frame_with(compiler)?,
@@ -169,6 +178,7 @@ pub(crate) struct FrameStamp {
     pub plan_ready: Option<std::time::Instant>,
 }
 pub struct FramePlan {
+    pub(crate) residency: super::stream_resources::FrameResidency,
     pub(crate) stamp: FrameStamp,
     pub(crate) pipeline_warmup: Option<crate::rhi::PipelineWarmup>,
     pub(crate) commands: Plan,

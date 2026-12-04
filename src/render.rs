@@ -6,8 +6,11 @@ use rayon::prelude::*;
 use std::{collections::BTreeMap, sync::Arc};
 pub(crate) use visibility::{FrameLighting, MaterialInputs, ResolveInputs};
 mod frame_graph;
+mod stream_resources;
 pub use frame_graph::{FrameGraph, FramePlan, FrameProducts};
 pub(crate) use frame_graph::{FrameStamp, RayShadowHints};
+pub use stream_resources::AtlasMapping;
+pub(crate) use stream_resources::StreamView;
 mod atlas;
 pub(crate) use atlas::{Atlas, AtlasCache};
 pub mod clusters;
@@ -31,7 +34,7 @@ pub use scene::{
     ExtractionStats, GeometryPath, MaterialId, MeshAsset, MeshId, RenderInstance, RenderScene,
     SceneExtractor,
 };
-pub use scene::{SnapshotComponent, SnapshotContext, SnapshotValue};
+pub use scene::{SnapshotComponent, SnapshotContext, SnapshotRegistry, SnapshotValue};
 
 /// Optional authored route shared by viewport playback and deterministic captures.
 #[derive(Clone, Copy)]

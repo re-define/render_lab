@@ -561,7 +561,10 @@ mod tests {
         let mut draw = |mode| -> Result<_> {
             cfg.mode = mode;
             cfg.store(&mut w, id)?;
-            let s = Snapshot::new(&w, camera(&w)?, [321, 201], shared.clone())?;
+            let s = crate::render::SceneExtractor::from_registry(
+                crate::experiments::snapshot_registry(),
+            )
+            .snapshot(&w, camera(&w)?, [321, 201], shared.clone())?;
             let graph = Gaussian::new(&w)?.build(&s)?;
             gpu.execute(graph.compile()?, &pool)
         };

@@ -152,7 +152,7 @@ fn mega_matches_raster_triangle_ids_positions_and_lod_coverage_in_wind() -> Resu
         console.execute(&mut engine, &[], cmd)?;
     }
     let mut gpu = Backend::open()?;
-    let mut extractor = SceneExtractor::default();
+    let mut extractor = SceneExtractor::from_registry(crate::experiments::snapshot_registry());
     for (step, (time, pixels)) in [(0., 1.45), (0., 1.45), (1.7, 1.45), (1.7, 3.)]
         .into_iter()
         .enumerate()
@@ -210,7 +210,7 @@ fn mega_matches_raster_triangle_ids_positions_and_lod_coverage_in_wind() -> Resu
 fn stable_clusters_reuse_native_storage_until_their_geometry_changes() -> Result<()> {
     let mut engine = crate::experiments::open(forest_study()?)?;
     let mut gpu = Backend::open()?;
-    let mut extractor = SceneExtractor::default();
+    let mut extractor = SceneExtractor::from_registry(crate::experiments::snapshot_registry());
     let mut console = Console::default();
     for cmd in [
         "vegetation shadows mega",
@@ -274,7 +274,8 @@ fn stable_clusters_reuse_native_storage_until_their_geometry_changes() -> Result
         assert!(pixels <= 32 && steps <= 4096);
     }
     console.execute(&mut engine, &[], "vegetation cache on")?;
-    let mut fresh_extractor = SceneExtractor::default();
+    let mut fresh_extractor =
+        SceneExtractor::from_registry(crate::experiments::snapshot_registry());
     let fresh = render(&engine, &mut fresh_extractor, &mut gpu, false)?;
     assert_eq!(
         fresh.counters["New CLAS"],
@@ -342,7 +343,7 @@ fn mega_offscreen_wind_casts_into_a_visible_ground_receiver() -> Result<()> {
         console.execute(&mut engine, &[], cmd)?;
     }
     let mut gpu = Backend::open()?;
-    let mut extractor = SceneExtractor::default();
+    let mut extractor = SceneExtractor::from_registry(crate::experiments::snapshot_registry());
     let mut images = vec![];
     for (time, hide) in [(0., false), (1.7, false), (1.7, true)] {
         console.execute(&mut engine, &[], &format!("vegetation time {time}"))?;

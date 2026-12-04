@@ -34,7 +34,11 @@ impl Graph {
             live[i] |= graph.external_effects.contains(&i)
                 || matches!(
                     graph.passes[i].op,
-                    Op::HostRead(_) | Op::Counters { .. } | Op::Present(_) | Op::Dlss(_)
+                    Op::CopyImportedBuffer { .. }
+                        | Op::HostRead(_)
+                        | Op::Counters { .. }
+                        | Op::Present(_)
+                        | Op::Dlss(_)
                 )
                 || plan.pass_uses[i].iter().any(|(r, access)| {
                     let root = graph.root_resource(*r);
@@ -60,11 +64,6 @@ impl Graph {
                 })
                 .collect();
             graph.external_effects = graph.external_effects.iter().map(|&i| remap[i]).collect();
-            for (pass, _) in &mut graph.page_copies {
-                // Uploads are external effects; their completion signals use execution-plan IDs.
-                debug_assert!(live[*pass]);
-                *pass = remap[*pass];
-            }
             let mut alive = live.iter();
             graph.passes.retain_mut(|pass| {
                 for parent in &mut pass.after {
@@ -151,6 +150,50 @@ mod tests {
                 groups: [1; 3],
             },
         )
+    }
+
+    #[test]
+    fn imported_copy_must_match_once_even_if_no_output_reads_it() {
+        for (count, wrong_destination) in [(0, false), (1, true), (2, false), (1, false)] {
+            let mut g = Graph::new([1, 1]);
+            let dst = g.imported_buffer("external", 64);
+            let src = g.upload_source(dst, 16);
+            let dst = if wrong_destination {
+                g.imported_buffer("other", 64)
+            } else {
+                dst
+            };
+            for _ in 0..count {
+                g.pass(
+                    "external copy",
+                    Op::CopyImportedBuffer {
+                        src,
+                        dst,
+                        bytes: 16,
+                    },
+                );
+            }
+            let plan = g.compile_frame();
+            if count == 1 && !wrong_destination {
+                assert_eq!(plan.unwrap().graph().passes.len(), 1);
+            } else {
+                assert!(plan.is_err());
+            }
+        }
+        let mut g = Graph::new([1, 1]);
+        let dst = g.imported_buffer("external", 64);
+        for _ in 0..2 {
+            let src = g.upload_source(dst, 16);
+            g.pass(
+                "duplicate initialization",
+                Op::CopyImportedBuffer {
+                    src,
+                    dst,
+                    bytes: 16,
+                },
+            );
+        }
+        assert!(g.compile_frame().is_err());
     }
 
     #[test]

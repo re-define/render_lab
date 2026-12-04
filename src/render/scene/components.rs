@@ -4,11 +4,14 @@ use serde::de::DeserializeOwned;
 use std::{any::Any, borrow::Cow};
 
 pub type SnapshotValue = Arc<dyn Any + Send + Sync>;
+pub type PrepareDeformation =
+    fn(&mut crate::render::FrameGraph, &crate::render::Snapshot) -> Result<()>;
 pub type ExtractComponent = fn(&mut SnapshotContext<'_>) -> Result<Option<SnapshotValue>>;
 
 /// Settings and optional immutable output supplied by one component owner.
 #[derive(Clone, Copy)]
 pub struct SnapshotComponent {
+    pub prepare_deformation: Option<PrepareDeformation>,
     pub key: &'static str,
     pub copy_setting: bool,
     pub related_settings: &'static [&'static str],
@@ -19,6 +22,7 @@ impl SnapshotComponent {
     pub const fn setting(key: &'static str) -> Self {
         Self {
             key,
+            prepare_deformation: None,
             copy_setting: true,
             related_settings: &[],
             extract: None,
@@ -51,7 +55,7 @@ impl SnapshotContext<'_> {
     }
 
     /// Subscribe to the membership and values of every owner of a typed component.
-    pub(crate) fn all_typed<T: Clone + DeserializeOwned + 'static>(
+    pub fn all_typed<T: Clone + DeserializeOwned + 'static>(
         &mut self,
         key: &'static str,
     ) -> Result<Vec<(Id, T)>> {
@@ -86,8 +90,9 @@ impl SnapshotContext<'_> {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct ComponentOutputs {
+pub(in crate::render) struct ComponentOutputs {
     settings: BTreeMap<&'static str, Value>,
+    pub(in crate::render) deformers: BTreeMap<&'static str, PrepareDeformation>,
     derived: BTreeMap<&'static str, SnapshotValue>,
 }
 
@@ -170,21 +175,52 @@ impl ComponentOwner {
             .with_context(|| format!("extract {} on entity {}", spec.key, self.id))?;
             if let Some(value) = value {
                 outputs.derived.insert(spec.key, value);
+                if let Some(prepare) = spec.prepare_deformation {
+                    outputs.deformers.insert(spec.key, prepare);
+                }
             } else {
                 outputs.derived.remove(spec.key);
+                outputs.deformers.remove(spec.key);
             }
         }
         Ok(())
     }
 }
 
-impl SceneExtractor {
-    /// Construct an extractor with an explicit set of experiment contributions.
-    pub fn with_components(
-        components: impl IntoIterator<Item = SnapshotComponent>,
+/// Validated extraction contributions shared by an assembled world and its extractor.
+#[derive(Clone)]
+pub struct SnapshotRegistry(pub(super) Arc<BTreeMap<&'static str, SnapshotComponent>>);
+
+impl SnapshotRegistry {
+    pub(in crate::render) fn same_as(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+    pub fn with_extensions(
+        extensions: impl IntoIterator<Item = SnapshotComponent>,
     ) -> Result<Self> {
+        use crate::render::{SkinnedLodSettings, clusters, ibl, rays};
+        Self::new(
+            [
+                SkinnedLodSettings::COMPONENT,
+                SnapshotComponent::setting(rays::VIEW),
+                clusters::SNAPSHOT,
+                SnapshotComponent::setting(clusters::REGION_BINDINGS_SETTING),
+                SnapshotComponent::setting(clusters::COUNTED_REGION_TAGS),
+                SnapshotComponent::setting(clusters::STREAM_BUDGET_SETTING),
+                SnapshotComponent::setting(ibl::SETTING),
+            ]
+            .into_iter()
+            .chain(extensions),
+        )
+    }
+    fn new(components: impl IntoIterator<Item = SnapshotComponent>) -> Result<Self> {
         let mut registry = BTreeMap::new();
         for entry in components {
+            ensure!(
+                entry.prepare_deformation.is_none() || entry.extract.is_some(),
+                "deformer {} requires extracted data",
+                entry.key
+            );
             for key in std::iter::once(entry.key).chain(entry.related_settings.iter().copied()) {
                 ensure!(
                     registry.insert(key, entry).is_none(),
@@ -192,8 +228,34 @@ impl SceneExtractor {
                 );
             }
         }
-        Ok(Self {
-            registry,
+        Ok(Self(Arc::new(registry)))
+    }
+}
+
+impl Default for SnapshotRegistry {
+    fn default() -> Self {
+        static CORE: std::sync::LazyLock<SnapshotRegistry> = std::sync::LazyLock::new(|| {
+            SnapshotRegistry::with_extensions([]).expect("unique renderer snapshot keys")
+        });
+        CORE.clone()
+    }
+}
+
+impl SceneExtractor {
+    pub fn with_components(
+        components: impl IntoIterator<Item = SnapshotComponent>,
+    ) -> Result<Self> {
+        Ok(Self::from_registry(SnapshotRegistry::new(components)?))
+    }
+    pub(crate) fn install_registry(&mut self, registry: SnapshotRegistry) {
+        if !Arc::ptr_eq(&self.registry, &registry.0) {
+            self.reset();
+            self.registry = registry.0;
+        }
+    }
+    pub fn from_registry(registry: SnapshotRegistry) -> Self {
+        Self {
+            registry: registry.0,
             transforms: Default::default(),
             pose_budget: None,
             focused_actor: None,
@@ -207,14 +269,13 @@ impl SceneExtractor {
             previous: None,
             cursor: None,
             dependencies: Default::default(),
-        })
+        }
     }
 }
 
 impl Default for SceneExtractor {
     fn default() -> Self {
-        Self::with_components(crate::experiments::snapshot_components())
-            .expect("unique built-in snapshot component keys")
+        Self::from_registry(SnapshotRegistry::default())
     }
 }
 
@@ -233,6 +294,41 @@ mod tests {
         }
         let id = context.raw().as_u64().context("invalid anchor")?;
         Ok(context.transform(id).map(|m| Arc::new(m) as SnapshotValue))
+    }
+
+    #[test]
+    fn replacing_registry_keeps_deformer_only_in_the_snapshot_that_registered_it() -> Result<()> {
+        const KEY: &str = "test.deformation";
+        let registry = SnapshotRegistry::with_extensions([SnapshotComponent {
+            extract: Some(|_| Ok(Some(Arc::new(())))),
+            prepare_deformation: Some(|g, _| {
+                g.input("test deformation output", vec![0; 4]);
+                Ok(())
+            }),
+            ..SnapshotComponent::setting(KEY)
+        }])?;
+        let mut world = World::demo();
+        let id = world.spawn(Default::default());
+        world.set_setting(id, KEY, true.into());
+        let mut reader = SceneExtractor::default();
+        reader.set_substep_interpolation(true);
+        reader.install_registry(registry);
+        let extract = |reader: &mut SceneExtractor| {
+            reader.snapshot(&world, Camera::default(), [1, 1], Default::default())
+        };
+        let old = extract(&mut reader)?;
+        reader.install_registry(SnapshotRegistry::default());
+        let new = extract(&mut reader)?;
+        assert!(reader.substep_interpolation());
+        let prepared = |s| -> Result<bool> {
+            Ok(crate::render::FrameGraph::for_scene(s)?
+                .resources
+                .iter()
+                .any(|(name, _)| name == "test deformation output"))
+        };
+        assert!(prepared(&old)?);
+        assert!(!prepared(&new)?);
+        Ok(())
     }
 
     #[test]

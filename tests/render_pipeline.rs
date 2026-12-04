@@ -445,7 +445,7 @@ fn mixed_lighting_combines_material_bins_and_keeps_live_scene_on_failed_load() -
     assert!(Arc::ptr_eq(&engine.technique, &technique));
     assert_eq!(engine.camera.eye(), camera);
 
-    let mut extractor = SceneExtractor::default();
+    let mut extractor = SceneExtractor::from_registry(render_lab::experiments::snapshot_registry());
     let snapshot = extractor.snapshot(&world, engine.camera, SIZE, engine.materials.clone())?;
     let mut gpu = Backend::open()?;
     let frame = gpu.execute(technique.build(&snapshot)?.compile()?, &engine.tasks)?;

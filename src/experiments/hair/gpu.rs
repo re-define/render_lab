@@ -15,6 +15,7 @@ type Grooms = BTreeMap<Id, (Mount, Dynamics)>;
 pub(in crate::experiments) const SNAPSHOT: SnapshotComponent = SnapshotComponent {
     key: STATE,
     copy_setting: false,
+    prepare_deformation: Some(prepare),
     related_settings: &[],
     extract: Some(|ctx| {
         let mounts: BTreeMap<_, _> = ctx.all_typed::<Mount>(SETTING)?.into_iter().collect();

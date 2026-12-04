@@ -806,7 +806,7 @@ impl Drop for ImageArena {
 }
 
 pub(super) struct Image {
-    pub atlas_version: Option<crate::rdg::AtlasMapping>,
+    pub atlas_version: Option<crate::render::AtlasMapping>,
     gpu: Arc<Gpu>,
     pub raw: vk::Image,
     backing: Backing,

@@ -16,6 +16,7 @@ pub(in crate::experiments) const OVERLAY: crate::experiments::VisibilityOverlay 
         component: SnapshotComponent {
             key: PLAYER,
             copy_setting: false,
+            prepare_deformation: None,
             related_settings: &[],
             extract: Some(extract_trajectory),
         },
@@ -120,7 +121,7 @@ mod tests {
     fn typed_player_edits_reach_the_registered_overlay() -> Result<()> {
         let mut world = scene()?;
         let id = actor(&world).unwrap();
-        let mut extractor = SceneExtractor::default();
+        let mut extractor = SceneExtractor::from_registry(crate::experiments::snapshot_registry());
         let mut snapshot = |world: &World| {
             extractor.snapshot(world, Camera::default(), [128, 80], Default::default())
         };

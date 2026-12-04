@@ -450,12 +450,13 @@ mod tests {
     fn snapshot() -> Result<Snapshot> {
         let mut materials = MaterialPrograms::default();
         crate::render::lighting::LightStack::register_builtin(&mut materials);
-        Snapshot::new(
-            &scene::scene()?,
-            camera("overview")?,
-            [127, 79],
-            Arc::new(materials),
-        )
+        crate::render::SceneExtractor::from_registry(crate::experiments::snapshot_registry())
+            .snapshot(
+                &scene::scene()?,
+                camera("overview")?,
+                [127, 79],
+                Arc::new(materials),
+            )
     }
 
     fn temporal_technique() -> Result<Arc<dyn crate::render::Technique>> {
@@ -536,7 +537,7 @@ mod tests {
         .unwrap()
         .0;
         let programs = Arc::new(programs);
-        let mut extractor = SceneExtractor::default();
+        let mut extractor = SceneExtractor::from_registry(crate::experiments::snapshot_registry());
         let mut sequence = post::Sequence::default();
         let mut post = post::Settings::default();
         let mut camera = camera("overview")?;
@@ -600,7 +601,7 @@ mod tests {
         let technique = Restir::new();
         crate::render::lighting::LightStack::register_builtin(&mut materials);
         let materials = Arc::new(materials);
-        let mut extractor = SceneExtractor::default();
+        let mut extractor = SceneExtractor::from_registry(crate::experiments::snapshot_registry());
         let mut gpu = Backend::open()?;
         let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build()?;
         let mut draw = |world: &World, light_source| {
@@ -681,7 +682,7 @@ mod tests {
         let technique = Restir::new();
         crate::render::lighting::LightStack::register_builtin(&mut materials);
         let materials = Arc::new(materials);
-        let mut extractor = SceneExtractor::default();
+        let mut extractor = SceneExtractor::from_registry(crate::experiments::snapshot_registry());
         let camera = camera("overview")?;
         let cfg = Settings {
             lights: 32,

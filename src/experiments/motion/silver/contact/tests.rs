@@ -1265,7 +1265,10 @@ fn visual_budget_preserves_ik_focus_and_catches_up_without_new_edits() -> Result
     let snap = |r: &mut SceneExtractor, w: &World| {
         r.snapshot(w, Camera::default(), [128, 72], Default::default())
     };
-    let (mut exact, mut limited) = (SceneExtractor::default(), SceneExtractor::default());
+    let (mut exact, mut limited) = (
+        SceneExtractor::from_registry(crate::experiments::snapshot_registry()),
+        SceneExtractor::from_registry(crate::experiments::snapshot_registry()),
+    );
     let first = snap(&mut exact, &world)?;
     snap(&mut limited, &world)?;
     limited.set_visual_pose_budget(std::num::NonZeroUsize::new(1), super::super::cosmetic_pose);
@@ -1548,7 +1551,7 @@ fn frozen_crowd_draws_match_ids_depth_and_motion() -> Result<()> {
         near_floor: 0.,
     };
     let mut seq = post::Sequence::default();
-    let mut extractor = SceneExtractor::default();
+    let mut extractor = SceneExtractor::from_registry(crate::experiments::snapshot_registry());
     let mut settings = post::Settings::default();
     settings.select_view(post::DebugView::Motion);
     let mut old = extractor.snapshot(&world, camera, [1920, 1080], materials.clone())?;

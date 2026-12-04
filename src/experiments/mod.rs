@@ -49,29 +49,6 @@ impl WorldLoader for ExperimentWorldLoader {
     }
 }
 
-/// Render-time deformations are extracted with the scene, then registered before surface consumers.
-struct Deformer {
-    component: SnapshotComponent,
-    prepare: fn(&mut FrameGraph, &Snapshot) -> Result<()>,
-}
-const DEFORMERS: &[Deformer] = &[Deformer {
-    component: hair::SNAPSHOT,
-    prepare: hair::prepare,
-}];
-
-pub(crate) fn has_deformation(scene: &crate::render::RenderScene) -> bool {
-    DEFORMERS.iter().any(|d| scene.has_derived(d.component.key))
-}
-pub(crate) fn prepare_deformations(g: &mut FrameGraph, s: &Snapshot) -> Result<()> {
-    for d in DEFORMERS
-        .iter()
-        .filter(|d| s.scene.has_derived(d.component.key))
-    {
-        (d.prepare)(g, s)?;
-    }
-    Ok(())
-}
-
 /// Overlays for the packed color buffer at display resolution after temporal resolve and tone mapping.
 pub(super) struct VisibilityOverlay {
     pub component: SnapshotComponent,
@@ -93,28 +70,25 @@ pub(super) fn draw_visibility_overlays(
     Ok(())
 }
 
-/// Register scene-wide render settings and experiment-owned derived data.
-pub(crate) fn snapshot_components() -> impl Iterator<Item = SnapshotComponent> {
-    [
-        crate::render::SkinnedLodSettings::COMPONENT,
-        SnapshotComponent::setting(crate::render::rays::VIEW),
-        cartoon::SNAPSHOT,
-        SnapshotComponent::setting(effects::SETTING),
-        SnapshotComponent::setting(composition::SETTING),
-        clusters::SNAPSHOT,
-        SnapshotComponent::setting(clusters::REGION_BINDINGS_SETTING),
-        SnapshotComponent::setting(clusters::COUNTED_REGION_TAGS),
-        SnapshotComponent::setting(clusters::STREAM_BUDGET_SETTING),
-        SnapshotComponent::setting(vegetation::SETTING),
-    ]
-    .into_iter()
-    .chain(DEFORMERS.iter().map(|d| d.component))
-    .chain(VISIBILITY_OVERLAYS.iter().map(|overlay| overlay.component))
-    .chain(
-        assembly::LIGHT_REGISTRY
-            .iter()
-            .map(|r| SnapshotComponent::setting(r.key)),
-    )
+/// Extraction supplied by the experiment host, including offline views built outside an engine.
+pub fn snapshot_registry() -> crate::render::SnapshotRegistry {
+    static REGISTRY: std::sync::LazyLock<crate::render::SnapshotRegistry> =
+        std::sync::LazyLock::new(|| {
+            crate::render::SnapshotRegistry::with_extensions(
+                [
+                    cartoon::SNAPSHOT,
+                    SnapshotComponent::setting(effects::SETTING),
+                    SnapshotComponent::setting(composition::SETTING),
+                    SnapshotComponent::setting(vegetation::SETTING),
+                    SnapshotComponent::setting(restir::REGISTRATION.key),
+                    hair::SNAPSHOT,
+                ]
+                .into_iter()
+                .chain(VISIBILITY_OVERLAYS.iter().map(|overlay| overlay.component)),
+            )
+            .expect("unique experiment snapshot keys")
+        });
+    REGISTRY.clone()
 }
 
 /// Saved experiment settings restore all scene-bound systems and render programs.

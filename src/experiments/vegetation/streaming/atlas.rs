@@ -1,8 +1,8 @@
 //! A bounded physical tile pool shared by virtual materials. Each in-flight image has its own copy history.
 use super::texture::{INTERIOR, PIN_SIZE, TEXTURES, TILES};
 use crate::{
-    rdg::{AtlasMapping, ImageDesc, ImageFormat, Op, Resource, Storage, TileCopy},
-    render::FrameGraph,
+    rdg::{ImageDesc, ImageFormat, Resource, Storage, TileCopy},
+    render::{AtlasMapping, FrameGraph},
     streaming::PAGE_BYTES,
 };
 use std::cmp::Reverse;
@@ -59,7 +59,7 @@ impl TilePool {
         generation: u64,
         units: &mut [[u32; 4]],
         priority: impl Fn(usize) -> u32,
-    ) -> Resource {
+    ) -> anyhow::Result<Resource> {
         self.assign(units, priority);
         let mut spans = Vec::new();
         let mut tiles = vec![None; LARGE];
@@ -111,24 +111,21 @@ impl TilePool {
                 ImageFormat::Rgba8,
             )),
         );
-        g.pass(
+        g.upload_atlas(
             "Upload changed physical tiles",
-            Op::UploadAtlas {
-                image,
-                spans,
-                mapping: AtlasMapping {
-                    owner: std::sync::Arc::downgrade(&self.owner),
-                    generation,
-                    tiles,
-                },
-                preserve: false,
+            image,
+            spans,
+            AtlasMapping {
+                owner: std::sync::Arc::downgrade(&self.owner),
+                generation,
+                tiles,
             },
-        );
-        image
+        )?;
+        Ok(image)
     }
 }
 fn tile_spans(
-    out: &mut Vec<TileCopy>,
+    out: &mut Vec<(usize, TileCopy)>,
     pages: &[crate::rdg::AddressEntry],
     u: &[u32; 4],
     slot: usize,
@@ -147,13 +144,15 @@ fn tile_spans(
         } else {
             (room.min(n - col), 1)
         };
-        out.push(TileCopy {
+        out.push((
             slot,
-            source: pages[(u[1] + word / page) as usize].resource,
-            byte_offset: u64::from(word % page) * 4,
-            origin: [x + col, y + pos / n],
-            extent: [w, h],
-        });
+            TileCopy {
+                source: pages[(u[1] + word / page) as usize].resource,
+                byte_offset: u64::from(word % page) * 4,
+                origin: [x + col, y + pos / n],
+                extent: [w, h],
+            },
+        ));
         pos += w * h;
     }
 }

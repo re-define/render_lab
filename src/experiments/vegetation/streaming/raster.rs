@@ -1,6 +1,9 @@
 //! Group jobs by the actual buffers a raster pass can read. Each job fits at most two pages.
 use super::*;
-use crate::streaming::{Binding, PAGE_BYTES, View};
+use crate::{
+    render::StreamView,
+    streaming::{Binding, PAGE_BYTES},
+};
 use std::collections::BTreeMap;
 
 const NONE: u32 = u32::MAX;
@@ -165,7 +168,7 @@ impl Batches {
     pub(super) fn install(
         g: &mut FrameGraph,
         data: &cook::Cooked,
-        view: &View,
+        view: &StreamView,
         root: Resource,
         oak: OakView,
         chunks: Resource,
@@ -410,7 +413,7 @@ mod tests {
             bytemuck::cast_slice(&[1u32, 0, 0x007f0000, PROBE_UV, 63 << 13]).to_vec(),
         );
         let table = g.address_table(vec![first, next]);
-        let view = View {
+        let view = StreamView {
             generation: 0,
             table,
             uploads: 0,

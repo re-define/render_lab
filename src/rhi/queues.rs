@@ -129,7 +129,7 @@ impl PassCostHistory {
 fn analytical_pass_ms(graph: &Graph, pass: &Pass) -> f64 {
     match &pass.op {
         Op::HostRead(_) | Op::Counters { .. } => 0.0,
-        Op::CopyStreamPage { bytes, .. } => 0.02 + (*bytes as f64) / 16e6,
+        Op::CopyImportedBuffer { bytes, .. } => 0.02 + (*bytes as f64) / 16e6,
         Op::UploadAtlas { spans, .. } => {
             let bytes: u64 = spans
                 .iter()
@@ -352,7 +352,7 @@ impl Timelines {
     pub fn submit(
         &mut self,
         g: &Gpu,
-        p: &Plan,
+        p: &FramePlan,
         recorders: &[Recorder],
         layout: &RecordingLayout,
         resources: &[Physical],
@@ -421,9 +421,8 @@ impl Timelines {
                     }
                 }
                 for &(r, a) in &uses[step.index] {
-                    if let Some(page) = p.graph.physical_pages.get(&r)
-                        && let Some(&(generation, src, point)) = page.ready.get()
-                        && generation == self.generation
+                    if let Some(page) = p.residency.physical_pages.get(&r)
+                        && let Some((src, point)) = page.wait_point(self.generation)
                     {
                         require(src, point, wait_stage(a));
                     }
@@ -453,7 +452,7 @@ impl Timelines {
             {
                 let mut external = HashMap::<_, u64>::new();
                 for step in &p.steps[start..end] {
-                    if let Op::CopyStreamPage { src, .. } = p.graph.passes[step.index].op
+                    if let Op::CopyImportedBuffer { src, .. } = p.graph.passes[step.index].op
                         && let Physical::External(import) = &resources[src.0]
                     {
                         let wait = external.entry(import.semaphore).or_default();
@@ -513,11 +512,14 @@ impl Timelines {
                     .queue_submit2(g.queues[q], &[info], vk::Fence::null())?;
             }
         }
-        for (index, ticket) in &p.graph.page_copies {
-            let _ = ticket
-                .lease
-                .ready
-                .set((self.generation, signals[*index].0, signals[*index].1));
+        if !p.residency.upload_sources.is_empty() {
+            for step in &p.steps {
+                if let Op::CopyImportedBuffer { src, .. } = p.graph.passes[step.index].op {
+                    let (_, ticket) = &p.residency.upload_sources[&src];
+                    let (queue, point) = signals[step.index];
+                    ticket.submitted(self.generation, queue, point);
+                }
+            }
         }
         Ok(batches)
     }
@@ -525,27 +527,22 @@ impl Timelines {
     pub fn publish_stream_copies(&self, pending: &VecDeque<Submitted>) -> Result<()> {
         if !pending
             .iter()
-            .any(|frame| !frame.plan.graph.page_copies.is_empty())
+            .any(|frame| !frame.plan.residency.upload_sources.is_empty())
         {
             return Ok(());
         }
         let mut completed = vec![None; self.sems.len()];
         for ticket in pending
             .iter()
-            .flat_map(|frame| frame.plan.graph.page_copies.iter().map(|(_, t)| t))
+            .flat_map(|frame| frame.plan.residency.upload_sources.values().map(|(_, t)| t))
         {
             let lease = &ticket.lease;
-            if lease.complete.load(std::sync::atomic::Ordering::Relaxed)
-                || lease.failure.get().is_some()
-            {
+            if lease.is_complete() || lease.failed() {
                 continue;
             }
-            let Some(&(generation, queue, point)) = lease.ready.get() else {
+            let Some((queue, point)) = lease.wait_point(self.generation) else {
                 continue;
             };
-            if generation != self.generation {
-                continue;
-            }
             let value = match completed[queue] {
                 Some(value) => value,
                 None => {
@@ -556,9 +553,7 @@ impl Timelines {
                 }
             };
             if point <= value {
-                lease
-                    .complete
-                    .store(true, std::sync::atomic::Ordering::Release);
+                ticket.finish();
             }
         }
         Ok(())
@@ -628,10 +623,10 @@ mod tests {
         stream.set_minimum(0, 1)?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            let mut g = Graph::new([1, 1]);
-            stream.bind(&mut g, None)?;
-            if !g.page_copies.is_empty() {
-                let plan = g.compile_frame()?;
+            let mut g = crate::render::FrameGraph::new([1, 1]);
+            g.bind_stream_for_test(&mut stream, None);
+            if !g.residency.upload_sources.is_empty() {
+                let plan = g.graph.compile_frame()?;
                 let mut history = PassCostHistory::default();
                 assert_eq!(history.choose_queue_count(3, false, &plan), 1);
                 assert_eq!(history.choose_queue_count(3, true, &plan), 3);

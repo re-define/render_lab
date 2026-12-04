@@ -179,12 +179,12 @@ impl Backend {
             }
         }
         let mut counters = BTreeMap::new();
-        if !plan.graph.upload_sources.is_empty() {
+        if !plan.residency.upload_sources.is_empty() {
             let mut counts = [0u64; 3];
             #[cfg(lab_directstorage)]
             let mut source_batches = BTreeSet::new();
-            for (upload, lease) in plan.graph.upload_sources.values() {
-                let index = if lease.failure.get().is_some() {
+            for (upload, ticket) in plan.residency.upload_sources.values() {
+                let index = if ticket.lease.failed() {
                     2
                 } else if matches!(upload, crate::streaming::Upload::Host(_)) {
                     0
@@ -227,7 +227,7 @@ impl Backend {
                 };
                 b.mapped(|data| {
                     if first == 0
-                        && let Some(feedback) = plan.graph.stream_feedback.get(&buffer)
+                        && let Some(feedback) = plan.residency.feedback.get(&buffer)
                     {
                         feedback.publish(data);
                     }
@@ -337,7 +337,7 @@ impl Backend {
         profile.rhi_ms = start.elapsed().as_secs_f64() * 1000.;
         profile.gpu_span_ms = aligned.then(|| (span[1] - span[0]) as f64 * period_ms);
         if let Some(ms) = profile.gpu_span_ms {
-            for sink in plan.graph.stream_feedback.values() {
+            for sink in plan.residency.feedback.values() {
                 sink.report_gpu_ms(ms);
             }
         }
@@ -377,21 +377,15 @@ impl Backend {
         } else {
             vec![]
         };
-        for (_, ticket) in &plan.graph.page_copies {
-            if ticket.lease.failure.get().is_some() {
-                continue;
-            }
-            ticket
-                .lease
-                .complete
-                .store(true, std::sync::atomic::Ordering::Release);
+        for (_, ticket) in plan.residency.upload_sources.values() {
+            ticket.finish();
         }
         for r in plan
-            .graph
+            .residency
             .physical_pages
             .keys()
-            .chain(plan.graph.upload_sources.keys())
-            .chain(&plan.graph.stream_roots)
+            .chain(plan.residency.upload_sources.keys())
+            .chain(&plan.residency.roots)
         {
             slot.resources[r.0] = Physical::Vacant;
             slot.heap.slots[r.0] = None;

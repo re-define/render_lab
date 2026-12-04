@@ -529,10 +529,10 @@ impl Recorder {
                     .unwrap()
                     .trace(d, cmd, extent);
             }
-            Op::CopyStreamPage { src, dst, .. }
+            Op::CopyImportedBuffer { src, dst, .. }
                 if matches!(res[src.0], Physical::Vacant)
                     || matches!(res[dst.0], Physical::Vacant) => {}
-            Op::CopyStreamPage { src, dst, bytes } => {
+            Op::CopyImportedBuffer { src, dst, bytes } => {
                 let (source, offset) = match &res[src.0] {
                     #[cfg(lab_directstorage)]
                     Physical::External(import) => {
@@ -581,7 +581,7 @@ impl Recorder {
                 let layers = vk::ImageSubresourceLayers::builder()
                     .aspect_mask(vk::ImageAspectFlags::COLOR)
                     .layer_count(1);
-                for span in spans {
+                for span in spans.iter() {
                     let rect = vk::BufferImageCopy::builder()
                         .buffer_offset(span.byte_offset)
                         .image_subresource(*layers)

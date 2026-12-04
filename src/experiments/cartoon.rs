@@ -405,7 +405,7 @@ mod tests {
         let mut programs = MaterialPrograms::default();
         Cartoon::register(&mut programs)?;
         let programs = Arc::new(programs);
-        let mut extractor = SceneExtractor::default();
+        let mut extractor = SceneExtractor::from_registry(crate::experiments::snapshot_registry());
         let renderer = Cartoon::default();
         let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
         let mut gpu = crate::rhi::Backend::open()?;
@@ -468,7 +468,7 @@ mod tests {
         Cartoon::register(&mut registry)?;
         let camera = camera(&world, "face")?;
         let materials = Arc::new(registry);
-        let mut extractor = SceneExtractor::default();
+        let mut extractor = SceneExtractor::from_registry(crate::experiments::snapshot_registry());
         let renderer = Cartoon::default();
         let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build()?;
         let mut gpu = Backend::open()?;

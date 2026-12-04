@@ -236,7 +236,8 @@ mod tests {
         register(&mut materials)?;
         let camera = camera(&w)?;
         let materials = Arc::new(materials);
-        let mut extractor = crate::render::SceneExtractor::default();
+        let mut extractor =
+            crate::render::SceneExtractor::from_registry(crate::experiments::snapshot_registry());
         let mut gpu = Backend::open()?;
         let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
         let mut render = |neural: bool, prefer_local: bool| -> Result<_> {

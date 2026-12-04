@@ -1,13 +1,12 @@
 //! Per-device accounting and eviction requests. Frame plans retain immutable bindings.
 use super::*;
-use std::sync::atomic::Ordering;
 
 impl Backend {
     /// Only reuse a retired slot whose image was written once and ended in shader-read layout.
     pub(super) fn prepare_atlases(
         plan: &mut FramePlan,
         images: &mut [Physical],
-    ) -> (u64, u64, Vec<(Resource, crate::rdg::AtlasMapping)>) {
+    ) -> (u64, u64, Vec<(Resource, crate::render::AtlasMapping)>) {
         let mut installed = Vec::new();
         let mut uploads = 0;
         let mut allocated = 0;
@@ -38,7 +37,6 @@ impl Backend {
             });
             let Op::UploadAtlas {
                 ref mut spans,
-                ref mapping,
                 ref mut preserve,
                 ..
             } = plan.commands.graph.passes[step.index].op
@@ -46,12 +44,21 @@ impl Backend {
                 unreachable!()
             };
             *preserve = img.atlas_version.is_some();
-            if valid && sampled {
+            if valid
+                && sampled
+                && let Some((mapping, slots)) = plan.residency.atlas(image, spans)
+            {
                 if let Some(last) = &img.atlas_version
                     && last.owner.ptr_eq(&mapping.owner)
                     && last.generation == mapping.generation
                 {
-                    spans.retain(|s| last.tiles.get(s.slot) != mapping.tiles.get(s.slot));
+                    *spans = spans
+                        .iter()
+                        .zip(slots)
+                        .filter_map(|(&span, &slot)| {
+                            (last.tiles.get(slot) != mapping.tiles.get(slot)).then_some(span)
+                        })
+                        .collect();
                 }
                 installed.push((image, mapping.clone()));
             }
@@ -87,7 +94,8 @@ impl Backend {
         self.gpu.allocator.lock().unwrap().stats.stream_budget_bytes = Some(bytes);
     }
 
-    pub(super) fn update_stream_pressure(&self, graph: &Graph) {
+    pub(super) fn update_stream_pressure(&self, plan: &FramePlan) {
+        let graph = &plan.graph;
         let page_size = crate::streaming::PAGE_BYTES as u64;
         let mut alloc = self.gpu.allocator.lock().unwrap();
         let stats = &mut alloc.stats;
@@ -100,8 +108,8 @@ impl Backend {
         }
         if self.stream_pages.is_empty()
             && self.stream_roots.is_empty()
-            && graph.upload_sources.is_empty()
-            && graph.stream_roots.is_empty()
+            && plan.residency.upload_sources.is_empty()
+            && plan.residency.roots.is_empty()
             && stats.stream_staging_bytes == 0
             && stats.stream_root_bytes == 0
             && stats.stream_retiring_bytes == 0
@@ -118,7 +126,7 @@ impl Backend {
             }
         }
         // Include newly introduced roots in admission decisions for this same plan.
-        for r in &graph.stream_roots {
+        for r in &plan.residency.roots {
             if let Storage::Buffer {
                 initial: Some(data),
                 bytes,
@@ -133,8 +141,8 @@ impl Backend {
         for g in self
             .pending
             .iter()
-            .map(|p| &p.plan.graph)
-            .chain(std::iter::once(graph))
+            .map(|p| &p.plan.residency)
+            .chain(std::iter::once(&plan.residency))
         {
             for (source, _) in g.upload_sources.values() {
                 match source {
@@ -163,7 +171,7 @@ impl Backend {
                     .stream_native_reserve_bytes
                     .max(stats.stream_native_staging_bytes),
             )
-            .saturating_add(page_size.saturating_mul(graph.upload_sources.len() as u64));
+            .saturating_add(page_size.saturating_mul(plan.residency.upload_sources.len() as u64));
         let stream_pressure = usage >= cap - cap / 10;
         let device_pressure = stats.budget_bytes.is_some_and(|limit| {
             stats
@@ -179,13 +187,13 @@ impl Backend {
                 stats.stream_retiring_bytes += buffer.size;
                 continue;
             };
-            if lease.detached.load(Ordering::Acquire) {
+            if lease.is_detached() {
                 stats.stream_retiring_bytes += buffer.size;
                 continue;
             }
             if stream_pressure || device_pressure {
                 let (hot, cold) = blocks.entry(buffer.memory_block().as_raw()).or_default();
-                if lease.cold.load(Ordering::Acquire) && !lease.evict.load(Ordering::Acquire) {
+                if lease.eviction_candidate() {
                     cold.push(lease);
                 } else {
                     *hot += 1;
@@ -206,7 +214,7 @@ impl Backend {
                 if requested >= target {
                     return;
                 }
-                lease.evict.store(true, Ordering::Release);
+                lease.request_eviction();
                 stats.stream_eviction_requests += 1;
                 requested += page_size;
             }
@@ -218,7 +226,7 @@ impl Backend {
 mod tests {
     use super::*;
     use crate::{
-        render::FrameGraph,
+        render::{AtlasMapping, FrameGraph},
         streaming::{Budget, PAGE_BYTES, Package, Streamer},
     };
     #[test]
@@ -242,31 +250,30 @@ mod tests {
                 let mut spans = Vec::new();
                 for (slot, red) in colors.into_iter().enumerate() {
                     let source = g.input("test tile", vec![red; 64]);
-                    spans.push(TileCopy {
-                        source,
+                    spans.push((
                         slot,
-                        byte_offset: 0,
-                        origin: [4 * slot as u32, 0],
-                        extent: [4, 4],
-                    });
+                        TileCopy {
+                            source,
+                            byte_offset: 0,
+                            origin: [4 * slot as u32, 0],
+                            extent: [4, 4],
+                        },
+                    ));
                 }
                 let image = g.resource(
                     "physical tiles",
                     Storage::Image(ImageDesc::new([8, 4], ImageFormat::Rgba8)),
                 );
-                g.pass(
+                g.upload_atlas(
                     "upload tiles",
-                    Op::UploadAtlas {
-                        image,
-                        spans,
-                        mapping: AtlasMapping {
-                            owner: Arc::downgrade(&owner),
-                            generation,
-                            tiles: vec![Some(70), Some(right.into())],
-                        },
-                        preserve: false,
+                    image,
+                    spans,
+                    AtlasMapping {
+                        owner: Arc::downgrade(&owner),
+                        generation,
+                        tiles: vec![Some(70), Some(right.into())],
                     },
-                );
+                )?;
                 let depths = g.input("sampled red", vec![0; 12]);
                 g.pass(
                     "sample each tile",
@@ -350,25 +357,19 @@ mod tests {
         let deadline = Instant::now() + std::time::Duration::from_secs(10);
         loop {
             let mut graph = FrameGraph::new([1, 1]);
-            let view = manager.bind(&mut graph, None)?;
+            let view = graph.bind_stream_for_test(&mut manager, None);
             let part = view.parts[0].unwrap();
             let src = graph.addresses[&view.table][part.first_page as usize].resource;
             let atlas = graph.resource(
                 "One pixel",
                 Storage::Image(ImageDesc::new([1, 1], ImageFormat::Rgba8)),
             );
-            graph.pass(
+            graph.upload_atlas(
                 "Copy last texel",
-                Op::UploadAtlas {
-                    image: atlas,
-                    mapping: AtlasMapping {
-                        owner: std::sync::Weak::new(),
-                        generation: view.generation,
-                        tiles: vec![Some(part.level as u32)],
-                    },
-                    preserve: false,
-                    spans: vec![TileCopy {
-                        slot: 0,
+                atlas,
+                vec![(
+                    0,
+                    TileCopy {
                         source: src,
                         byte_offset: if part.level == 0 {
                             0
@@ -377,9 +378,14 @@ mod tests {
                         },
                         origin: [0, 0],
                         extent: [1, 1],
-                    }],
+                    },
+                )],
+                AtlasMapping {
+                    owner: std::sync::Weak::new(),
+                    generation: view.generation,
+                    tiles: vec![Some(part.level as u32)],
                 },
-            );
+            )?;
             let dst = graph.input("Observed texel", vec![0; 4]);
             graph.pass(
                 "Read texel",
@@ -423,9 +429,14 @@ mod tests {
         let deadline = Instant::now() + std::time::Duration::from_secs(15);
         let (plan, leases) = loop {
             let mut g = FrameGraph::new([1, 1]);
-            manager.bind(&mut g, adapter)?;
-            if g.page_copies.len() == 3 {
-                let leases: Vec<_> = g.page_copies.iter().map(|(_, t)| t.lease.clone()).collect();
+            g.bind_stream_for_test(&mut manager, adapter);
+            if g.residency.upload_sources.len() == 3 {
+                let leases: Vec<_> = g
+                    .residency
+                    .upload_sources
+                    .values()
+                    .map(|(_, t)| t.lease.clone())
+                    .collect();
                 let output = g.input("readback", vec![0; 4]);
                 g.set_output(output);
                 break (g.compile()?, leases);
@@ -434,7 +445,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(2));
         };
         assert!(gpu.enqueue(plan, &workers, None)?.is_none());
-        while leases.iter().any(|l| !l.complete.load(Ordering::Acquire)) {
+        while leases.iter().any(|l| !l.is_complete()) {
             gpu.timelines.publish_stream_copies(&gpu.pending)?;
             ensure!(
                 Instant::now() < deadline,
@@ -472,7 +483,7 @@ mod tests {
         let workers = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
         let bind = |s: &mut Streamer| -> Result<(usize, FramePlan)> {
             let mut g = FrameGraph::new([1, 1]);
-            let v = s.bind(&mut g, None)?;
+            let v = g.bind_stream_for_test(s, None);
             let level = v.parts[0].unwrap().level;
             let output = g.input("readback", vec![0; 4]);
             g.set_output(output);

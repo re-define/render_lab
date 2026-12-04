@@ -23,7 +23,7 @@ use std::{collections::BTreeMap, sync::Arc};
 pub const LEVELS: usize = 5;
 pub const GRID: usize = 8;
 pub const TILE: usize = 64;
-pub const SLOTS: usize = 128;
+pub use crate::streaming::settings::VSM_PHYSICAL_SLOTS as SLOTS;
 pub const PAGES: usize = LEVELS * GRID * GRID;
 /// Mark an instance as a receiver when another representation already owns its sun shadow.
 pub const RECEIVER_ONLY: &str = "engine.vsm.receiver_only";
@@ -408,12 +408,10 @@ pub(super) fn install_vsm_passes_anchored(
         bytemuck::cast_slice(&indices).to_vec(),
     );
     let vertices = if source.resident_vertices {
-        let r = g.resident_input(
+        g.pinned_input(
             "Directional shadow caster vertices",
             source.vertices_bytes.clone(),
-        );
-        g.stream_roots.insert(r);
-        r
+        )
     } else {
         g.frame_input(
             "Directional shadow caster vertices",

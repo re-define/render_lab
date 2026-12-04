@@ -185,6 +185,7 @@ impl SceneConfiguration {
             None => composition::assemble(world, tasks, &mut a.materials, a.visibility, a.camera)?,
         };
         Ok(Self {
+            snapshot_registry: super::snapshot_registry(),
             camera,
             camera_route: a.camera_route,
             materials: Arc::new(a.materials),

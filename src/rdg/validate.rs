@@ -62,18 +62,18 @@ impl Graph {
             _ => None,
         };
         let fits = |r: Resource, bytes: u64| matches!(self.resources.get(r.0),Some((_,Storage::Buffer{bytes:size,..})) if *size as u64>=bytes);
-        if !self.physical_pages.is_empty() || !self.upload_sources.is_empty() {
+        if !self.imported_buffers.is_empty() || !self.upload_targets.is_empty() {
             for &(r, a) in uses {
                 ensure!(
                     !a.writes()
-                        || !self.physical_pages.contains_key(&r)
-                        || matches!(p.op, Op::CopyStreamPage {dst,..} if dst==r),
+                        || !self.imported_buffers.contains(&r)
+                        || matches!(p.op, Op::CopyImportedBuffer {dst,..} if dst==r),
                     "stream pages are immutable after upload"
                 );
                 ensure!(
-                    self.upload_sources.is_empty()
-                        || !self.upload_sources.contains_key(&r)
-                        || matches!(p.op,Op::CopyStreamPage{src,..} if src==r),
+                    self.upload_targets.is_empty()
+                        || !self.upload_targets.contains_key(&r)
+                        || matches!(p.op,Op::CopyImportedBuffer{src,..} if src==r),
                     "page staging is transfer-only"
                 );
             }
@@ -82,7 +82,6 @@ impl Graph {
             Op::UploadAtlas {
                 image,
                 ref spans,
-                ref mapping,
                 preserve,
                 ..
             } => {
@@ -104,15 +103,14 @@ impl Graph {
                         && !spans.is_empty(),
                     "invalid atlas format or spans"
                 );
-                for span in spans {
+                for span in spans.iter() {
                     let [w, h] = span.extent;
                     let size = u64::from(w)
                         .checked_mul(h.into())
                         .and_then(|v| v.checked_mul(4))
                         .and_then(|v| v.checked_add(span.byte_offset));
                     ensure!(
-                        mapping.tiles.get(span.slot).is_some_and(Option::is_some)
-                            && w > 0
+                        w > 0
                             && h > 0
                             && span.byte_offset.is_multiple_of(4)
                             && size.is_some_and(|end| fits(span.source, end))
@@ -123,18 +121,13 @@ impl Graph {
                     );
                 }
             }
-            Op::CopyStreamPage { src, dst, bytes } => {
+            Op::CopyImportedBuffer { src, dst, bytes } => {
                 ensure!(
                     bytes > 0
                         && bytes.is_multiple_of(4)
-                        && self
-                            .upload_sources
-                            .get(&src)
-                            .is_some_and(|(s, page)| s.bytes() == bytes
-                                && self
-                                    .physical_pages
-                                    .get(&dst)
-                                    .is_some_and(|to| Arc::ptr_eq(to, page)))
+                        && self.upload_targets.get(&src) == Some(&dst)
+                        && self.imported_buffers.contains(&dst)
+                        && matches!(self.resources.get(src.0), Some((_, Storage::Buffer { bytes: size, .. })) if *size == bytes)
                         && fits(dst, bytes as u64),
                     "invalid streaming page copy"
                 );

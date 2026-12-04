@@ -442,12 +442,9 @@ mod tests {
         );
         let mut config = MaterialPrograms::default();
         configure(&restored, &mut config)?;
-        let view = crate::render::Snapshot::new(
-            &restored,
-            camera("overview")?,
-            [400, 250],
-            Arc::new(config),
-        )?;
+        let view =
+            crate::render::SceneExtractor::from_registry(crate::experiments::snapshot_registry())
+                .snapshot(&restored, camera("overview")?, [400, 250], Arc::new(config))?;
         let plan = clusters::ClusterLod::default().build(&view)?.compile()?;
         let passes = &plan.graph().passes;
         let wind = passes
@@ -482,7 +479,7 @@ mod tests {
         let mut materials = MaterialPrograms::default();
         configure(&world, &mut materials)?;
         let materials = Arc::new(materials);
-        let mut extraction = SceneExtractor::default();
+        let mut extraction = SceneExtractor::from_registry(crate::experiments::snapshot_registry());
         let technique = clusters::ClusterLod::default();
         let mut gpu = Backend::open()?;
         let atomic64 = gpu.buffer_atomic64();

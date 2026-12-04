@@ -159,12 +159,24 @@ impl Graph {
                 .all(|r| { matches!(self.resources.get(r.0), Some((_, Storage::Buffer { .. }))) }),
             "only buffers can request device-local placement"
         );
+        if !self.upload_targets.is_empty() {
+            let mut destinations = BTreeSet::new();
+            for pass in &self.passes {
+                if let Op::CopyImportedBuffer { src, dst, .. } = pass.op {
+                    ensure!(
+                        self.upload_targets.get(&src) == Some(&dst) && destinations.insert(dst),
+                        "imported buffer requires its unique declared copy"
+                    );
+                }
+            }
+            ensure!(
+                destinations.len() == self.upload_targets.len(),
+                "missing imported buffer copy"
+            );
+        }
         for &r in &self.retained_capacity {
             ensure!(
-                self.host_readable_buffer(r)
-                    && !self.addresses.contains_key(&r)
-                    && !self.stream_roots.contains(&r)
-                    && !self.stream_feedback.contains_key(&r),
+                self.host_readable_buffer(r) && !self.addresses.contains_key(&r),
                 "retained capacity requires an ordinary frame buffer (resource {})",
                 r.0
             );

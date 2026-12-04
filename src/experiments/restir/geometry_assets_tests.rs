@@ -37,7 +37,7 @@ fn rigid_derived_assets_change_shadows_but_preserve_visual_and_gi_geometry() -> 
         "requires native RT and inline query"
     );
     let camera = camera("overview")?;
-    let mut reader = SceneExtractor::default();
+    let mut reader = SceneExtractor::from_registry(crate::experiments::snapshot_registry());
     for rays in [
         RayBackend::Software,
         RayBackend::Hardware,
@@ -178,7 +178,7 @@ fn replacing_proxy_mesh_contents_invalidates_only_the_shadow_payload() -> Result
     crate::render::lighting::LightStack::register_builtin(&mut materials);
     let materials = Arc::new(materials);
     let technique = Restir::new();
-    let mut extract = SceneExtractor::default();
+    let mut extract = SceneExtractor::from_registry(crate::experiments::snapshot_registry());
     let mut capture = |w: &World| -> Result<_> {
         let snapshot = extract.snapshot(w, camera("overview")?, [32, 32], materials.clone())?;
         let graph = graph::build(

@@ -1,10 +1,11 @@
-use super::Budget;
-use crate::render::clusters::StreamBudgetConfig;
+use super::{Budget, StreamBudgetConfig};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::sync::LazyLock;
 
 const BUILTIN: &str = include_str!("../../config/streaming.json");
+/// Fixed physical page count shared by the shadow pool and its update budget.
+pub const VSM_PHYSICAL_SLOTS: usize = 128;
 pub const MAX_WOODLAND_NPCS: usize = 128;
 pub(crate) static EMBEDDED: LazyLock<Settings> =
     LazyLock::new(|| serde_json::from_str(BUILTIN).expect("built-in streaming.json"));
@@ -101,7 +102,7 @@ impl Settings {
 
     fn validate(&self) -> Result<()> {
         ensure!(
-            (1..=crate::render::vsm::SLOTS as u32).contains(&self.vsm_updates),
+            (1..=VSM_PHYSICAL_SLOTS as u32).contains(&self.vsm_updates),
             "VSM update budget must fit its physical pool"
         );
         let r = self.regions;
@@ -176,7 +177,7 @@ mod tests {
         policy.cluster_pages.pool_pages = 16_385;
         assert!(policy.validate().is_err());
         policy = *EMBEDDED;
-        policy.vsm_updates = crate::render::vsm::SLOTS as u32 + 1;
+        policy.vsm_updates = VSM_PHYSICAL_SLOTS as u32 + 1;
         assert!(policy.validate().is_err());
     }
 }

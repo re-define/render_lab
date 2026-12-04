@@ -178,9 +178,7 @@ fn compute(
     );
 }
 fn root(g: &mut FrameGraph, name: &str, data: &Arc<[u8]>) -> Resource {
-    let r = g.resident_input(name, data.clone());
-    g.stream_roots.insert(r);
-    r
+    g.pinned_input(name, data.clone())
 }
 impl Technique for Forest {
     fn prewarm_shaders(&self, shaders: &mut Vec<Shader>) {
@@ -267,7 +265,7 @@ impl Technique for Forest {
         let stats = g.input("Forest drawn primitives", vec![0; 30 * 4]);
         let mut metrics = [0u32; 11];
         if let Some(a) = state.as_mut() {
-            let view = a.stream.bind_frame(&mut g, s)?;
+            let view = g.bind_stream(&mut a.stream, s);
             let mut units: Vec<_> = view
                 .parts
                 .iter()
@@ -282,8 +280,8 @@ impl Technique for Forest {
                 view.generation,
                 &mut units[..texture::TILES],
                 |id| a.stream.priority(id),
-            );
-            let bits = a.stream.request_buffer(&mut g);
+            )?;
+            let bits = g.stream_request_buffer(&a.stream);
             let u = g.input(
                 "Resident forest units",
                 bytemuck::cast_slice(&units).to_vec(),
@@ -409,7 +407,7 @@ impl Technique for Forest {
                     [width.div_ceil(8), height.div_ceil(8), 1],
                 );
             }
-            a.stream.observe_requests(&mut g, bits, s.secondary_view);
+            g.observe_stream_requests(&a.stream, bits, s.secondary_view);
         }
         if !drew_forest {
             compute(

@@ -356,7 +356,8 @@ mod tests {
         let caps = gpu.ray_capabilities();
         let mut engine = crate::experiments::open(scene_with_npcs(16)?)?;
         engine.ray_caps = caps;
-        let mut extractor = crate::render::SceneExtractor::default();
+        let mut extractor =
+            crate::render::SceneExtractor::from_registry(crate::experiments::snapshot_registry());
         let mut sequence = crate::render::post::Sequence::default();
         for step in 0..3 {
             let mut view = extractor.snapshot(

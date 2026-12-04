@@ -426,9 +426,12 @@ impl Sequence {
         self.assign_post(settings, technique, view);
         let prior = self.deformation.take();
         view.previous_deformation = None;
-        if crate::experiments::has_deformation(&view.scene) {
+        if !view.scene.components.deformers.is_empty() {
             view.previous_deformation = prior
-                .filter(|f| Arc::ptr_eq(&f.technique, technique))
+                .filter(|f| {
+                    Arc::ptr_eq(&f.technique, technique)
+                        && f.scene.registry.same_as(&view.scene.registry)
+                })
                 .map(|f| f.scene);
             self.deformation = Some(PreviousDeformation {
                 scene: view.scene.clone(),

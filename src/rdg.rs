@@ -44,12 +44,9 @@ pub struct Graph {
     pub(crate) retained_capacity: BTreeSet<Resource>,
     /// A frame-local work buffer keeps its allocation by name and owner across retired frames.
     pub(crate) scratch_owners: BTreeMap<Resource, u64>,
-    pub(crate) stream_roots: BTreeSet<Resource>,
-    pub(crate) physical_pages: BTreeMap<Resource, Arc<crate::streaming::Lease>>,
-    pub(crate) upload_sources:
-        BTreeMap<Resource, (crate::streaming::Upload, Arc<crate::streaming::Lease>)>,
-    pub(crate) page_copies: Vec<(usize, Arc<crate::streaming::CopyTicket>)>,
-    pub(crate) stream_feedback: BTreeMap<Resource, crate::streaming::FeedbackSink>,
+    // Imported buffers can only be initialized from their designated transfer source.
+    imported_buffers: BTreeSet<Resource>,
+    upload_targets: BTreeMap<Resource, Resource>,
     pub(crate) resident_inputs: BTreeSet<Resource>,
     pub resources: Vec<(String, Storage)>,
     pub passes: Vec<Pass>,
@@ -100,11 +97,8 @@ impl Graph {
             local_buffers: Default::default(),
             retained_capacity: Default::default(),
             scratch_owners: Default::default(),
-            stream_roots: Default::default(),
-            physical_pages: Default::default(),
-            upload_sources: Default::default(),
-            page_copies: vec![],
-            stream_feedback: Default::default(),
+            imported_buffers: Default::default(),
+            upload_targets: Default::default(),
             resident_inputs: Default::default(),
             resources: vec![],
             passes: vec![],
@@ -121,8 +115,8 @@ impl Graph {
         matches!(
             self.resources.get(resource.0),
             Some((_, Storage::Buffer { .. }))
-        ) && !self.physical_pages.contains_key(&resource)
-            && !self.upload_sources.contains_key(&resource)
+        ) && !self.imported_buffers.contains(&resource)
+            && !self.upload_targets.contains_key(&resource)
             && !self.histories.contains_key(&resource)
             && !self.resident_inputs.contains(&resource)
             && !self.tables.contains_key(&resource)
@@ -219,38 +213,27 @@ impl Graph {
         ))
     }
 
-    pub(crate) fn physical_page(&mut self, lease: Arc<crate::streaming::Lease>) -> Resource {
-        if let Some((r, _)) = self
-            .physical_pages
-            .iter()
-            .find(|(_, l)| Arc::ptr_eq(l, &lease))
-        {
-            return *r;
-        }
+    pub(crate) fn imported_buffer(&mut self, name: &str, bytes: usize) -> Resource {
         let r = self.resource(
-            "Stream page",
+            name,
             Storage::Buffer {
-                bytes: crate::streaming::PAGE_BYTES,
+                bytes,
                 initial: Some(Arc::from([])),
             },
         );
-        self.physical_pages.insert(r, lease);
+        self.imported_buffers.insert(r);
         r
     }
 
-    pub(crate) fn upload_page(
-        &mut self,
-        source: crate::streaming::Upload,
-        page: Arc<crate::streaming::Lease>,
-    ) -> Resource {
+    pub(crate) fn upload_source(&mut self, dst: Resource, bytes: usize) -> Resource {
         let r = self.resource(
             "Stream upload",
             Storage::Buffer {
-                bytes: source.bytes(),
+                bytes,
                 initial: Some(Arc::from([])),
             },
         );
-        self.upload_sources.insert(r, (source, page));
+        self.upload_targets.insert(r, dst);
         r
     }
 
@@ -442,7 +425,7 @@ impl Graph {
             Op::Present(_) => PassPhase::Present,
             Op::Dlss(_) => PassPhase::Post,
             Op::UploadAtlas { .. }
-            | Op::CopyStreamPage { .. }
+            | Op::CopyImportedBuffer { .. }
             | Op::HostRead(_)
             | Op::WritePixels { .. }
             | Op::ReadPixels { .. } => PassPhase::Transfer,

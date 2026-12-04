@@ -1,6 +1,6 @@
 mod components;
 use components::{ComponentOutputs, ComponentOwner};
-pub use components::{SnapshotComponent, SnapshotContext, SnapshotValue};
+pub use components::{SnapshotComponent, SnapshotContext, SnapshotRegistry, SnapshotValue};
 mod incremental;
 mod leaf_edits;
 mod pose_space;
@@ -220,6 +220,7 @@ pub struct ExtractionStats {
 
 #[derive(Clone)]
 pub struct RenderScene {
+    pub(super) registry: SnapshotRegistry,
     pub(crate) instances: Arc<InstancePages>,
     pub(crate) routes: Arc<GeometryRoutes>,
     pub(crate) models: crate::rdg::rows::Rows,
@@ -232,7 +233,7 @@ pub struct RenderScene {
     pub(crate) atlas_cache: Arc<AtlasCache>,
     pub(crate) lights: Arc<SceneLights>,
     pub stats: ExtractionStats,
-    components: Arc<ComponentOutputs>,
+    pub(super) components: Arc<ComponentOutputs>,
 }
 
 fn next_geometry_revision() -> u64 {
@@ -279,7 +280,7 @@ impl RenderScene {
 pub struct SceneExtractor {
     stream_limits: Option<crate::streaming::settings::SharedLimits>,
     pose_tasks: Option<Arc<rayon::ThreadPool>>,
-    registry: BTreeMap<&'static str, SnapshotComponent>,
+    registry: Arc<BTreeMap<&'static str, SnapshotComponent>>,
     transforms: TransformCache,
     palettes: BTreeMap<Id, Palette>,
     pose_budget: Option<pose_space::VisualBudget>,
@@ -549,7 +550,7 @@ impl SceneExtractor {
             }));
         }
         self.palettes.retain(|id, _| skin_indices.contains_key(id));
-        for (&key, spec) in &self.registry {
+        for (&key, spec) in self.registry.iter() {
             if spec.key == key
                 && let Some(&id) = world.entities.component_owners(key).first()
             {
@@ -582,6 +583,7 @@ impl SceneExtractor {
         dependencies.light_count = light_count;
         let has_lights = light_count != 0;
         let scene = Arc::new(RenderScene {
+            registry: SnapshotRegistry(self.registry.clone()),
             routes,
             models,
             geometry_revision: if geometry_assets.is_empty() {

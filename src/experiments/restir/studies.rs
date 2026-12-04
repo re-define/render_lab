@@ -100,7 +100,7 @@ mod tests {
             console.execute(&mut engine, &[], cmd)?;
         }
         let mut gpu = Backend::open()?;
-        let mut extractor = SceneExtractor::default();
+        let mut extractor = SceneExtractor::from_registry(crate::experiments::snapshot_registry());
         let mut capture = |engine: &Engine| {
             let mut view = extractor.snapshot(
                 &engine.world,
@@ -207,7 +207,7 @@ mod tests {
         }
         console.execute(&mut engine, &[], &format!("light angular-radius {sun} 0"))?;
         let mut gpu = Backend::open()?;
-        let mut extractor = SceneExtractor::default();
+        let mut extractor = SceneExtractor::from_registry(crate::experiments::snapshot_registry());
         let mut capture = |engine: &Engine| {
             let view = extractor.snapshot(
                 &engine.world,

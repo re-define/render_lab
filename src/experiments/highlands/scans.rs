@@ -125,7 +125,10 @@ mod tests {
             yaw: 0.3,
             ..Default::default()
         };
-        let snap = |w: &World| Snapshot::new(w, camera, [256, 192], Default::default());
+        let snap = |w: &World| {
+            crate::render::SceneExtractor::from_registry(crate::experiments::snapshot_registry())
+                .snapshot(w, camera, [256, 192], Default::default())
+        };
         let mut gpu = crate::rhi::Backend::open()?;
         let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
         let draw = |gpu: &mut crate::rhi::Backend, t: &dyn Technique, s: &Snapshot| {

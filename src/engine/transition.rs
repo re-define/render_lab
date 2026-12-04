@@ -34,6 +34,7 @@ fn default_preserve_motion() -> bool {
 
 /// Assembled runtime state prepared for a `World` before atomic publication into [`Engine`].
 pub struct ConfiguredWorld {
+    pub snapshot_registry: crate::render::SnapshotRegistry,
     pub camera: Camera,
     pub camera_route: Option<CameraRoute>,
     pub materials: Arc<MaterialPrograms>,
@@ -51,6 +52,7 @@ impl ConfiguredWorld {
     }
 
     pub fn apply(self, e: &mut Engine) {
+        e.extraction.install_registry(self.snapshot_registry);
         e.movement = self.movement;
         e.camera = self.camera;
         e.set_camera_route(self.camera_route);
@@ -111,6 +113,7 @@ impl WorldLoader for DefaultWorldLoader {
         let materials = Arc::new(MaterialPrograms::default());
         super::assembly::prewarm(technique.as_ref(), &materials, &ctx.pipelines, &ctx.tasks)?;
         Ok(ConfiguredWorld {
+            snapshot_registry: Default::default(),
             camera: Camera::fit(world)?,
             camera_route: None,
             materials,

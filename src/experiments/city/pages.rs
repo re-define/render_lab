@@ -114,8 +114,8 @@ impl FacadePages {
     }
     pub fn draw(&self, g: &mut FrameGraph, t: &mut Targets, s: &Snapshot) -> Result<()> {
         let mut stream = self.stream.lock().unwrap();
-        let view = stream.bind_frame(g, s)?;
-        let feedback = stream.request_buffer(g);
+        let view = g.bind_stream(&mut stream, s);
+        let feedback = g.stream_request_buffer(&stream);
         let mut requests = Vec::new();
         let mut drawn = 0u32;
         let mut triangles = 0u32;
@@ -242,7 +242,7 @@ impl FacadePages {
                 },
             );
         }
-        stream.observe_requests(g, feedback, s.secondary_view);
+        g.observe_stream_requests(&stream, feedback, s.secondary_view);
         let totals = [drawn, triangles, resident, view.uploads as u32];
         let stats = g.input(
             "City facade detail statistics",

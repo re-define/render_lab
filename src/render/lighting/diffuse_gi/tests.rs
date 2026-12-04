@@ -347,7 +347,7 @@ fn mixed_scene_switches_estimators_and_filters_on_the_same_direct_input() -> Res
     let (technique, camera) =
         LightStack::open_with(&world, &mut materials, &pool, TEST_LIGHTS)?.unwrap();
     let materials = Arc::new(materials);
-    let mut extract = SceneExtractor::default();
+    let mut extract = SceneExtractor::from_registry(crate::experiments::snapshot_registry());
     let mut sequence = post::Sequence::default();
     let (id, value) = world.first_raw_component(restir::SETTING).unwrap();
     let mut config = value.clone();

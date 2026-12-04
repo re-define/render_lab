@@ -414,18 +414,8 @@ pub enum DrawCount {
     MeshIndirect { args: Resource, offset: u64 },
 }
 
-/// Each entry identifies the immutable virtual tile occupying one physical rectangle.
-#[derive(Clone, Debug)]
-pub struct AtlasMapping {
-    /// A retired image may release its storage as soon as the streaming owner leaves the scene.
-    pub owner: std::sync::Weak<()>,
-    pub generation: u64,
-    pub tiles: Vec<Option<u32>>,
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct TileCopy {
-    pub slot: usize,
     pub source: Resource,
     pub byte_offset: u64,
     pub origin: [u32; 2],
@@ -451,13 +441,12 @@ pub enum Op {
         offset: u64,
     },
     UploadAtlas {
-        mapping: AtlasMapping,
         /// Filled by the backend only after checking the last use of this physical image.
         preserve: bool,
         image: Resource,
-        spans: Vec<TileCopy>,
+        spans: Arc<[TileCopy]>,
     },
-    CopyStreamPage {
+    CopyImportedBuffer {
         src: Resource,
         dst: Resource,
         bytes: usize,
@@ -577,7 +566,7 @@ impl Op {
                 let sources: BTreeSet<_> = spans.iter().map(|s| s.source).collect();
                 out.extend(sources.into_iter().map(|r| (r, Access::CopySrc)));
             }
-            Self::CopyStreamPage { src, dst, .. } => {
+            Self::CopyImportedBuffer { src, dst, .. } => {
                 out.extend([(src, Access::CopySrc), (dst, Access::CopyDst)])
             }
             Self::ReadPixels { image, buffer } => {

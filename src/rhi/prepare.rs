@@ -102,7 +102,7 @@ impl Backend {
         self.timelines.publish_stream_copies(&self.pending)?;
         self.prune_stream_pages();
         self.release_expired_atlases();
-        self.update_stream_pressure(&plan.graph);
+        self.update_stream_pressure(plan);
         let g = &self.gpu;
         let graph = &plan.graph;
         let slot = &mut self.slots[index];
@@ -307,8 +307,8 @@ impl Backend {
                 && !graph.resident_inputs.contains(&resource)
                 && !graph.histories.contains_key(&resource)
                 && !graph.cluster_caches.contains_key(&resource)
-                && !graph.upload_sources.contains_key(&resource)
-                && !graph.physical_pages.contains_key(&resource)
+                && !plan.residency.upload_sources.contains_key(&resource)
+                && !plan.residency.physical_pages.contains_key(&resource)
                 && !graph.asset_tables.contains_key(&resource)
             {
                 let sample = buffers.entry(name).or_default();
@@ -323,14 +323,14 @@ impl Backend {
             if ray_vertices.contains(&Resource(i)) {
                 usage |= vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
             }
-            let shared = if let Some(page) = graph.physical_pages.get(&resource) {
-                page.retirement.get_or_init(|| self.page_retirement.clone());
-                let entry = self.stream_pages.entry((page.pool, page.slot));
+            let shared = if let Some(page) = plan.residency.physical_pages.get(&resource) {
+                page.bind_device(&self.page_retirement)?;
+                let entry = self.stream_pages.entry(page.key());
                 let pair = match entry {
                     std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                     std::collections::hash_map::Entry::Vacant(e) => {
                         ensure!(
-                            !page.complete.load(std::sync::atomic::Ordering::Acquire),
+                            !page.is_complete(),
                             "resident stream page belongs to another Vulkan device"
                         );
                         match Buffer::device(
@@ -345,9 +345,9 @@ impl Backend {
                                     || err.downcast_ref::<vk::ErrorCode>()
                                         == Some(&vk::ErrorCode::OUT_OF_DEVICE_MEMORY) =>
                             {
-                                let _ = page.failure.set(
-                                    crate::streaming::UploadFailure::Capacity(err.to_string()),
-                                );
+                                page.fail(crate::streaming::UploadFailure::Capacity(
+                                    err.to_string(),
+                                ));
                                 slot.resources[i] = Physical::Vacant;
                                 slot.heap.slots[i] = None;
                                 continue;
@@ -358,8 +358,9 @@ impl Backend {
                 };
                 pair.0 = Arc::downgrade(page);
                 Some(pair.1.clone())
-            } else if let Some((source, lease)) = graph.upload_sources.get(&resource) {
-                if lease.failure.get().is_some() {
+            } else if let Some((source, ticket)) = plan.residency.upload_sources.get(&resource) {
+                let lease = &ticket.lease;
+                if lease.failed() {
                     slot.resources[i] = Physical::Vacant;
                     slot.heap.slots[i] = None;
                     continue;
@@ -370,9 +371,7 @@ impl Backend {
                         slot.resources[i] = match page.import(g.dev.handle()) {
                             Ok(import) => Physical::External(import),
                             Err(e) => {
-                                let _ = lease
-                                    .failure
-                                    .set(crate::streaming::UploadFailure::Import(e.to_string()));
+                                lease.fail(crate::streaming::UploadFailure::Import(e.to_string()));
                                 Physical::Vacant
                             }
                         };
@@ -537,7 +536,7 @@ impl Backend {
                     unreachable!()
                 };
                 let key = (source.as_ptr() as usize, usage.bits());
-                if graph.stream_roots.contains(&resource) {
+                if plan.residency.roots.contains(&resource) {
                     self.stream_roots.insert(key);
                 }
                 let entry = match self.resident.entry(key) {

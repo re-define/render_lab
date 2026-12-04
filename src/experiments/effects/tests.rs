@@ -138,7 +138,8 @@ fn translated_water_reaches_both_ray_backends_at_each_simulation_time() -> Resul
     let model = Mat4::from_translation(Vec3::new(0.45, 0.20, -0.12));
     world.set_local(id, model)?;
     let mut engine = experiments::open(world)?;
-    let mut extractor = crate::render::SceneExtractor::default();
+    let mut extractor =
+        crate::render::SceneExtractor::from_registry(crate::experiments::snapshot_registry());
     let mut console = Console::default();
     let mut gpu = Backend::open()?;
     let mut images = vec![];

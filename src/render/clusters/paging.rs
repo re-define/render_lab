@@ -10,7 +10,7 @@ use crate::{
     rdg::{Op, Resource},
     render::{FrameGraph, Snapshot},
     scene::{Id, World},
-    streaming::{Budget, Package, Streamer},
+    streaming::{Package, Streamer},
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -32,46 +32,7 @@ const STREAM_COUNTER_LABELS: &[&str] = &[
     "Virtual cluster drawable streamed groups",
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StreamBudgetConfig {
-    pub requests: usize,
-    pub upload_pages: usize,
-    pub in_flight: usize,
-    pub pool_pages: usize,
-    #[serde(default = "default_cache_frames")]
-    pub cache_frames: u64,
-}
-
-fn default_cache_frames() -> u64 {
-    12
-}
-
-impl Default for StreamBudgetConfig {
-    fn default() -> Self {
-        crate::streaming::settings::Settings::load()
-            .unwrap_or(*crate::streaming::settings::EMBEDDED)
-            .cluster_pages
-    }
-}
-
-impl StreamBudgetConfig {
-    pub(crate) fn validate(self) -> Result<()> {
-        // Zero physical pages keeps the pinned root cut. Either transfer budget may
-        // also be paused independently without invalidating already resident units.
-        Budget::from(self).validate_refinement()
-    }
-}
-
-impl From<StreamBudgetConfig> for Budget {
-    fn from(cfg: StreamBudgetConfig) -> Self {
-        Self {
-            requests: cfg.requests,
-            upload_pages: cfg.upload_pages,
-            in_flight: cfg.in_flight,
-            pool_pages: cfg.pool_pages,
-        }
-    }
-}
+pub use crate::streaming::StreamBudgetConfig;
 
 fn default_cast_shadows() -> bool {
     true
@@ -318,9 +279,7 @@ impl FramePaging {
             return;
         }
         if let Some(active) = &pool.active {
-            active
-                .streamer
-                .observe_requests(g, self.feedback, secondary);
+            g.observe_stream_requests(&active.streamer, self.feedback, secondary);
         }
         let counters = g.input(
             "Virtual cluster streaming counters",
@@ -478,8 +437,8 @@ impl ScenePagePool {
             .streamer
             .set_frame_limits(cfg.requests, cfg.upload_pages);
         active.streamer.set_cache_frames(cfg.cache_frames);
-        let view = active.streamer.bind_frame(g, s)?;
-        let feedback = active.streamer.request_buffer(g);
+        let view = g.bind_stream(&mut active.streamer, s);
+        let feedback = g.stream_request_buffer(&active.streamer);
 
         let mut resident_units = 0u32;
         let mut drawable_streamed_groups = 0u32;
@@ -613,7 +572,7 @@ mod tests {
     fn shared_page_pool_retains_generation_and_resident_pages_across_budget_and_asset_switches()
     -> Result<()> {
         use crate::render::{Camera, MaterialPrograms};
-        use std::sync::atomic::Ordering;
+
         use std::time::Instant;
 
         let dir = tempfile::tempdir()?;
@@ -688,8 +647,9 @@ mod tests {
             let mut g = FrameGraph::new([16, 16]);
             let fp = pool.begin_frame(&mut g, &snap1, std::slice::from_ref(&asset_a1))?;
             fp.finish(&mut pool, &mut g, false);
-            for (_, copy) in &g.graph.page_copies {
-                copy.lease.complete.store(true, Ordering::Release);
+            for (_, copy) in g.residency.upload_sources.values() {
+                copy.submitted(1, 0, 1);
+                copy.finish();
             }
             if pool.resident_pages() == 1 {
                 break;

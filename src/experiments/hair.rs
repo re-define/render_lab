@@ -3,7 +3,7 @@ mod gpu;
 mod model;
 mod timeline;
 pub(super) use gpu::SNAPSHOT;
-pub(crate) use gpu::{STRETCH, prepare};
+pub(crate) use gpu::STRETCH;
 use timeline::Dynamics;
 mod solver;
 #[cfg(test)]

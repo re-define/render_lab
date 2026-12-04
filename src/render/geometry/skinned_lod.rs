@@ -67,6 +67,7 @@ impl SkinnedLodSettings {
     pub const COMPONENT: SnapshotComponent = SnapshotComponent {
         key: Self::KEY,
         copy_setting: false,
+        prepare_deformation: None,
         related_settings: &[],
         extract: Some(Self::extract),
     };
