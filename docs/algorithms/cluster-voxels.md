@@ -22,6 +22,14 @@
 2. 上一帧的层次深度用于首轮剔除。新的可见三角写入本帧 Reverse-Z 深度后，可重新检验并补绘被遮挡的候选。常规三角几何与簇几何都能贡献场景的可见表面。[两阶段绘制](../../src/render/geometry/clusters/gpu.rs)
 3. Compute 砖路径以已完成的不透明三角深度初始化竞争缓冲。着色器投影砖、裁剪屏幕矩形，在像素射线进入砖后按 DDA 检查占用掩码。深度和紧凑命中标识组成 64 位原子比较值，最后解析胜者。引擎另有网格着色器砖路径和对比模式。[绘制装配](../../src/render/geometry/clusters/gpu/bricks.rs) · [DDA](../../shaders/brick_trace.glsl) · [像素光栅](../../shaders/brick_raster.comp)
 
+### 重叠树冠在哪一层被剔除
+
+BVH 先做视锥和屏幕误差筛选。进入遮挡阶段的每个逻辑簇用包围球外接盒投影去查上一帧的 Hi-Z。被挡住的候选推迟到当前帧复查。当前帧先绘制不透明三角形，再生成复查用的深度金字塔；通过复查的体素簇与首轮可见体素簇一起进入砖块队列。砖绘制完成后，引擎才生成下一帧使用的历史深度。因此两片纯体素树冠相互遮挡时，前冠能影响历史判定，但这一帧单靠前冠无法在复查阶段淘汰整个后簇。枝叶之间的空隙也会使整簇的保守遮挡测试放行。[集群遮挡](../../shaders/occlusion.comp) · [管线顺序](../../src/render/geometry/clusters/gpu.rs)
+
+Compute 路径逐像素比较砖包围盒最近深度与该像素已有胜者。如果整个砖在胜者之后，就跳过该砖在这个像素上的体素遍历。同一轮中先写入的前景体素也能成为胜者。通过这一关的像素才沿射线用 DDA（逐格遍历）求交。队列按可见性任务追加，未做全局从近到远排序。[砖投影](../../shaders/brick_project.glsl) · [求交前深度测试](../../shaders/brick_raster.comp)
+
+`vegetation raster compare` 将这类提前退出分成四组。凡原始三角深度本就足以挡住该砖的像素都计入三角形；其余按胜者的紧凑命中标识，分为另一实例、同实例另一簇、同簇。四组的和等于 `Brick early depth rejects`。通过 LOD 的砖像素候选数等于这一项加 `Brick DDA calls`。整簇复查另看 `Hi-Z rejected voxel clusters`。对比模式会额外重放网格光栅并读回计数，正式帧耗时应使用普通模式。[计数器](../../src/render/geometry/clusters/gpu/bricks.rs)
+
 ## 改什么、看什么
 
 `streaming.json.cluster_pixel_error` 提供普通资产生成和缺少场景设置时的误差默认值。Citadel 的硬表面阈值由 `cluster_pixel_error` 指定，植被自动模式用 `vegetation.pixels`，同时可调风强、表现模式及砖光栅路径。屏幕误差越小，通常选择越细。区域可视半径和页预算分别影响实例数与可用细节，测量时应保持相机、风相位、分辨率及预算一致。观察候选像素、早期拒绝、DDA 次数、硬件深度差、最终覆盖和 GPU 耗时，才能区分少画了细节与同等画质下的提速。[Citadel 配置](../../config/citadel.json) · [通用配置](../../config/streaming.json) · [计数器](../../src/render/geometry/clusters/gpu/bricks.rs)

@@ -29,6 +29,24 @@ Ryzen 7 9700X、RTX 5070、Release，1280 × 720，默认 8 名巡逻角色。�
 
 排除开头 60 帧后，GPU 中位数为 2.90 ms，P95 为 3.57 ms，P99 为 6.58 ms，最大值为 31.24 ms，5 帧超过 16.67 ms。该轮为含输出读回的固定步长录制，同机另有构建任务，不能据此确定交互窗口能够稳定 60 帧。[测量摘要](../captures/mistwood/run-summary.json)
 
+### 树冠相互遮挡的实测
+
+在 RTX 5070 上用相同的 720p 路线、8 名 NPC 和 2.8 px 植被误差另录一轮。用下面的命令可以读取按遮挡来源拆分的计数。全程 1,080 帧，前 60 帧排除，每个比例按余下 1,020 帧的计数总和计算。一个砖覆盖一个像素产生一个候选，多个砖覆盖同一像素会重复计数。[计数定义](algorithms/cluster-voxels.md) · [总量与分段记录](../captures/mistwood/voxel-overlap.json)
+
+```powershell
+cargo run --release --locked -- --experiment mistwood --command "vegetation raster compare" --record overlap.mp4 --tour --duration 36 --fps 30 --size 1280x720 --frame-log overlap.jsonl
+```
+
+| LOD 筛选后，砖块像素候选的去向 | 次数 | 占 2,314,698,191 个候选 |
+| --- | ---: | ---: |
+| 原有不透明三角深度足以遮挡 | 954,313,258 | 41.23% |
+| 另一实例的体素挡住 | 294,905,368 | 12.74% |
+| 同一实例的其他簇挡住 | 124,065,928 | 5.36% |
+| 同簇内的体素挡住 | 117,675,770 | 5.08% |
+| 进入 DDA 求交 | 823,737,867 | 35.59% |
+
+其他集群的体素额外省去 418,971,296 次求交，占 LOD 筛选后候选的 18.10%。同一实例可以是树冠等渲染部件，一株植物也可以有多个实例。整个路线中，Hi-Z 复查淘汰 1,033 个体素簇，2,406,088 个体素簇仍发出了砖块任务；整簇遮挡剔除率为 0.043%。这些是跨帧累计的工作项，不能换算为 GPU 时间降幅。普通模式的 GPU 时间见上节。
+
 ## 参考与资产
 
 Epic 的 Electric Dreams 使用地形规则、程序化群落与手工组合构建环境，官方 4 × 4 公里样例地图注明关闭流送。《巫师 4》引擎演示展示了密集植被与快速几何流送。雾溪森林使用项目自身的区域系统；几何、布置、路线和测量来自本项目。[Electric Dreams](https://dev.epicgames.com/documentation/unreal-engine/electric-dreams-environment-in-unreal-engine) · [Epic 演示介绍](https://www.unrealengine.com/news/all-the-big-news-and-announcements-from-the-state-of-unreal-2025)

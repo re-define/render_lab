@@ -586,9 +586,20 @@ mod tests {
                 "final compute and mesh images differed at {differences} pixels"
             );
             let c = &voxels.counters;
+            assert!(
+                c["Hi-Z rejected voxel clusters"]
+                    <= c["Deferred clusters"] - c["Recovered clusters"]
+            );
             assert_eq!(
                 c["Brick candidate pixels"],
                 c["Brick LOD rejects"] + c["Brick early depth rejects"] + c["Brick DDA calls"]
+            );
+            assert_eq!(
+                c["Brick early depth rejects"],
+                c["Brick rejects covered by triangle depth"]
+                    + c["Brick rejects by voxel in another instance"]
+                    + c["Brick rejects by another cluster in same instance"]
+                    + c["Brick rejects by voxel in same cluster"]
             );
             assert!(c["Brick early depth rejects"] > 0 && c["Compute brick changed pixels"] > 100);
             assert!(c["Brick coverage differences"] * 100 < c["Compute brick changed pixels"]);

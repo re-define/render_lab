@@ -1,0 +1,98 @@
+{
+  "experiment": "mistwood",
+  "gpu": "NVIDIA GeForce RTX 5070",
+  "extent": [
+    1280,
+    720
+  ],
+  "raster": "compare",
+  "tour_seconds": 36,
+  "sample_fps": 30,
+  "recorded_frames": 1080,
+  "warmup_frames": 60,
+  "included_frames": 1020,
+  "totals": {
+    "Main clusters": 18732619,
+    "Deferred clusters": 69251,
+    "Recovered clusters": 51551,
+    "Hi-Z rejected voxel clusters": 1033,
+    "Voxel plant clusters": 2406088,
+    "Visible voxel bricks": 87541468,
+    "Brick candidate pixels": 4018862413,
+    "Brick LOD rejects": 1704164222,
+    "Brick early depth rejects": 1490960324,
+    "Brick DDA calls": 823737867,
+    "Brick rejects covered by triangle depth": 954313258,
+    "Brick rejects by voxel in another instance": 294905368,
+    "Brick rejects by another cluster in same instance": 124065928,
+    "Brick rejects by voxel in same cluster": 117675770
+  },
+  "blocks": [
+    {
+      "frames": [
+        60,
+        359
+      ],
+      "totals": {
+        "Main clusters": 5699377,
+        "Deferred clusters": 10082,
+        "Recovered clusters": 8716,
+        "Hi-Z rejected voxel clusters": 272,
+        "Voxel plant clusters": 763724,
+        "Visible voxel bricks": 25514375,
+        "Brick candidate pixels": 1078751997,
+        "Brick LOD rejects": 458647383,
+        "Brick early depth rejects": 448373822,
+        "Brick DDA calls": 171730792,
+        "Brick rejects covered by triangle depth": 332587750,
+        "Brick rejects by voxel in another instance": 62488494,
+        "Brick rejects by another cluster in same instance": 31556207,
+        "Brick rejects by voxel in same cluster": 21741371
+      }
+    },
+    {
+      "frames": [
+        360,
+        719
+      ],
+      "totals": {
+        "Main clusters": 2112442,
+        "Deferred clusters": 108,
+        "Recovered clusters": 106,
+        "Hi-Z rejected voxel clusters": 0,
+        "Voxel plant clusters": 588021,
+        "Visible voxel bricks": 30969075,
+        "Brick candidate pixels": 1602311722,
+        "Brick LOD rejects": 680764715,
+        "Brick early depth rejects": 442770758,
+        "Brick DDA calls": 478776249,
+        "Brick rejects covered by triangle depth": 143386948,
+        "Brick rejects by voxel in another instance": 162566699,
+        "Brick rejects by another cluster in same instance": 61701668,
+        "Brick rejects by voxel in same cluster": 75115443
+      }
+    },
+    {
+      "frames": [
+        720,
+        1079
+      ],
+      "totals": {
+        "Main clusters": 10920800,
+        "Deferred clusters": 59061,
+        "Recovered clusters": 42729,
+        "Hi-Z rejected voxel clusters": 761,
+        "Voxel plant clusters": 1054343,
+        "Visible voxel bricks": 31058018,
+        "Brick candidate pixels": 1337798694,
+        "Brick LOD rejects": 564752124,
+        "Brick early depth rejects": 599815744,
+        "Brick DDA calls": 173230826,
+        "Brick rejects covered by triangle depth": 478338560,
+        "Brick rejects by voxel in another instance": 69850175,
+        "Brick rejects by another cluster in same instance": 30808053,
+        "Brick rejects by voxel in same cluster": 20818956
+      }
+    }
+  ]
+}

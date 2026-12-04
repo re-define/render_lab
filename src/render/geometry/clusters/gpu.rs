@@ -45,6 +45,7 @@ const PLANT_LABELS: &[&str] = &[
     "Coarse shadow instances",
     "Coarse shadow triangles",
     "Visible voxel bricks",
+    "Hi-Z rejected voxel clusters",
 ];
 const WIND_LABELS: &[&str] = &["Wind-animated plant parts", "Active wind bones"];
 const PLANT: u32 = 64;
@@ -483,7 +484,7 @@ impl ClusterScene {
             regional,
         )?;
 
-        let mut counts = [0u32; 27];
+        let mut counts = [0u32; LABELS.len() + PLANT_LABELS.len()];
         for (_, batch) in &proxies {
             let (index, instances, triangles) = batch.stats()?;
             counts[22 + index] += instances;

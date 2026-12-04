@@ -82,6 +82,8 @@ void main(){
         deferred[slot]=pair;
         PUBLISH_WORK(postArgs, slot, 1u, 64u);
         atomicAdd(counters[4],1);
+#elif defined(BRICKS)
+        if ((c.meta.w & VOXEL_CLUSTER)!=0u) atomicAdd(counters[27],1);
 #endif
         return;
     }

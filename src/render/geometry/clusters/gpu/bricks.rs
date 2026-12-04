@@ -16,10 +16,15 @@ const METRICS: &[&str] = &[
     "Brick ID differences within one depth ULP",
     "Recovered brick candidate pixels",
     "Recovered brick DDA calls",
+    "Brick rejects covered by triangle depth",
+    "Brick rejects by voxel in another instance",
+    "Brick rejects by another cluster in same instance",
+    "Brick rejects by voxel in same cluster",
 ];
 
 /// Seed once from complete opaque triangle depth, then resolve the combined brick list.
 pub(super) struct SoftwareRaster {
+    triangle_depth: Resource,
     winners: Resource,
     ranges: Resource,
     metrics: Option<Resource>,
@@ -47,6 +52,7 @@ impl SoftwareRaster {
             },
         );
         Self {
+            triangle_depth: t.depth,
             winners,
             ranges,
             metrics: compare
@@ -67,6 +73,7 @@ impl SoftwareRaster {
         ];
         if let Some(metrics) = self.metrics {
             bindings.push((metrics, RW));
+            bindings.push((self.triangle_depth, Access::ComputeSample));
         }
         let shader: &'static [u8] = if self.metrics.is_some() {
             spirv!("brick_raster_measure.comp")

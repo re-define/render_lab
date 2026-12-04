@@ -2,6 +2,9 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_shader_atomic_int64 : require
 #extension GL_KHR_memory_scope_semantics : require
+#ifdef MEASURE
+#extension GL_EXT_samplerless_texture_functions : require
+#endif
 #include "cluster_scene.glsl"
 #include "plant_geometry.glsl"
 #include "cluster_coverage.glsl"
@@ -14,8 +17,10 @@ layout(binding=5,std430) readonly buffer Ranges { uvec4 ranges[]; };
 layout(binding=6,std430) buffer Winners { uint64_t winners[]; };
 #ifdef MEASURE
 layout(binding=7,std430) buffer Metrics { uint stats[]; };
+layout(binding=8) uniform texture2D triangleDepth;
 shared uvec3 laneMetrics[64];
-#define PUSH_OFFSET 32
+shared uvec4 laneOccluders[32];
+#define PUSH_OFFSET 36
 #else
 #define PUSH_OFFSET 28
 #endif
@@ -66,6 +71,9 @@ void main() {
     uint base=1u+range.y+(job.x-range.x)*range.z-(range.w<<6u);
 #ifdef MEASURE
     uint candidates=0u, lod=0u, rejected=0u, traced=0u, hits=0u, wins=0u;
+    uvec4 occluders=uvec4(0u);
+    uint instanceBegin=1u+range.y+(job.x-range.x)*range.z;
+    uint clusterBegin=base+(cluster.span.z<<6u);
 #endif
     // Give the next 32 pixel tasks across all eight bricks to the whole group.
     // No fixed number of lanes per brick and no dependency on subgroup width.
@@ -91,6 +99,12 @@ void main() {
         if(floatBitsToUint(bricks[b].nearest)<closest) {
 #ifdef MEASURE
             rejected++;
+            // Attribute only rejections that the original triangle depth could not explain.
+            uint handle=uint(seen);
+            if(bricks[b].nearest<texelFetch(triangleDepth,ivec2(xy),0).x) occluders.x++;
+            else if(handle-instanceBegin>=range.z) occluders.y++;
+            else if(handle-clusterBegin>=(cluster.span.y<<6u)) occluders.z++;
+            else occluders.w++;
 #endif
             continue;
         }
@@ -116,7 +130,13 @@ void main() {
 #ifdef MEASURE
     laneMetrics[lane]=uvec3(candidates,lod,rejected);
     laneMetrics[32u+lane]=uvec3(traced,hits,wins);
+    laneOccluders[lane]=occluders;
     barrier();
+    if(lane<4u) {
+        uint total=0u;
+        for(uint i=0u;i<32u;i++) total+=laneOccluders[i][lane];
+        if(total!=0u) atomicAdd(stats[15u+lane],total);
+    }
     if(lane<6u) {
         uint total=0u;
         for(uint i=0u;i<32u;i++) total+=laneMetrics[(lane/3u)*32u+i][lane%3u];
