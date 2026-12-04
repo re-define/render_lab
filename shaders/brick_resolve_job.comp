@@ -1,0 +1,48 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+#include "cluster_scene.glsl"
+#include "plant_geometry.glsl"
+#include "brick_trace.glsl"
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=2,std430) readonly buffer Camera { View view; };
+layout(binding=3,std430) readonly buffer Jobs { uvec4 header; uvec4 jobs[]; };
+layout(binding=4,std430) readonly buffer Palettes { mat4 jointPalette[]; };
+layout(binding=5,std430) readonly buffer Winners { uvec2 winners[]; };
+layout(binding=6) uniform utexture2D opaqueIds;
+layout(binding=7) uniform texture2D opaqueDepth;
+layout(binding=8,std430) writeonly buffer Ids { uvec2 ids[]; };
+layout(binding=9,std430) writeonly buffer Depth { uint depth[]; };
+#include "brick_project.glsl"
+
+// The handle names one of eight bricks in a visible job. Resolve only that brick,
+// using the same ray and pose that won the depth test.
+void main() {
+    uvec2 xy=gl_GlobalInvocationID.xy;
+    if(any(greaterThanEqual(xy,view.screen.xy))) return;
+    uint pixel=xy.x+xy.y*view.screen.x;
+    uvec2 win=winners[pixel];
+    uint opaque=floatBitsToUint(texelFetch(opaqueDepth,ivec2(xy),0).x);
+    if(win.x!=0u && win.y>=opaque) {
+        uint hit=win.x-1u;
+        uvec4 job=jobs[hit>>3u];
+        Instance obj=instances[job.x];
+        Asset asset=assets[obj.routing.z];
+        Cluster cluster=asset.clusters.data[job.y];
+        uvec2 ptr=clusterVertPtr(asset,cluster);
+        BrickWords words=BrickWords(ptr);
+        PlantBrick brick=loadBrick(words,cluster.span.x,(job.z&65535u)+(hit&7u));
+        mat4 clip; mat3 toLocal; vec3 eye; float nearest;
+        projectBrick(brick,obj,clip,toLocal,eye,nearest);
+        vec3 ray=brickPixelRay(brickRayBasis(toLocal,brick.originSize.w),xy);
+        mat4 rows=transpose(clip);
+        float z; uint primitive;
+        if(hitBrick(eye+view.settings.y*ray,ray,uvec4(brick.occupancy,ptr),brick.bounds,
+                    cellAddress(words,cluster.span.x,brick.first),cluster.span.z,rows[2],rows[3],z,primitive)) {
+            ids[pixel]=uvec2(obj.routing.y+1u,primitive);
+            depth[pixel]=win.y;
+            return;
+        }
+    }
+    ids[pixel]=texelFetch(opaqueIds,ivec2(xy),0).xy;
+    depth[pixel]=opaque;
+}

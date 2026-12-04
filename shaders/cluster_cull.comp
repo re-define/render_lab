@@ -8,6 +8,7 @@ layout(set=0, binding=5, std430) buffer Dispatch { uvec4 args; };
 layout(set=0, binding=6, std430) buffer Stats { uint counters[]; };
 #define STREAM_REQUEST_BINDING 7
 #include "stream_requests.glsl"
+#include "cluster_feedback.glsl"
 
 void main() {
     uint index = workIndex();
@@ -21,15 +22,7 @@ void main() {
     float low = 0.0;
     if (cluster.meta.y != NONE) {
         Group finer = asset.groups.data[cluster.meta.y];
-        uint finerUnit = finer.level >> 9u;
-        if (finerUnit != 0u) {
-            float dist = clusterDistance(asset,obj,finer.sphere,view);
-            float threshold = max(foliageLod(obj) ? view.foliage.x : view.settings.x, 1e-4);
-            float ratio = (finer.error * obj.params.z * view.eyeFocal.w) / (threshold * dist);
-            if (ratio >= 0.35) {
-                requestStreamUnit(finerUnit - 1u, 1u, uint(clamp(ratio * 8192.0, 1.0, 16777215.0)));
-            }
-        }
+        requestClusterGroup(asset, obj, finer, view);
         if ((finer.level & GROUP_RESIDENT) != 0u) {
             low = clusterRefinement(asset,finer.error, finer.sphere, obj, view);
             if (low >= 1.0) return;

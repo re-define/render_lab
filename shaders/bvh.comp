@@ -16,6 +16,7 @@ layout(set=0, binding=8, std430) buffer ChildDispatch { uvec4 childArgs; };
 #define PARAM_OFFSET 36
 #endif
 #include "stream_requests.glsl"
+#include "cluster_feedback.glsl"
 layout(push_constant) uniform Params {
     layout(offset=PARAM_OFFSET) uint level;
     uint inputBase;
@@ -50,14 +51,9 @@ void main() {
         return;
     }
 #endif
-    Group group = assets[obj.routing.z].groups.data[node.group];
-    uint streamUnit = group.level >> 9u;
-    if (streamUnit != 0u) {
-        float dist = clusterDistance(assets[obj.routing.z],obj,group.sphere,view);
-        float threshold = max(foliageLod(obj) ? view.foliage.x : view.settings.x, 1e-4);
-        float prio = (group.error * obj.params.z * view.eyeFocal.w) / (threshold * dist);
-        requestStreamUnit(streamUnit - 1u, 1u, uint(clamp(prio * 4096.0, 1.0, 16777215.0)));
-    }
+    Asset asset = assets[obj.routing.z];
+    Group group = asset.groups.data[node.group];
+    requestClusterGroup(asset, obj, group, view);
     if ((group.level & GROUP_RESIDENT) == 0u) return;
     uint first = atomicAdd(clusterHead.x, group.clusterCount);
     for (uint i = 0; i < group.clusterCount; ++i)

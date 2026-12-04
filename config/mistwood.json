@@ -1,14 +1,17 @@
 {
   "districts_per_side": 12,
+  "visual_sector_size_m": 256,
   "seed": 391087,
   "canopy_strata": 4,
   "understory_per_cell": 24,
   "patrols": 8,
-  "visual_radius_m": 112.0,
+  "visual_radius_m": 880.0,
   "prefetch_m": 48.0,
   "handoff_m": 32.0,
+  "native_canopy_only": true,
   "horizon_m": 880.0,
   "tour_seconds": 36.0,
   "foliage_error_px": 2.8,
+  "leaf_transmission": 0.35,
   "wind": 0.45
 }

@@ -47,9 +47,18 @@ impl FrameSlot {
         })
     }
 
-    pub fn bind_layout(&mut self, graph: &Graph) {
+    pub fn bind_layout(
+        &mut self,
+        graph: &Graph,
+        retired: &retired_buffers::RetiredBuffers,
+    ) -> Result<()> {
         self.epoch += 1;
-        self.idle.retain(|_, (_, last)| self.epoch - *last <= 120);
+        for (_, (mut item, _)) in self
+            .idle
+            .extract_if(|_, (_, expires)| *expires < self.epoch)
+        {
+            retired.take(&mut item)?;
+        }
         let bindings = graph.resources.iter().enumerate().map(|(i, (name, _))| {
             (
                 name.as_str(),
@@ -63,7 +72,7 @@ impl FrameSlot {
             .take_while(|(key, (name, owner))| key.label == *name && key.owner == *owner)
             .count();
         if prefix == self.layout.len() && prefix == graph.resources.len() {
-            return;
+            return Ok(());
         }
 
         // An inserted pass may shift every following descriptor index. Rebind by identity
@@ -74,7 +83,17 @@ impl FrameSlot {
             .drain(prefix..)
             .zip(self.resources.drain(prefix..))
         {
-            available.insert(key, (item, self.epoch));
+            // One missed producer is normal on a temporal reset. Keep opted-in
+            // dedicated storage until this slot sees the next graph. Owner-scoped
+            // scratch has a longer idle lifetime. All are reclaimable under pressure.
+            let expires = if key.owner.is_some() {
+                self.epoch + 120
+            } else if matches!(&item, Physical::Buffer(b) if b.retain_on_gap) {
+                self.epoch + 1
+            } else {
+                0
+            };
+            available.insert(key, (item, expires));
         }
         let mut occurrences = HashMap::new();
         // Count duplicate names in the retained prefix so suffix identities remain stable.
@@ -95,22 +114,24 @@ impl FrameSlot {
             self.resources.push(item);
             self.layout.push(key);
         }
-        available.retain(|key, (item, _)| {
-            if key.owner.is_some() {
-                match item {
-                    Physical::Buffer(buffer) => {
-                        buffer.use_bytes(0);
-                        true
-                    }
-                    Physical::Acceleration(_) => true,
-                    _ => false,
-                }
-            } else {
-                false
+        for (_, (mut item, _)) in available.extract_if(|_, (item, expires)| {
+            if *expires < self.epoch {
+                return true;
             }
-        });
+            match item {
+                Physical::Buffer(buffer) => {
+                    buffer.use_bytes(0);
+                    false
+                }
+                Physical::Acceleration(_) => false,
+                _ => true,
+            }
+        }) {
+            retired.take(&mut item)?;
+        }
         self.idle = available;
         self.heap.slots[prefix..].fill(None);
+        Ok(())
     }
 }
 
@@ -125,13 +146,16 @@ fn tier(bytes: u64, limit: u64) -> u64 {
 
 /// Use the configured quantum for large requests. Requests below a quarter quantum stay exact,
 /// and dedicated-sized buffers reserve growth headroom to amortize expensive driver frees.
-pub(super) fn transient_capacity(bytes: u64, quantum: u64, limit: u64) -> u64 {
+pub(super) fn transient_capacity(bytes: u64, policy: crate::config::Rhi, limit: u64) -> u64 {
+    let quantum = policy.transient_buffer_quantum_bytes;
     if quantum == 0 || bytes < quantum.div_ceil(4) || bytes >= limit {
         return bytes;
     }
     let step = quantum.min((1u64 << bytes.ilog2()).div_ceil(4));
     let target = if bytes > allocator::MAX_POOLED_BUFFER {
-        bytes.saturating_add(bytes / 4)
+        bytes.saturating_add(
+            bytes.saturating_mul(u64::from(policy.dedicated_buffer_growth_percent)) / 100,
+        )
     } else {
         bytes
     };
@@ -147,6 +171,40 @@ pub(super) fn transient_fits(capacity: u64, bytes: u64, quantum: u64) -> bool {
     capacity == bytes || (quantum != 0 && bytes < capacity && capacity <= bytes.saturating_mul(2))
 }
 
+/// Bound speculative camera-turn headroom to one additional growth increment.
+/// The exact logical request remains the fallback under memory pressure.
+pub(super) fn reserved_capacity(
+    bytes: u64,
+    hint: u64,
+    policy: crate::config::Rhi,
+    limit: u64,
+) -> u64 {
+    let base = transient_capacity(bytes, policy, limit);
+    if policy.transient_buffer_quantum_bytes == 0 || bytes <= allocator::MAX_POOLED_BUFFER {
+        return base;
+    }
+    let slack = bytes.saturating_mul(u64::from(policy.dedicated_buffer_growth_percent)) / 100;
+    base.max(hint.min(base.saturating_add(slack)).min(limit))
+}
+
+pub(super) fn retained_fits(
+    capacity: u64,
+    bytes: u64,
+    hint: u64,
+    policy: crate::config::Rhi,
+) -> bool {
+    let quantum = policy.transient_buffer_quantum_bytes;
+    if transient_fits(capacity, bytes, quantum) {
+        return true;
+    }
+    // Only shrink surplus backing once the nearby reserve has also fallen.
+    // A hint may never force a fitting buffer to grow or prevent an exact-budget retry.
+    capacity >= bytes
+        && quantum != 0
+        && hint > bytes
+        && capacity <= reserved_capacity(bytes, hint, policy, u64::MAX).saturating_add(quantum)
+}
+
 pub(super) fn memory_pressure(error: &anyhow::Error) -> bool {
     error.is::<memory::BudgetExceeded>()
         || matches!(
@@ -158,13 +216,12 @@ pub(super) fn memory_pressure(error: &anyhow::Error) -> bool {
 pub(super) fn allocate_transient(
     g: &Arc<Gpu>,
     bytes: u64,
-    quantum: u64,
+    padded: u64,
     usage: vk::BufferUsageFlags,
     prefer_local: bool,
     prefer_host_cached: bool,
     tag: Purpose<'_>,
 ) -> Result<Buffer> {
-    let padded = transient_capacity(bytes, quantum, u64::from(g.limits.max_storage_buffer_range));
     if padded > bytes && g.allocator.lock().unwrap().stats.allows(true, padded) {
         match Buffer::try_padded(g, padded, usage, prefer_local, prefer_host_cached, tag) {
             Err(e) if memory_pressure(&e) || e.is::<allocator::NoCompatibleMemoryType>() => {}
@@ -208,29 +265,46 @@ pub(super) fn allocate_scratch(
 
 #[cfg(test)]
 mod tests {
-    use super::{tier, transient_capacity, transient_fits};
+    use super::{reserved_capacity, retained_fits, tier, transient_capacity, transient_fits};
 
     #[test]
     fn retained_capacity_bounds_size_rounding_and_shrinkage() {
         const MIB: u64 = 1 << 20;
         let quantum = 4 * MIB;
+        let policy = crate::config::Rhi {
+            transient_buffer_quantum_bytes: quantum,
+            dedicated_buffer_growth_percent: 50,
+            retired_buffer_mib: 0,
+        };
+        let exact = crate::config::Rhi {
+            transient_buffer_quantum_bytes: 0,
+            ..policy
+        };
         for (request, limit, expected) in [
             (0, u64::MAX, 0),
             (16, u64::MAX, 16),
             (MIB - 1, u64::MAX, MIB - 1),
             (MIB + 1, u64::MAX, MIB + MIB / 4),
-            (16 * MIB + 1, u64::MAX, 24 * MIB),
+            (16 * MIB + 1, u64::MAX, 28 * MIB),
             (16 * MIB + 1, 17 * MIB, 16 * MIB + 1),
             (u64::MAX - 1, u64::MAX, u64::MAX - 1),
         ] {
-            assert_eq!(transient_capacity(request, quantum, limit), expected);
-            assert_eq!(transient_capacity(request, 0, limit), request);
+            assert_eq!(transient_capacity(request, policy, limit), expected);
+            assert_eq!(transient_capacity(request, exact, limit), request);
         }
         assert!(transient_fits(20 * MIB, 10 * MIB, quantum));
         assert!(!transient_fits(20 * MIB, 10 * MIB - 1, quantum));
         assert!(!transient_fits(20 * MIB, 20 * MIB + 1, quantum));
         assert!(!transient_fits(20 * MIB, 20 * MIB - 1, 0));
         assert!(transient_fits(20 * MIB, 20 * MIB, 0));
+        let request = 17 * MIB;
+        let padded = reserved_capacity(request, u64::MAX, policy, u32::MAX.into());
+        assert!(padded > 2 * request);
+        assert!(retained_fits(padded, request, u64::MAX, policy));
+        assert!(retained_fits(request, request, u64::MAX, policy));
+        assert!(!retained_fits(request, request + 1, u64::MAX, policy));
+        assert!(!retained_fits(padded, request, 0, policy));
+        assert!(!retained_fits(padded, request, u64::MAX, exact));
     }
 
     #[test]

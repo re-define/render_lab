@@ -22,9 +22,21 @@ pub struct FrameGraph {
     pub(crate) geometry: GeometryFrame,
     pub(crate) accel: AccelerationFrame,
     pub(crate) products: FrameProducts,
+    pub(crate) build_stages_us: std::collections::BTreeMap<&'static str, u64>,
     present: Option<Resource>,
 }
 impl FrameGraph {
+    pub(crate) fn profile_start() -> Option<std::time::Instant> {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        ENABLED
+            .get_or_init(|| std::env::var_os("RENDER_LAB_PROFILE_GRAPH").is_some())
+            .then(std::time::Instant::now)
+    }
+    pub(crate) fn profile_end(&mut self, name: &'static str, start: Option<std::time::Instant>) {
+        if let Some(start) = start {
+            *self.build_stages_us.entry(name).or_default() += start.elapsed().as_micros() as u64;
+        }
+    }
     pub fn new(extent: [u32; 2]) -> Self {
         Self {
             shadows: Default::default(),
@@ -36,6 +48,7 @@ impl FrameGraph {
             geometry: Default::default(),
             accel: Default::default(),
             products: FrameProducts::default(),
+            build_stages_us: Default::default(),
             present: None,
         }
     }
@@ -63,11 +76,12 @@ impl FrameGraph {
         Ok(output)
     }
     pub fn compile(self) -> Result<FramePlan> {
-        self.compile_with(None)
+        self.compile_with(None, false)
     }
     pub(crate) fn compile_with(
         mut self,
         compiler: Option<&mut crate::rdg::Compiler>,
+        gpu_only: bool,
     ) -> Result<FramePlan> {
         let skin_pages = std::mem::take(&mut self.geometry.skins).finish(&mut self.graph);
         let output = self
@@ -93,15 +107,28 @@ impl FrameGraph {
             "select presentation through FrameGraph::present"
         );
         if let Some(selected) = self.present {
+            ensure!(!gpu_only, "a headless frame cannot request presentation");
             ensure!(
                 selected == output,
                 "final output changed after selection for presentation"
             );
             self.graph
                 .pass("Present swapchain image", Op::Present(output));
+        } else if gpu_only {
+            self.graph
+                .pass("Export final color", Op::ExportBuffer(output));
         } else {
             self.graph.pass("Capture viewport", Op::HostRead(output));
         }
+        let capture_output = self
+            .graph
+            .passes
+            .iter()
+            .any(|p| matches!(p.op, Op::HostRead(r) if r == output));
+        ensure!(
+            !(gpu_only && capture_output),
+            "a GPU-only output cannot request pixel readback"
+        );
         if let Some(atlas) = self.material.material_atlas {
             self.graph.prefer_local_buffer(atlas);
         }
@@ -112,12 +139,14 @@ impl FrameGraph {
             pipeline_warmup: None,
             commands: self.graph.compile_frame_with(compiler)?,
             output,
+            capture_output,
             skin_pages,
             region_model_rows: self.geometry.region_model_rows,
             shadow_proxy_pages: self.shadows.shadow_proxy_pages,
             instance_visits: self.geometry.instance_visits,
             material_atlas: self.material.material_atlas,
             atlas_build: self.material.atlas_build,
+            build_stages_us: self.build_stages_us,
             build_ms: 0.,
             main_ms: 0.,
             extract_ms: 0.,
@@ -156,12 +185,14 @@ pub struct FramePlan {
     pub(crate) pipeline_warmup: Option<crate::rhi::PipelineWarmup>,
     pub(crate) commands: Plan,
     pub(crate) output: Resource,
+    pub(crate) capture_output: bool,
     pub(crate) skin_pages: Vec<Resource>,
     pub(crate) region_model_rows: usize,
     pub(crate) shadow_proxy_pages: usize,
     pub(crate) instance_visits: usize,
     pub(crate) material_atlas: Option<Resource>,
     pub(crate) atlas_build: (u64, usize),
+    pub(crate) build_stages_us: std::collections::BTreeMap<&'static str, u64>,
     pub(crate) build_ms: f64,
     pub(crate) main_ms: f64,
     pub(crate) extract_ms: f64,

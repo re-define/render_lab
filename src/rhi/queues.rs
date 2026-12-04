@@ -15,9 +15,35 @@ pub(super) struct PassCostHistory {
     by_pass: HashMap<(PassPhase, String), f64>,
     by_phase: [Option<f64>; 16],
     last_multi_queue: bool,
+    single_submit_ms: Option<f64>,
+    extra_submit_ms: Option<f64>,
 }
 
 impl PassCostHistory {
+    /// Learn the marginal CPU cost of issuing extra Vulkan submissions on this
+    /// device. Pass timestamps cannot see time spent inside the driver's submit loop.
+    pub fn observe_submission(&mut self, queues: usize, signals: usize, ms: f64) {
+        if !ms.is_finite() || ms < 0. || signals == 0 {
+            return;
+        }
+        if queues == 1 {
+            let cost = ms / signals as f64;
+            self.single_submit_ms = Some(
+                self.single_submit_ms
+                    .map_or(cost, |old| old * 0.8 + cost * 0.2),
+            );
+            // Age a multi-queue observation while running serially so a transient
+            // driver stall cannot permanently rule out useful async work.
+            if let Some(old) = &mut self.extra_submit_ms {
+                *old += (SUBMIT_OVERHEAD_MS - *old) / 128.;
+            }
+        } else if signals > 1 {
+            let base = self.single_submit_ms.unwrap_or(SUBMIT_OVERHEAD_MS);
+            let cost = ((ms - base) / (signals - 1) as f64).max(0.);
+            let old = self.extra_submit_ms.unwrap_or(SUBMIT_OVERHEAD_MS);
+            self.extra_submit_ms = Some(old * 0.8 + cost * 0.2);
+        }
+    }
     pub fn observe(&mut self, passes: &[PassReport]) {
         for p in passes {
             if !p.ms.is_finite() || p.ms < 0.0 {
@@ -40,7 +66,10 @@ impl PassCostHistory {
     }
 
     pub fn estimate(&self, graph: &Graph, pass: &Pass) -> f64 {
-        if matches!(pass.op, Op::HostRead(_) | Op::Counters { .. }) {
+        if matches!(
+            pass.op,
+            Op::HostRead(_) | Op::ExportBuffer(_) | Op::Counters { .. }
+        ) {
             return 0.0;
         }
         if let Some(&measured) = self.by_pass.get(&(pass.phase, pass.name.clone())) {
@@ -113,7 +142,11 @@ impl PassCostHistory {
             return 1;
         }
         let multi_ms = queue_ready.into_iter().fold(0.0_f64, f64::max)
-            + (runs.saturating_sub(1) as f64) * SUBMIT_OVERHEAD_MS;
+            + (runs.saturating_sub(1) as f64)
+                * self
+                    .extra_submit_ms
+                    .unwrap_or(SUBMIT_OVERHEAD_MS)
+                    .max(SUBMIT_OVERHEAD_MS);
         let net_gain = single_ms - multi_ms;
         let threshold = if self.last_multi_queue {
             DEMOTE_GAIN_MS
@@ -128,7 +161,7 @@ impl PassCostHistory {
 
 fn analytical_pass_ms(graph: &Graph, pass: &Pass) -> f64 {
     match &pass.op {
-        Op::HostRead(_) | Op::Counters { .. } => 0.0,
+        Op::HostRead(_) | Op::ExportBuffer(_) | Op::Counters { .. } => 0.0,
         Op::CopyImportedBuffer { bytes, .. } => 0.02 + (*bytes as f64) / 16e6,
         Op::UploadAtlas { spans, .. } => {
             let bytes: u64 = spans
@@ -339,7 +372,7 @@ impl Timelines {
         let device_work = |step: &Step| {
             !matches!(
                 p.graph.passes[step.index].op,
-                Op::HostRead(_) | Op::Counters { .. }
+                Op::HostRead(_) | Op::ExportBuffer(_) | Op::Counters { .. }
             )
         };
         RecordingLayout::new(
@@ -754,6 +787,18 @@ mod tests {
         // Genuine independent Graphics + Compute overlap promotes to multi-queue.
         let parallel = make_parallel()?;
         assert_eq!(history.choose_queue_count(3, false, &parallel), 3);
+
+        let mut slow_driver = PassCostHistory::default();
+        slow_driver.observe_submission(1, 1, 0.3);
+        for _ in 0..16 {
+            slow_driver.observe_submission(3, 4, 9.);
+        }
+        assert_eq!(slow_driver.choose_queue_count(3, false, &parallel), 1);
+        assert_eq!(slow_driver.choose_queue_count(3, true, &parallel), 3);
+        for _ in 0..2048 {
+            slow_driver.observe_submission(1, 1, 0.3);
+        }
+        assert_eq!(slow_driver.choose_queue_count(3, false, &parallel), 3);
 
         // Feeding GPU timestamp reports showing async compute actually takes 0.002 ms demotes back to 1 queue.
         let dummy_batch = Arc::new(frame::QueueBatch {

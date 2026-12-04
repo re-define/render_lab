@@ -13,9 +13,17 @@ use std::{fs, io::ErrorKind, path::Path};
 pub(crate) struct Rhi {
     /// Zero selects exact-size allocation for opted-in transient buffers.
     pub(crate) transient_buffer_quantum_bytes: u64,
+    /// Growth reserve for opted-in dedicated buffers.
+    #[serde(default = "legacy_dedicated_growth_percent")]
+    pub(crate) dedicated_buffer_growth_percent: u8,
     /// Maximum timeline-retired dedicated buffer memory awaiting driver release.
     #[serde(default)]
     pub(crate) retired_buffer_mib: u32,
+}
+
+// Preserve the sizing policy of existing configuration overrides that omit this field.
+fn legacy_dedicated_growth_percent() -> u8 {
+    25
 }
 
 pub(crate) fn rhi() -> Result<Rhi> {
@@ -23,6 +31,10 @@ pub(crate) fn rhi() -> Result<Rhi> {
     ensure!(
         config.transient_buffer_quantum_bytes <= u64::from(u32::MAX),
         "config/rhi.json: transient_buffer_quantum_bytes exceeds the Vulkan storage buffer range"
+    );
+    ensure!(
+        config.dedicated_buffer_growth_percent <= 100,
+        "config/rhi.json: dedicated_buffer_growth_percent must be at most 100"
     );
     Ok(config)
 }

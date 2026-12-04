@@ -426,7 +426,7 @@ mod tests {
                 .collect();
             assert_eq!(writes.len(), 1);
             for &(out, _) in writes {
-                assert!(plan.graph.retained_capacity.contains(&out));
+                assert!(plan.graph.retained_capacity.contains_key(&out));
                 let consumer = plan
                     .steps
                     .iter()

@@ -11,6 +11,7 @@ pub(super) struct Taa;
 struct View {
     flags: [u32; 4],
     jitter: [f32; 4],
+    history_stamp: [u32; 4],
 }
 
 impl Backend for Taa {
@@ -64,14 +65,16 @@ impl Backend for Taa {
                 encoding: ColorEncoding::Bgra8,
             });
         }
+        // Storage identity is per viewport and extent. Content validity travels with
+        // the GPU samples so an unsubmitted reset frame cannot resurrect old history.
         let history = graph.history_buffer(
             "Temporal history color and depth",
-            frame.color_key,
+            u64::from_be_bytes(*b"TAAcolor"),
             16 + count * 16,
         );
         let tags = graph.history_buffer(
             "Temporal history surface tags",
-            frame.color_key ^ (1 << 56),
+            u64::from_be_bytes(*b"TAAtags "),
             count * 4,
         );
         graph.prefer_local_buffer(history);
@@ -84,6 +87,12 @@ impl Backend for Taa {
                 debug as u32,
             ],
             jitter: [frame.jitter[0], frame.jitter[1], 0., 0.],
+            history_stamp: [
+                frame.color_generation as u32,
+                (frame.color_generation >> 32) as u32,
+                1,
+                u32::from(frame.reset),
+            ],
         };
         let view = graph.input(
             "Temporal resolve settings",

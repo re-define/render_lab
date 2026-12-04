@@ -224,7 +224,7 @@ fn check_bounces(hardware: bool, inline: bool) -> Result<()> {
             controls[9] = 8;
             controls[15] = (mode as u32 as f32).to_bits();
             let config = g.input("Controls", bytemuck::cast_slice(&controls).to_vec());
-            let surface_hits = g.input("No screen hits", vec![0xff; 64 * 8]);
+            let surface_hits = g.input("No screen hits", vec![0xff; 64 * 16]);
             let lights = g.input("No lights", vec![0; 16]);
             let history = g.input("Clock", bytemuck::cast_slice(&[tick, 0, 0, 0]).to_vec());
             let scene = if hardware {

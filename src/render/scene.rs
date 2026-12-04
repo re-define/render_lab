@@ -39,6 +39,10 @@ pub struct MeshAsset {
     pub(super) skinned_lods: std::sync::OnceLock<Option<super::geometry::SkinnedLods>>,
     draw_template: std::sync::OnceLock<super::draw_list::MeshTemplate>,
     pub mesh: Arc<Mesh>,
+    pub(crate) surface_vertices: Option<Arc<SurfaceVertices>>,
+    generated_edges: std::sync::OnceLock<Vec<Edge>>,
+    pub(in crate::render) ink_edges: std::sync::OnceLock<super::outline::UploadedEdges>,
+    pub(crate) surface_bytes: std::sync::OnceLock<Arc<[u8]>>,
     pub meshlets: Option<Arc<Vec<Meshlet>>>,
     pub hierarchy: Option<Arc<Vec<ClusterNode>>>,
     pub topology: Option<Arc<Vec<Edge>>>,
@@ -54,6 +58,63 @@ fn same_arc<T: ?Sized>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
 }
 
 impl MeshAsset {
+    pub(in crate::render) fn outline_topology(&self) -> &[Edge] {
+        self.topology
+            .as_deref()
+            .unwrap_or_else(|| self.generated_edges.get_or_init(|| self.mesh.edges()))
+    }
+
+    pub(in crate::render) fn surface_buffer(
+        &self,
+        g: &mut super::FrameGraph,
+    ) -> Option<crate::rdg::Resource> {
+        let vertices = self.surface_vertices.as_ref()?;
+        let bytes = self.surface_bytes.get_or_init(|| {
+            let mut data = Vec::with_capacity(self.mesh.positions.len());
+            for v in 0..self.mesh.positions.len() {
+                let uv = vertices.secondary_uv.get(v).copied().unwrap_or_default();
+                let t = vertices.tangents.get(v).copied().unwrap_or_default();
+                data.push([uv[0], uv[1], t[0], t[1], t[2], t[3]]);
+            }
+            bytemuck::cast_slice(&data).into()
+        });
+        let buffer = g.resident_input("Mesh surface attributes", bytes.clone());
+        Some(buffer)
+    }
+
+    /// Geometry indices for the resident root cut of a cooked triangle DAG.
+    pub(crate) fn root_triangle_indices(&self) -> Result<Option<Vec<u32>>> {
+        let (Some(groups), Some(meshlets)) = (&self.hierarchy, &self.meshlets) else {
+            return Ok(None);
+        };
+        let mut roots = vec![true; groups.len()];
+        for child in meshlets.iter().filter_map(|m| m.refined_group) {
+            *roots
+                .get_mut(child as usize)
+                .context("invalid root group reference")? = false;
+        }
+        let mut indices = Vec::new();
+        for (group, is_root) in groups.iter().zip(roots) {
+            if is_root {
+                for &meshlet in &group.meshlets {
+                    for &face in &meshlets
+                        .get(meshlet as usize)
+                        .context("invalid root meshlet")?
+                        .triangles
+                    {
+                        let first = face as usize * 3;
+                        indices.extend_from_slice(
+                            self.mesh
+                                .indices
+                                .get(first..first + 3)
+                                .context("invalid root triangle")?,
+                        );
+                    }
+                }
+            }
+        }
+        Ok((!indices.is_empty()).then_some(indices))
+    }
     fn weighted_clusters(entity: &Entity) -> bool {
         entity
             .components
@@ -63,6 +124,7 @@ impl MeshAsset {
     }
     fn clustered(&self, outline: bool) -> bool {
         !self.ordinary
+            && self.surface_vertices.is_none()
             && self.meshlets.is_some()
             && self.hierarchy.is_some()
             && !(outline && self.topology.is_some())
@@ -91,6 +153,10 @@ impl MeshAsset {
     pub fn from_entity(entity: &Entity) -> Option<Self> {
         let mesh = entity.mesh.clone()?;
         Some(Self {
+            surface_vertices: entity.surface_vertices.clone(),
+            surface_bytes: Default::default(),
+            ink_edges: Default::default(),
+            generated_edges: Default::default(),
             ordinary: Self::ordinary(entity),
             weighted_clusters: Self::weighted_clusters(entity),
             skinned_lods: Default::default(),
@@ -112,7 +178,8 @@ impl MeshAsset {
     }
 
     fn matches(&self, mesh: &Arc<Mesh>, entity: &Entity) -> bool {
-        Arc::ptr_eq(&self.mesh, mesh)
+        same_arc(&self.surface_vertices, &entity.surface_vertices)
+            && Arc::ptr_eq(&self.mesh, mesh)
             && self.ordinary == Self::ordinary(entity)
             && self.weighted_clusters == Self::weighted_clusters(entity)
             && same_arc(&self.meshlets, &entity.meshlets)
@@ -149,10 +216,12 @@ pub struct RenderInstance {
     pub model: Mat4,
     pub geometry_assets: Option<Id>,
     pub outline: bool,
+    pub appearance: Appearance,
     /// Weighted matrices are expressed in palette_root space; unweighted vertices use model.
     pub palette: Option<Arc<[Mat4]>>,
     pub palette_root: Mat4,
     pub(crate) emitter: bool,
+    pub(crate) receiver_only: bool,
     pub(crate) regional_hlod: Option<f32>,
     pub(super) skin: Option<Id>,
     /// Revision of the resolved world matrix as seen by this extractor.
@@ -178,13 +247,22 @@ impl RenderInstance {
             material: instance.material.map(MaterialId),
             model: transform.world,
             outline: instance.outline,
+            appearance: instance.appearance,
             palette,
             palette_root,
             emitter: entities.has_component(transform.id, crate::scene::EMITTER),
             regional_hlod: parse_regional_hlod(entity),
+            receiver_only: super::lighting::shadows::receiver_only(entity),
             skin: entity.skin_binding,
             transform_version: transform.version,
         }
+    }
+    pub(crate) fn edge_ink(&self) -> bool {
+        self.appearance.ink != Ink::Off
+            && self
+                .appearance
+                .style
+                .map_or(self.outline, |s| s == InkStyle::Edges)
     }
     pub fn is_skinned(&self) -> bool {
         self.skin.is_some()
@@ -195,7 +273,12 @@ impl RenderInstance {
             && (self.skin.is_none()
                 || (self.palette.is_some() && asset.weighted_clusters && asset.plant.is_none()))
             && self.regional_hlod.is_none()
-            && asset.clustered(self.outline)
+            && !(self.appearance.ink != Ink::Off
+                && matches!(
+                    self.appearance.style,
+                    Some(InkStyle::Edges | InkStyle::Hull | InkStyle::Quad)
+                ))
+            && asset.clustered(self.edge_ink())
         {
             GeometryPath::ClusterLod
         } else {
@@ -224,6 +307,7 @@ pub struct ExtractionStats {
 
 #[derive(Clone)]
 pub struct RenderScene {
+    pub(in crate::render) image_inks: usize,
     pub(super) registry: SnapshotRegistry,
     pub(crate) instances: Arc<InstancePages>,
     pub(crate) routes: Arc<GeometryRoutes>,
@@ -232,6 +316,7 @@ pub struct RenderScene {
     geometry_assets: Arc<BTreeMap<Id, Arc<GeometryAssets>>>,
     pub(crate) geometry_revision: u64,
     pub(crate) materials: Arc<BTreeMap<MaterialId, Arc<Material>>>,
+    pub(super) texture_pages: Arc<super::material::streamed::Library>,
     pub(crate) textures: Arc<BTreeMap<Id, Arc<Texture>>>,
     pub(crate) mesh_cache: Arc<MeshCache>,
     pub(crate) atlas_cache: Arc<AtlasCache>,
@@ -247,6 +332,14 @@ fn next_geometry_revision() -> u64 {
 }
 
 impl RenderScene {
+    pub(in crate::render) fn shadow_mesh(&self, i: &RenderInstance) -> Option<MeshId> {
+        if let Some(proxy) = self.products_for(i).and_then(|p| p.occlusion_override()) {
+            return Some(MeshId(proxy));
+        }
+        i.material
+            .is_none_or(|id| self.materials[&id].solid_caster())
+            .then_some(i.mesh)
+    }
     pub fn products_for(&self, instance: &RenderInstance) -> Option<&GeometryAssets> {
         self.geometry_assets
             .get(&instance.geometry_assets?)
@@ -279,7 +372,7 @@ impl RenderScene {
 
     pub(crate) fn rebased(&self, shift: glam::Vec3) -> Arc<Self> {
         let instances = Arc::new(self.instances.rebased(shift));
-        let mut model_records = vec![[0; 20]; self.routes.model_capacity];
+        let mut model_records = vec![[0; 24]; self.routes.model_capacity];
         for i in instances.iter() {
             model_records[self.routes.model_slots[&i.id]] = i.gpu_model();
         }
@@ -383,6 +476,7 @@ impl SceneExtractor {
             region_origin: world.region_origin,
             stream_limits,
             secondary_view: false,
+            selected: None,
             stream_adapter: None,
             region_proxies: Default::default(),
             region_holes: Default::default(),
@@ -416,6 +510,7 @@ impl SceneExtractor {
         let mut meshes = BTreeMap::new();
         let mut geometry_assets = BTreeMap::new();
         let mut render_materials = BTreeMap::new();
+        let mut texture_pages = BTreeMap::new();
         let mut textures = BTreeMap::new();
         let mut skin_indices = BTreeMap::new();
         let mut lights = vec![];
@@ -452,18 +547,31 @@ impl SceneExtractor {
                         .unwrap_or_else(|| Arc::new(MeshAsset::from_entity(entity).unwrap())),
                 );
             }
-            if let Some(material) = &entity.material {
+            if let Some(material) = entity.resolved_material(world)? {
+                if let Some(i) = &entity.material_instance {
+                    dependencies
+                        .material_users
+                        .entry(i.definition)
+                        .or_default()
+                        .push(id);
+                }
                 let key = MaterialId(id);
                 let prior = previous
                     .and_then(|scene| scene.materials.get(&key))
-                    .filter(|old| old.as_ref() == material);
+                    .filter(|old| old.as_ref() == material.as_ref());
                 render_materials.insert(
                     key,
-                    prior.cloned().unwrap_or_else(|| Arc::new(material.clone())),
+                    prior
+                        .cloned()
+                        .unwrap_or_else(|| Arc::new(material.into_owned())),
                 );
             }
             if let Some(texture) = &entity.texture {
                 textures.insert(id, texture.clone());
+                if let Some(spec) = &entity.texture_pages {
+                    spec.validate_tail(texture)?;
+                    texture_pages.insert(id, spec.clone());
+                }
             }
             let Some(instance) = entity
                 .instance
@@ -479,10 +587,7 @@ impl SceneExtractor {
                 .context("missing render instance mesh")?;
             if let Some(id) = instance.material {
                 ensure!(
-                    world
-                        .entities
-                        .get(&id)
-                        .is_some_and(|entity| entity.material.is_some()),
+                    world.entities.get(&id).is_some_and(Entity::has_material),
                     "missing render instance material {id}"
                 );
             }
@@ -550,9 +655,11 @@ impl SceneExtractor {
                         && prior.material == next.material
                         && prior.incarnation == next.incarnation
                         && prior.transform_version == next.transform_version
+                        && prior.appearance == next.appearance
                         && prior.outline == next.outline
                         && prior.emitter == next.emitter
                         && prior.regional_hlod == next.regional_hlod
+                        && prior.receiver_only == next.receiver_only
                         && prior.skin == next.skin
                         && prior.palette_root == next.palette_root
                         && same_arc(&prior.palette, &next.palette)
@@ -588,7 +695,7 @@ impl SceneExtractor {
             &region_bindings,
             previous.map(|p| p.routes.as_ref()),
         )?);
-        let mut model_records = vec![[0; 20]; routes.model_capacity];
+        let mut model_records = vec![[0; 24]; routes.model_capacity];
         for i in &instances {
             model_records[routes.model_slots[&i.id]] = i.gpu_model();
         }
@@ -596,6 +703,10 @@ impl SceneExtractor {
         dependencies.light_count = light_count;
         let has_lights = light_count != 0;
         let scene = Arc::new(RenderScene {
+            image_inks: instances
+                .iter()
+                .filter(|i| i.appearance.image_ink())
+                .count(),
             registry: SnapshotRegistry(self.registry.clone()),
             routes,
             models,
@@ -607,6 +718,10 @@ impl SceneExtractor {
             geometry_assets: Arc::new(geometry_assets),
             meshes: Arc::new(meshes),
             materials: Arc::new(render_materials),
+            texture_pages: super::material::streamed::Library::reuse(
+                texture_pages,
+                previous.map(|s| &s.texture_pages),
+            ),
             textures: Arc::new(textures),
             instances: Arc::new(InstancePages::new(instances)),
             lights: previous

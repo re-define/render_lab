@@ -70,14 +70,14 @@ fn main() -> Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|| "target/mistwood-handoff".into());
     fs::create_dir_all(&out)?;
-    let world = mistwood::scene()?;
+    let eye = mistwood::camera(0.).eye();
+    // The closest corner of a tree-filled cell in front of the trail camera.
+    let distance = ((64. - eye.x).powi(2) + (-480. - eye.z).powi(2)).sqrt();
+    let world = mistwood::scene_with_regional_crowns(distance)?;
     let width = world
         .first_raw_component(HLOD_HANDOFF)
         .and_then(|(_, v)| v.as_f64())
         .context("Missing handoff width")? as f32;
-    let eye = mistwood::camera(0.).eye();
-    // The closest corner of a tree-filled cell in front of the trail camera.
-    let distance = ((64. - eye.x).powi(2) + (-480. - eye.z).powi(2)).sqrt();
     let hard = compare(&world, 0., distance, &out)?;
     let soft = compare(&world, width, distance, &out)?;
     let report = serde_json::json!({"size":SIZE,"fixed_eye":eye.to_array(),"cell_origin_m":[64,-480],

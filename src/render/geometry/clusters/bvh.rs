@@ -77,6 +77,14 @@ pub(super) struct ShadowRoots {
     pub cost: [u32; 3],
 }
 impl Streams {
+    /// Radius about the prototype origin enclosing the same padded root sphere used by GPU culling.
+    pub(super) fn root_reach(&self) -> f32 {
+        self.tree.get(..16).map_or(f32::INFINITY, |src| {
+            let sphere: [f32; 4] = bytemuck::pod_read_unaligned(src);
+            Vec3::from_array([sphere[0], sphere[1], sphere[2]]).length() + sphere[3]
+        })
+    }
+
     pub(super) fn shadow_roots(&self) -> Result<ShadowRoots> {
         let clusters: &[Cluster] = bytemuck::try_cast_slice(&self.clusters)
             .map_err(|_| anyhow::anyhow!("invalid shadow cluster table"))?;

@@ -174,7 +174,7 @@ impl Graph {
                 "missing imported buffer copy"
             );
         }
-        for &r in &self.retained_capacity {
+        for &r in self.retained_capacity.keys() {
             ensure!(
                 self.host_readable_buffer(r) && !self.addresses.contains_key(&r),
                 "retained capacity requires an ordinary frame buffer (resource {})",

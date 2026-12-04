@@ -1,3 +1,4 @@
+use super::paging::GroupWork;
 use super::plant::{self, BrickRaster, FoliageMode, PLANT_SETTING, PlantSettings};
 use super::*;
 use crate::rdg::PassPhase;
@@ -74,7 +75,7 @@ const DRAW_PAGE_SIZE: u32 = 1 << 20;
 fn arguments(g: &mut FrameGraph, name: &str, commands: u32) -> Resource {
     let r = g.input(
         name,
-        bytemuck::cast_slice(&vec![[0u32, 1, 1, 0]; commands as usize]).to_vec(),
+        bytemuck::cast_slice(&vec![[0u32, 1, 1, 0]; commands.max(1) as usize]).to_vec(),
     );
     g.prefer_local_buffer(r);
     r
@@ -88,17 +89,6 @@ impl Work {
             args: arguments(g, &format!("{name} indirect arguments"), commands),
         }
     }
-
-    fn with_retained_capacity(
-        g: &mut FrameGraph,
-        name: &str,
-        capacity: u32,
-        commands: u32,
-    ) -> Self {
-        let work = Self::new(g, name, capacity, commands);
-        g.retain_buffer_capacity(work.items);
-        work
-    }
 }
 fn compute(shader: &'static [u8], bindings: &[(Resource, Access)], push: Vec<u8>) -> Dispatch {
     Dispatch {
@@ -109,6 +99,7 @@ fn compute(shader: &'static [u8], bindings: &[(Resource, Access)], push: Vec<u8>
 }
 struct ClusterView {
     uniform: Resource,
+    min_error_per_meter: f32,
     visualize_lod: bool,
     plants: Option<PlantSettings>,
     previous_wind: Option<Resource>,
@@ -122,6 +113,7 @@ struct ClusterScene {
     stats: Resource,
     instance_count: u32,
     persistent_count: u32,
+    offscreen_clusters: u64,
     capacity: u32,
     voxel_capacity: u32,
     brick_draw_capacity: u32,
@@ -170,6 +162,16 @@ fn upload_streams(
 }
 
 impl ClusterScene {
+    fn work(&self, g: &mut FrameGraph, name: &str, capacity: u32, commands: u32) -> Work {
+        let work = Work::new(g, name, capacity, commands);
+        let reserve = u64::from(capacity).saturating_add(self.offscreen_clusters);
+        g.reserve_buffer_capacity(
+            work.items,
+            16u64.saturating_add(8u64.saturating_mul(reserve)),
+        );
+        work
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn upload(
         g: &mut FrameGraph,
@@ -177,7 +179,7 @@ impl ClusterScene {
         s: &Snapshot,
         view: ClusterView,
         objects: &BTreeMap<MeshId, Vec<usize>>,
-        region_objects: &BTreeMap<MeshId, regions::VisibleGroup>,
+        region_objects: &mut BTreeMap<MeshId, regions::VisibleGroup>,
         history_layout: &tables::ClusterHistory,
         cache: &mut BTreeMap<MeshId, Arc<bvh::Packed>>,
         pager: &mut super::paging::ScenePagePool,
@@ -185,9 +187,7 @@ impl ClusterScene {
     ) -> Result<(Self, super::paging::FramePaging)> {
         let mut addresses = Vec::new();
         let mut level_widths = Vec::<u32>::new();
-        let mut capacity = 0u32;
-        let mut voxel_capacity = 0u32;
-        let mut brick_draw_capacity = 0u32;
+        let mut work = GroupWork::default();
         let mut hit_ranges = Vec::<[u32; 4]>::new();
         let mut hit_slots = 0u64;
         let mut raster_instance = 0u32;
@@ -242,7 +242,24 @@ impl ClusterScene {
                 mega::append_sources(&cache[id], &mut shadow_sources)?;
             }
         }
+        let stage = FrameGraph::profile_start();
         let frame_paging = pager.begin_frame(g, s, &paged_assets)?;
+
+        g.profile_end("cluster_page_bindings", stage);
+
+        // Visible spans drive submissions. Nearby offscreen spans contribute only
+        // an optional allocation hint so turning in place can reuse the same storage.
+        let offscreen_clusters = if !g.accel.request_ray_proxies && !view.mega {
+            regions::cull_to_view(
+                region_objects,
+                cache,
+                &frame_paging,
+                s,
+                view.min_error_per_meter,
+            )
+        } else {
+            0
+        };
 
         fn count_palettes(
             s: &Snapshot,
@@ -315,6 +332,7 @@ impl ClusterScene {
                     .iter()
                     .map(|(id, rows)| (id, Placements::Regional(rows))),
             );
+        let stage = FrameGraph::profile_start();
         let mut draws = regions::Draws::new(persistent_count, persistent_palette_matrices);
         for (id, group) in groups {
             let e = &s.scene.meshes[id];
@@ -328,11 +346,13 @@ impl ClusterScene {
                 .bones
                 .as_ref()
                 .map(|data| g.resident_input("Plant rest skeleton", data.clone()));
-            let (page_table, groups_override) = packed
+            let paged = packed
                 .paging
                 .as_deref()
-                .and_then(|vp| frame_paging.asset_binding(vp))
-                .map_or((None, None), |(pt, gb)| (Some(pt), Some(gb)));
+                .and_then(|vp| frame_paging.asset_binding(vp));
+            let (page_table, groups_override) = paged.map_or((None, None), |(pt, groups)| {
+                (Some(*pt), Some(groups.bytes.clone()))
+            });
             let skeleton = if e.plant.is_none()
                 && !e.mesh.weights.is_empty()
                 && let Placements::Scene(slots) = &group
@@ -390,21 +410,24 @@ impl ClusterScene {
                     .checked_add(n)
                     .context("shadow instance overflow")?;
             }
-            capacity = packed
-                .streams
-                .count
-                .checked_mul(n)
-                .and_then(|v| capacity.checked_add(v))
-                .context("global cluster list exceeds 32-bit indexing")?;
-            // A visible cluster enters exactly one of the triangle and brick lists.
-            // Their combined upper bound has already been checked above.
-            voxel_capacity += packed.streams.voxel_count * n;
-            brick_draw_capacity = packed
-                .streams
-                .brick_draws
-                .checked_mul(n)
-                .and_then(|v| brick_draw_capacity.checked_add(v))
-                .context("brick draw list exceeds 32-bit indexing")?;
+            if let (Some((_, resident)), Placements::Regional(placements)) = (paged, &group) {
+                placements.add_work(
+                    &mut work,
+                    resident,
+                    s.camera.eye(),
+                    view.min_error_per_meter,
+                )?;
+            } else {
+                let per_instance = paged.map_or(
+                    GroupWork {
+                        clusters: packed.streams.count,
+                        voxels: packed.streams.voxel_count,
+                        brick_jobs: packed.streams.brick_draws,
+                    },
+                    |(_, resident)| resident.work,
+                );
+                work.add_instances(per_instance, n)?;
+            }
             // Every node on a level has at least one distinct descendant cluster.
             let widths = &packed.streams.level_widths;
             if level_widths.len() < widths.len() {
@@ -471,6 +494,12 @@ impl ClusterScene {
                 }
             }
         }
+        let GroupWork {
+            clusters: capacity,
+            voxels: voxel_capacity,
+            brick_jobs: brick_draw_capacity,
+        } = work;
+        g.profile_end("cluster_draw_bindings", stage);
         let (instances, gpu_previous) = tables::prepare(
             g,
             t,
@@ -573,8 +602,8 @@ impl ClusterScene {
                 "compute voxel raster requires shaderBufferInt64Atomics and shaderInt64"
             );
             ensure!(
-                voxel_hit_ranges.is_some(),
-                "scene exceeds the 32-bit voxel hit ID range"
+                voxel_hit_ranges.is_some() || brick_draw_capacity <= u32::MAX / 8,
+                "visible brick job capacity exceeds the 32-bit voxel hit ID range"
             );
         }
         Ok((
@@ -582,6 +611,7 @@ impl ClusterScene {
                 assets,
                 instance_count,
                 persistent_count,
+                offscreen_clusters,
                 instances,
                 stats,
                 capacity,
@@ -640,8 +670,7 @@ impl ClusterScene {
                 groups: [root_groups.min(32768), root_groups.div_ceil(32768), 1],
             },
         );
-        let clusters =
-            Work::with_retained_capacity(g, "Global cluster candidates", self.capacity, 1);
+        let clusters = self.work(g, "Global cluster candidates", self.capacity, 1);
         let bases = [0, widths[0]];
         for (level, &args) in dispatches.iter().enumerate() {
             let next = dispatches.get(level + 1);
@@ -674,7 +703,7 @@ impl ClusterScene {
                 },
             );
         }
-        let selected = Work::with_retained_capacity(g, "LOD selected clusters", self.capacity, 1);
+        let selected = self.work(g, "LOD selected clusters", self.capacity, 1);
         g.pass_in(
             PassPhase::Culling,
             "GPU cluster cull",
@@ -855,12 +884,14 @@ impl ClusterLod {
         let pixel_error = self.pixel_error(s)?;
         let history_layout = tables::ClusterHistory::for_view(s)?;
         let groups = s.scene.routes.groups.as_ref();
+        let region_stage = FrameGraph::profile_start();
         let mut regional = self.region_tables[usize::from(s.secondary_view)]
             .lock()
             .unwrap();
         g.geometry.region_model_rows = regional.sync(&s.region_proxies)?;
         g.geometry.instance_visits += g.geometry.region_model_rows;
-        let region_objects = regional.visible(s, &mut g.geometry.instance_visits);
+        let mut region_objects = regional.visible(s, &mut g.geometry.instance_visits);
+        g.profile_end("region_draw_selection", region_stage);
         if groups.is_empty() && region_objects.is_empty() {
             self.pager.lock().unwrap().idle(s.secondary_view);
             return ordinary(g, t);
@@ -952,6 +983,10 @@ impl ClusterLod {
             s,
             ClusterView {
                 uniform: view,
+                // The smaller of the ordinary and foliage shader thresholds also
+                // covers batches whose material enables foliage refinement.
+                min_error_per_meter: camera.settings[0].min(0.82 * camera.foliage[0])
+                    / camera.eye[3],
                 visualize_lod: debug,
                 plants,
                 previous_wind,
@@ -959,7 +994,7 @@ impl ClusterLod {
                 mega,
             },
             groups,
-            &region_objects,
+            &mut region_objects,
             &history_layout,
             &mut self.cache.lock().unwrap(),
             &mut pager,
@@ -984,10 +1019,9 @@ impl ClusterLod {
         }
         let triangle_capacity = scene.capacity - scene.voxel_capacity;
         let pages = triangle_capacity.div_ceil(DRAW_PAGE_SIZE);
-        let main =
-            Work::with_retained_capacity(g, "Main visible clusters", triangle_capacity, pages);
-        let deferred = Work::with_retained_capacity(g, "Deferred clusters", scene.capacity, 1);
-        let post = Work::with_retained_capacity(g, "Recovered clusters", triangle_capacity, pages);
+        let main = scene.work(g, "Main visible clusters", triangle_capacity, pages);
+        let deferred = scene.work(g, "Deferred clusters", scene.capacity, 1);
+        let post = scene.work(g, "Recovered clusters", triangle_capacity, pages);
         let compare = plants.is_some_and(|p| p.raster == BrickRaster::Compare);
         let bricks = bricks::BrickJobs::new(g, scene.brick_draw_capacity);
         scene.visibility(
@@ -1002,10 +1036,13 @@ impl ClusterLod {
         scene.draw(g, &mut t.targets, main, "Main mesh visibility");
         ordinary(g, t)?;
 
+        let compute_hits = s.buffer_atomic64
+            && plants.unwrap_or_default().raster != BrickRaster::Mesh
+            && (scene.voxel_hit_ranges.is_some() || scene.brick_draw_capacity <= u32::MAX / 8);
         let software = bricks
             .as_ref()
-            .and(scene.voxel_hit_ranges)
-            .map(|ranges| bricks::SoftwareRaster::new(g, &t.targets, ranges, compare));
+            .filter(|_| compute_hits)
+            .map(|_| bricks::SoftwareRaster::new(g, &t.targets, scene.voxel_hit_ranges, compare));
         if let Some([main, _]) = &bricks {
             main.order(g);
             if let Some(raster) = &software {
@@ -1189,7 +1226,7 @@ mod region_tests {
         for (draw, &index) in next.scene.routes.groups.values().flatten().enumerate() {
             let id = next.scene.instances[index].id;
             let old = previous.scene.instances.binary_search_by_key(&id, |r| r.id);
-            let row: [u32; 20] = bytemuck::pod_read_unaligned(rows.record(draw));
+            let row: [u32; 24] = bytemuck::pod_read_unaligned(rows.record(draw));
             if let Ok(old_index) = old {
                 shifted |= old_index != index;
                 assert_eq!(row[19], crate::render::motion::token(old_index)?);
@@ -1217,12 +1254,12 @@ mod region_tests {
         let s = Snapshot::new(&world, Camera::default(), [96, 96], Default::default())?;
         let mut frame = ClusterLod::default().build(&s)?;
         let other = Work::new(&mut frame, "other cluster work", 4, 1);
-        assert!(!frame.retained_capacity.contains(&other.items));
-        assert!(!frame.retained_capacity.contains(&other.args));
+        assert!(!frame.retained_capacity.contains_key(&other.items));
+        assert!(!frame.retained_capacity.contains_key(&other.args));
         let plan = frame.compile()?;
         let graph = plan.graph();
         let mut retained = Vec::new();
-        for &resource in &graph.retained_capacity {
+        for &resource in graph.retained_capacity.keys() {
             assert!(graph.local_buffers.contains(&resource));
             let (name, storage) = &graph.resources[resource.0];
             if graph.append_lists.contains(&resource) {
@@ -1283,6 +1320,7 @@ mod region_tests {
             Some(MaterialId(material))
         );
         let proxy = |x| Proxy {
+            appearance: Default::default(),
             interest_cell: None,
             id: 1,
             mesh: 4,

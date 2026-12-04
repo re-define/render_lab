@@ -190,6 +190,9 @@ pub fn cook_skinned_world(world: &mut World, directory: &Path) -> Result<Vec<(Id
         {
             continue;
         }
+        if e.surface_vertices.is_some() {
+            continue;
+        }
         let mesh = e.mesh.as_ref().context("missing skinned primitive")?;
         if mesh.weights.is_empty() {
             continue;
@@ -200,8 +203,12 @@ pub fn cook_skinned_world(world: &mut World, directory: &Path) -> Result<Vec<(Id
             .filter_map(|e| e.instance.as_ref())
             .filter(|i| i.mesh == id)
             .filter_map(|i| {
-                i.material
-                    .and_then(|m| staged.entities[&m].material.as_ref())
+                i.material.and_then(|m| {
+                    staged.entities[&m]
+                        .resolved_material(&staged)
+                        .ok()
+                        .flatten()
+                })
             })
             .any(|m| matches!(m.pbr_map, Some(crate::scene::PbrMap::SurfacePalette(_))));
         let mut hash = Sha256::new();
@@ -646,7 +653,12 @@ fn decode_payload(clod_path: &Path, payload: &[u8]) -> Result<CookedAsset> {
         let paging = if flags & FLAG_PAGED != 0 {
             let meta_raw = r.arc_bytes()?;
             let meta: PagingMeta = serde_json::from_slice(&meta_raw)?;
-            let vp = VirtualPaging::open(clod_path.with_extension("pages"), &streams.groups, meta)?;
+            let vp = VirtualPaging::open(
+                clod_path.with_extension("pages"),
+                &streams.groups,
+                &streams.clusters,
+                meta,
+            )?;
             streamed_units = vp.num_units();
             streamed_pages = vp.total_pages;
             Some(vp)

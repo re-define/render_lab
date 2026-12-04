@@ -74,12 +74,19 @@ def window_stats(frames, reports):
               for name, (start, end, samples) in phases.items()}
     cpu_ms["extract"] = distribution(f["extract_ms"] for f in frames if "extract_ms" in f)
 
+    tick_intervals = [(b["tick"] - a["tick"]) / 1000 for a, b in zip(stamps, stamps[1:])]
+    # Overlapping pipeline frames have no idle gap. Older traces may omit retirement times.
+    retirement_gaps = [max(0, b["tick"] - a["retired"]) / 1000
+                       for a, b in zip(stamps, stamps[1:]) if a.get("retired") is not None]
+
     return {
         "frames": len(frames),
         "frames_without_present": len(stamps) - len(presents),
         "rejected_ticks_between_first_and_last": frames[-1]["skipped"] - frames[0]["skipped"],
         "extent_counts": dict(Counter("x".join(map(str, f["extent"])) for f in frames)),
         "present_modes": dict(Counter(f["mode"] for f in frames if f["cpu_us"]["present_return"] is not None)),
+        "accepted_tick_interval_ms": intervals(tick_intervals),
+        "idle_after_prior_retirement_ms": distribution(retirement_gaps),
         "present_return_ms": intervals([(b - a) / 1000 for a, b in zip(returns, returns[1:])]),
         "cpu_ms": cpu_ms,
         "gpu_ms": distribution(f["gpu_ms"] for f in frames),

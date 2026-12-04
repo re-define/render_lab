@@ -424,7 +424,9 @@ fn gltf_import_shares_meshes_preserves_pbr_maps_and_round_trips_without_source()
     assert_eq!(m.base_color, [0.8, 0.4, 0.2, 1.]);
     assert_eq!((m.metallic, m.roughness), (0.4, 0.6));
     assert!(m.gi_hit.reflectance.is_none());
-    assert!(matches!(m.gi_hit.model, GiHitModel::Program { .. }));
+    assert_eq!(m.surface.emission, [0.4, 0.2, 0.1]);
+    assert!(m.surface.emissive.is_some());
+    assert!(matches!(m.gi_hit.model, GiHitModel::Diffuse));
 
     let save = root.path().join("saved.json");
     w.save(&save)?;
@@ -434,5 +436,73 @@ fn gltf_import_shares_meshes_preserves_pbr_maps_and_round_trips_without_source()
         serde_json::to_value(&w)?,
         serde_json::to_value(World::load(&save)?)?
     );
+    Ok(())
+}
+
+#[test]
+fn import_masked_leaf_neon_and_two_uv_garment() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    write_gltf_fixture(root)?;
+    let file = root.join("scene.gltf");
+    let mut doc: serde_json::Value = serde_json::from_slice(&fs::read(&file)?)?;
+    let uv = [
+        [0f32, 0.],
+        [1., 0.],
+        [0., 1.],
+        [0.2, 0.3],
+        [0.4, 0.6],
+        [0.7, 0.8],
+    ];
+    fs::write(root.join("uv.bin"), bytemuck::cast_slice(&uv))?;
+    doc["buffers"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"byteLength":48,"uri":"uv.bin"}));
+    for k in 0..2 {
+        doc["bufferViews"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"buffer":1,"byteOffset":24*k,"byteLength":24}));
+        doc["accessors"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"bufferView":3+k,"componentType":5126,"count":3,"type":"VEC2"}));
+    }
+    let img = image::RgbaImage::from_fn(2, 2, |x, y| {
+        image::Rgba([128, 128, 255, if x == y { 0 } else { 255 }])
+    });
+    img.save(root.join("surface.png"))?;
+    doc["images"] = json!([{"uri":"surface.png"}]);
+    doc["textures"] = json!([{"source":0}]);
+    doc["materials"] = json!([
+        {"name":"Leaf","alphaMode":"MASK","alphaCutoff":0.4,"doubleSided":true,"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}},
+        {"name":"Neon","emissiveFactor":[0.9,0.3,0.1],"emissiveTexture":{"index":0}},
+        {"name":"Garment","pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicRoughnessTexture":{"index":0,"texCoord":1}},"normalTexture":{"index":0,"texCoord":1}}]);
+    doc["meshes"][0]["primitives"] = (0..3)
+        .map(|m| json!({"attributes":{"POSITION":0,"TEXCOORD_0":3,"TEXCOORD_1":4},"material":m}))
+        .collect();
+    fs::write(&file, serde_json::to_vec(&doc)?)?;
+    let mut w = World::default();
+    import::import(&mut w, &file)?;
+    w.validate()?;
+    let mat = |name: &str| {
+        w.entities
+            .values()
+            .find(|e| e.name == name)
+            .unwrap()
+            .material
+            .as_ref()
+            .unwrap()
+    };
+    assert!(matches!(mat("Leaf").alpha_mode,AlphaMode::Mask{cutoff} if cutoff==0.4));
+    assert_eq!(mat("Neon").surface.emission, [0.9, 0.3, 0.1]);
+    assert!(mat("Garment").surface.secondary_normal && mat("Garment").surface.secondary_mr);
+    let v = w
+        .entities
+        .values()
+        .find_map(|e| e.surface_vertices.as_ref())
+        .unwrap();
+    assert_eq!(v.secondary_uv, uv[3..]);
     Ok(())
 }

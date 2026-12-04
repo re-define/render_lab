@@ -42,6 +42,7 @@ pub struct CpuFrameTimes {
 pub struct BufferPreparation {
     pub requests: usize,
     pub requested_bytes: u64,
+    pub reserve_hint_bytes: u64,
     pub bound_capacity_bytes: u64,
     pub local_bound_bytes: u64,
     pub allocations: usize,
@@ -117,6 +118,8 @@ pub struct FrameProfile {
     pub acceleration_updates: usize,
     pub main_ms: f64,
     pub extract_ms: f64,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub build_stages_us: std::collections::BTreeMap<&'static str, u64>,
     pub build_ms: f64,
     pub compile_ms: f64,
     pub rdg_template_hit: bool,

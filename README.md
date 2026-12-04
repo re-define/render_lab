@@ -1,31 +1,31 @@
 # Render Lab
 
-Render Lab 是 Windows x64 上的 Rust 2024 与 Vulkan 1.4 渲染实验框架。CLI、窗口和离线捕获共用一个世界、模拟调度器和渲染图。Citadel 在同一帧组合区域流送、植被簇、角色蒙皮、瀑布、直接光、间接光和角色阴影。[帧入口](src/engine.rs) · [场景入口](src/experiments/citadel.rs)
+Render Lab 是 Windows x64 上基于 Rust 2024 和 Vulkan 1.4 的渲染实验框架。世界与模拟发布快照，渲染线程将快照构成渲染图，RHI 线程准备设备资源并提交。窗口、离线截图和无读回基准共用这条渲染路径。[线程与模块边界](docs/architecture/README.md) · [渲染图与设备端](docs/architecture/render-graph.md)
 
-Highlands 用一条 60 秒路线验证原生分区流送、角色跨格和浮动原点。引擎与实验模块的职责、已测帧时间及当前限制见[大世界架构](docs/architecture/seamless-large-world.md)。
+## 构建与启动
 
-森林大世界可从 [雾溪森林](docs/mistwood.md) 启动，支持窗口巡游、固定路线录制和巡逻人口覆盖。
-
-## 构建与运行
-
-准备 Rust MSVC 工具链、C++ 构建工具、提供 `glslc` 的 Vulkan SDK 和 Vulkan 1.4 驱动。设备选择要求描述符堆、网格着色器、设备缓冲地址、时间线信号量、动态渲染和 synchronization2。硬件光追、簇级加速结构按设备能力选择。构建器接受 `GLSLC` 路径；可选 NGX 和 DirectStorage 集成分别读取 `RENDER_LAB_NGX_SDK`、`RENDER_LAB_DSTORAGE_SDK`。[构建脚本](build.rs) · [设备选择](src/rhi/device.rs)
+安装 Rust MSVC 工具链、C++ 构建工具、带有 `glslc` 的 Vulkan SDK，以及支持项目所需描述符堆、网格着色器、缓冲设备地址、时间线信号量、动态渲染和 synchronization2 的驱动。可通过 `GLSLC` 指定着色器编译器路径。NGX、DirectStorage 与硬件光追按构建配置和设备能力启用。[构建入口](build.rs) · [设备选择](src/rhi/device.rs)
 
 ```powershell
-cargo run --release --locked -- --list-experiments
-cargo run --release --locked -- --experiment citadel
-cargo run --release --locked -- --experiment highlands --tour --size 1280x720
-cargo run --release --locked -- --experiment citadel --npcs 16 --size 640x360 --warmup 8 --capture target/citadel.png
+cargo build --release --locked
+target/release/render-lab.exe --list-experiments
+target/release/render-lab.exe --experiment mistwood --tour
 ```
 
-无参数时打开演示世界。窗口可切换 Orbit / FreeFly 相机，控制台输入 `help` 查看命令。PNG 截图走 GPU 读回路径，MP4 录制需要 FFmpeg。[CLI](src/cli.rs) · [窗口](src/ui.rs) · [录制](src/recording.rs)
+无参数启动内置 demo。Mistwood 首次运行会在本机烘焙森林数据。窗口控制台的 `help` 列出当前命令，截图使用 GPU 读回，录像需要 FFmpeg。默认巡游 36 秒，可从同一条路线独立测量帧间隔。[森林运行与实测](docs/mistwood.md) · [CLI](src/cli.rs) · [录像](src/recording.rs)
 
-## 开发入口
+## 场景与测量
 
-| 任务 | 入口 |
+| 目标 | 入口 |
 | --- | --- |
-| 调整模块默认参数、运行自己的配置 | [配置文件与优先级](docs/configuration.md) |
-| 查找场景或公开命令 | [实验目录](docs/experiment-catalog.md) |
-| 了解世界、动画、Mover、物理与帧图如何连接 | [架构总览](docs/architecture/README.md) |
-| 查看 Citadel 性能数据与复现方式 | [Citadel 测量](docs/citadel-benchmark.md) |
-| 修改代码、文档和测试 | [贡献规范](CONTRIBUTING.md) · [文档索引](docs/README.md) |
-| 查询模型、动作和纹理来源 | [资产与署名](assets/README.md) |
+| 观察森林三角簇与体素切换、风动、8 名巡逻角色及地形碰撞 | [Mistwood](docs/mistwood.md) |
+| 测试区域驻留、实体跨格与浮动原点 | [Highlands 与大世界架构](docs/architecture/seamless-large-world.md) |
+| 组合角色蒙皮、瀑布、直接光、间接光与阴影 | [Citadel](docs/citadel-benchmark.md) |
+| 下载、烘焙和运行 Melbourne 摄影测量场景 | [Melbourne CBD](docs/melbourne-cbd.md) |
+| 查找其他预设及文件加载器 | [实验目录](docs/experiment-catalog.md) |
+
+## 开发与文件
+
+模块默认值位于 `config`，场景选择、可覆盖项和单位见配置文档。实现变更按模块边界接入，并核对相应的测试与说明。[配置](docs/configuration.md) · [贡献规范](CONTRIBUTING.md) · [文档索引](docs/README.md)
+
+`assets` 保存分发的资产与署名。`captures` 保存实验结果。`target/debug` 属于 Cargo 调试构建，可通过 `cargo clean --profile dev` 回收。部分可选基准将外部扫描源、烘焙数据和工具保存在 `target` 下，清理整个目录前应按场景核对重建步骤。[资产清单](assets/README.md) · [森林资产处理](assets/environments/mistwood/README.md) · [可选 PBR 基准重建](captures/pbr-vegetation-audit/replay.md)

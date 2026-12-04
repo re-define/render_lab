@@ -1,4 +1,5 @@
 {
   "transient_buffer_quantum_bytes": 4194304,
+  "dedicated_buffer_growth_percent": 50,
   "retired_buffer_mib": 256
 }

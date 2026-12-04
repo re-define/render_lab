@@ -74,7 +74,9 @@ bool rayClosest(vec3 origin, vec3 direction, float limit, out SceneRayHit result
 #endif
     if(h.id!=0xffffffffu) t=triangles[h.id];
     else return false;
-    result=SceneRayHit(triangleNormal(t,h.uv),h.distance,triangleUV(t,h.uv),t.material.x);
+    result=SceneRayHit(triangleNormal(t,h.uv),h.distance,triangleUV(t,h.uv),t.material.x&0x7fffffffu,
+        mat3x2(unpackHalf2x16(t.material.y),unpackHalf2x16(t.material.z),unpackHalf2x16(t.material.w))*vec3(1.-h.uv.x-h.uv.y,h.uv),
+        (t.material.x>>31u)!=0u ? floatBitsToUint(t.color.w) : 0xffffffffu);
     return true;
 }
 #endif

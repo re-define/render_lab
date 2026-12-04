@@ -8,7 +8,7 @@ use crate::{
         Entity, Id, World,
         regions::{
             CELL, Placement, Prototype, REGIONAL_HLOD, RegionalHlod, VisualAsset, VisualPart,
-            VisualSector, WorldIndex, pack_hlod_cell,
+            VisualSector, WorldIndex, cell_offset, pack_hlod_cell,
         },
     },
 };
@@ -63,17 +63,41 @@ pub(super) fn cook(w: &World, cfg: &Settings, p: &Palette, dir: &Path) -> Result
             interactive: solid,
         });
     }
-    let crowns = [1, 3, 5]
-        .map(|i| Crown::from_asset(w, p.bindings[i].mesh))
-        .into_iter()
-        .collect::<Result<Vec<_>>>()?;
+    let crowns = p
+        .horizon
+        .map(|_| {
+            [1, 3, 5]
+                .map(|i| Crown::from_asset(w, p.bindings[i].mesh))
+                .into_iter()
+                .collect::<Result<Vec<_>>>()
+        })
+        .transpose()?;
     let mut rows = Vec::new();
     let mut coarse = Vec::new();
-    let mut sectors = Vec::new();
     let cut = serde_json::to_value(RegionalHlod {
         horizon: cfg.horizon_m,
     })?;
     let half = cfg.districts_per_side / 2;
+    let group = cfg.visual_sector_size_m / DISTRICT;
+    let side = cfg.districts_per_side / group;
+    let mut sectors = Vec::with_capacity((side * side) as usize);
+    for z in 0..side {
+        for x in 0..side {
+            sectors.push(VisualSector {
+                cell: [
+                    i64::from((x * group - half) * CELLS),
+                    i64::from((z * group - half) * CELLS),
+                ],
+                bounds: [
+                    0.,
+                    0.,
+                    cfg.visual_sector_size_m as f32,
+                    cfg.visual_sector_size_m as f32,
+                ],
+                parts: Vec::new(),
+            });
+        }
+    }
     for tz in -half..half {
         for tx in -half..half {
             let x = tx * DISTRICT;
@@ -136,14 +160,16 @@ pub(super) fn cook(w: &World, cfg: &Settings, p: &Palette, dir: &Path) -> Result
                             for k in start..start + if kind == 2 { 3 } else { 2 } {
                                 put(k, xf);
                             }
-                            crowns[kind].append(
-                                &mut far,
-                                base + Vec3::new(cx as f32 * CELL, 0., cz as f32 * CELL),
-                                size,
-                                yaw,
-                                pack_hlod_cell(cx, cz),
-                                kind,
-                            );
+                            if let Some(crowns) = &crowns {
+                                crowns[kind].append(
+                                    &mut far,
+                                    base + Vec3::new(cx as f32 * CELL, 0., cz as f32 * CELL),
+                                    size,
+                                    yaw,
+                                    pack_hlod_cell(cx, cz),
+                                    kind,
+                                );
+                            }
                         }
                     }
                     for _ in 0..cfg.understory_per_cell {
@@ -204,20 +230,26 @@ pub(super) fn cook(w: &World, cfg: &Settings, p: &Palette, dir: &Path) -> Result
                     "Creek",
                 ));
             }
-            if !far.indices.is_empty() {
+            if let Some(material) = p.horizon
+                && !far.indices.is_empty()
+            {
                 let mut canopy = part(
                     VisualAsset::cook_mesh(dir, &far)?,
-                    p.horizon,
+                    material,
                     "Distant crowns",
                 );
                 canopy.components.insert(REGIONAL_HLOD.into(), cut.clone());
                 parts.push(canopy);
             }
-            sectors.push(VisualSector {
-                cell: anchor,
-                bounds: [0., 0., DISTRICT as f32, DISTRICT as f32],
-                parts,
-            });
+            let sector_index = ((tz + half) / group) * side + (tx + half) / group;
+            let sector = &mut sectors[sector_index as usize];
+            if sector.cell != anchor {
+                let offset = Mat4::from_translation(cell_offset(anchor, sector.cell));
+                for part in &mut parts {
+                    part.local = offset * part.local;
+                }
+            }
+            sector.parts.extend(parts);
         }
     }
     let mut idx = WorldIndex::cook_with_sector_size(dir, prototypes, rows, CELLS as u16)?;

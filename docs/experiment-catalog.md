@@ -21,7 +21,10 @@
 cargo run --release --locked -- --experiment citadel --npcs 16
 cargo run --release --locked -- --scene path/to/world.json
 cargo run --release --locked -- --experiment clusters --scene path/to/asset.glb
+cargo run --release --locked -- --experiment melbourne --scene target/melbourne-cbd-depth10
 cargo run --release --locked -- --experiment gaussian --scene assets/gaussian/FloorTiles.g2t
 ```
+
+Melbourne 通过 `--scene` 指定已烘焙的测绘目录。下载、坐标转换和烘焙步骤见[城市测绘场景](melbourne-cbd.md)。
 
 省略预设且没有输入文件时会打开内置 demo。普通文件入口支持保存的 JSON 世界及导入器支持的模型，`clusters` 为文件场景准备簇层级。人口覆盖作用在新建 Citadel、Forest Library 或 Mistwood 时。运行中可通过控制台命令 `open <preset|path>`（或 `open preload <target>`、`regions`、`rebase`）在后台无缝预热并切换大地图，无需重启进程。录制与基准的参数、采样方式和输出见对应示例。[Citadel](citadel-benchmark.md) · [City](city-tour.md) · [Forest Library](forest-library.md)

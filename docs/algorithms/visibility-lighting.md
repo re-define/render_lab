@@ -8,16 +8,25 @@ Citadel 一帧同时运行不透明几何、材质分箱、时空直接光采样
 
 glTF `OPAQUE` 走常规路径。`MASK` 在片元阶段将纹理与基色 alpha 相乘并比较阈值，保留的片元写深度和标识。`BLEND` 在场景照明与场景效果后分 16×16 像素块投影三角形，再逐像素按深度排序合成。块列表溢出会扫描全部混合三角形。透明表面保留底层深度，并为时域重建设置响应性标记；屏幕空间 DI/GI 的接收面仍取自不透明层。光追和三角形 VSM 的实心投影体判定可处理均匀通过阈值的常量遮罩，逐纹素镂空投影与透明透射投影尚未实现。[透明合成](../../src/render/pipeline/transparency.rs) · [投影体判定](../../src/scene/material.rs)
 
+## 材质、实例与表面属性
+
+网格实体的 `Instance.material` 可以引用一份材质定义，也可以引用一份共享材质实例。`MaterialDefinition` 规定着色程序、覆盖模式、默认参数及贴图。共享实例只接受一层定义，覆盖基色、金属度、粗糙度、基色图、物理贴图和自发光强度。提取器维护定义到实例的反向引用，修改父参数后重新解析受影响的材质槽。改动覆盖模式会重新选择几何路径。[材质数据](../../src/scene/material.rs) · [增量提取](../../src/render/scene/incremental.rs)
+
+每个物体的 `Instance.appearance` 保存线性 RGB 染色、描边开关和可选画法。普通与簇提交都把染色乘进当前表面的基色。一千个 NPC 可以共用一份制服材质。每个实体的 `skin_binding` 继续决定关节调色板。每个视图单独持有选择，屏幕描边从可见物体记录读取 64 位实体 ID。区域代理和活动实体可以在交接时使用同一个放置 ID。[GPU 物体表](../../shaders/ordinary_slots.comp) · [簇物体表](../../shaders/cluster_tables.comp) · [双角色测试](../../tests/material_instances.rs)
+
+glTF 导入器按材质选取主 UV，允许法线、金属粗糙度和自发光再使用一套 UV。具有额外顶点属性的网格保留普通几何和源顶点次序。静态网格可用作者切线，蒙皮表面按变形后三角形和法线贴图的 UV 重建切线空间。当前原生簇页格式保存一套 UV。逐像素法线、自发光和物理参数由不透明、遮罩和透明解析共用。软件和硬件 GI 次级命中传递 UV、第二套 UV 与物体染色。离屏射线采用几何插值法线和常驻基色尾级。材质决定 BRDF 的反射响应。当前 PBR 在正入射时以 0.04 为非金属反射率，金属端使用基色作为反射颜色，粗糙度影响高光分布和环境贴图过滤级别。灯光、环境入射辐射和采样预算归各光照模块。[导入](../../src/import.rs) · [表面求值](../../shaders/physical_surface.glsl) · [GI 命中](../../shaders/gi_hit.glsl)
+
 ## 光源与光照算法的交接
 
 场景侧的 `Light` 保存可编辑参数。提取后，`RenderLight` 提供世界空间的数据，`lights` 负责灯表的 GPU 布局。ReSTIR 也可以生成自己的程序化点光源，提交位置、辐射和范围，沿用同一套编码和绑定。材质请求直接光或环境光时，由光照模块将对应生产者的输出接到声明的槽位。[光源](../../src/render/lights.rs) · [程序化点光源](../../src/experiments/restir/scene.rs) · [光照绑定](../../src/render/lighting.rs)
 
 ## 角色描边在哪一步
 
-生成有 NPC 的 Citadel 时，如果角色预设选了 `image`，建场逻辑会将它关闭，避免整幅城堡画面参与屏幕空间描边。加载已保存的世界或使用 `toon outline hull` 等命令后，按角色组件的实际模式执行。[Citadel 建场](../../src/experiments/citadel.rs) · [描边控制](../../src/experiments/cartoon.rs)
+Citadel 建场时保留既有的角色风格策略。角色材质的 `ink` 指定默认参与资格，每个物体可以继承、启用或关闭，也可以指定 `edges`、`hull`、`quad` 或 `image`。画面选择轮廓独立于这些作者设置，主视图与离屏视图可以各自选择一个实体。选中加权 Cluster LOD 角色时，可见性结果已经包含其身份，选中本身不会触发几何换路。显式选择 `edges`、`hull` 或 `quad` 的物体走普通几何路径以取得相应的三角形或边拓扑。[角色装配](../../src/experiments/cartoon.rs) · [共享几何描边](../../src/render/outline.rs) · [屏幕描边](../../shaders/outline_image.comp)
 
 | 模式 | 写入时机与输入 |
 | --- | --- |
+| `edges` | 根据网格边和当前朝向生成三角形边掩码，着色时按掩码绘制轮廓。显式选用这个模式时可以从网格重建邻接。 |
 | `hull` | 蒙皮后为标记的子网格沿投影法线外扩轮廓，绘制外壳背面。与原表面共用可见性及深度附件，产生后续解析使用的墨线标识。 |
 | `quad` | 复用网格边与邻接面的拓扑，在当前蒙皮姿态下识别边界或朝向翻转的轮廓边，扩成屏幕宽度的四边形，写入同一组可见性与深度附件。 |
 | `image` | 在显示阶段读取可见性 ID 和 Reverse-Z 深度。沿八个方向检查背景与几何的轮廓，以及相对深度台阶，把线色混到最终颜色上。 |
@@ -41,7 +50,7 @@ GI 和 DI 共享接收面数据，GI 不依赖 SVGF 输出。`restir gi direct` 
 
 - 两处瀑布按程序积分水粒子，重建水面顶点，把当前几何交给可见性与光线表面收集，历史可用时计算前一帧位置。其自定义像素着色使用固定光向、天空渐变、Fresnel 与泡沫。只有河流材质生成河面反射 pass。[流水求解](../../src/experiments/effects/water.rs) · [几何接入](../../src/experiments/effects.rs) · [实际水材质](../../shaders/effect_material.comp)
 - 角色 VSM 从蒙皮投影体生成虚拟页，解析时在指定高度和覆盖范围内将可见性乘入已着色颜色。没有蒙皮实例时跳过。接下来才执行透明合成和时域后处理。[角色阴影装配](../../src/render/pipeline/composition.rs) · [虚拟阴影页](virtual-shadow-maps.md)
-- CLI 的 `citadel` 和 showcase 默认选择 TAA。库直接打开世界时沿用引擎后处理设置。TAA 读取当前 HDR 颜色、深度、运动向量、历史颜色和表面标签，重投影后存回历史，再进行色调映射。DLSS/DLAA 需显式选择并具备可用的 NVIDIA NGX 后端。[CLI](../../src/main.rs) · [TAA](../../src/render/post/taa.rs) · [后处理接口](../../src/render/post.rs)
+- CLI 的 `citadel` 和 showcase 默认选择 TAA。库直接打开世界时沿用引擎后处理设置。TAA 读取当前 HDR 颜色、深度、运动向量、历史颜色和表面标签，重投影后存回历史，再进行色调映射。同一视口与分辨率下，急转可复用颜色、深度和标签的 GPU 存储。历史头记录上次写入的颜色代次。重置帧或代次不匹配时采用当前帧颜色。DLSS/DLAA 需显式选择并具备可用的 NVIDIA NGX 后端。[CLI](../../src/main.rs) · [TAA](../../src/render/post/taa.rs) · [后处理接口](../../src/render/post.rs)
 
 场景装配、光源、IBL、ReSTIR、植被与 VSM 的预设在 [citadel.json](../../config/citadel.json)。资产写入场景的实际参数随世界保存。可见性格式、GI 探针数据结构、图像绑定和 shader push 布局与两侧代码共同演进；修改这些约定需要同时更新 Rust 和 GLSL。[GPU 探针布局](../../shaders/gi12_types.glsl) · [渲染图校验](../architecture/render-graph.md)
 

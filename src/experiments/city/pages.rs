@@ -194,6 +194,7 @@ impl FacadePages {
                     (h, src)
                 });
                 let item = t.records.register_scene(
+                    g,
                     &mut t.materials,
                     s,
                     owner,

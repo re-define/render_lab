@@ -191,6 +191,7 @@ fn read_views(
         let mut post = render_lab::render::post::Settings::default();
         post.select(render_lab::render::post::Mode::Taa);
         render_lab::engine::OffscreenView {
+            selected: None,
             camera,
             extent: size,
             post,

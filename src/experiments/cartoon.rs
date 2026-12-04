@@ -251,6 +251,7 @@ fn from_gltf(path: &Path) -> Result<World> {
     for e in w.entities.values_mut() {
         if let Some(m) = &mut e.material {
             m.shading = Shading::Custom(PROGRAM.into());
+            m.ink = true;
         }
         if let Some(mesh) = &e.mesh {
             e.topology = Some(Arc::new(silhouette_edges(mesh)));

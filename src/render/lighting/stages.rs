@@ -15,13 +15,14 @@ pub enum Signal {
     Environment,
 }
 
-impl From<LightingInput> for Signal {
-    fn from(input: LightingInput) -> Self {
-        match input {
-            LightingInput::Environment | LightingInput::EnvironmentControls => Self::Environment,
-            LightingInput::Direct | LightingInput::DirectControls => Self::Direct,
-            LightingInput::IndirectDiffuse => Self::IndirectDiffuse,
-        }
+impl LightingInput {
+    fn producer(self) -> Option<Signal> {
+        Some(match self {
+            Self::Environment | Self::EnvironmentControls => Signal::Environment,
+            Self::Direct | Self::DirectControls => Signal::Direct,
+            Self::IndirectDiffuse => Signal::IndirectDiffuse,
+            Self::SceneLights => return None,
+        })
     }
 }
 
@@ -107,7 +108,9 @@ pub(in crate::render) fn order<'a>(
         if !optional {
             for input in inputs {
                 ensure!(
-                    stages.iter().any(|s| s.output == (*input).into()),
+                    input
+                        .producer()
+                        .is_none_or(|signal| stages.iter().any(|s| s.output == signal)),
                     "{name} requires a producer for {input:?}"
                 );
             }
@@ -133,6 +136,7 @@ pub(in crate::render) fn order<'a>(
 
 #[derive(Default)]
 pub struct Products {
+    pub(super) scene_lights: Option<Resource>,
     surfaces: Option<Box<SurfaceLighting>>,
     raw: Option<Samples>,
     direct: Option<(Resource, Resource)>,
@@ -175,6 +179,7 @@ impl Products {
             LightingInput::Direct => self.direct.map(|(data, _)| data),
             LightingInput::DirectControls => self.direct.map(|(_, controls)| controls),
             LightingInput::IndirectDiffuse => self.indirect,
+            LightingInput::SceneLights => self.scene_lights,
         }
     }
     pub(super) fn run(

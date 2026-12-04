@@ -41,7 +41,7 @@ pub struct Graph {
     pub(crate) display_extent: Option<[u32; 2]>,
     pub(crate) local_buffers: BTreeSet<Resource>,
     /// Ordinary frame buffers whose private physical allocation may outlive their logical size.
-    pub(crate) retained_capacity: BTreeSet<Resource>,
+    pub(crate) retained_capacity: BTreeMap<Resource, u64>,
     /// A frame-local work buffer keeps its allocation by name and owner across retired frames.
     pub(crate) scratch_owners: BTreeMap<Resource, u64>,
     // Imported buffers can only be initialized from their designated transfer source.
@@ -293,7 +293,12 @@ impl Graph {
     /// Contents do not become history. Dedicated resources such as histories, resident
     /// inputs, address tables and owner-scoped scratch cannot use this policy.
     pub fn retain_buffer_capacity(&mut self, buffer: Resource) {
-        self.retained_capacity.insert(buffer);
+        self.retained_capacity.entry(buffer).or_default();
+    }
+
+    /// Optional physical reserve. Descriptors, scheduling and draw bounds keep the logical size.
+    pub(crate) fn reserve_buffer_capacity(&mut self, buffer: Resource, bytes: u64) {
+        self.retained_capacity.insert(buffer, bytes);
     }
 
     pub(crate) fn resident_input(&mut self, name: &str, data: Arc<[u8]>) -> Resource {
@@ -427,6 +432,7 @@ impl Graph {
             Op::UploadAtlas { .. }
             | Op::CopyImportedBuffer { .. }
             | Op::HostRead(_)
+            | Op::ExportBuffer(_)
             | Op::WritePixels { .. }
             | Op::ReadPixels { .. } => PassPhase::Transfer,
         };
@@ -442,7 +448,9 @@ impl Graph {
             self.cluster_children.insert(output, clusters);
         }
         let queue = match &op {
-            Op::Draw { .. } | Op::Present(..) | Op::Dlss(_) => Queue::Graphics,
+            Op::Draw { .. } | Op::Present(..) | Op::ExportBuffer(_) | Op::Dlss(_) => {
+                Queue::Graphics
+            }
             Op::Compute { .. }
             | Op::ComputeIndirect { .. }
             | Op::Counters { .. }

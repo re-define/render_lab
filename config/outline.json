@@ -1,0 +1,5 @@
+{
+  "width_pixels": 2.0,
+  "relative_depth_step": 0.002,
+  "geometry_bias_ndc": 0.00002
+}

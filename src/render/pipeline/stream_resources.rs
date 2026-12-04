@@ -30,6 +30,69 @@ pub struct StreamView {
     pub stats: StreamStats,
 }
 
+/// Frame-local selection. Only pages referenced by a consumer need RDG resource handles.
+pub(crate) struct SelectedStream {
+    selection: Selection,
+    uploads: usize,
+    roots: HashMap<*const u8, Resource>,
+}
+
+impl SelectedStream {
+    pub(crate) fn detail(&self, unit: usize) -> Option<Binding> {
+        self.selection
+            .parts
+            .get(unit)
+            .copied()
+            .flatten()
+            .filter(|b| b.level > 0)
+    }
+
+    pub(crate) fn stats(&self) -> (&StreamStats, usize) {
+        (&self.selection.stats, self.uploads)
+    }
+
+    fn page(&mut self, g: &mut FrameGraph, index: usize) -> Resource {
+        match &self.selection.bindings[index] {
+            PageBinding::Root(data) => *self
+                .roots
+                .entry(data.as_ptr())
+                .or_insert_with(|| g.pinned_input("Pinned stream root", data.clone())),
+            PageBinding::Page(lease) => g.physical_page(lease.clone()),
+        }
+    }
+
+    pub(crate) fn append_pages(
+        &mut self,
+        g: &mut FrameGraph,
+        binding: Binding,
+        count: usize,
+        out: &mut Vec<crate::rdg::AddressEntry>,
+    ) {
+        for index in 0..count {
+            let resource = self.page(g, binding.first_page as usize + index);
+            let offset = if index == 0 {
+                u64::from(binding.word_offset) * 4
+            } else {
+                0
+            };
+            out.push(crate::rdg::AddressEntry::new(resource, offset));
+        }
+    }
+
+    fn bind_all(mut self, g: &mut FrameGraph) -> StreamView {
+        let bindings = (0..self.selection.bindings.len())
+            .map(|i| self.page(g, i))
+            .collect();
+        StreamView {
+            generation: self.selection.generation,
+            parts: self.selection.parts,
+            stats: self.selection.stats,
+            uploads: self.uploads,
+            table: g.address_table(bindings),
+        }
+    }
+}
+
 struct AtlasUpload {
     mapping: AtlasMapping,
     slots: Vec<usize>,
@@ -69,7 +132,7 @@ impl FrameResidency {
         ensure!(
             self.feedback
                 .keys()
-                .all(|r| !graph.retained_capacity.contains(r)),
+                .all(|r| !graph.retained_capacity.contains_key(r)),
             "feedback requires exact buffer capacity"
         );
         Ok(())
@@ -88,6 +151,11 @@ impl FrameResidency {
 
 impl FrameGraph {
     pub(crate) fn bind_stream(&mut self, stream: &mut Streamer, s: &Snapshot) -> StreamView {
+        self.select_stream(stream, s).bind_all(self)
+    }
+
+    pub(crate) fn select_stream(&mut self, stream: &mut Streamer, s: &Snapshot) -> SelectedStream {
+        let start = Self::profile_start();
         let selection = stream.select(
             s.stream_adapter,
             !s.secondary_view,
@@ -100,7 +168,11 @@ impl FrameGraph {
         );
         self.residency.stream_reads += selection.issued_reads;
         self.residency.stream_copies += selection.copies.len();
-        self.import_selection(selection)
+        self.profile_end("stream_selection", start);
+        let start = Self::profile_start();
+        let view = self.import_selection(selection);
+        self.profile_end("stream_import", start);
+        view
     }
 
     #[cfg(test)]
@@ -110,6 +182,7 @@ impl FrameGraph {
         adapter: Option<[u8; 8]>,
     ) -> StreamView {
         self.import_selection(stream.select(adapter, true, usize::MAX, usize::MAX))
+            .bind_all(self)
     }
 
     fn physical_page(&mut self, lease: Arc<Lease>) -> Resource {
@@ -120,9 +193,9 @@ impl FrameGraph {
         })
     }
 
-    fn import_selection(&mut self, selection: Selection) -> StreamView {
+    fn import_selection(&mut self, mut selection: Selection) -> SelectedStream {
         let uploads = selection.copies.len();
-        for (upload, ticket) in selection.copies {
+        for (upload, ticket) in selection.copies.drain(..) {
             let dst = self.physical_page(ticket.lease.clone());
             let bytes = upload.bytes();
             let src = self.graph.upload_source(dst, bytes);
@@ -132,23 +205,10 @@ impl FrameGraph {
                 Op::CopyImportedBuffer { src, dst, bytes },
             );
         }
-        let mut roots = HashMap::new();
-        let bindings = selection
-            .bindings
-            .into_iter()
-            .map(|binding| match binding {
-                PageBinding::Root(data) => *roots
-                    .entry(data.as_ptr())
-                    .or_insert_with(|| self.pinned_input("Pinned stream root", data)),
-                PageBinding::Page(lease) => self.physical_page(lease),
-            })
-            .collect();
-        StreamView {
-            generation: selection.generation,
-            parts: selection.parts,
-            stats: selection.stats,
+        SelectedStream {
+            selection,
             uploads,
-            table: self.address_table(bindings),
+            roots: HashMap::new(),
         }
     }
 

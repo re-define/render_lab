@@ -12,10 +12,10 @@
 #define CAMERA_BINDING 4
 #endif
 #include "plant_geometry.glsl"
-struct Item { Instance obj; uvec4 refs; };
+struct Item { Instance obj; uvec4 refs; uvec4 appearance; };
 layout(set=0,binding=OBJECT_BINDING,std430) readonly buffer Objects { Item items[]; };
 layout(set=0,binding=ADDRESS_BINDING,std430) readonly buffer Addresses { uvec2 addr[]; };
-layout(set=0,binding=CAMERA_BINDING,std430) readonly buffer Camera { mat4 vp; vec4 eye; uvec2 screen; };
+layout(set=0,binding=CAMERA_BINDING,std430) readonly buffer Camera { mat4 vp; vec4 eye; uvec2 screen; uint virtualTable; uint surfaceMaps; };
 
 struct Vertex { vec4 p; vec4 n; };
 layout(buffer_reference,std430,buffer_reference_align=16) readonly buffer Verts { Vertex v[]; };

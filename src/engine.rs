@@ -47,9 +47,26 @@ pub use transition::{
 };
 
 pub type FrameResult = Result<Frame, String>;
+/// Stable across regional promotion. Ordinary rows also check the incarnation captured on selection.
+#[derive(Clone, Copy, Debug)]
+pub struct ViewSelection {
+    id: crate::scene::Id,
+    epoch: u64,
+    incarnation: Option<u64>,
+}
+impl ViewSelection {
+    fn current(self, engine: &Engine) -> bool {
+        self.epoch == engine.world_epoch
+            && self.incarnation.is_none_or(|n| {
+                engine.world.entities.contains_key(&self.id)
+                    && engine.world.entities.incarnation(self.id) == n
+            })
+    }
+}
 /// Optional readback camera evaluated at the same simulation tick as the main view.
 #[derive(Clone, Copy)]
 pub struct OffscreenView {
+    pub selected: Option<ViewSelection>,
     pub camera: Camera,
     pub extent: [u32; 2],
     pub post: post::Settings,
@@ -60,16 +77,22 @@ pub struct InitialView {
     pub frames: u16,
     pub settled: bool,
 }
+#[derive(Clone, Copy)]
+enum FrameTarget {
+    Readback,
+    Window { handle: isize, capture: bool },
+    GpuOnly,
+}
+
 struct Input {
     world_epoch: u64,
     region_origin: [i64; 2],
     secondary: Option<OffscreenView>,
-    admission: pipeline::Admission,
+    admission: Option<pipeline::Admission>,
     stamp: crate::render::FrameStamp,
     main_ms: f64,
     extract_ms: f64,
-    readback: bool,
-    window: Option<isize>,
+    target: FrameTarget,
     snapshot: Snapshot,
     technique: Arc<dyn Technique>,
     post: post::Settings,
@@ -101,6 +124,7 @@ pub struct Engine {
     pub world: Arc<World>,
     pub residency: Option<crate::scene::regions::Residency>,
     pub camera: Camera,
+    pub selected: Option<ViewSelection>,
     pub camera_control: crate::render::CameraControl,
     pub camera_route: Option<crate::render::CameraRoute>,
     route_origin: [i64; 2],
@@ -167,6 +191,7 @@ impl Engine {
             route_origin: world.region_origin,
             world: Arc::new(world),
             camera: Camera::default(),
+            selected: None,
             camera_control: Default::default(),
             camera_route: None,
             post: Default::default(),
@@ -192,6 +217,7 @@ impl Engine {
     pub(crate) fn reset_for_new_world(&mut self) {
         self.extraction.reset();
         self.post.reset();
+        self.selected = None;
         self.sim_lod = Default::default();
         self.camera_control = Default::default();
         self.initial_view = None;
@@ -288,6 +314,17 @@ impl Engine {
             residency.rebase(origin);
         }
         Ok(shift)
+    }
+    pub fn selection(&self, id: crate::scene::Id) -> Option<ViewSelection> {
+        let local = id < crate::scene::regions::FIRST || self.world.regions.is_none();
+        if local && !self.world.entities.contains_key(&id) {
+            return None;
+        }
+        Some(ViewSelection {
+            id,
+            epoch: self.world_epoch,
+            incarnation: local.then(|| self.world.entities.incarnation(id)),
+        })
     }
     pub fn set_camera_route(&mut self, route: Option<crate::render::CameraRoute>) {
         self.route_origin = self.world.region_origin;
@@ -419,6 +456,28 @@ impl Engine {
         }
         self.submit_view(dt, extent, secondary)
     }
+    /// Advance one tick and submit its full primary view without a surface or pixel readback.
+    /// The bounded input channel blocks a faster producer. Drain ordered results between ticks.
+    pub fn tick_headless(&mut self, dt: f32, extent: [u32; 2]) -> Result<()> {
+        self.headless_view(dt, extent, false)?;
+        Ok(())
+    }
+
+    /// Advance simulation with the interactive snapshot admission policy, rendering to GPU memory.
+    /// Returns false if the renderer had no slot for this tick.
+    pub fn try_tick_headless(&mut self, dt: f32, extent: [u32; 2]) -> Result<bool> {
+        self.headless_view(dt, extent, true)
+    }
+
+    fn headless_view(&mut self, dt: f32, extent: [u32; 2], paced: bool) -> Result<bool> {
+        anyhow::ensure!(
+            self.window.is_none(),
+            "headless ticks require an unattached viewport"
+        );
+        anyhow::ensure!(!extent.contains(&0), "invalid headless extent");
+        self.opening_settled = true;
+        self.submit_view_to(dt, extent, None, FrameTarget::GpuOnly, paced)
+    }
     /// Refine only the opening view before showing its first frame. Simulation time stays at zero.
     /// Call explicitly before starting a real-time tour clock to report startup separately.
     pub fn prepare_initial_view(&mut self, extent: [u32; 2]) -> Result<()> {
@@ -493,7 +552,23 @@ impl Engine {
         &mut self,
         dt: f32,
         extent: [u32; 2],
+        secondary: Option<OffscreenView>,
+    ) -> Result<bool> {
+        let target = self
+            .window
+            .map_or(FrameTarget::Readback, |handle| FrameTarget::Window {
+                handle,
+                capture: self.capture_viewport,
+            });
+        self.submit_view_to(dt, extent, secondary, target, true)
+    }
+    fn submit_view_to(
+        &mut self,
+        dt: f32,
+        extent: [u32; 2],
         mut secondary: Option<OffscreenView>,
+        target: FrameTarget,
+        paced: bool,
     ) -> Result<bool> {
         if let Some(view) = secondary {
             anyhow::ensure!(
@@ -514,7 +589,11 @@ impl Engine {
         {
             view.camera.target -= shift;
         }
-        let Some(admission) = self.pipeline.admit(secondary.is_some()) else {
+        let admission = if !paced {
+            None
+        } else if let Some(slot) = self.pipeline.admit(secondary.is_some()) {
+            Some(slot)
+        } else {
             self.skipped += 1;
             return Ok(false);
         };
@@ -525,6 +604,11 @@ impl Engine {
         let mut snapshot =
             self.extraction
                 .snapshot(&self.world, self.camera, extent, self.materials.clone())?;
+        self.selected = self.selected.filter(|v| v.current(self));
+        snapshot.selected = self.selected.map(|v| v.id);
+        if let Some(view) = &mut secondary {
+            view.selected = view.selected.filter(|v| v.current(self));
+        }
         if let Some(residency) = &self.residency {
             snapshot.region_proxies = residency.proxies();
             snapshot.region_holes = Some(residency.coverage_holes());
@@ -546,10 +630,9 @@ impl Engine {
                 snapshot_ready: Some(ready),
                 ..Default::default()
             },
-            readback: self.capture_viewport,
+            target,
             main_ms: (extraction_started - started).as_secs_f64() * 1000.,
             extract_ms: (ready - extraction_started).as_secs_f64() * 1000.,
-            window: self.window,
             snapshot,
             technique: self.technique.clone(),
             post: self.post,

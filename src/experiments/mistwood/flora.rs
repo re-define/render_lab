@@ -19,11 +19,15 @@ pub(super) struct Palette {
     pub bindings: Vec<RegionClusterBinding>,
     pub soil: Id,
     pub water: Id,
-    pub horizon: Id,
+    pub horizon: Option<Id>,
 }
 
-fn scanned_tree(world: &mut World) -> Result<[(Id, Id); 3]> {
-    let glb = Path::new("assets/environments/mistwood/tree-small-02.glb");
+fn scanned_tree(world: &mut World, glb: &Path) -> Result<[(Id, Id); 3]> {
+    ensure!(
+        glb.extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("glb")),
+        "scan_tree_model requires a self-contained GLB"
+    );
     let cache = assets::cache_dir()
         .join("mistwood-scan")
         .join(assets::key_name(&assets::content_key(
@@ -43,10 +47,10 @@ fn scanned_tree(world: &mut World) -> Result<[(Id, Id); 3]> {
     for (node, id, material) in instances {
         let mat = material.context("missing scanned tree material")?;
         let name = world.entities[&mat].name.clone();
-        let k = match name.as_str() {
-            "tree_small_02_branches" => 0,
-            "tree_small_02_leaves" => 1,
-            "tree_small_02_trunk" => 2,
+        let k = match name.rsplit('_').next() {
+            Some("branches") => 0,
+            Some("leaves") => 1,
+            Some("trunk") => 2,
             _ => anyhow::bail!("unexpected tree surface {name}"),
         };
         let path = cache.join(format!("{k}.clod"));
@@ -123,7 +127,12 @@ fn spruce(w: &mut World, bark: Id, needles: Id) -> Result<Vec<(Id, Id)>> {
     ])
 }
 
-pub(super) fn load(w: &mut World) -> Result<Palette> {
+pub(super) fn load(
+    w: &mut World,
+    distant_crowns: bool,
+    transmission: f32,
+    scan: Option<&Path>,
+) -> Result<Palette> {
     let bark = spawn_material(w, "Weathered bark", [0.20, 0.115, 0.065], 0., 0.89);
     let needle = spawn_material(w, "Pine needles", [0.11, 0.25, 0.125], 0., 0.84);
     let leaf = spawn_material(w, "Valley broadleaf", [0.20, 0.34, 0.12], 0., 0.86);
@@ -137,7 +146,10 @@ pub(super) fn load(w: &mut World) -> Result<Palette> {
     let mut parts = spruce(w, bark, needle)?;
     parts.push(tree(w, citadel::SACRED_BANYAN_WOOD_CLOD, bark)?);
     parts.push(tree(w, citadel::SACRED_BANYAN_CANOPY_CLOD, leaf)?);
-    parts.extend(scanned_tree(w)?);
+    let scan = scan.unwrap_or_else(|| Path::new("assets/environments/mistwood/tree-small-02.glb"));
+    parts.extend(
+        scanned_tree(w, scan).with_context(|| format!("Mistwood scan {}", scan.display()))?,
+    );
     parts.push(tree(w, citadel::BLOSSOM_FERN_CLOD, frond)?);
     parts.push(assets::scans::spawn(w, "boulder_01")?);
     parts.push(assets::scans::spawn(w, "tree_stump_01")?);
@@ -171,6 +183,14 @@ pub(super) fn load(w: &mut World) -> Result<Palette> {
         grass_id,
         spawn_material(w, "Woodland sedges", [0.19, 0.32, 0.075], 0., 0.84),
     ));
+    for slot in [PINE_WOOD + 1, BROAD_WOOD + 1, SCAN_BRANCH + 1, FERN, GRASS] {
+        let leaf = w
+            .entities
+            .get_mut(&parts[slot].1)
+            .and_then(|e| e.material.as_mut())
+            .context("missing Mistwood leaf material")?;
+        leaf.surface.diffuse_transmission = transmission;
+    }
     let folder = "assets/environments/mistwood";
     let color =
         assets::spawn_image_texture(w, "Forest litter", &format!("{folder}/floor-base.jpg"))?;
@@ -189,6 +209,21 @@ pub(super) fn load(w: &mut World) -> Result<Palette> {
         ..Default::default()
     });
     let water = spawn_material(w, "Creek water", [0.045, 0.16, 0.15], 0.22, 0.14);
+    let horizon = distant_crowns.then(|| horizon_material(w));
+    let bindings = parts
+        .into_iter()
+        .enumerate()
+        .map(|(i, (mesh, mat))| RegionClusterBinding::new(i as u64 + 1, mesh, mat))
+        .collect();
+    Ok(Palette {
+        bindings,
+        soil,
+        water,
+        horizon,
+    })
+}
+
+fn horizon_material(w: &mut World) -> Id {
     let mut shades = Vec::new();
     for (species, rgb) in [
         [0.035, 0.095, 0.045],
@@ -209,7 +244,7 @@ pub(super) fn load(w: &mut World) -> Result<Palette> {
         shades.len(),
         &shades,
     );
-    let horizon = w.spawn(Entity {
+    w.spawn(Entity {
         name: "Distant foliage and wood".into(),
         material: Some(Material {
             base_color: [1.; 4],
@@ -219,16 +254,5 @@ pub(super) fn load(w: &mut World) -> Result<Palette> {
             ..Default::default()
         }),
         ..Default::default()
-    });
-    let bindings = parts
-        .into_iter()
-        .enumerate()
-        .map(|(i, (mesh, mat))| RegionClusterBinding::new(i as u64 + 1, mesh, mat))
-        .collect();
-    Ok(Palette {
-        bindings,
-        soil,
-        water,
-        horizon,
     })
 }

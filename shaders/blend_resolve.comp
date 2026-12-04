@@ -6,8 +6,10 @@
 #include "surface.glsl"
 #include "blend_triangles.glsl"
 #include "materials/pbr.glsl"
+#include "materials/toon.glsl"
 #define SCENE_LIGHT_BINDING 8
 #include "scene_lights.glsl"
+#include "materials/toon_lights.glsl"
 #include "materials/pbr_scene.glsl"
 layout(local_size_x=8,local_size_y=8) in;
 layout(binding=0) uniform texture2D opaqueDepth;
@@ -17,6 +19,8 @@ layout(binding=6,std430) readonly buffer Triangles { ProjectedTriangle triangles
 layout(binding=7,std430) readonly buffer Atlas { uint texels[]; };
 #define PBR_TEXELS texels
 #include "pbr_diffuse.glsl"
+#include "virtual_material.glsl"
+#include "physical_surface.glsl"
 #ifdef HDR_OUTPUT
 layout(binding=9,std430) buffer Output { vec4 pixels[]; };
 #else
@@ -61,17 +65,26 @@ vec4 shadeLayer(uint index,vec2 ndc) {
     vec2 coord = uv*b;
     uvec2 tex = min(uvec2(fract(coord)*vec2(obj.tex.yz)),obj.tex.yz-1u);
     vec4 sampleValue = unpackUnorm4x8(texels[obj.tex.x+tex.y*obj.tex.y+tex.x]);
-    vec3 albedo = obj.color.rgb*pow(sampleValue.rgb,vec3(2.2));
+    sampleValue.rgb=surfaceLinear(sampleValue.rgb);
+    if ((obj.tex.w>>17)!=0u) sampleValue=sampleVirtual(obj,clip,uv,ndc,coord);
+    vec3 albedo = obj.color.rgb*(pbrPalette(obj.mr.xyz)?pbrPaletteColor(obj.mr.xyz,coord):sampleValue.rgb);
     float alpha = clamp(obj.color.a*sampleValue.a,0.0,1.0);
     vec3 position = pos*b, V = normalize(eye.xyz-position);
     vec3 normal = normals*b;
     if (dot(normal,normal)<1e-12) normal=cross(pos[1]-pos[0],pos[2]-pos[0]);
     vec3 N=normalize(normal);
     if (dot(N,V)<0.0) N=-N;
+    vec2 secondaryUv;
+    vec3 emission=surfaceResponse(item,src.y,pos,uv,b,N,coord,secondaryUv);
     vec2 mr = pbrFactors(obj.params.xy,obj.mr.xyz,coord);
-    vec3 radiance = p.sceneLit != 0u ? shadeScenePbr(albedo,position,N,V,mr)
-        : shadeMaterial(albedo,N,V,normalize(vec3(-.45,.8,.65)),mr);
-    return vec4(radiance,alpha);
+    float transmission=obj.routing.x==0u ? obj.params.w : 0.;
+    vec3 radiance = p.sceneLit != 0u ? shadeScenePbr(albedo,position,N,V,mr,transmission)
+        : shadeMaterial(albedo,N,V,normalize(vec3(-.45,.8,.65)),mr,transmission);
+    if(obj.routing.x==1u) {
+        radiance=shadeToon(albedo,N,V,normalize(vec3(-.45,.8,.65)),mr);
+        if(p.sceneLit!=0u) radiance=shadeSceneToon(albedo,position,N);
+    }
+    return vec4(radiance+emission,alpha);
 }
 
 void main() {

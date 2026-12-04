@@ -668,7 +668,7 @@ impl Recorder {
                     frame.copy(d, cmd, res[r.0].buffer().raw, plan.graph.output_extent());
                 }
             }
-            Op::HostRead(_) | Op::Counters { .. } => (),
+            Op::HostRead(_) | Op::ExportBuffer(_) | Op::Counters { .. } => (),
         }
         d.cmd_write_timestamp2(cmd, S::BOTTOM_OF_PIPE, self.query, 2 * offset as u32 + 1);
         Ok(())

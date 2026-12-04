@@ -351,7 +351,7 @@ impl Loaded {
                 world
                     .entities
                     .get(&p.material)
-                    .is_some_and(|e| e.material.is_some()),
+                    .is_some_and(Entity::has_material),
                 "missing visual material {}",
                 p.material
             );

@@ -37,7 +37,7 @@ layout(binding=3,std430) readonly buffer Clock { uvec4 frame; };
 layout(binding=CACHE_BINDING,std430) buffer World { Cell cells[]; };
 layout(binding=BATCH_BINDING,std430) buffer Batch { Samples batches[]; };
 layout(binding=PATH_BINDING,std430) writeonly buffer Paths { Path paths[]; };
-layout(binding=SURFACE_HITS_BINDING,std430) readonly buffer ScreenHits { uvec2 surfaceHits[]; };
+layout(binding=SURFACE_HITS_BINDING,std430) readonly buffer ScreenHits { uvec4 surfaceHits[]; };
 #ifndef GI_SHADOW
 layout(local_size_x=8) in;
 shared uint anchorPixel;
@@ -70,7 +70,7 @@ bool intersectScreen(vec3 o, vec3 d, out Interaction hit) {
             float hitDist = length(delta);
             if (hitDist < 0.012 || hitDist > maxDist * 1.15) continue;
             if (dot(delta / hitDist, d) < 0.965) continue;
-            uvec2 meta = surfaceHits[idx];
+            uvec4 meta = surfaceHits[idx];
             if (meta.y == 0xffffffffu) continue;
             vec3 n = surfaceNormal(surf);
             HitMaterial m = hitMaterial(meta.y);
@@ -79,7 +79,7 @@ bool intersectScreen(vec3 o, vec3 d, out Interaction hit) {
                 n = -n;
             }
             vec2 uv = unpackHalf2x16(meta.x);
-            HitResponse response = shadeGiHit(uv, m, -dot(n, d));
+            HitResponse response = shadeGiHit(uv,unpackHalf2x16(meta.z),meta.w,m, -dot(n, d));
             bool leaf = floatBitsToUint(m.diffuse.w) == 3u;
             float sky = receiverSky(n, leaf, uv.x);
             hit = Interaction(hitPos, n, meta.y, response.diffuse, response.emission, leaf, sky);
@@ -97,7 +97,7 @@ bool intersectWorld(vec3 o, vec3 d, out Interaction hit) {
         if(m.tex.w==0u) return false;
         n=-n;
     }
-    HitResponse response=shadeGiHit(h.uv,m,-dot(n,d));
+    HitResponse response=shadeGiHit(h.uv,h.secondaryUv,h.tint,m,-dot(n,d));
     bool leaf=floatBitsToUint(m.diffuse.w)==3u;
     float sky=receiverSky(n,leaf,h.uv.x);
     hit=Interaction(o+h.distance*d,n,h.material,response.diffuse,response.emission,leaf,sky);

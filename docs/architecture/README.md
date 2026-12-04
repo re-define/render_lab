@@ -58,9 +58,11 @@
 
 **光源跨分区。** 同一世界内，`RenderScene::light_changes_since` 可比较任意两个已发布快照。它按稳定实体 ID 报告新增、移除、空间参数变化和辐射参数变化。移动或改色的灯可以保留身份，增删其他灯造成的 GPU 槽位变化不会被当成这盏灯的变化。当前 VSM 的太阳方向来自投影配置，ReSTIR 以灯表签名维护算法历史。新增逐灯缓存时，按稳定 ID 关联灯，以空间变化判断需要更新的投影。[光源变化与回归](../../src/render/lights.rs) · [ReSTIR](../../src/experiments/restir/graph.rs) · [阴影配置](../../src/render/lighting/shadows.rs)
 
-**角色描边**说明了同一效果如何接入两个阶段。卡通模块的 `Hull` 和 `Quad` 在角色表面绘制后追加轮廓几何，写入共享可见性 ID 和深度，轮廓随可见表面进入着色。`Image` 在显示阶段读取原渲染分辨率的 ID 和深度，将轮廓写入输出颜色。三种实现和模式选择都归卡通模块，共享管线提供它们需要的输入与接入位置。[描边实现](../../src/experiments/cartoon/renderer.rs) · [组合次序测试](../../src/experiments/composition.rs)
+**描边**跨越可见性与显示两个阶段。共享几何模块在当前姿态上分类轮廓边，或用 `Hull`、`Quad` 追加轮廓几何，写入可见性和深度。显示阶段的 `Image` 按可见对象筛选参与像素，并将墨线合入输出。每个视图独立保存选择。卡通模块给角色提供画法、线宽和面部阴影的默认设置。[共享几何描边](../../src/render/outline.rs) · [显示阶段](../../src/render/pipeline.rs) · [角色装配](../../src/experiments/cartoon/renderer.rs)
 
 **与流送和设备的交接。** 渲染端根据视图提出几何细节需求，将 Streamer 返回的选择绑定到帧图，也为 VSM 安排本帧要更新的阴影页。文件细页预算、父级回退与租约归 Streamer。`FrameGraph` 保存本帧资源与租约的对应关系，RDG 编译资源访问和复制依赖，RHI 提交 Vulkan 工作并按完成时间线回收物理资源。[帧绑定](../../src/render/pipeline/stream_resources.rs) · [阴影页](../../src/render/lighting/shadows.rs) · [RDG 与 RHI](render-graph.md)
+
+材质定义和共享实例由 `scene` 持有。渲染提取解析定义依赖，几何提交提供实体身份、姿态、染色和顶点属性。表面着色读取光照模块产生的入射光。纹理模块把可见 UV 足迹翻译成虚拟瓦片请求；文件读取、传输配额与在途页租约交给现有流送器，RHI 负责完成与退役。角色实验只提供其着色程序和画风默认值。[材质实例](../../src/scene/material.rs) · [纹理页绑定](../../src/render/material/streamed.rs) · [描边](../../src/render/outline.rs)
 
 ## 扩展的接入位置
 

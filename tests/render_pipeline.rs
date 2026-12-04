@@ -579,6 +579,35 @@ fn wait_frame(engine: &Engine, secondary: bool) -> Result<Frame> {
 
 type PixelSequence = Vec<Vec<u8>>;
 
+#[test]
+#[ignore = "requires Vulkan 1.4 and VK_EXT_descriptor_heap"]
+fn headless_ticks_keep_shading_and_temporal_work_without_pixel_readback() -> Result<()> {
+    let mut engine = Engine::new(World::demo(), Arc::new(Forward::default()))?;
+    engine.select_post(post::Mode::Taa)?;
+    engine.set_ordered_completions(true);
+    for _ in 0..8 {
+        engine.tick_headless(1. / 60., SIZE)?;
+    }
+    for id in 1..=8 {
+        let frame = wait_frame(&engine, false)?;
+        let p = &frame.profile;
+        assert_eq!((p.tick_id, p.snapshot_id, p.submission_id), (id, id, id));
+        assert_eq!(p.skipped_render_ticks, 0);
+        assert!(frame.pixels.is_empty() && frame.presentation.is_none());
+        assert_eq!(
+            (p.wsi_transitions, p.wsi_binary_pairs, p.output_readback_ms),
+            (0, 0, 0.)
+        );
+        assert!(frame.counters["PBR pixels"] > 0);
+        assert!(frame.passes.iter().any(|p| p.name == "Temporal AA resolve"));
+        assert!(frame.passes.iter().any(|p| p.name == "Export final color"));
+    }
+    assert!(engine.tick(1. / 60., SIZE)?);
+    let captured = wait_frame(&engine, false)?;
+    assert_eq!(captured.pixels.len(), (SIZE[0] * SIZE[1] * 4) as usize);
+    Ok(())
+}
+
 fn run_camera_sequence(
     primary_is_second_camera: bool,
     paired: bool,
@@ -599,6 +628,7 @@ fn run_camera_sequence(
     for step in 0..FRAMES {
         engine.camera = offscreen_camera(primary_is_second_camera, step);
         let secondary = paired.then_some(OffscreenView {
+            selected: None,
             camera: offscreen_camera(true, step),
             extent: SIZE,
             post: engine.post,

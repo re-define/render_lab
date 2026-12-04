@@ -2,7 +2,7 @@
 #include "cluster.glsl"
 layout(local_size_x=8,local_size_y=8) in;
 #include "visibility_image.glsl"
-struct Item {Instance obj;uvec4 refs;};
+struct Item {Instance obj;uvec4 refs; uvec4 appearance;};
 layout(set=0,binding=1,std430) readonly buffer Objects{Item items[];};
 layout(set=0,binding=2,std430) buffer Bins{uvec4 bins[];}; // count, base, scatter cursor, reserved
 #ifdef HDR

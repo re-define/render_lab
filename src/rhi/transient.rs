@@ -138,7 +138,7 @@ impl Reuse {
         }
         let mut buffer_forbidden = forbidden.clone();
         if retain_capacity {
-            buffer_forbidden.extend(&plan.graph.retained_capacity);
+            buffer_forbidden.extend(plan.graph.retained_capacity.keys());
         }
         let mut queue_clocks = [[0usize; 3]; 3];
         let mut clocks = vec![[0usize; 3]; plan.steps.len()];

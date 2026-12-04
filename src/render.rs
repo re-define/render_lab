@@ -4,6 +4,7 @@ pub mod geometry;
 pub(crate) mod lighting;
 pub mod lights;
 pub mod material;
+pub(crate) mod outline;
 pub mod pipeline;
 pub mod post;
 pub mod scene;

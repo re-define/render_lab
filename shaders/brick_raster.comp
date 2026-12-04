@@ -24,7 +24,7 @@ shared uvec4 laneOccluders[32];
 #else
 #define PUSH_OFFSET 28
 #endif
-layout(push_constant) uniform Params { layout(offset=PUSH_OFFSET) uint pageBase; uint post; } p;
+layout(push_constant) uniform Params { layout(offset=PUSH_OFFSET) uint pageBase; uint post; uint jobHits; } p;
 #include "cluster_pose.glsl"
 #include "brick_project.glsl"
 
@@ -42,7 +42,8 @@ shared uint ends[8];
 void main() {
     uint slot=p.pageBase+linearGroup(), lane=gl_LocalInvocationID.x;
     if(slot>=header[p.post]) return;
-    uvec4 job=jobs[jobs[(p.post==0u?0u:header.x)+slot].w];
+    uint jobIndex=jobs[(p.post==0u?0u:header.x)+slot].w;
+    uvec4 job=jobs[jobIndex];
     job.z &= 0xffffu;
     Instance obj=instances[job.x];
     Asset asset=assets[obj.routing.z];
@@ -68,7 +69,8 @@ void main() {
     if(lane==0u) for(uint i=1u;i<8u;i++) ends[i]+=ends[i-1u];
     barrier();
     uvec2 fade=cameraCoverage(obj,clusterFade(asset,obj,cluster,view));
-    uvec4 range=ranges[obj.routing.z];
+    uvec4 range=uvec4(0);
+    if(p.jobHits==0u) range=ranges[obj.routing.z];
     uint base=1u+range.y+(job.x-range.x)*range.z-(range.w<<6u);
 #ifdef MEASURE
     uint candidates=0u, lod=0u, rejected=0u, traced=0u, hits=0u, wins=0u;
@@ -103,6 +105,12 @@ void main() {
             // Attribute only rejections that the original triangle depth could not explain.
             uint handle=uint(seen);
             if(bricks[b].nearest<texelFetch(triangleDepth,ivec2(xy),0).x) occluders.x++;
+            else if(p.jobHits!=0u && handle!=0u) {
+                uvec2 owner=jobs[(handle-1u)>>3u].xy;
+                if(owner.x!=job.x) occluders.y++;
+                else if(owner.y!=job.y) occluders.z++;
+                else occluders.w++;
+            }
             else if(handle-instanceBegin>=range.z) occluders.y++;
             else if(handle-clusterBegin>=(cluster.span.y<<6u)) occluders.z++;
             else occluders.w++;
@@ -121,7 +129,9 @@ void main() {
 #endif
         uint bits=floatBitsToUint(clamp(depth,0.,1.));
         if(bits<closest) continue;
-        uint64_t key=packUint2x32(uvec2(base+primitive,bits));
+        // Both phases append to one immutable list of jobs. Depth and identity win atomically.
+        uint handle=p.jobHits!=0u ? 1u+(jobIndex<<3u)+b : base+primitive;
+        uint64_t key=packUint2x32(uvec2(handle,bits));
         if(key<=seen) continue;
         uint64_t old=atomicMax(winners[pixel],key);
 #ifdef MEASURE

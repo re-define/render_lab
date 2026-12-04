@@ -1,5 +1,5 @@
 use super::*;
-pub(super) const HEADER_ROWS: usize = 5;
+pub(super) const HEADER_ROWS: usize = 7;
 pub(super) struct HitTable {
     layout: std::sync::Weak<scene::GeometryRoutes>,
     sources: Arc<BTreeMap<MaterialId, Arc<Material>>>,
@@ -30,7 +30,7 @@ impl Atlas {
             ));
         }
         let fallback = Material::default();
-        // Five uvec4 header words per material, followed by one uvec4 per program node.
+        // Fixed uvec4 header rows per material, followed by one uvec4 per program node.
         let prior = table.as_ref().filter(|t| t.layout.ptr_eq(&layout));
         let mut data = prior.map_or_else(Rows::words, |t| t.data.clone());
         let mut end = scene.routes.materials.len() * HEADER_ROWS;
@@ -74,6 +74,12 @@ impl Atlas {
                     .reflectance
                     .unwrap_or([m.base_color[0], m.base_color[1], m.base_color[2]]);
             let mr = atlas.pbr_region(m);
+            rows[5][0] =
+                u32::from(m.surface.secondary_mr) | (u32::from(m.surface.secondary_emissive) << 1);
+            if let Some(id) = m.surface.emissive {
+                rows[5][1..].copy_from_slice(&atlas.locations[&id]);
+            }
+            rows[6][..3].copy_from_slice(&m.surface.emission.map(f32::to_bits));
             rows[4] = [mr[0], mr[1], mr[2], m.metallic.to_bits()];
             rows[1][3] = m.roughness.to_bits();
             rows[0][..3].copy_from_slice(&color.map(f32::to_bits));

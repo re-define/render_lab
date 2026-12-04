@@ -21,8 +21,8 @@ pub(in crate::render) fn prewarm(shaders: &mut Vec<crate::rdg::Shader>) {
 mod tests;
 mod triangles;
 
-pub(crate) use regional::RegionalCasters;
 pub use regional::{REGIONAL_VSM, RegionalVsmSettings};
+pub(crate) use regional::{RegionalCasters, receiver_only};
 pub use triangles::TriangleCasters;
 
 use crate::{

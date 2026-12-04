@@ -9,7 +9,8 @@
 ```powershell
 cargo run --release --locked -- --experiment mistwood --tour
 cargo run --release --locked -- --experiment mistwood --npcs 0 --capture clearing.png --size 1280x720 --warmup 120
-cargo run --release --locked -- --experiment mistwood --record mistwood.mp4 --tour --duration 36 --fps 30 --size 1280x720 --frame-log forest.jsonl
+cargo run --release --locked -- --experiment mistwood --record mistwood.mp4 --tour --duration 36 --fps 60 --size 2560x1440 --frame-log forest.jsonl
+cargo run --release --locked --example windward_pacing -- --mistwood --gpu-only forest-pacing.jsonl 36 60
 ```
 
 默认巡游约 36 秒，从林下步道出发，靠近溪岸，再升过冠层，最后返回河谷。默认生成 8 名使用动作匹配与 Mover 的巡逻角色，`--npcs` 支持 0 至 32。固定步长录像依赖 FFmpeg，可通过 PATH 或 `RENDER_LAB_FFMPEG` 指定。日志含 GPU 时间、各线程阶段、流送和角色格坐标，编码帧率由录制参数给定。[运行入口](../src/presets.rs) · [角色模拟](../src/experiments/motion/silver/contact/population.rs)
@@ -17,57 +18,52 @@ cargo run --release --locked -- --experiment mistwood --record mistwood.mp4 --to
 ## 林分、地形与分区边界
 
 - 根据河岸距离、地形、林窗和步道净空布置树木。高地以云杉为主，谷地以扫描阔叶树为主，辅以现有的宽冠树。林下另布置蕨类、成片莎草、扫描树桩和岩块。格坐标与种子决定局部布局，加载次序不会改变树的位置。[群落布置](../src/experiments/mistwood/districts.rs)
-- 每个区域烘焙静态放置、树干碰撞、视觉网格及树冠代理。近处使用引擎通用区域簇绑定和有预算的几何分页，叶冠混合三角形及体素。远景从各树种真实叶片的空间分布拟合成组枝冠，带上所属格坐标；细节就绪后，树冠代理与详细簇在可视半径内侧 32 米带内按互补的像素覆盖交接；缺失格保留代理。共享原型、渲染策略和驻留算法分别归资产、渲染与流送模块管理。[植物资产](../src/experiments/mistwood/flora.rs) · [树冠生成](../src/experiments/mistwood/crowns.rs) · [区域接口](../src/scene/regions.rs)
+- 每个区域烘焙静态放置、树干碰撞和地表视觉网格。默认在整个树木可视范围内共享原型三角簇与体素，按预算读取细层。区域代理对照模式会额外烘焙带所属格坐标的分块树冠，在 32 米交接带内与近处详细树冠使用互补覆盖。共享原型、渲染策略和驻留算法分别归资产、渲染与流送模块管理。[植物资产](../src/experiments/mistwood/flora.rs) · [树冠生成](../src/experiments/mistwood/crowns.rs) · [区域接口](../src/scene/regions.rs)
 - 地表网格与区域碰撞高度场共用 4 米采样及相同的三角形对角线。步道、林下植物与巡游相机沿该表面采样。中央 600 米河段沿用 GPU 水面变形与屏幕空间反射，外围使用按分区裁切的溪水带。两端共享河道中心线、宽度和水位。[地形与水带](../src/experiments/mistwood/terrain.rs) · [动态水面](../src/experiments/effects/river.rs)
-- 默认近区视觉半径 112 米，预取外延 48 米，远景半径 880 米。世界密度、人口、风和叶冠像素阈值可在场景配置中调整。仓库测试覆盖负坐标区块接缝、动态与静态河段的边界、多个真实烘焙分区及其体素植物原型。[场景配置](../config/mistwood.json) · [回归测试](../src/experiments/mistwood.rs)
+- 原生植被与地形视觉半径均为 880 米，植被放置的预取外延为 48 米。世界密度、人口、风和叶冠像素阈值可在场景配置中调整。仓库测试覆盖负坐标区块接缝、动态与静态河段的边界、多个真实烘焙分区及其体素植物原型。[场景配置](../config/mistwood.json) · [回归测试](../src/experiments/mistwood.rs)
 
-## 巡游实测
+## 默认森林的帧间隔
 
-默认烘焙生成 133,551 株树，其中云杉 80,929 株、扫描阔叶树 51,460 株、宽冠树 1,162 株。另有 49,404 株蕨类和 153,612 块莎草，每块含 16 丛。538,553 个分区放置条目包含同一株树的不同几何部件及地形碰撞，树木按树干计数。
+RTX 5070，Release 构建，8 名 NPC，880 米原生植被视距，2.8 像素植被误差，TAA。急转测试在原地先转至 +90°，第 12 秒切至 −120°。急转窗口取目标时刻 720–743；整段急转的统计排除前 4 秒。巡游沿同一条 36 秒路线，排除前 1 秒。帧间隔取相邻帧在引擎端完成的墙钟时间。下表使用三线程、无窗口呈现、无像素读回。完成帧数包含启动段。[测试程序](../examples/windward_pacing.rs) · [逐轮统计与队列对照](../captures/mistwood/turn-and-tour-pacing.json)
 
-Ryzen 7 9700X、RTX 5070、Release，1280 × 720，默认 8 名巡逻角色。轨迹长度 1,357 米，经过 9 个视觉分区，8 名角色中有 3 名换过所属 32 米格。36 秒录像共 1,080 帧。日志全程加载失败页数为 0，从第 61 帧开始，未就绪视觉分区计数在每个采样帧均为 0。场景冷启动需要等待首批区块到达。
+| 场景 | 改前记录 | 改后独立复测 |
+| --- | ---: | ---: |
+| 1620 × 895 急转窗口最慢完成间隔 | 原始捕获 187.50 ms，旧程序复跑 31.23 ms | 18.97 / 18.45 / 29.75 / 17.90 ms |
+| 急转窗口 RHI 准备峰值 | 原始捕获 162.53 ms | 1.55 / 1.52 / 1.37 / 1.61 ms |
+| 2560 × 1440 巡游完成帧数 / 2,160 | 2,053 / 2,062 | 2,132 / 2,132 / 2,134 |
+| 巡游完成间隔 P95 | 23.74 / 25.55 ms | 22.46 / 22.62 / 21.99 ms |
+| 巡游最慢完成间隔 | 317.50 / 336.94 ms | 36.01 / 34.28 / 29.97 ms |
+| 巡游超过 33.33 ms 的间隔 | 14 / 12 | 1 / 1 / 0 |
+| 巡游 RHI 记录的设备本地分配峰值 | 4,659 / 4,823 MiB | 2,045 / 2,044 / 2,046 MiB |
 
-排除开头 60 帧后，GPU 中位数为 2.90 ms，P95 为 3.57 ms，P99 为 6.58 ms，最大值为 31.24 ms，5 帧超过 16.67 ms。该轮为含输出读回的固定步长录制，同机另有构建任务，不能据此确定交互窗口能够稳定 60 帧。[测量摘要](../captures/mistwood/run-summary.json)
+四轮急转窗口的五个主要簇列表分配次数和同步释放时间都为零。历史颜色与深度绑定耗时上界为 0.006 ms。另跑一次 1620 × 895 窗口呈现，急转窗口最慢 19.66 ms。三轮巡游均无视觉分区缺口或失败页，GPU span P95 为 15.16 / 15.57 / 14.31 ms。最后一轮巡游的帧间隔 P99 为 25.09 ms。帧间隔 P95 仍超过 60 Hz 的 16.67 ms 预算。
 
-### 为何整片树叶会突然变形
+- 渲染端按区域批次的最近可能距离和已驻留组的投影误差计算列表上界。屏外批次提供物理容量提示。RHI 可在预算内预留空间，描述符和间接命令按可见工作量设置。[簇列表](../src/render/geometry/clusters/gpu.rs) · [区域边界](../src/render/geometry/clusters/gpu/regions.rs)
+- RHI 轮换已退役帧槽。大型工作缓冲可跨过一次生产者缺席，预算压力下可回收。急转时 TAA 的颜色、深度和标签复用原存储，着色器检查 GPU 历史代次。[帧槽](../src/rhi/slot.rs) · [TAA](../shaders/taa.comp)
+- 相同资源改动下，旧队列估计器的巡游 P95 为 29.77 / 29.83 ms。强制单队列对照得到 22.21 ms。当前自动选择把驱动提交额外批次的实测成本计入预计收益，仍支持显式队列设置。[队列成本估计](../src/rhi/queues.rs)
 
-原先区域实例的混合 LOD 遮罩由当帧绘制序号播种。相邻格加入实例表就可能改变已在镜头里的树的序号，使相机附近的叶片重新选择覆盖像素。同时，区域 HLOD 按 32 米格硬切，最多由 16 个八面体枝冠构成的远景树会在一帧里换成带空隙、纹理和风的详细树冠。两种变化都能在页读取正常时发生。[区域实例](../shaders/cluster_tables.comp) · [远景树冠](../src/experiments/mistwood/crowns.rs)
-
-现在区域遮罩由所属世界格生成，浮动原点平移仍沿用同一图案。详细几何和远景代理在 `handoff_m` 宽的带内占用互补的屏幕样本；默认在格包围盒距镜头 112 到 80 米之间完成交接。流送报告格缺失时，代理保留完整覆盖。树冠的远景几何仍是近似，停在过渡带可以看出屏幕门采样。[像素覆盖](../shaders/regional_handoff.glsl) · [HLOD 绘制](../shaders/plain.mesh)
-
-固定步道镜头、关闭风和后处理，8 名 NPC 以零步长驻留。对每个设置预热 224 帧，只将可视半径从 108.058 米调至 108.258 米，跨过镜头前方一个林格的边界。1280 × 720 画面里，任一 RGB 通道变化至少 32/255 的像素，原遮罩加硬切为 **15,283**；单独固定遮罩为 **1,246**；固定遮罩再加 32 米交接带为 **49**。该指标衡量固定镜头处的突变，不衡量运动时的全部闪烁。可运行 `cargo run --release --locked --example mistwood_handoff` 复测当前两种交接设置，结果默认写入 `target/mistwood-handoff`。[对照数据](../captures/mistwood/nanite-occlusion.json)
-
-![相机不动时三种树冠交接的局部对照](../captures/mistwood/handoff-comparison.jpg)
-
-### 两阶段体素遮挡复测
-
-沿用上述 36 秒路线，每轮 1,080 帧，统计第 61 帧起的 1,020 帧。普通光栅测 GPU 时间，独立 compare 轮读取 DDA 次数。为分开判断收益，中间对照只改遮挡管线，保留原遮罩和硬切。[GPU 计数与每轮统计](../captures/mistwood/nanite-occlusion.json) · [UE 源码与本地实现](algorithms/cluster-voxels.md)
-
-| 同路线配置 | 整簇复查淘汰的体素簇 | 砖像素 DDA 求交 | 普通模式 GPU P50 | 普通模式 GPU P95 |
-| --- | ---: | ---: | ---: | ---: |
-| 改造前 | 1,033 | 823,737,867 | 2.93 / 3.03 ms | 3.67 / 3.60 ms |
-| 只改首轮体素深度和深度分桶 | 1,293 | 654,956,021 | 3.16 ms | 3.75 ms |
-| 新遮挡管线、稳定遮罩与 32 米交接带 | 1,317 | 593,817,067 | 3.13 / 3.10 ms | 3.64 / 3.81 ms |
-
-新默认配置约有 241 万个体素簇进入整簇遮挡判定，只有约 0.055% 被整体剔除。提前使用已命中的砖像素深度省下了部分求交；分桶、调度和交接带也消耗 GPU 时间。普通模式的两轮 P95 未表现出一致下降。两轮分别有 0 和 5 个 GPU 帧超过 16.67 ms。这是含读回的固定步长巡游，不能据此保证交互窗口稳定 60 帧。
-
-### 改造前的遮挡基线（a289421）
-
-在 RTX 5070 上用相同的 720p 路线、8 名 NPC 和 2.8 px 植被误差另录一轮。用下面的命令可以读取按遮挡来源拆分的计数。全程 1,080 帧，前 60 帧排除，每个比例按余下 1,020 帧的计数总和计算。一个砖覆盖一个像素产生一个候选，多个砖覆盖同一像素会重复计数。[计数定义](algorithms/cluster-voxels.md) · [总量与分段记录](../captures/mistwood/voxel-overlap.json)
+复测急转时打开逐资源计时。巡游时关闭该选项，保留主线程和 GPU pass 统计。
 
 ```powershell
-cargo run --release --locked -- --experiment mistwood --command "vegetation raster compare" --record overlap.mp4 --tour --duration 36 --fps 30 --size 1280x720 --frame-log overlap.jsonl
+$env:RENDER_LAB_PROFILE_MAIN = '1'
+$env:RENDER_LAB_PROFILE_PASSES = '1'
+$env:RENDER_LAB_PROFILE_RESOURCES = '1'
+cargo run --release --locked --example windward_pacing -- --mistwood --gpu-only --turn target/forest-turn.jsonl 16 60 1620x895
+Remove-Item Env:RENDER_LAB_PROFILE_RESOURCES
+cargo run --release --locked --example windward_pacing -- --mistwood --gpu-only target/forest-tour.jsonl 36 60 2560x1440
 ```
 
-| LOD 筛选后，砖块像素候选的去向 | 次数 | 占 2,314,698,191 个候选 |
-| --- | ---: | ---: |
-| 原有不透明三角深度足以遮挡 | 954,313,258 | 41.23% |
-| 另一实例的体素挡住 | 294,905,368 | 12.74% |
-| 同一实例的其他簇挡住 | 124,065,928 | 5.36% |
-| 同簇内的体素挡住 | 117,675,770 | 5.08% |
-| 进入 DDA 求交 | 823,737,867 | 35.59% |
+## 体素出现的条件
 
-其他集群的体素额外省去 418,971,296 次求交，占 LOD 筛选后候选的 18.10%。同一实例可以是树冠等渲染部件，一株植物也可以有多个实例。整个路线中，Hi-Z 复查淘汰 1,033 个体素簇，2,406,088 个体素簇仍发出了砖块任务；整簇遮挡剔除率为 0.043%。这些是跨帧累计的工作项，不能换算为 GPU 时间降幅。普通模式的 GPU 时间见上节。
+只有烘出了体素替代层的植物部件才有这条路径。烘焙时比较三角简化误差、体素尺度、覆盖和砖块容量；同一原型可以包含三角簇和体素簇。运行时每簇用世界误差乘以焦距（像素），除以镜头到包围球近侧的距离，得到屏幕投影误差。默认阈值为 2.8 px，细化权重在 2.30–3.30 px 间平滑变化。已驻留的细层可接替粗层；细页未到时，粗层继续覆盖。叶片的单个体素在屏幕上的宽度没有 2.8 px 的硬上限。控制台 `vegetation view paths` 以蓝色标记实际命中的体素、橙色标记参加调试着色的三角形，`vegetation view beauty` 恢复材质。[细化权重](../shaders/cluster.glsl) · [驻留判断](../shaders/cluster_cull.comp) · [路径着色](../shaders/resolve.glsl)
+
+在相同的 4K 镜头、零风、160 帧预热下，完整 Island Tree 01 的自动模式发出 29,732 个植物体素簇与 43,336 个植物三角簇。切换 `vegetation triangles` 后体素簇为 0、植物三角簇为 1,502,543。前景叶冠在自动模式下可见方块，纯三角模式能够分辨细枝和叶缘。这一强制模式还会收紧三角细节误差，适合做外观对照。[两种表示与调试着色](../captures/mistwood/foliage-path-comparison.png)
+
+## 植被画质与参考场景
+
+核对 Epic 的 UE 5.7 分支（提交 `0bcfaffa`）及 UE 5.8.4 源码，`UHLODBuilderInstancing` 将源组件交给实例批处理器，`UHLODBuilderMeshSimplify` 用源组件包围范围和最近可见距离估算代理占屏大小，再创建代理网格。子系统随源格显隐切换 HLOD，对要求预热的对象可提前请求 Nanite 和虚拟纹理资源。Nanite Foliage 另有资产内层级，构建时在子簇的简化误差和体素尺度之间取舍，运行时按视图投影选择簇。分区大小和叶片细节分别由这两层控制。[Epic HLOD Layers](https://dev.epicgames.com/documentation/unreal-engine/world-partition-hierarchical-level-of-detail-in-unreal-engine) · [UE 5.7 代理生成](https://github.com/EpicGames/UnrealEngine/blob/0bcfaffa52e9557258dbd388835ac7668fe864a4/Engine/Plugins/Editor/WorldPartitionHLODUtilities/Source/Private/WorldPartition/HLOD/Builders/HLODBuilderMeshSimplify.cpp#L76-L111) · [UE 5.7 体素选择](https://github.com/EpicGames/UnrealEngine/blob/0bcfaffa52e9557258dbd388835ac7668fe864a4/Engine/Source/Developer/NaniteBuilder/Private/ClusterDAG.cpp#L1004-L1040) · [Epic Nanite Foliage](https://dev.epicgames.com/documentation/unreal-engine/nanite-foliage)
+
+雾溪的扫描树保留 117,998 个三角形，云杉和宽冠树使用程序化原型和固定基色；树叶使用 PBR 材质。`leaf_transmission` 控制叶片、蕨与草的薄片漫透射，默认 0.35；原型三角面和体素表面都走同一材质。直接透射使用反侧光照余弦，环境漫反射按透射比例在正反面之间分配，树干与地面保持零透射。区域 VSM 使用简化轮廓，场景雾按观察距离混色。要呈现秋季阔叶林，还需要可见的单叶与枝组、连续草层、树冠透光投影和贴地受光雾。[扫描资产](../assets/environments/mistwood/README.md) · [PBR 直接光](../shaders/materials/pbr_scene.glsl) · [区域阴影](../src/render/lighting/shadows/regional.rs) · [距离雾](../shaders/vegetation_sky.comp)
 
 ## 参考与资产
 
@@ -77,4 +73,6 @@ Epic 的 Electric Dreams 使用地形规则、程序化群落与手工组合构�
 
 ## 范围
 
-近处动态树叶、远景枝冠代理、局部地形碰撞和巡逻角色可在同一段巡游观察。地形按 4 米采样，区域外围的水面采用静态近似。树种来自少数复用原型，远处不会保留逐叶细节。本场景的观测值只适用于所列设备、质量设置和路线。
+原生三角簇与体素树冠、局部地形碰撞和巡逻角色可在同一段巡游观察。地形按 4 米采样，区域外围的水面采用静态近似。树种来自少数复用原型，远处不会保留逐叶细节。本场景的观测值只适用于所列设备、质量设置和路线。
+
+区域代理交接、不同分区尺寸、体素遮挡及两种完整扫描树的历史实验见[历史对照实验](mistwood-benchmarks.md)。

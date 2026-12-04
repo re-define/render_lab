@@ -12,4 +12,5 @@ void main() {
     surface.normal=dot(n,gl_WorldRayDirectionEXT)>0.0 ? -n : n;
     surface.distance=gl_HitTEXT;
     surface.material=t.color;
+    if ((t.material.x>>31u)!=0u) surface.material.w=unpackUnorm4x8(floatBitsToUint(t.color.w)).a;
 }

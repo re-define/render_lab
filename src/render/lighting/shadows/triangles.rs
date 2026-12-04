@@ -15,9 +15,7 @@ use std::{
 };
 
 fn solid_caster(s: &Snapshot, instance: &RenderInstance) -> bool {
-    instance
-        .material
-        .is_none_or(|id| s.scene.materials[&id].solid_caster())
+    s.scene.shadow_mesh(instance).is_some()
 }
 
 const MAX_SKINNED_VSM_JOBS: u32 = 524_288;
@@ -110,13 +108,14 @@ impl TriangleCasters {
                 .as_ref()
                 .map_or(0usize, |p| Arc::as_ptr(p) as *const () as usize);
             let pose_tag = (instance.transform_version, palette_ptr);
-            let cache_key = (instance.id, instance.mesh);
+            let mesh_id = s.scene.shadow_mesh(instance).unwrap();
+            let cache_key = (instance.id, mesh_id);
             let needs_pose = self
                 .cached_poses
                 .get(&cache_key)
                 .is_none_or(|c| c.pose_tag != pose_tag);
             if needs_pose {
-                let asset = &s.scene.meshes[&instance.mesh];
+                let asset = &s.scene.meshes[&mesh_id];
                 let mesh = &asset.mesh;
                 let world_palette: Option<Vec<Mat4>> = instance.palette.as_ref().map(|pal| {
                     let root = offset_m * instance.palette_root;
@@ -236,8 +235,9 @@ impl TriangleCasters {
             for inst in s.scene.instances.iter() {
                 if include(inst) && solid_caster(s, inst) {
                     any_included = true;
-                    if !g.geometry.skinned_surfaces.contains_key(&inst.id)
-                        && !g.geometry.culled_skinned.contains(&inst.id)
+                    if s.scene.shadow_mesh(inst) != Some(inst.mesh)
+                        || !g.geometry.skinned_surfaces.contains_key(&inst.id)
+                            && !g.geometry.culled_skinned.contains(&inst.id)
                     {
                         can_use_gpu_skinned = false;
                         break;

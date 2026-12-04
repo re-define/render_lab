@@ -8,12 +8,34 @@ use std::{
     sync::Weak,
 };
 
-pub(super) fn model_record(model: Mat4) -> [u32; 20] {
-    let mut row = [0; 20];
+pub(super) fn model_record(model: Mat4) -> [u32; 24] {
+    let mut row = [0; 24];
     row[..16].copy_from_slice(&model.to_cols_array().map(f32::to_bits));
     row[16] =
         cl::cut::max_scale(glam::Mat3::from_mat4(model).transpose().to_cols_array_2d()).to_bits();
     row
+}
+
+#[derive(Clone, Copy)]
+struct ModelBounds {
+    min: Vec3,
+    max: Vec3,
+    stretch: f32,
+}
+
+impl ModelBounds {
+    fn in_view(&self, planes: &[glam::Vec4; 4], offset: Vec3, reach: f32) -> bool {
+        let center = (self.min + self.max) * 0.5 + offset;
+        let half = (self.max - self.min) * 0.5;
+        let radius = reach * self.stretch;
+        planes.iter().all(|plane| {
+            let normal = plane.truncate();
+            let extent = normal.abs().dot(half) + radius;
+            let tolerance =
+                8. * f32::EPSILON * (normal.abs().dot(center.abs()) + plane.w.abs() + extent);
+            normal.dot(center) + plane.w + extent >= -tolerance
+        })
+    }
 }
 
 struct Group {
@@ -22,6 +44,7 @@ struct Group {
     min: glam::Vec2,
     max: glam::Vec2,
     shared_cell: bool,
+    bounds: ModelBounds,
 }
 struct Page {
     owner: Arc<ProxyBlock>,
@@ -39,10 +62,18 @@ impl Page {
             let lead = &owner[group[0]];
             let mut min = glam::Vec2::splat(f32::INFINITY);
             let mut max = -min;
+            let center = lead.model.w_axis.truncate();
+            let mut bounds = ModelBounds {
+                min: center,
+                max: center,
+                stretch: 0.,
+            };
             let mut shared_cell = lead.interest_cell.is_some();
             for (offset, &row) in group.iter().enumerate() {
                 let proxy = &owner[row];
                 let pos = proxy.model.w_axis;
+                bounds.min = bounds.min.min(pos.truncate());
+                bounds.max = bounds.max.max(pos.truncate());
                 let (lo, hi) = proxy.interest_cell.map_or_else(
                     || {
                         let p = glam::Vec2::new(pos.x, pos.z);
@@ -57,6 +88,7 @@ impl Page {
                 max = max.max(hi);
                 shared_cell &= proxy.interest_cell == lead.interest_cell;
                 let mut record = model_record(proxy.model);
+                bounds.stretch = bounds.stretch.max(f32::from_bits(record[16]));
                 record[17] = row as u32;
                 record[18..20].copy_from_slice(
                     &proxy
@@ -64,6 +96,7 @@ impl Page {
                         .unwrap_or([f32::NAN; 2])
                         .map(f32::to_bits),
                 );
+                record[20..].copy_from_slice(&proxy.appearance.gpu(proxy.id));
                 models.set(start + first + offset, &record);
             }
             let end = first + group.len();
@@ -73,6 +106,7 @@ impl Page {
                 min,
                 max,
                 shared_cell,
+                bounds,
             });
             first = end;
         }
@@ -95,7 +129,7 @@ impl Default for RegionTables {
         Self {
             owners: Default::default(),
             pages: Default::default(),
-            models: Rows::new::<[u32; 20]>(&[]),
+            models: Rows::new::<[u32; 24]>(&[]),
         }
     }
 }
@@ -195,6 +229,7 @@ impl RegionTables {
                     group.spans.push(Span {
                         page,
                         page_index,
+                        bounds: batch.bounds,
                         offset,
                         material,
                         tag: batch.tag,
@@ -238,6 +273,7 @@ impl RegionTables {
 struct Span<'a> {
     page: &'a Page,
     page_index: usize,
+    bounds: ModelBounds,
     offset: Vec3,
     material: MaterialId,
     tag: Id,
@@ -249,13 +285,96 @@ pub(super) struct VisibleGroup<'a> {
     spans: Vec<Span<'a>>,
 }
 
+impl VisibleGroup<'_> {
+    pub(super) fn add_work(
+        &self,
+        total: &mut GroupWork,
+        resident: &paging::ResidentGroups,
+        eye: Vec3,
+        error_per_meter: f32,
+    ) -> Result<()> {
+        for span in &self.spans {
+            let work = span.work(resident, eye, error_per_meter);
+            total.add_instances(work, span.rows.len().try_into()?)?;
+        }
+        Ok(())
+    }
+}
+
+impl Span<'_> {
+    fn work(
+        &self,
+        resident: &paging::ResidentGroups,
+        eye: Vec3,
+        error_per_meter: f32,
+    ) -> GroupWork {
+        let b = &self.bounds;
+        let local_eye = eye - self.offset;
+        let delta = local_eye - local_eye.clamp(b.min, b.max);
+        // Lower bound on the camera distance to ANY group's projection sphere
+        // in the span. Include roundoff in both origin translation and shader
+        // transforms, and retain every group in uncertain/degenerate cases.
+        let radius = resident.projection_reach * b.stretch;
+        let magnitude = eye.abs() + self.offset.abs() + b.min.abs().max(b.max.abs());
+        let margin = 32. * f32::EPSILON * (magnitude.element_sum() + radius + 1.);
+        let distance = delta.length() - radius - margin;
+        let threshold = distance * error_per_meter / b.stretch;
+        if threshold.is_finite() {
+            resident.work_above(threshold * (1. - 8. * f32::EPSILON))
+        } else {
+            resident.work
+        }
+    }
+}
+
+/// Reject only complete offscreen batches, before reserving worst-case traversal and raster lists.
+/// Actual mesh and voxel selection stays on the GPU.
+pub(super) fn cull_to_view(
+    groups: &mut BTreeMap<MeshId, VisibleGroup<'_>>,
+    assets: &BTreeMap<MeshId, Arc<bvh::Packed>>,
+    frame: &paging::FramePaging,
+    view: &Snapshot,
+    error_per_meter: f32,
+) -> u64 {
+    let rows = view.view_projection().transpose();
+    let planes = [
+        rows.w_axis + rows.x_axis,
+        rows.w_axis - rows.x_axis,
+        rows.w_axis + rows.y_axis,
+        rows.w_axis - rows.y_axis,
+    ]
+    .map(|p| p / p.truncate().length());
+    let mut offscreen = 0u64;
+    groups.retain(|id, group| {
+        let reach = assets[id].streams.root_reach();
+        let resident = assets[id]
+            .paging
+            .as_deref()
+            .and_then(|p| frame.asset_binding(p));
+        group.spans.retain(|s| {
+            let visible = s.bounds.in_view(&planes, s.offset, reach);
+            if !visible {
+                let per = resident.map_or(assets[id].streams.count, |(_, groups)| {
+                    s.work(groups, view.camera.eye(), error_per_meter).clusters
+                });
+                offscreen =
+                    offscreen.saturating_add(u64::from(per).saturating_mul(s.rows.len() as u64));
+            }
+            visible
+        });
+        group.count = group.spans.iter().map(|s| s.rows.len()).sum();
+        group.count != 0
+    });
+    offscreen
+}
+
 pub(super) struct Draws {
     first_draw: u32,
     first_bone: u32,
     // RegionSpan in cluster_tables.comp: source/destination/count/asset, material/bone base/
     // bone stride/token base, then previous token base/history exception offset and page XZ offset.
     blocks: Vec<[[u32; 4]; 3]>,
-    previous: Vec<[u32; 20]>,
+    previous: Vec<[u32; 24]>,
 }
 impl Draws {
     pub(super) fn new(first_draw: u32, first_bone: u32) -> Self {
@@ -295,7 +414,7 @@ impl Draws {
                     let frame = s.temporal.as_ref().unwrap();
                     for &row in &page.order[i..i + len] {
                         let history = frame.region_history_at([span.page_index, row])?;
-                        let mut data = [0; 20];
+                        let mut data = [0; 24];
                         if let Some(model) = history.previous_model {
                             data[..16].copy_from_slice(&model.to_cols_array().map(f32::to_bits));
                         }
@@ -353,12 +472,26 @@ mod tests {
 
     fn proxy(id: Id, x: f32) -> Proxy {
         Proxy {
+            appearance: Default::default(),
             id,
             mesh: 7,
             model: Mat4::from_translation(Vec3::X * x),
             interest_cell: None,
         }
     }
+    #[test]
+    fn regional_bounds_keep_crossing_crowns_and_follow_the_frame_origin() {
+        let planes = [glam::Vec4::new(1., 0., 0., 0.); 4];
+        let b = ModelBounds {
+            min: Vec3::new(-16., 0., 0.),
+            max: Vec3::new(-10., 3., 2.),
+            stretch: 2.,
+        };
+        assert!(b.in_view(&planes, Vec3::ZERO, 5.));
+        assert!(!b.in_view(&planes, Vec3::ZERO, 4.));
+        assert!(b.in_view(&planes, Vec3::X * 32., 4.));
+    }
+
     #[test]
     fn replacing_one_page_keeps_other_rows_and_in_flight_versions() -> Result<()> {
         let fixed: Arc<ProxyBlock> = ProxyBlock::new([0; 2], [proxy(1, 1.)]);
@@ -373,13 +506,82 @@ mod tests {
         assert_eq!(tables.sync(&moving)?, 0);
         let mut before = vec![0; previous.bytes()];
         previous.upload(None, &mut before);
-        assert_eq!(tables.models.upload(Some(&previous), &mut before), 80);
+        assert_eq!(tables.models.upload(Some(&previous), &mut before), 96);
         assert_eq!(tables.sync(&Arc::new(vec![]))?, 0);
         assert_eq!(tables.models.bytes(), 0);
-        assert_eq!(previous.bytes(), 160);
+        assert_eq!(previous.bytes(), 192);
         Ok(())
     }
 
+    #[test]
+    #[ignore = "requires Vulkan descriptor heaps"]
+    fn selected_cluster_placement_survives_proxy_promotion_and_removal() -> Result<()> {
+        let mut world = World::demo();
+        crate::render::clusters::prepare(&mut world)?;
+        let inst = world
+            .entities
+            .values()
+            .filter_map(|e| e.instance.clone())
+            .find(|i| !i.outline)
+            .unwrap();
+        let live = world
+            .entities
+            .iter()
+            .filter(|(_, e)| e.instance.is_some())
+            .map(|(&id, _)| id)
+            .collect::<Vec<_>>();
+        for id in live {
+            world.entities.remove(&id);
+        }
+        let mat = inst.material.unwrap();
+        set_region_bindings(&mut world, &[RegionClusterBinding::new(7, inst.mesh, mat)])?;
+        let actor = 1001;
+        let camera = Camera {
+            distance: 4.,
+            yaw: 0.,
+            pitch: 0.,
+            ..Default::default()
+        };
+        let mut view = Snapshot::new(&world, camera, [128, 96], Default::default())?;
+        let mut proxy = proxy(actor, 0.);
+        proxy.appearance.tint = [80, 255, 120];
+        view.region_proxies = Arc::new(vec![ProxyBlock::new([0; 2], [proxy])]);
+        let technique = ClusterLod::default();
+        let mut gpu = crate::rhi::Backend::open()?;
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
+        let mut ink = |view: &mut Snapshot| -> Result<Vec<bool>> {
+            view.selected = None;
+            let a = gpu
+                .execute(technique.build(view)?.compile()?, &pool)?
+                .pixels;
+            view.selected = Some(actor);
+            let b = gpu
+                .execute(technique.build(view)?.compile()?, &pool)?
+                .pixels;
+            Ok(a.chunks_exact(4)
+                .zip(b.chunks_exact(4))
+                .map(|(x, y)| x != y)
+                .collect())
+        };
+        let distant = ink(&mut view)?;
+        assert!(distant.iter().filter(|&&v| v).count() > 5);
+        let mut promoted = inst;
+        promoted.appearance = proxy.appearance;
+        world.entities.insert(
+            actor,
+            crate::scene::Entity {
+                local: proxy.model,
+                instance: Some(promoted),
+                ..Default::default()
+            },
+        );
+        let mut view = Snapshot::new(&world, camera, [128, 96], Default::default())?;
+        assert_eq!(ink(&mut view)?, distant);
+        world.entities.remove(&actor);
+        let mut view = Snapshot::new(&world, camera, [128, 96], Default::default())?;
+        assert!(!ink(&mut view)?.into_iter().any(|v| v));
+        Ok(())
+    }
     #[test]
     #[ignore = "requires Vulkan descriptor heaps"]
     fn gpu_region_history_survives_page_reorder_and_reads_only_valid_predecessors() -> Result<()> {
@@ -393,7 +595,15 @@ mod tests {
             .unwrap();
         let (mesh, material) = (instance.mesh, instance.material.unwrap());
         set_region_bindings(&mut world, &[RegionClusterBinding::new(7, mesh, material)])?;
-        let mut view = Snapshot::new(&world, Camera::default(), [96, 96], Default::default())?;
+        // The readback below checks every placement, including the separate
+        // two-row page. Keep the entire 65 m row inside the view on both origins.
+        let camera = Camera {
+            target: Vec3::X * 32.,
+            distance: 100.,
+            yaw: 0.,
+            ..Camera::default()
+        };
+        let mut view = Snapshot::new(&world, camera, [96, 96], Default::default())?;
         let base = view.scene.instances.len();
         let count = view
             .scene

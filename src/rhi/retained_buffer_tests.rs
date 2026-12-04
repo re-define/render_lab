@@ -65,7 +65,7 @@ fn read_words(backend: &mut Backend) -> Result<[u32; 4]> {
 #[ignore = "requires Vulkan descriptor heaps"]
 fn retained_buffers_preserve_logical_ranges_and_initialization_across_two_slots() -> Result<()> {
     let mut gpu = Backend::open()?;
-    gpu.transient_buffer_quantum = QUANTUM;
+    gpu.buffer_policy.transient_buffer_quantum_bytes = QUANTUM;
     let workers = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
     let initial = Arc::<[u8]>::from([3_u8, 0, 0, 0]);
     let mut addresses = [0; 2];
@@ -99,7 +99,8 @@ fn retained_buffers_preserve_logical_ranges_and_initialization_across_two_slots(
                 assert_eq!(buffer.address, addresses[slot]);
                 assert_eq!(buffer.size, previous_capacity);
             } else {
-                let capacity = slot::transient_capacity(bytes as u64, QUANTUM, u32::MAX.into());
+                let capacity =
+                    slot::transient_capacity(bytes as u64, gpu.buffer_policy, u32::MAX.into());
                 assert_eq!(buffer.size, capacity);
                 if stage == 4 {
                     assert!(capacity < previous_capacity);
@@ -147,6 +148,51 @@ fn retained_buffers_preserve_logical_ranges_and_initialization_across_two_slots(
     assert_eq!(gpu.slots[0].resources[0].buffer().size, ORIGINAL as u64);
     assert_eq!(read_words(&mut gpu)?, [91; 4]);
     assert_eq!(read_words(&mut gpu)?, [ORIGINAL as u32 / 4, 3, 0, 92]);
+    let mut used = Vec::new();
+    for stamp in 93..97 {
+        assert!(
+            gpu.enqueue(without_buffer(stamp)?, &workers, None)?
+                .is_none()
+        );
+        used.push(gpu.pending.back().unwrap().slot);
+        assert_eq!(read_words(&mut gpu)?, [stamp; 4]);
+    }
+    assert!(used.windows(2).all(|pair| pair[0] != pair[1]));
+
+    gpu.set_device_local_budget(None)?;
+    let bytes = 12 << 20;
+    gpu.execute(probe(bytes, true, &initial, 100)?, &workers)?;
+    let address = gpu.slots[0].resources[0].buffer().address;
+    let skipped = gpu.execute(without_buffer(101)?, &workers)?;
+    assert!(
+        skipped
+            .memory
+            .managed
+            .purposes
+            .iter()
+            .any(|p| p.name.as_ref() == "variable"
+                && p.slot == Some(0)
+                && p.capacity_bytes >= bytes as u64
+                && p.used_bytes == 0)
+    );
+    let resumed = gpu.execute(probe(bytes, true, &initial, 102)?, &workers)?;
+    assert_eq!(gpu.slots[0].resources[0].buffer().address, address);
+    assert_eq!(
+        bytemuck::pod_read_unaligned::<[u32; 4]>(&resumed.pixels),
+        [bytes as u32 / 4, 0, 0, 102]
+    );
+    for stamp in 103..106 {
+        gpu.execute(without_buffer(stamp)?, &workers)?;
+    }
+    gpu.retired_buffers.drain()?;
+    let memory = gpu.gpu.allocator.lock().unwrap().snapshot();
+    assert!(
+        memory
+            .purposes
+            .iter()
+            .filter(|p| p.name.as_ref() == "variable" && p.slot == Some(0))
+            .all(|p| p.capacity_bytes == 0)
+    );
     Ok(())
 }
 

@@ -354,6 +354,11 @@ impl Backend {
             &mut self.parked_costs
         };
         cost_sink.observe(&passes);
+        cost_sink.observe_submission(
+            profile.physical_queues,
+            profile.timeline_signals,
+            profile.submit_ms,
+        );
         profile.recording_workers = workers.len();
         profile.recording_chunks = recorders.len();
         profile.overlapping_recordings = peak as usize;
@@ -363,13 +368,7 @@ impl Backend {
         profile.memory_barriers = barriers[1];
         profile.image_barriers = barriers[2];
         let submits = profile.timeline_signals;
-        let pixels = if presentation.is_none()
-            || plan
-                .graph
-                .passes
-                .iter()
-                .any(|p| matches!(p.op, Op::HostRead(r) if r == output))
-        {
+        let pixels = if plan.capture_output {
             let readback_start = Instant::now();
             let output_pixels = buffer.mapped(|p| Ok(p[..pixels].to_vec()))?;
             profile.output_readback_ms = readback_start.elapsed().as_secs_f64() * 1000.;

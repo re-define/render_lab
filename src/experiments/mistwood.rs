@@ -23,13 +23,21 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
-use std::{path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 const KEY: &str = "lab.mistwood";
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
     districts_per_side: i32,
+    #[serde(
+        default = "default_sector_size",
+        skip_serializing_if = "default_sectors"
+    )]
+    visual_sector_size_m: i32,
     seed: u32,
     canopy_strata: u32,
     understory_per_cell: u32,
@@ -38,28 +46,48 @@ struct Settings {
     prefetch_m: f32,
     #[serde(default, skip_serializing_if = "zero_width")]
     handoff_m: f32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    native_canopy_only: bool,
     horizon_m: f32,
     tour_seconds: f32,
     foliage_error_px: f32,
+    #[serde(default, skip_serializing_if = "zero_width")]
+    leaf_transmission: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scan_tree_model: Option<PathBuf>,
     wind: f32,
+}
+fn default_sector_size() -> i32 {
+    terrain::DISTRICT
+}
+fn default_sectors(size: &i32) -> bool {
+    *size == terrain::DISTRICT
 }
 fn zero_width(width: &f32) -> bool {
     *width == 0.
 }
 impl Settings {
     fn validate(&self) -> Result<()> {
+        let (max_visual_radius, min_horizon) = if self.native_canopy_only {
+            (2048., self.visual_radius_m)
+        } else {
+            (384., self.visual_radius_m + self.prefetch_m)
+        };
         ensure!(
             (6..=16).contains(&self.districts_per_side)
                 && self.districts_per_side % 2 == 0
+                && [terrain::DISTRICT, 2 * terrain::DISTRICT].contains(&self.visual_sector_size_m)
                 && (1..=4).contains(&self.canopy_strata)
                 && self.understory_per_cell <= 32
                 && self.patrols <= 32
-                && (32.0..=384.).contains(&self.visual_radius_m)
-                && (0.0..=self.visual_radius_m).contains(&self.handoff_m)
+                && (32.0..=max_visual_radius).contains(&self.visual_radius_m)
                 && (0.0..=192.).contains(&self.prefetch_m)
-                && (self.visual_radius_m + self.prefetch_m..=2048.).contains(&self.horizon_m)
+                && self.visual_radius_m + self.prefetch_m <= 2048.
+                && (min_horizon..=2048.).contains(&self.horizon_m)
+                && (0.0..=self.visual_radius_m).contains(&self.handoff_m)
                 && (2.0..=180.).contains(&self.tour_seconds)
                 && (0.1..=16.).contains(&self.foliage_error_px)
+                && (0.0..=1.).contains(&self.leaf_transmission)
                 && (0.0..=2.).contains(&self.wind),
             "invalid Mistwood world or streaming settings"
         );
@@ -99,9 +127,21 @@ fn patrol(i: usize) -> Mat4 {
 pub fn scene() -> Result<World> {
     scene_with_population(None)
 }
+fn settings() -> Result<Settings> {
+    crate::config::module("mistwood.json", include_str!("../../config/mistwood.json"))
+}
+
+/// Reproduce a regional HLOD handoff at a specified near radius for side-by-side comparisons.
+pub fn scene_with_regional_crowns(visual_radius_m: f32) -> Result<World> {
+    let cfg = Settings {
+        native_canopy_only: false,
+        visual_radius_m,
+        ..settings()?
+    };
+    build(cfg, &assets::cache_dir().join("mistwood"))
+}
 pub fn scene_with_population(npcs: Option<usize>) -> Result<World> {
-    let mut cfg: Settings =
-        crate::config::module("mistwood.json", include_str!("../../config/mistwood.json"))?;
+    let mut cfg = settings()?;
     if let Some(n) = npcs {
         cfg.patrols = n;
     }
@@ -117,19 +157,40 @@ fn build(cfg: Settings, cache: &Path) -> Result<World> {
     if cfg.patrols > 0 {
         super::cartoon::disable_image_outline(&mut w)?;
     }
-    let palette = flora::load(&mut w)?;
+    let palette = flora::load(
+        &mut w,
+        !cfg.native_canopy_only,
+        cfg.leaf_transmission,
+        cfg.scan_tree_model.as_deref(),
+    )?;
     super::effects::river::install(&mut w);
     clusters::set_region_bindings(&mut w, &palette.bindings)?;
-    let recipe = serde_json::to_vec(&(
-        Settings {
-            handoff_m: 0.,
-            ..cfg
-        },
+    let mut layout = Settings {
+        handoff_m: 0.,
+        leaf_transmission: 0.,
+        ..cfg.clone()
+    };
+    if cfg.native_canopy_only {
+        // The native district payload is shared by all interest radii.
+        layout.visual_radius_m = 0.;
+        layout.prefetch_m = 0.;
+        layout.scan_tree_model = None;
+    }
+    let mut recipe = serde_json::to_vec(&(
+        layout,
         &palette.bindings,
         palette.soil,
         palette.water,
         palette.horizon,
     ))?;
+    if !cfg.native_canopy_only && cfg.scan_tree_model.is_some() {
+        // Regional crown shapes depend on the source vertices. The archive URI contains their digest.
+        let canopy = palette.bindings[flora::SCAN_BRANCH + 1].mesh;
+        serde_json::to_writer(
+            &mut recipe,
+            &w.entities[&canopy].components[clusters::archive::ARCHIVE],
+        )?;
+    }
     let dir = cache.join(assets::key_name(&assets::content_key(
         "mistwood-districts",
         4,
@@ -152,10 +213,15 @@ fn build(cfg: Settings, cache: &Path) -> Result<World> {
         local: Light::aiming(Vec3::new(-0.42, -0.68, 0.49))?,
         light: Some(Light::directional([1., 0.91, 0.76], 2.15)),
         components: [
-            (KEY.into(), serde_json::to_value(cfg)?),
+            (KEY.into(), serde_json::to_value(&cfg)?),
             (
                 crate::scene::regions::HLOD_HANDOFF.into(),
-                cfg.handoff_m.into(),
+                if cfg.native_canopy_only {
+                    0.
+                } else {
+                    cfg.handoff_m
+                }
+                .into(),
             ),
             (post::POST_MODE.into(), "taa".into()),
             (
@@ -264,21 +330,73 @@ mod tests {
     }
     #[test]
     fn forest_cook_has_independent_visual_sectors_and_real_placements() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let mut w = World::default();
+        use crate::scene::regions::{REGIONAL_HLOD, VisualPart};
         let mut cfg: Settings = serde_json::from_str(include_str!("../../config/mistwood.json"))?;
-        cfg.validate()?;
-        cfg.districts_per_side = 2;
-        let assets = flora::load(&mut w)?;
-        let index = districts::cook(&w, &cfg, &assets, dir.path())?;
-        assert_eq!(index.visual_sector_count(), 4);
-        assert!(index.placements() > 4_000);
-        assert!(assets.bindings.iter().any(|b| {
-            w.entities[&b.mesh]
-                .plant
-                .as_ref()
-                .is_some_and(|p| p.voxel_cell_size.is_some())
-        }));
+        let mut population = None;
+        for (native, size) in [(false, 256), (false, 512), (true, 256), (true, 512)] {
+            let mut w = World::default();
+            let dir = tempfile::tempdir()?;
+            cfg.native_canopy_only = native;
+            cfg.visual_sector_size_m = size;
+            cfg.visual_radius_m = if native { cfg.horizon_m } else { 112. };
+            cfg.validate()?;
+            let assets = flora::load(
+                &mut w,
+                !native,
+                cfg.leaf_transmission,
+                cfg.scan_tree_model.as_deref(),
+            )?;
+            let index = districts::cook(
+                &w,
+                &Settings {
+                    districts_per_side: 2,
+                    ..cfg.clone()
+                },
+                &assets,
+                dir.path(),
+            )?;
+            assert_eq!(index.visual_sector_count(), (512 / size).pow(2) as usize);
+            assert!(index.placements() > 4_000);
+            if let Some(n) = population.replace(index.placements()) {
+                assert_eq!(n, index.placements());
+            }
+            assert!(assets.bindings.iter().any(|b| {
+                w.entities[&b.mesh]
+                    .plant
+                    .as_ref()
+                    .is_some_and(|p| p.voxel_cell_size.is_some())
+            }));
+            let saved = serde_json::to_value(&index)?;
+            let scenery = &saved["scenery"];
+            let mut ground_origins = std::collections::BTreeSet::new();
+            for (sector, key) in scenery["sectors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .zip(scenery["manifests"].as_array().unwrap())
+            {
+                let origin: [i64; 2] = serde_json::from_value(sector["cell"].clone())?;
+                let bytes = std::fs::read(dir.path().join(key.as_str().unwrap()))?;
+                let parts: Vec<VisualPart> = serde_json::from_slice(&bytes)?;
+                for part in &parts {
+                    if part.name == "Forest floor" {
+                        let p = crate::scene::regions::cell_offset(origin, [0; 2])
+                            + part.local.w_axis.truncate();
+                        ground_origins.insert((p.x as i32, p.z as i32));
+                    }
+                }
+                assert_eq!(
+                    parts
+                        .iter()
+                        .any(|p| p.components.contains_key(REGIONAL_HLOD)),
+                    !native
+                );
+            }
+            assert_eq!(
+                ground_origins,
+                [(-256, -256), (-256, 0), (0, -256), (0, 0)].into()
+            );
+        }
         Ok(())
     }
 }

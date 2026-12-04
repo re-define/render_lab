@@ -29,7 +29,7 @@ impl ClusterHistory {
                 let prior_row = if let Some((old_index, old)) =
                     frame.previous_instance(&s.scene, now)
                 {
-                    let mut row: [u32; 20] = bytemuck::pod_read_unaligned(
+                    let mut row: [u32; 24] = bytemuck::pod_read_unaligned(
                         prior.models.record(prior.routes.model_slots[&old.id]),
                     );
                     row[19] = crate::render::motion::token(old_index)?;
@@ -40,7 +40,7 @@ impl ClusterHistory {
                     row[19] = crate::render::motion::token(slot)?;
                     row
                 } else {
-                    [0; 20]
+                    [0; 24]
                 };
                 rows.push(prior_row);
             }
@@ -73,7 +73,7 @@ pub(super) fn prepare(
     let old = if let Some(prior) = prior {
         g.table("Prior instance slots", prior)
     } else {
-        g.input("Empty previous slot", vec![0; 80])
+        g.input("Empty previous slot", vec![0; 96])
     };
     let metadata = g.input(
         "Cluster asset surface bindings",

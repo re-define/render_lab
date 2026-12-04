@@ -16,10 +16,14 @@ mod components;
 mod geometry_assets;
 pub(crate) mod pool;
 pub mod regions;
+pub use crate::streaming::texture::TexturePages;
 pub use geometry_assets::{GeometryAssets, LocalBounds};
 mod gi;
 mod material;
-pub use material::{AlphaMode, Material, PbrMap, Shading};
+pub use material::{
+    AlphaMode, Material, MaterialDefinition, MaterialInstance, MaterialParameters, PbrMap, Shading,
+    SurfaceMaps,
+};
 mod light;
 mod motion_policy;
 pub use gi::{GiHitMaterial, GiHitModel, GiNode, GiTexture};
@@ -58,6 +62,11 @@ pub(crate) type IdMap<V> =
 /// decomposition unless render interpolation actually samples the entity.
 pub(crate) type SubstepHistory = IdMap<(&'static str, Mat4)>;
 
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct SurfaceVertices {
+    pub secondary_uv: Vec<[f32; 2]>,
+    pub tangents: Vec<[f32; 4]>,
+}
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Mesh {
     pub positions: Vec<[f32; 3]>,
@@ -182,6 +191,71 @@ pub struct Track {
     pub values: TrackValues,
     pub interpolation: Interpolation,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ink {
+    #[default]
+    Inherit,
+    On,
+    Off,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum InkStyle {
+    Edges = 1,
+    Hull = 2,
+    Quad = 3,
+    Image = 4,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Appearance {
+    /// Linear RGB multiplier, stored independently from the shared material.
+    pub tint: [u8; 3],
+    pub ink: Ink,
+    pub style: Option<InkStyle>,
+}
+impl Default for Appearance {
+    fn default() -> Self {
+        Self {
+            tint: [255; 3],
+            ink: Ink::Inherit,
+            style: None,
+        }
+    }
+}
+impl Appearance {
+    pub fn ink_enabled(self, inherited: bool) -> bool {
+        match self.ink {
+            Ink::Inherit => inherited,
+            Ink::On => true,
+            Ink::Off => false,
+        }
+    }
+    pub(crate) fn image_ink(self) -> bool {
+        (self.style == Some(InkStyle::Image) && self.ink != Ink::Off)
+            || (self.style.is_none() && self.ink == Ink::On)
+    }
+    pub(crate) fn gpu(self, id: Id) -> [u32; 4] {
+        let [r, g, b] = self.tint;
+        [
+            u32::from_le_bytes([r, g, b, 255]),
+            id as u32,
+            (id >> 32) as u32,
+            (match self.ink {
+                Ink::Inherit => 0,
+                Ink::On => 1,
+                Ink::Off => 2,
+            }) | (self.style.map_or(0, |s| s as u32) << 2),
+        ]
+    }
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Instance {
     pub mesh: Id,
@@ -190,6 +264,8 @@ pub struct Instance {
     pub geometry_assets: Option<Id>,
     pub material: Option<Id>,
     pub outline: bool,
+    #[serde(default, skip_serializing_if = "Appearance::is_default")]
+    pub appearance: Appearance,
 }
 // Save a row with either its raw components or a borrowed view of its typed columns.
 // Both paths must have exactly the same fields, order and omission rules.
@@ -223,11 +299,17 @@ entity_fields! {
     instance: Option<Instance>,
     mesh: Option<Arc<Mesh>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    surface_vertices: Option<Arc<SurfaceVertices>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     geometry_assets: Option<Arc<GeometryAssets>>,
     texture: Option<Arc<Texture>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    texture_pages: Option<Arc<TexturePages>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     gaussian_payload: Option<Arc<Vec<u8>>>,
-    material: Option<Material>,
+    material: Option<MaterialDefinition>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    material_instance: Option<MaterialInstance>,
     #[serde(skip_serializing_if = "Option::is_none")]
     light: Option<Light>,
     skin: Option<Skin>,
@@ -246,6 +328,7 @@ impl Instance {
             geometry_assets: None,
             material,
             outline: false,
+            appearance: Default::default(),
         }
     }
 }
@@ -413,6 +496,33 @@ impl World {
         self.validate_physics_components()?;
         let transforms = self.transforms()?;
         for (&id, e) in &self.entities {
+            if let Some(spec) = &e.texture_pages {
+                let tail = e
+                    .texture
+                    .as_ref()
+                    .context("virtual texture requires resident tail")?;
+                spec.validate_tail(tail)
+                    .with_context(|| format!("entity {id} virtual texture"))?;
+            }
+            if let Some(v) = &e.surface_vertices {
+                let n = e
+                    .mesh
+                    .as_ref()
+                    .context("surface vertices require a mesh")?
+                    .positions
+                    .len();
+                ensure!(
+                    [v.secondary_uv.len(), v.tangents.len()]
+                        .iter()
+                        .all(|&l| l == 0 || l == n)
+                        && v.secondary_uv
+                            .iter()
+                            .flatten()
+                            .chain(v.tangents.iter().flatten())
+                            .all(|v| v.is_finite()),
+                    "invalid surface vertices on mesh {id}"
+                );
+            }
             if let Some(light) = e.light {
                 light
                     .validate(transforms[&id])
@@ -431,12 +541,12 @@ impl World {
                 );
                 if let Some(m) = i.material {
                     ensure!(
-                        self.entities.get(&m).is_some_and(|e| e.material.is_some()),
+                        self.entities.get(&m).is_some_and(Entity::has_material),
                         "entity {id}: missing material"
                     );
                 }
             }
-            if let Some(m) = &e.material {
+            if let Some(m) = e.resolved_material(self)? {
                 m.validate(self)
                     .with_context(|| format!("entity {id} material"))?;
             }

@@ -258,6 +258,7 @@ fn joint_palette(w: &World, e: &Entity, transforms: &BTreeMap<Id, Mat4>) -> Opti
         })
 }
 pub struct Snapshot {
+    pub selected: Option<Id>,
     pub region_origin: [i64; 2],
     pub(crate) stream_limits: crate::streaming::settings::SharedLimits,
     pub(crate) secondary_view: bool,
@@ -300,10 +301,11 @@ impl Snapshot {
     }
 
     /// A second view reads the same extracted scene, with its own camera and temporal sequence.
-    pub(crate) fn for_camera(&self, camera: Camera, extent: [u32; 2]) -> Self {
+    pub fn for_camera(&self, camera: Camera, extent: [u32; 2]) -> Self {
         Self {
             region_origin: self.region_origin,
             secondary_view: true,
+            selected: None,
             stream_limits: self.stream_limits,
             region_proxies: self.region_proxies.clone(),
             region_holes: self.region_holes.clone(),

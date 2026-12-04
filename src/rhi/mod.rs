@@ -121,7 +121,7 @@ pub(crate) fn device_lost(e: &anyhow::Error) -> bool {
 pub struct Backend {
     live_trace: Option<live_trace::Trace>,
     gpu: Arc<Gpu>,
-    transient_buffer_quantum: u64,
+    buffer_policy: crate::config::Rhi,
     retired_buffers: retired_buffers::RetiredBuffers,
     slots: [FrameSlot; 2],
     pending: VecDeque<Submitted>,
@@ -180,7 +180,6 @@ impl Backend {
 
     pub fn open() -> Result<Self> {
         let config = crate::config::rhi()?;
-        let transient_buffer_quantum = config.transient_buffer_quantum_bytes;
         let live_trace = live_trace::Trace::open()?;
         let gpu = Gpu::open(live_trace.is_some())?;
         if let Some(value) = std::env::var_os("RENDER_LAB_GPU_BUDGET_MIB") {
@@ -211,7 +210,7 @@ impl Backend {
         let timelines = queues::Timelines::new(&gpu)?;
         let (page_retirement, retired_pages) = std::sync::mpsc::channel();
         Ok(Self {
-            transient_buffer_quantum,
+            buffer_policy: config,
             retired_buffers: retired_buffers::RetiredBuffers::new(
                 u64::from(config.retired_buffer_mib) << 20,
             )?,
@@ -288,7 +287,12 @@ impl Backend {
             let completed = self.retire_submitted().expect("full frame queue")?;
             self.completed.push_back(completed);
         }
+        // Rotate even when the previous frame has already retired. Otherwise the
+        // second slot can keep its startup-sized buffers until a camera cut is
+        // the first frame that needs overlap.
+        let first = (self.submitted_frames % self.slots.len() as u64) as usize;
         let slot = (0..self.slots.len())
+            .map(|offset| (first + offset) % self.slots.len())
             .find(|idx| self.pending.iter().all(|frame| frame.slot != *idx))
             .unwrap();
         match self.submit_frame(plan, tasks, window.into(), slot) {
@@ -381,7 +385,7 @@ impl Backend {
         let reuse = transient::Reuse::plan_with(
             &mut plan,
             queue_count,
-            self.transient_buffer_quantum != 0,
+            self.buffer_policy.transient_buffer_quantum_bytes != 0,
             |desc, declared| {
                 self.gpu
                     .transient_image_req(desc, Image::usage_for(desc.format, declared))
@@ -549,6 +553,7 @@ impl Backend {
             tick_to_present_request_ms: stamp.tick_started.filter(|_| image.is_some()).map(ms),
             main_ms: plan.main_ms,
             extract_ms: plan.extract_ms,
+            build_stages_us: std::mem::take(&mut plan.build_stages_us),
             build_ms: plan.build_ms,
             compile_ms: plan.compile_ms,
             rdg_template_hit: plan.template_hit,

@@ -1,0 +1,491 @@
+{
+  "device": "NVIDIA GeForce RTX 5070",
+  "build": "Release, local working tree",
+  "video": {
+    "extent": [
+      2560,
+      1440
+    ],
+    "seconds": 36,
+    "fps": 60,
+    "codec": "H.264 CRF 18, yuv420p",
+    "mode": "fixed time step with readback",
+    "taa": true,
+    "tour_npcs": 8,
+    "tree_error_px": 2.8,
+    "warmup_frames_excluded": 60
+  },
+  "source_ue_5_7": "0bcfaffa52e9557258dbd388835ac7668fe864a4",
+  "runs": {
+    "handoff-1440p60": {
+      "frames": 2160,
+      "gpu_span_ms": {
+        "p50": 8.784,
+        "p95": 10.483,
+        "p99": 11.111,
+        "p100": 121.82
+      },
+      "gpu_span_over_16_667_ms": 8,
+      "peak_managed_device_mib": 1096.22,
+      "median_resident_visual_sectors": 58.0,
+      "median_visual_cells": 54.0,
+      "median_visual_sector_payload_mib": 243.24,
+      "region_advance_p95_ms": 0.335,
+      "p95_main_ms": 1.941,
+      "p95_rhi_prepare_ms": 1.511,
+      "p95_graph_build_ms": 2.852,
+      "missing_visual_sectors_max": 0,
+      "missing_detail_page_refs_max": 0,
+      "frames_with_missing_detail_page_refs": 0,
+      "uncovered_cells_max": 0,
+      "failed_pages_max": 0,
+      "total_potential_clusters_max": 4076287,
+      "mesh_voxel_post_pass_frames": 0,
+      "compute_voxel_post_resolve_frames": 2100
+    },
+    "native-192": {
+      "frames": 2160,
+      "gpu_span_ms": {
+        "p50": 9.564,
+        "p95": 14.408,
+        "p99": 17.989,
+        "p100": 124.938
+      },
+      "gpu_span_over_16_667_ms": 62,
+      "peak_managed_device_mib": 1194.22,
+      "median_resident_visual_sectors": 58.0,
+      "median_visual_cells": 138.0,
+      "median_visual_sector_payload_mib": 12.97,
+      "region_advance_p95_ms": 0.49,
+      "p95_main_ms": 3.615,
+      "p95_rhi_prepare_ms": 1.689,
+      "p95_graph_build_ms": 3.826,
+      "missing_visual_sectors_max": 0,
+      "missing_detail_page_refs_max": 0,
+      "frames_with_missing_detail_page_refs": 0,
+      "uncovered_cells_max": 0,
+      "failed_pages_max": 0,
+      "total_potential_clusters_max": 10325275,
+      "mesh_voxel_post_pass_frames": 0,
+      "compute_voxel_post_resolve_frames": 2100
+    },
+    "native-880": {
+      "frames": 2160,
+      "gpu_span_ms": {
+        "p50": 15.827,
+        "p95": 119.325,
+        "p99": 148.926,
+        "p100": 209.699
+      },
+      "gpu_span_over_16_667_ms": 737,
+      "peak_managed_device_mib": 8812.42,
+      "median_resident_visual_sectors": 58.0,
+      "median_visual_cells": 2487.0,
+      "median_visual_sector_payload_mib": 12.97,
+      "region_advance_p95_ms": 3.175,
+      "p95_main_ms": 4.019,
+      "p95_rhi_prepare_ms": 8.605,
+      "p95_graph_build_ms": 7.102,
+      "missing_visual_sectors_max": 0,
+      "missing_detail_page_refs_max": 445,
+      "frames_with_missing_detail_page_refs": 19,
+      "uncovered_cells_max": 0,
+      "failed_pages_max": 0,
+      "total_potential_clusters_max": 171570194,
+      "mesh_voxel_post_pass_frames": 2100,
+      "compute_voxel_post_resolve_frames": 0
+    },
+    "native-880-sector512": {
+      "frames": 2160,
+      "gpu_span_ms": {
+        "p50": 93.455,
+        "p95": 154.764,
+        "p99": 191.125,
+        "p100": 220.056
+      },
+      "gpu_span_over_16_667_ms": 1726,
+      "peak_managed_device_mib": 8830.42,
+      "median_resident_visual_sectors": 18.0,
+      "median_visual_cells": 2487.0,
+      "median_visual_sector_payload_mib": 16.11,
+      "region_advance_p95_ms": 3.439,
+      "p95_main_ms": 6.324,
+      "p95_rhi_prepare_ms": 17.169,
+      "p95_graph_build_ms": 9.113,
+      "missing_visual_sectors_max": 0,
+      "missing_detail_page_refs_max": 445,
+      "frames_with_missing_detail_page_refs": 19,
+      "uncovered_cells_max": 0,
+      "failed_pages_max": 0,
+      "total_potential_clusters_max": 171570194,
+      "mesh_voxel_post_pass_frames": 2100,
+      "compute_voxel_post_resolve_frames": 0
+    },
+    "native-jobs": {
+      "frames": 2160,
+      "gpu_span_ms": {
+        "p50": 70.998,
+        "p95": 103.033,
+        "p99": 121.372,
+        "p100": 208.661
+      },
+      "gpu_span_over_16_667_ms": 1922,
+      "peak_managed_device_mib": 8812.42,
+      "median_resident_visual_sectors": 58.0,
+      "median_visual_cells": 2487.0,
+      "median_visual_sector_payload_mib": 12.97,
+      "region_advance_p95_ms": 3.145,
+      "p95_main_ms": 3.959,
+      "p95_rhi_prepare_ms": 8.391,
+      "p95_graph_build_ms": 6.994,
+      "missing_visual_sectors_max": 0,
+      "missing_detail_page_refs_max": 445,
+      "frames_with_missing_detail_page_refs": 19,
+      "uncovered_cells_max": 0,
+      "failed_pages_max": 0,
+      "total_potential_clusters_max": 171570194,
+      "mesh_voxel_post_pass_frames": 0,
+      "compute_voxel_post_resolve_frames": 2100
+    },
+    "native-cull-leaf": {
+      "frames": 2160,
+      "gpu_span_ms": {
+        "p50": 13.295,
+        "p95": 15.483,
+        "p99": 30.496,
+        "p100": 136.487
+      },
+      "gpu_span_over_16_667_ms": 34,
+      "peak_managed_device_mib": 3301.91,
+      "median_resident_visual_sectors": 58.0,
+      "median_visual_cells": 2487.0,
+      "median_visual_sector_payload_mib": 12.97,
+      "region_advance_p95_ms": 4.033,
+      "p95_main_ms": 19.987,
+      "p95_rhi_prepare_ms": 2.578,
+      "p95_graph_build_ms": 11.053,
+      "missing_visual_sectors_max": 0,
+      "missing_detail_page_refs_max": 445,
+      "frames_with_missing_detail_page_refs": 19,
+      "uncovered_cells_max": 0,
+      "failed_pages_max": 0,
+      "total_potential_clusters_max": 46087954,
+      "mesh_voxel_post_pass_frames": 0,
+      "compute_voxel_post_resolve_frames": 2100
+    },
+    "native-cull-leaf-sector512": {
+      "frames": 2160,
+      "gpu_span_ms": {
+        "p50": 12.608,
+        "p95": 14.299,
+        "p99": 35.361,
+        "p100": 128.67
+      },
+      "gpu_span_over_16_667_ms": 30,
+      "peak_managed_device_mib": 3305.91,
+      "median_resident_visual_sectors": 18.0,
+      "median_visual_cells": 2487.0,
+      "median_visual_sector_payload_mib": 16.11,
+      "region_advance_p95_ms": 2.959,
+      "p95_main_ms": 3.64,
+      "p95_rhi_prepare_ms": 2.301,
+      "p95_graph_build_ms": 6.156,
+      "missing_visual_sectors_max": 0,
+      "missing_detail_page_refs_max": 445,
+      "frames_with_missing_detail_page_refs": 19,
+      "uncovered_cells_max": 0,
+      "failed_pages_max": 0,
+      "total_potential_clusters_max": 46087954,
+      "mesh_voxel_post_pass_frames": 0,
+      "compute_voxel_post_resolve_frames": 2100
+    }
+  },
+  "static_image_controls": {
+    "crop_xyxy": [
+      1370,
+      0,
+      2420,
+      420
+    ],
+    "base": "1440p, TAA, wind 0, 64 frames, 2.8 px, 768px leaf base color",
+    "old-720": "1280x720 resized to reference with Lanczos",
+    "fixed-decoded": "same static image encoded for 30 identical frames, frame 15 decoded (not a moving-camera metric)",
+    "old-1440-off": "TAA off",
+    "old-1440-fine": "plant error 1.0px",
+    "leaf-2k": "original 2048px leaf base-color JPEG only, identical mesh, normals and other material maps",
+    "results": {
+      "old-720": {
+        "rgb_mae_0_to_255": 13.067,
+        "percent_any_rgb_delta_ge_32": 16.538
+      },
+      "fixed-decoded": {
+        "rgb_mae_0_to_255": 4.657,
+        "percent_any_rgb_delta_ge_32": 0.937
+      },
+      "old-1440-off": {
+        "rgb_mae_0_to_255": 16.373,
+        "percent_any_rgb_delta_ge_32": 21.191
+      },
+      "old-1440-fine": {
+        "rgb_mae_0_to_255": 5.145,
+        "percent_any_rgb_delta_ge_32": 6.063
+      },
+      "leaf-2k": {
+        "rgb_mae_0_to_255": 0.501,
+        "percent_any_rgb_delta_ge_32": 0.036
+      }
+    }
+  },
+  "comparison": {
+    "native-880": "native placement baseline, 256m sectors",
+    "native-jobs": "retained visible-job hit IDs, 256m sectors",
+    "native-cull-leaf": "visible-job IDs + conservative page batch frustum culling + leaf transmission 0.35, 256m sectors",
+    "native-cull-leaf-sector512": "same final settings, 512m visual sectors; identical world placements",
+    "timing": "GPU timestamps span each frame including queue gaps. Device-local peak covers allocations tracked by RHI. Single fixed-step run per configuration."
+  },
+  "static_mesh_compute_validation": {
+    "Mesh brick changed pixels": 1113845,
+    "Compute brick changed pixels": 1113844,
+    "Brick coverage differences": 1,
+    "Brick depth differences over 1e-5": 1,
+    "Brick ID differences": 44899,
+    "Brick ID differences within one depth ULP": 44213
+  },
+  "wall_clock_runs": {
+    "pacing-native-1440p": {
+      "mode": "offscreen",
+      "target_slots": 2160,
+      "completed_total": 1820,
+      "peak_rhi_device_mib": 3305.91,
+      "target_hz": 60,
+      "skipped_deadlines": 0,
+      "rejected_ticks": 340,
+      "readback_frames": 1820,
+      "present_requests": 0,
+      "setup_ms": 738.975,
+      "measurement": "target slots from 60 through 2159; intervals between consecutive completed frames in this range",
+      "measured_frames": 1812,
+      "measured_intervals": 1811,
+      "mean_completion_fps": 52.1,
+      "p50_p95_p99_max_interval_ms": [
+        18.467,
+        21.359,
+        58.265,
+        138.519
+      ],
+      "intervals_over_16_667_20_33_333_ms": [
+        1590,
+        250,
+        31
+      ],
+      "p95_stage_ms": {
+        "gpu_ms": 15.2,
+        "main_ms": 3.263,
+        "extract_ms": 0.279,
+        "build_ms": 6.746,
+        "compile_ms": 2.35,
+        "rhi_prepare_ms": 2.989,
+        "rhi_ms": 19.784,
+        "submit_ms": 1.131,
+        "region_ms": 2.403,
+        "rhi_queue_ms": 35.858
+      }
+    },
+    "pacing-gpu-native-1440p": {
+      "mode": "gpu_only",
+      "target_slots": 2160,
+      "completed_total": 2040,
+      "peak_rhi_device_mib": 5973.99,
+      "target_hz": 60,
+      "skipped_deadlines": 0,
+      "rejected_ticks": 120,
+      "readback_frames": 0,
+      "present_requests": 0,
+      "setup_ms": 642.76,
+      "measurement": "target slots from 60 through 2159; intervals between consecutive completed frames in this range",
+      "measured_frames": 2032,
+      "measured_intervals": 2031,
+      "mean_completion_fps": 59.15,
+      "p50_p95_p99_max_interval_ms": [
+        16.429,
+        23.04,
+        48.297,
+        120.861
+      ],
+      "intervals_over_16_667_20_33_333_ms": [
+        904,
+        305,
+        28
+      ],
+      "p95_stage_ms": {
+        "gpu_ms": 14.567,
+        "main_ms": 2.804,
+        "extract_ms": 0.233,
+        "build_ms": 5.47,
+        "compile_ms": 1.9,
+        "rhi_prepare_ms": 3.827,
+        "rhi_ms": 27.737,
+        "submit_ms": 1.017,
+        "region_ms": 2.107,
+        "rhi_queue_ms": 12.467
+      }
+    },
+    "pacing-gpu-smallfull-1440p": {
+      "mode": "gpu_only",
+      "target_slots": 2160,
+      "completed_total": 136,
+      "peak_rhi_device_mib": 11756.95,
+      "target_hz": 60,
+      "skipped_deadlines": 0,
+      "rejected_ticks": 2024,
+      "readback_frames": 0,
+      "present_requests": 0,
+      "setup_ms": 1547.705,
+      "measurement": "target slots from 60 through 2159; intervals between consecutive completed frames in this range",
+      "measured_frames": 130,
+      "measured_intervals": 129,
+      "mean_completion_fps": 4.33,
+      "p50_p95_p99_max_interval_ms": [
+        46.438,
+        1683.468,
+        1894.036,
+        1913.168
+      ],
+      "intervals_over_16_667_20_33_333_ms": [
+        127,
+        127,
+        125
+      ],
+      "p95_stage_ms": {
+        "gpu_ms": 60.497,
+        "main_ms": 3.252,
+        "extract_ms": 2.262,
+        "build_ms": 14.615,
+        "compile_ms": 7.347,
+        "rhi_prepare_ms": 1652.651,
+        "rhi_ms": 2661.88,
+        "submit_ms": 56.065,
+        "region_ms": 2.441,
+        "rhi_queue_ms": 2647.65
+      }
+    },
+    "pacing-gpu-island-1440p": {
+      "mode": "gpu_only",
+      "target_slots": 2160,
+      "completed_total": 319,
+      "peak_rhi_device_mib": 11737.73,
+      "target_hz": 60,
+      "skipped_deadlines": 0,
+      "rejected_ticks": 1841,
+      "readback_frames": 0,
+      "present_requests": 0,
+      "setup_ms": 1169.93,
+      "measurement": "target slots from 60 through 2159; intervals between consecutive completed frames in this range",
+      "measured_frames": 313,
+      "measured_intervals": 312,
+      "mean_completion_fps": 9.95,
+      "p50_p95_p99_max_interval_ms": [
+        42.363,
+        372.296,
+        1404.352,
+        1558.412
+      ],
+      "intervals_over_16_667_20_33_333_ms": [
+        312,
+        312,
+        264
+      ],
+      "p95_stage_ms": {
+        "gpu_ms": 69.328,
+        "main_ms": 3.363,
+        "extract_ms": 2.201,
+        "build_ms": 11.859,
+        "compile_ms": 5.281,
+        "rhi_prepare_ms": 436.434,
+        "rhi_ms": 1496.859,
+        "submit_ms": 49.54,
+        "region_ms": 2.527,
+        "rhi_queue_ms": 1492.219
+      }
+    }
+  },
+  "source_asset_controls": {
+    "extent": [
+      3840,
+      2160
+    ],
+    "warmup_frames": 160,
+    "wind": 0,
+    "taa": true,
+    "comparison_crop_xywh": [
+      2000,
+      82,
+      512,
+      288
+    ],
+    "triangles_in_gltf": {
+      "bundled_tree_small_02": 117998,
+      "tree_small_02": {
+        "branches": 94814,
+        "leaves": 1939380,
+        "trunk": 28293
+      },
+      "island_tree_01": {
+        "branches": 504584,
+        "leaves": 1060032,
+        "trunk": 34787
+      }
+    },
+    "source_alpha_audit": {
+      "sample_seed": 413,
+      "method": "200000 points per primitive weighted by triangle area in object space, nearest sample on the separate official 2K opacity map, cutoff 0.5; fern equally weights its four clumps",
+      "percent_below_cutoff": {
+        "tree_small_02": 4.119,
+        "island_tree_01": 14.805,
+        "fern_02": 49.881
+      }
+    },
+    "static_counters": {
+      "native-cull-leaf-4k": {
+        "Potential clusters": 43962069,
+        "Virtual cluster units resident": 52,
+        "Virtual cluster deferred units": 95,
+        "Voxel plant clusters": 40016,
+        "Triangle plant clusters": 72722,
+        "Visible voxel bricks": 2072349
+      },
+      "full-small-frame": {
+        "Potential clusters": 325160434,
+        "Virtual cluster units resident": 41,
+        "Virtual cluster deferred units": 107,
+        "Voxel plant clusters": 26262,
+        "Triangle plant clusters": 40340,
+        "Visible voxel bricks": 1750508
+      },
+      "full-island-frame": {
+        "Potential clusters": 253757657,
+        "Virtual cluster units resident": 42,
+        "Virtual cluster deferred units": 117,
+        "Voxel plant clusters": 29732,
+        "Triangle plant clusters": 43336,
+        "Visible voxel bricks": 1613473
+      },
+      "full-island-triangles": {
+        "Potential clusters": 280063830,
+        "Virtual cluster units resident": 47,
+        "Virtual cluster deferred units": 36,
+        "Voxel plant clusters": 0,
+        "Triangle plant clusters": 1502543,
+        "Visible voxel bricks": 0
+      },
+      "full-island-paths": {
+        "Potential clusters": 253757657,
+        "Virtual cluster units resident": 28,
+        "Virtual cluster deferred units": 131,
+        "Voxel plant clusters": 19941,
+        "Triangle plant clusters": 14691,
+        "Visible voxel bricks": 1446667
+      }
+    }
+  }
+}

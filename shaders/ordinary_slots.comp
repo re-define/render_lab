@@ -1,8 +1,8 @@
 #version 460
 #include "scene_slots.glsl"
 layout(local_size_x=64) in;
-struct Draw { uvec4 slots; uvec4 geometry; };
-struct Item { mat4 model; SceneMaterial material; uvec4 geometry; };
+struct Draw { uvec4 slots; uvec4 geometry; uvec4 appearance; };
+struct Item { mat4 model; SceneMaterial material; uvec4 geometry; uvec4 appearance; };
 layout(set=0,binding=0,std430) readonly buffer Draws { Draw draws[]; };
 layout(set=0,binding=1,std430) readonly buffer Transforms { SceneModel models[]; };
 layout(set=0,binding=2,std430) readonly buffer Materials { SceneMaterial materials[]; };
@@ -30,5 +30,6 @@ void main() {
     SceneMaterial material = materials[draw.slots.y];
     if (draw.slots.w != 0xffffffffu) material = overrides[draw.slots.w];
     material.tex.w |= draw.slots.z;
-    items[p.base+i] = Item(model, material, draw.geometry);
+    applyAppearance(material.color, material.tex.w, draw.appearance);
+    items[p.base+i] = Item(model, material, draw.geometry, draw.appearance);
 }

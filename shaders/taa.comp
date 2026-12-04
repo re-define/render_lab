@@ -8,6 +8,7 @@ layout(set=0,binding=1) uniform texture2D depthImage;
 layout(set=0,binding=2,std430) readonly buffer TemporalView {
     uvec4 flags; // extent, stationary camera, debug view
     vec4 jitter;
+    uvec4 historyStamp; // color generation, initialized marker, reset on this frame
 };
 #ifdef HDR
 layout(set=0,binding=3,std430) readonly buffer Color { vec4 color[]; };
@@ -31,7 +32,7 @@ void main() {
     uint historyFlags = uint((motionFlags & MOTION_REACTIVE) != 0u) | (motionFlags & MOTION_WIND);
     samples[i] = vec4(readColor(i),uintBitsToFloat((floatBitsToUint(depth)&~3u)|historyFlags));
     tags[i] = motion[i].currentTag;
-    if (i == 0u) metadata = uvec4(1u,0u,0u,0u);
+    if (i == 0u) metadata = uvec4(historyStamp.xyz,0u);
 }
 #else
 layout(set=0,binding=4,std430) readonly buffer History { uvec4 metadata; vec4 samples[]; };
@@ -92,7 +93,7 @@ void main() {
     bool debug = flags.w == 2u;
     vec3 current = currentColor(xy);
     vec3 fallback = debug ? unavailable : current;
-    if (sampleValue.previousDepth < 0.0 || metadata.x == 0u) {
+    if (sampleValue.previousDepth < 0.0 || historyStamp.w != 0u || any(notEqual(metadata.xyz,historyStamp.xyz))) {
         writeColor(i, fallback);
         return;
     }

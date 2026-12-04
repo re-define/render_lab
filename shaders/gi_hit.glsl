@@ -1,5 +1,5 @@
 // The W channels carry unmodified UVs through both mesh skinning and static BVH packing.
-struct HitMaterial { vec4 diffuse; vec4 emission; uvec4 tex; uvec4 program; uvec4 mr; };
+struct HitMaterial { vec4 diffuse; vec4 emission; uvec4 tex; uvec4 program; uvec4 mr; uvec4 coords; vec4 physicalEmission; };
 layout(binding=GI_MATERIALS,std430) readonly buffer HitMaterials { uvec4 hitWords[]; };
 layout(binding=GI_TEXELS,std430) readonly buffer HitAtlas { uint hitTexels[]; };
 
@@ -9,12 +9,12 @@ vec3 hitTexel(uvec3 region, ivec2 coord) {
     ivec2 size = ivec2(region.yz);
     ivec2 p = (coord % size + size) % size;
     vec3 c = unpackUnorm4x8(hitTexels[region.x+uint(p.y)*region.y+uint(p.x)]).rgb;
-    return mix(pow((c+0.055)/1.055,vec3(2.4)),c/12.92,lessThanEqual(c,vec3(0.04045)));
+    return surfaceLinear(c);
 }
 HitMaterial hitMaterial(uint id) {
-    uint base=5u*id;
+    uint base=7u*id;
     return HitMaterial(uintBitsToFloat(hitWords[base]),uintBitsToFloat(hitWords[base+1u]),
-        hitWords[base+2u],hitWords[base+3u],hitWords[base+4u]);
+        hitWords[base+2u],hitWords[base+3u],hitWords[base+4u],hitWords[base+5u],uintBitsToFloat(hitWords[base+6u]));
 }
 vec3 sampleHitTexture(uvec3 region,vec2 uv) {
     vec2 coord=fract(uv)*vec2(region.yz)-0.5;
@@ -24,11 +24,14 @@ vec3 sampleHitTexture(uvec3 region,vec2 uv) {
                  mix(hitTexel(region,p+ivec2(0,1)),hitTexel(region,p+1),f.x),f.y);
 }
 struct HitResponse { vec3 diffuse; vec3 emission; };
-HitResponse shadeGiHit(vec2 uv,HitMaterial m,float nDotV) {
-    vec2 mr=pbrFactors(vec2(uintBitsToFloat(m.mr.w),m.emission.w),m.mr.xyz,uv);
+HitResponse shadeGiHit(vec2 uv,vec2 uv2,uint tintValue,HitMaterial m,float nDotV) {
+    vec2 mr=pbrFactors(vec2(uintBitsToFloat(m.mr.w),m.emission.w),m.mr.xyz,(m.coords.x&1u)!=0u?uv2:uv);
+    vec3 physical=m.physicalEmission.rgb;
+    if(m.coords.z!=0u)physical*=sampleHitTexture(m.coords.yzw,(m.coords.x&2u)!=0u?uv2:uv);
+    vec3 emitted=physical+m.emission.rgb;
     uint model=floatBitsToUint(m.diffuse.w);
     bool palette=pbrPalette(m.mr.xyz);
-    vec3 base=m.diffuse.rgb*(palette?pbrPaletteColor(m.mr.xyz,uv):vec3(1));
+    vec3 base=m.diffuse.rgb*unpackUnorm4x8(tintValue).rgb*(palette?pbrPaletteColor(m.mr.xyz,uv):vec3(1));
     if(model==1u) {
         vec3 v[16];
         for(uint j=0u;j<m.program.y;j++) {
@@ -42,9 +45,9 @@ HitResponse shadeGiHit(vec2 uv,HitMaterial m,float nDotV) {
                 default: v[j]=mix(v[op.y],v[op.z],clamp(v[op.w],0.,1.)); break;
             }
         }
-        return HitResponse(pbrDiffuse(base*v[m.program.z],mr,nDotV),m.emission.rgb+v[m.program.w]);
+        return HitResponse(pbrDiffuse(base*v[m.program.z],mr,nDotV),emitted+v[m.program.w]);
     }
     vec3 tint=palette?base:base*sampleHitTexture(m.tex.xyz,uv);
-    if(model==2u) return HitResponse(vec3(0),m.emission.rgb+tint);
-    return HitResponse(pbrDiffuse(tint,mr,nDotV),m.emission.rgb);
+    if(model==2u) return HitResponse(vec3(0),emitted+tint);
+    return HitResponse(pbrDiffuse(tint,mr,nDotV),emitted);
 }

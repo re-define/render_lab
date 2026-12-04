@@ -71,6 +71,7 @@ pub(crate) enum Write {
     Inspect,
     Local,
     Material,
+    Appearance,
     Texture,
     Light,
     GeometryAssets,
@@ -550,7 +551,7 @@ impl Entities {
             && e.skin.is_none()
             && e.skin_binding.is_none()
             && e.texture.is_none()
-            && e.material.is_none()
+            && !e.has_material()
             && e.gaussian_payload.is_none()
             && e.animation.is_none()
             && e.meshlets.is_none()
@@ -707,17 +708,73 @@ impl World {
             .and_then(|e| e.texture.as_ref())
             .context("missing texture entity")?;
         if !Arc::ptr_eq(old, &texture) {
+            if let Some(spec) = &self.entities[&id].texture_pages {
+                let tail = spec
+                    .levels()
+                    .last()
+                    .map_or(spec.extent, |e| e.map(|v| (v / 2).max(1)));
+                ensure!(
+                    tail == [texture.width, texture.height],
+                    "replacement must match the virtual texture tail"
+                );
+            }
             texture.validate()?;
             if old.height == 2 && texture.height != 2 {
                 ensure!(
                     !self.entities.values().any(|e| e
-                        .material
-                        .as_ref()
+                        .resolved_material(self)
+                        .ok()
+                        .flatten()
                         .is_some_and(|m| m.pbr_map == Some(PbrMap::SurfacePalette(id)))),
                     "a referenced PBR surface palette must retain two rows"
                 );
             }
             self.entities.edit(id, Write::Texture).unwrap().texture = Some(texture);
+        }
+        Ok(())
+    }
+    pub fn set_appearance(&mut self, id: Id, appearance: Appearance) -> Result<()> {
+        let current = self
+            .entities
+            .get(&id)
+            .and_then(|e| e.instance.as_ref())
+            .context("missing render instance")?;
+        if current.appearance != appearance {
+            self.entities
+                .edit(id, Write::Appearance)
+                .unwrap()
+                .instance
+                .as_mut()
+                .unwrap()
+                .appearance = appearance;
+        }
+        Ok(())
+    }
+    pub fn set_material_parameters(
+        &mut self,
+        id: Id,
+        parameters: MaterialParameters,
+    ) -> Result<()> {
+        let source = self
+            .entities
+            .get(&id)
+            .and_then(|e| e.material_instance.as_ref())
+            .context("missing material instance")?;
+        if source.parameters != parameters {
+            let parent = self
+                .entities
+                .get(&source.definition)
+                .and_then(|e| e.material.as_ref())
+                .context("missing material definition")?;
+            let next = MaterialInstance {
+                definition: source.definition,
+                parameters,
+            };
+            next.resolve(parent).validate(self)?;
+            self.entities
+                .edit(id, Write::Material)
+                .unwrap()
+                .material_instance = Some(next);
         }
         Ok(())
     }

@@ -31,6 +31,7 @@ struct Cached {
 
 struct Source {
     mesh: Arc<Mesh>,
+    extra: Option<Arc<crate::scene::SurfaceVertices>>,
     model: Mat4,
     selected: Option<Vec<u32>>,
     color: [f32; 4],
@@ -39,7 +40,8 @@ struct Source {
 
 impl Source {
     fn geometry_matches(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.mesh, &other.mesh)
+        self.extra.as_ref().map(Arc::as_ptr) == other.extra.as_ref().map(Arc::as_ptr)
+            && Arc::ptr_eq(&self.mesh, &other.mesh)
             && self.model == other.model
             && self.selected == other.selected
     }
@@ -71,10 +73,28 @@ impl Cache {
                     .flatten()
                     .and_then(|a| a.occlusion_override())
                     .map(|id| &scene.meshes[&crate::render::MeshId(id)].mesh);
+                let tinted = packing != Packing::Shadow && instance.appearance.tint != [255; 3];
+                if tinted {
+                    let [r, g, b] = instance.appearance.tint;
+                    for (v, t) in color[..3].iter_mut().zip([r, g, b]) {
+                        *v *= f32::from(t) / 255.;
+                    }
+                    color[3] = f32::from_bits(u32::from_le_bytes([
+                        r,
+                        g,
+                        b,
+                        (color[3] * 255.).round() as u8,
+                    ]));
+                }
                 Source {
+                    extra: proxy
+                        .is_none()
+                        .then(|| scene.meshes[&instance.mesh].surface_vertices.clone())
+                        .flatten(),
                     material_slot: instance
                         .material
-                        .map_or(0, |id| scene.routes.material_slots[&id] as u32),
+                        .map_or(0, |id| scene.routes.material_slots[&id] as u32)
+                        | (u32::from(tinted) << 31),
                     mesh: proxy
                         .cloned()
                         .unwrap_or_else(|| surface.geometry.mesh.clone()),
@@ -98,12 +118,10 @@ impl Cache {
                     .zip(&sources)
                     .all(|(old, new)| old.geometry_matches(new))
         }) {
-            if entry
-                .sources
-                .iter()
-                .zip(&sources)
-                .any(|(old, new)| old.color != new.color || old.material_slot != new.material_slot)
-            {
+            if entry.sources.iter().zip(&sources).any(|(old, new)| {
+                old.color.map(f32::to_bits) != new.color.map(f32::to_bits)
+                    || old.material_slot != new.material_slot
+            }) {
                 let triangles: Vec<_> = entry
                     .packed
                     .triangles
@@ -131,17 +149,32 @@ impl Cache {
                 surfaces[owner].instance.palette.is_none(),
                 "deformed ray geometry requires GPU streams"
             );
-            for vertices in crate::render::rigid_triangles(
+            for (face, vertices) in crate::render::rigid_triangles(
                 &source.mesh,
                 source.model,
                 source.selected.as_deref(),
-            ) {
+            )
+            .enumerate()
+            {
+                let mut meta = [source.material_slot, 0, 0, 0];
+                if let Some(attr) = &source.extra {
+                    let tri = source.selected.as_ref().map_or(face, |v| v[face] as usize);
+                    for j in 0..3 {
+                        if let Some(uv) = attr
+                            .secondary_uv
+                            .get(source.mesh.indices[tri * 3 + j] as usize)
+                        {
+                            let [u, v] = uv.map(|x| u32::from(half::f16::from_f32(x).to_bits()));
+                            meta[j + 1] = u | (v << 16);
+                        }
+                    }
+                }
                 triangles.push((
                     Triangle {
                         positions: vertices.map(|v| [v[0], v[1], v[2], v[3]]),
                         normals: vertices.map(|v| [v[4], v[5], v[6], v[7]]),
                         color: source.color,
-                        material: [source.material_slot, 0, 0, 0],
+                        material: meta,
                     },
                     owner,
                 ));

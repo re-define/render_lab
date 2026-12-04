@@ -17,6 +17,8 @@ pub struct Surface {
     pub color: [f32; 4],
     pub dynamic: bool,
     pub material_slot: u32,
+    pub(crate) surface_attributes: Option<Resource>,
+    pub(crate) tint: [u8; 3],
 }
 impl Surface {
     pub(crate) fn occluder(self) -> Self {
@@ -24,6 +26,7 @@ impl Surface {
             Some(proxy) => Self {
                 geometry: proxy,
                 topology: proxy.faces,
+                surface_attributes: None,
                 shadow_proxy: None,
                 ..self
             },
@@ -40,6 +43,8 @@ impl Surface {
         color[3] = metallic;
         Self {
             shadow_proxy: None,
+            surface_attributes: None,
+            tint: [255; 3],
             topology: geometry.faces,
             owner: None,
             geometry,
@@ -153,13 +158,18 @@ pub(crate) fn software(g: &mut FrameGraph, dynamic_only: bool) -> Result<Softwar
 
 fn gather(g: &mut FrameGraph, surfaces: &[Surface], count: u32, name: &str) -> Resource {
     let triangles = g.scratch_buffer(name, 0, count as usize * 128);
+    let mut empty_attributes = None;
     let mut first = 0;
     for source in surfaces {
         let s = source.geometry;
         if s.count == 0 {
             continue;
         }
-        let mut push = vec![0; 4]; // mat4 starts at offset 16, after three descriptor indices
+        let attributes = source.surface_attributes.unwrap_or_else(|| {
+            *empty_attributes
+                .get_or_insert_with(|| g.input("Absent ray surface attributes", vec![0; 16]))
+        });
+        let mut push = Vec::new(); // Four descriptor indices precede the matrix.
         push.extend(bytemuck::bytes_of(&s.model.to_cols_array()));
         push.extend(bytemuck::bytes_of(&source.color));
         push.extend(bytemuck::bytes_of(&[
@@ -167,6 +177,8 @@ fn gather(g: &mut FrameGraph, surfaces: &[Surface], count: u32, name: &str) -> R
             s.count,
             source.material_slot,
             s.vertex_offset,
+            u32::from(source.surface_attributes.is_some()),
+            u32::from_le_bytes([source.tint[0], source.tint[1], source.tint[2], 255]),
         ]));
         dispatch(
             g,
@@ -183,6 +195,7 @@ fn gather(g: &mut FrameGraph, surfaces: &[Surface], count: u32, name: &str) -> R
                         Access::ComputeReadWrite
                     },
                 ),
+                (attributes, Access::ComputeRead),
             ],
             push,
             s.count,

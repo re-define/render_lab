@@ -5,7 +5,7 @@
 layout(local_size_x=64) in;
 
 struct Asset { uvec4 refs; uvec4 flags; };
-struct Item { Instance obj; uvec4 refs; };
+struct Item { Instance obj; uvec4 refs; uvec4 appearance; };
 struct Previous { mat4 transform; uvec4 info; };
 #ifdef REGIONAL_SLOTS
 struct RegionSpan { uvec4 range; uvec4 materialAndBones; uvec4 history; };
@@ -20,7 +20,7 @@ layout(set=0,binding=4,std430) readonly buffer Assets { Asset assets[]; };
 layout(set=0,binding=5,std430) writeonly buffer Cull { Instance instances[]; };
 layout(set=0,binding=6,std430) writeonly buffer Shading { Item items[]; };
 layout(set=0,binding=7,std430) writeonly buffer Motion { Previous motions[]; };
-layout(set=0,binding=8,std430) writeonly buffer OldPlants { SceneModel oldPlants[]; };
+layout(set=0,binding=8,std430) writeonly buffer OldPlants { Previous oldPlants[]; };
 layout(push_constant) uniform Params {
     layout(offset=36) uint count;
     uint temporal;
@@ -104,7 +104,8 @@ void main() {
 
     obj.routing.y = 0u;
     if ((obj.tex.w & (PLANT | SKELETAL_POSE)) != 0u) obj.routing.z = asset.flags.y;
-    items[i] = Item(obj, asset.refs);
+    applyAppearance(obj.color, obj.tex.w, now.appearance);
+    items[i] = Item(obj, asset.refs, now.appearance);
     if (p.temporal == 0u) return;
 
     Previous motion;
@@ -124,5 +125,5 @@ void main() {
         }
     }
     motions[i] = motion;
-    if (p.oldWind != 0u) oldPlants[i] = old;
+    if (p.oldWind != 0u) oldPlants[i] = Previous(old.model, old.data);
 }

@@ -49,6 +49,8 @@ vec3 shadePosition(vec3 albedo, vec3 position, vec3 normal, vec3 view, vec2 uv, 
 #ifdef LIGHTING_MATERIAL
 vec3 shadeLighting(uint pixel, vec3 albedo, vec3 position, vec3 normal, vec3 view, Instance obj);
 #endif
+#include "virtual_material.glsl"
+#include "physical_surface.glsl"
 void main(){
     uint idx=(gl_WorkGroupID.x+32768u*gl_WorkGroupID.y)*64+gl_LocalInvocationID.x;
     uvec4 bin=bins[p.materialBin];if(idx>=bin.x)return;
@@ -102,8 +104,11 @@ void main(){
     vec3 x1=mix(unpackUnorm4x8(texels[obj.tex.x+hi.y*obj.tex.y+lo.x]).rgb,unpackUnorm4x8(texels[obj.tex.x+hi.y*obj.tex.y+hi.x]).rgb,f.x);
     encodedColor=mix(x0,x1,f.y);
 #endif
-    obj.params.xy=pbrFactors(obj.params.xy,obj.mr.xyz,surfaceUv);
-    vec3 albedo=obj.color.rgb*(pbrPalette(obj.mr.xyz)?pbrPaletteColor(obj.mr.xyz,surfaceUv):pow(encodedColor,vec3(2.2)));
+    vec3 linearBase=(obj.tex.w>>17)!=0u?sampleVirtual(obj,clip,uv,ndc,surfaceUv).rgb:surfaceLinear(encodedColor);
+    vec2 physicalUv=surfaceUv,secondaryUv;
+    vec3 emission=surfaceResponse(item,vis.y,pos,uv,b,N,physicalUv,secondaryUv);
+    obj.params.xy=pbrFactors(obj.params.xy,obj.mr.xyz,physicalUv);
+    vec3 albedo=obj.color.rgb*(pbrPalette(obj.mr.xyz)?pbrPaletteColor(obj.mr.xyz,surfaceUv):linearBase);
 #ifdef POSITION_FOOTPRINT_MATERIAL
     // Differentiate homogeneous barycentrics at the pixel centre. A neighbour
     // across the triangle edge or the horizon need not lie on this receiver.
@@ -135,5 +140,5 @@ void main(){
         vec3 dist=a/max(fw,vec3(.00001));for(uint j=0;j<3;j++)if((mask&(1u<<j))==0)dist[j]=1e5;
         light*=mix(.16,1.,smoothstep(.55,1.5,min(dist.x,min(dist.y,dist.z))));
     }
-    storeColor(pixel,light);
+    storeColor(pixel,light+emission);
 }

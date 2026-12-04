@@ -9,10 +9,12 @@
 | 模块文件 | 参数及作用范围 |
 | --- | --- |
 | [engine.json](../config/engine.json) | 自动选择 worker 数的上下限、RHI 等待帧与空闲流送轮询时间（毫秒）。显式的 `RENDER_LAB_WORKERS` 可覆盖自动选择。 |
-| [rhi.json](../config/rhi.json) | `transient_buffer_quantum_bytes` 是可复用缓冲的分档上限，单位为字节。独占大缓冲可在预算内预留 25% 增长空间。`retired_buffer_mib` 限制后台等待释放的独占缓冲字节，默认 256 MiB，设为 0 时同步释放。待释放的分配仍计入内存用量。 |
+| [rhi.json](../config/rhi.json) | `transient_buffer_quantum_bytes` 是可复用缓冲的分档上限，单位为字节。`dedicated_buffer_growth_percent` 指定超过池化上限的独占缓冲在预算内预留的增长比例，默认 50%，范围 0–100。省略该字段的旧配置沿用 25%。普通增长按分档取整。带有容量提示的独占工作缓冲还可为周围已驻留的实例预留空间，附加量至多为逻辑字节数乘以该增长比例。设备存储范围和内存预算约束物理分配，必要时按逻辑大小重试。`retired_buffer_mib` 限制后台等待释放的独占缓冲字节，默认 256 MiB，设为 0 时同步释放。待释放的分配仍计入内存用量。 |
 | [citadel.json](../config/citadel.json) | 新建 Citadel 的人口、巡游时长、层开关、灯光、GI、植被、VSM 基础尺度、区域视距与簇页预算。`--npcs` 可单次覆盖人口。 |
-| [streaming.json](../config/streaming.json) | `regions` 管理视距、接触预取、区域任务并发和 CPU 暂存额度。`rows_per_tick` 和 `row_budget_ms` 限制单次驻留更新的实体切换工作。`shared` 与场景页设置共同限制 GPU 页读取、复制、阴影更新和常驻量。 |
-| [mistwood.json](../config/mistwood.json) | 雾溪森林的分区边长数量、树木与林下密度、巡逻人口、视觉与预取距离、区域树冠交接带宽 `handoff_m`（米，0 为硬切）、叶冠误差（像素）、风和巡游时长（秒）。 |
+| [outline.json](../config/outline.json) | 普通物体描边与视图选择的宽度、相对深度阈值及几何偏置。角色场景还可提供自己的风格设置。 |
+| [streaming.json](../config/streaming.json) | `regions` 管理视距、接触预取、区域任务并发和 CPU 暂存额度。`rows_per_tick` 和 `row_budget_ms` 限制单次驻留更新的实体切换工作。`shared` 与场景页设置共同限制 GPU 页读取、复制、阴影更新和常驻量。`texture_pages` 单独限制照片瓦片的请求、上传、在途和物理页数，每页 64 KiB。 |
+| [melbourne-cbd.json](../config/melbourne-cbd.json) | 测绘城市加载器从仓库读取此文件。可设置视觉范围（米）、太阳及场景组件。配置随测绘输入参与烘焙目录的版本计算。[加载器](../src/experiments/melbourne.rs) |
+| [mistwood.json](../config/mistwood.json) | 雾溪森林的世界范围、密度、人口、视觉与预取距离。`visual_sector_size_m` 选择 256 或 512 米的视觉加载包。默认 `native_canopy_only` 让全视距树冠使用原型簇和体素；区域代理对照模式使用交接带宽 `handoff_m`。`foliage_error_px` 控制叶冠像素误差，`leaf_transmission` 控制叶片漫透射（0–1）。可用 `scan_tree_model` 指向已处理的三部件树木 GLB。另可设置风和巡游时长。 |
 | [highlands.json](../config/highlands.json) | Highlands 的世界原点、格数、放置和地形扇区大小、开场细化上限、视距、路上居民密度、太阳阴影与簇页预算。 |
 | [windward-reach.json](../config/windward-reach.json) | 潮汐堤道的世界原点、格数、可视与预取距离、行走速度以及镜头和信标的周期。 |
 | [windward-shadows.json](../config/windward-shadows.json) | 区域太阳阴影的最细页宽和单网格投影轮廓的三角形目标数。每帧可更新的页数受 streaming.json 的阴影预算约束。 |
@@ -22,7 +24,7 @@
 | [movement.json](../config/movement.json) | 平面角色和普通刚体各固定时钟的默认频率（`fixed_step_hz`）与单帧最大子步数（`max_fixed_steps`），新角色的质量、跳跃冲量、台阶高度、可走表面的最小法线 Y 分量、牵引/空中控制、人群邻居搜索半径，以及角色和线性刚体各自的接触摩擦。 |
 | [physics.json](../config/physics.json) | 默认重力、胶囊尺寸、肢体求解子步频率与迭代数、弹簧质量、刚度、阻尼和行程。场景中已显式赋值的物体可以拥有自己的参数。 |
 | [skinned_lod.json](../config/skinned_lod.json) | 蒙皮几何 LOD 的屏幕投影跨度阈值（像素）、光线几何参与距离（世界单位）。场景组件 `render.skinned_lod` 可覆盖。 |
-| [toon.json](../config/toon.json) | 新角色场景的描边模式与宽度（像素）、光向角（度）、明暗阈值，以及图像边缘深度阈值和几何描边深度偏移。Citadel 建场时会关闭默认的全图 image 描边。 |
+| [toon.json](../config/toon.json) | 新角色场景的描边模式与宽度（像素）、光向角（度）、明暗阈值，以及图像边缘深度阈值和几何描边深度偏移。Citadel 建场时会关闭角色默认的 image 模式。 |
 | [hair.json](../config/hair.json) | 新建发丝场景的风、刚度和头部运动开关。运行中可用 `hair` 命令调整。 |
 | [audio.json](../config/audio.json) | 引擎启动时使用的最大并发声部与初始总音量，音量范围为 0 到 1。 |
 | [capture.json](../config/capture.json) | CLI 离线截图与录制的默认宽高、预热帧数、帧率、时长及第二视图偏航角，显式 CLI 参数优先。 |

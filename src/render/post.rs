@@ -139,7 +139,7 @@ pub(crate) struct TemporalFrame {
     previous_regions: Option<Arc<RegionHistory>>,
     changed_region_assets: std::collections::BTreeSet<Id>,
     key: u64,
-    color_key: u64,
+    color_generation: u64,
     pub jitter: [f32; 2],
     pub(crate) jitter_delta: [f32; 2],
     pub(super) output_extent: [u32; 2],
@@ -415,6 +415,7 @@ pub(crate) struct Sequence {
     previous: Option<Previous>,
     deformation: Option<PreviousDeformation>,
     generation: u64,
+    color_generation: u64,
     sample: usize,
 }
 
@@ -537,8 +538,9 @@ impl Sequence {
         let color_revision = technique.color_revision(&view.scene);
         let reset_color =
             previous.is_none_or(|prior| technique.color_revision(&prior.scene) != color_revision);
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
-        std::hash::Hash::hash(&(key, color_revision), &mut hash);
+        if reset_color {
+            self.color_generation = self.color_generation.wrapping_add(1);
+        }
         let regions = RegionHistory::capture(view, previous);
         let mut changed_region_assets = std::collections::BTreeSet::new();
         if let Some(old) = previous
@@ -562,7 +564,7 @@ impl Sequence {
             regions: regions.clone(),
             previous_regions: previous.map(|p| p.regions.clone()),
             key,
-            color_key: std::hash::Hasher::finish(&hash),
+            color_generation: self.color_generation,
             jitter,
             jitter_delta: previous.map_or([0.; 2], |old| {
                 [old.jitter[0] - jitter[0], old.jitter[1] - jitter[1]]
@@ -633,6 +635,7 @@ mod tests {
     fn regional_identity_directory_resolves_collisions_and_duplicate_tags() -> Result<()> {
         use crate::scene::regions::{Proxy, ProxyBlock};
         let row = |id, mesh| Proxy {
+            appearance: Default::default(),
             id,
             mesh,
             model: glam::Mat4::IDENTITY,
@@ -669,6 +672,7 @@ mod tests {
         settings.select(Mode::Taa);
         let mut snapshot = Snapshot::new(&world, Camera::default(), [96, 96], Default::default())?;
         let proxy = |id, x| Proxy {
+            appearance: Default::default(),
             interest_cell: None,
             id,
             mesh: 7,
@@ -721,7 +725,8 @@ mod tests {
                 .unwrap();
             assert!(present.parents.contains(&resolve));
             assert_eq!(plan.graph().resources[output.0].0, "Temporal AA color");
-            Ok((frame.key, frame.jitter))
+            let history = plan.graph().passes[resolve].op.program().unwrap().bindings[4].0;
+            Ok((frame.key, frame.jitter, plan.graph().histories[&history]))
         };
         let camera = Camera::default();
         let first = build(camera, [128, 80])?;
@@ -732,6 +737,7 @@ mod tests {
         moved.look(2., 0.);
         let cut = build(moved, [128, 80])?;
         assert_ne!(cut.0, second.0);
+        assert_eq!(cut.2, second.2);
         assert_eq!(cut.1, first.1);
         let resized = build(moved, [130, 81])?;
         assert_ne!(resized.0, cut.0);
@@ -794,6 +800,24 @@ mod tests {
         let filtered = change(&samples[1]);
         println!("Accumulated RGB change: {raw} without history, {filtered} with TAA");
         assert!(filtered < raw * 4 / 5, "filtered={filtered}, raw={raw}");
+        // Skip rendering the first frame after a cut. The following frame has
+        // valid surface motion but must still reject the old GPU color generation.
+        settings.reset();
+        let mut cut =
+            extractor.snapshot(&world, Camera::default(), [173, 101], Default::default())?;
+        sequence.assign(settings, &technique, &mut cut);
+        sequence.assign(settings, &technique, &mut cut);
+        assert!(!cut.temporal.as_ref().unwrap().reset);
+        let filtered = gpu
+            .execute(technique.build(&cut)?.compile()?, &pool)?
+            .pixels;
+        let cold = raw_gpu
+            .execute(technique.build(&cut)?.compile()?, &pool)?
+            .pixels;
+        assert_eq!(
+            filtered, cold,
+            "a skipped reset must reject stale TAA samples"
+        );
         Ok(())
     }
 
@@ -924,7 +948,7 @@ mod tests {
                 graph.passes.truncate(index);
                 graph.resources.truncate(output.0);
                 graph.local_buffers.retain(|r| r.0 < output.0);
-                graph.retained_capacity.retain(|r| r.0 < output.0);
+                graph.retained_capacity.retain(|r, _| r.0 < output.0);
                 let readback = graph.resource(
                     "NGX motion image readback",
                     crate::rdg::Storage::Buffer {
@@ -1077,6 +1101,7 @@ mod tests {
         snap1.region_proxies = Arc::new(vec![crate::scene::regions::ProxyBlock::new(
             [0; 2],
             [Proxy {
+                appearance: Default::default(),
                 interest_cell: Some([1024., -512.]),
                 id: (1u64 << 48) + 42,
                 mesh: 1,

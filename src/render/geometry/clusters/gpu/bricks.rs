@@ -27,6 +27,7 @@ pub(super) struct SoftwareRaster {
     triangle_depth: Resource,
     pub(super) winners: Resource,
     ranges: Resource,
+    job_hits: bool,
     metrics: Option<Resource>,
 }
 
@@ -34,7 +35,7 @@ impl SoftwareRaster {
     pub fn new(
         g: &mut FrameGraph,
         t: &crate::render::visibility::VisibilityTargets,
-        ranges: Resource,
+        ranges: Option<Resource>,
         compare: bool,
     ) -> Self {
         let [w, h] = g.extent;
@@ -54,7 +55,8 @@ impl SoftwareRaster {
         Self {
             triangle_depth: t.depth,
             winners,
-            ranges,
+            job_hits: ranges.is_none(),
+            ranges: ranges.unwrap_or_else(|| g.input("Visible-job voxel addressing", vec![0; 16])),
             metrics: compare
                 .then(|| g.input("Voxel software raster counters", vec![0; 4 * METRICS.len()])),
         }
@@ -80,7 +82,8 @@ impl SoftwareRaster {
         } else {
             spirv!("brick_raster.comp")
         };
-        for (push, offset) in jobs.dispatches() {
+        for (mut push, offset) in jobs.dispatches() {
+            push.extend_from_slice(&u32::from(self.job_hits).to_ne_bytes());
             g.pass_in(
                 PassPhase::Raster,
                 if jobs.post {
@@ -110,23 +113,43 @@ impl SoftwareRaster {
         let ids = g.local_buffer("Resolved voxel visibility", pixels * 8);
         let depth = g.local_buffer("Resolved voxel depth", pixels * 4);
         let sample = Access::ComputeSample;
+        let resolve = if !self.job_hits {
+            compute(
+                spirv!("brick_resolve.comp"),
+                &[
+                    (t.ids, sample),
+                    (self.winners, R),
+                    (self.ranges, R),
+                    (scene.instances, R),
+                    (ids, W),
+                    (depth, W),
+                    (t.depth, sample),
+                ],
+                vec![],
+            )
+        } else {
+            compute(
+                spirv!("brick_resolve_job.comp"),
+                &[
+                    (scene.assets, R),
+                    (scene.instances, R),
+                    (scene.view, R),
+                    (jobs[0].items, R),
+                    (scene.palette.expect("brick assets have a palette"), R),
+                    (self.winners, R),
+                    (t.ids, sample),
+                    (t.depth, sample),
+                    (ids, W),
+                    (depth, W),
+                ],
+                vec![],
+            )
+        };
         g.pass_in(
             PassPhase::Raster,
             "Final voxel brick visibility resolve",
             Op::Compute {
-                program: compute(
-                    spirv!("brick_resolve.comp"),
-                    &[
-                        (t.ids, sample),
-                        (self.winners, R),
-                        (self.ranges, R),
-                        (scene.instances, R),
-                        (ids, W),
-                        (depth, W),
-                        (t.depth, sample),
-                    ],
-                    vec![],
-                ),
+                program: resolve,
                 groups: grid,
             },
         );

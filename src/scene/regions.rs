@@ -35,7 +35,7 @@ pub use overlays::{Changes, Override};
 use terrain::DecodedPage;
 pub use visual::{VisualAsset, VisualPart, VisualSector};
 
-pub(super) const FIRST: Id = 1 << 48;
+pub(crate) const FIRST: Id = 1 << 48;
 const PAGE_ROWS: usize = 128;
 pub const CELL: f32 = 32.;
 /// Opt-out tag for self-contained persistent rigid bodies inside walled persistent arenas
@@ -218,6 +218,7 @@ pub(super) struct LiveRow {
 pub struct Proxy {
     /// Lower XZ corner of a cell whose entire representation shares a distance cut.
     pub interest_cell: Option<[f32; 2]>,
+    pub appearance: crate::scene::Appearance,
     pub id: Id,
     pub mesh: Id,
     pub model: Mat4,
@@ -236,6 +237,7 @@ impl Proxy {
 pub struct ProxyBlock {
     pub cell: [i64; 2],
     rows: Box<[Proxy]>,
+    pub(crate) image_ink: bool,
     identities: std::sync::OnceLock<ProxyIdentities>,
 }
 
@@ -246,9 +248,11 @@ struct ProxyIdentities {
 }
 impl ProxyBlock {
     pub fn new(cell: [i64; 2], rows: impl Into<Box<[Proxy]>>) -> Arc<Self> {
+        let rows = rows.into();
         Arc::new(Self {
             cell,
-            rows: rows.into(),
+            image_ink: rows.iter().any(|r| r.appearance.image_ink()),
+            rows,
             identities: Default::default(),
         })
     }
@@ -1657,6 +1661,7 @@ impl Residency {
                     continue;
                 }
                 let p = Proxy {
+                    appearance: Default::default(),
                     interest_cell,
                     id,
                     mesh: proxy.mesh,
@@ -1722,6 +1727,12 @@ impl Residency {
                 }
                 let local = row.model(tile);
                 let p = Proxy {
+                    appearance: self
+                        .index
+                        .shared(row.prototype)
+                        .and_then(|p| p.entity.instance.as_ref())
+                        .map(|i| i.appearance)
+                        .unwrap_or_default(),
                     interest_cell,
                     id,
                     mesh: self
@@ -1749,31 +1760,37 @@ impl Residency {
             rebuild = true;
         }
         let proxy_pages = lap();
-        let dynamic_proxy = |id: Id, prototype: u32, model: Mat4, mesh: Option<Id>| {
-            if self.index.shared(prototype)?.contact_only() {
-                return None;
-            }
-            let pos = model.w_axis.truncate();
-            let cell = absolute(self.origin, tile(pos));
-            let actor = self.index.is_actor(prototype);
-            if !actor && coarse.contains(&cell) {
-                return None;
-            }
-            let interest_cell = (!actor && self.index.has_coarse(cell)).then(|| {
-                let c = cell_offset(cell, self.origin);
-                [c.x, c.z]
-            });
-            let p = Proxy {
-                id,
-                mesh: mesh.unwrap_or(self.index.shared(prototype)?.mesh),
-                model,
-                interest_cell,
+        let dynamic_proxy =
+            |id: Id, prototype: u32, model: Mat4, mesh: Option<Id>, entity: &Entity| {
+                if self.index.shared(prototype)?.contact_only() {
+                    return None;
+                }
+                let pos = model.w_axis.truncate();
+                let cell = absolute(self.origin, tile(pos));
+                let actor = self.index.is_actor(prototype);
+                if !actor && coarse.contains(&cell) {
+                    return None;
+                }
+                let interest_cell = (!actor && self.index.has_coarse(cell)).then(|| {
+                    let c = cell_offset(cell, self.origin);
+                    [c.x, c.z]
+                });
+                let p = Proxy {
+                    appearance: entity
+                        .instance
+                        .as_ref()
+                        .map(|i| i.appearance)
+                        .unwrap_or_default(),
+                    id,
+                    mesh: mesh.unwrap_or(self.index.shared(prototype)?.mesh),
+                    model,
+                    interest_cell,
+                };
+                views
+                    .iter()
+                    .any(|&eye| p.visible_from(eye, self.index.visual_radius))
+                    .then_some(p)
             };
-            views
-                .iter()
-                .any(|&eye| p.visible_from(eye, self.index.visual_radius))
-                .then_some(p)
-        };
         let mut overrides: Vec<_> = world
             .region_changes
             .near(views, self.index.visual_radius + CELL, self.origin)
@@ -1790,6 +1807,7 @@ impl Residency {
                     d.prototype,
                     model,
                     d.entity.components.get(PROXY_MESH).and_then(|m| m.as_u64()),
+                    &d.entity,
                 )
                 .map(sample_dormant)
             })
@@ -1810,6 +1828,7 @@ impl Residency {
                     row.prototype,
                     e.local,
                     world.raw_component(id, PROXY_MESH).and_then(|m| m.as_u64()),
+                    e,
                 )
             {
                 overrides.push(proxy);

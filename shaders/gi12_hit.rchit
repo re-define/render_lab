@@ -23,6 +23,8 @@ void main() {
         vec3 n=normals*b;
         result.normal=normalize(dot(n,n)>1e-10 ? n : cross(pos[1]-pos[0],pos[2]-pos[0]));
         result.uv=uv*b;
+        result.secondaryUv=result.uv;
+        result.tint=items[cut.y].appearance.x;
         result.material=cut.w;
         return;
     }

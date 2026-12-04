@@ -1,0 +1,568 @@
+{
+  "scene": "Mistwood",
+  "gpu": "RTX 5070",
+  "native_radius_m": 880,
+  "npcs": 8,
+  "target_hz": 60,
+  "warmup_excluded_target_slots": {
+    "turn": 240,
+    "tour": 60
+  },
+  "snap_target_slots": [
+    720,
+    743
+  ],
+  "notes": [
+    "Intervals between engine frame completions. Admission counts include startup.",
+    "Turn holds the eye fixed, sweeps to +90 degrees and snaps to -120 degrees at 12 s.",
+    "The TAA binding bound uses the 12th slowest resource when the color-depth binding is below the profiler reporting threshold.",
+    "Reference and fresh baseline use the same pre-change implementation. Each result is an independent run.",
+    "result-tour runs isolate the buffer and history changes before updating automatic queue selection. optimized runs include the updated scheduler. control-one-queue forces one queue on the resource changes.",
+    "Turn resource timers enabled. Tour uses pass and main timing without detailed allocation timing."
+  ],
+  "runs": {
+    "original-turn": {
+      "mode": "gpu_only",
+      "extent": [
+        1620,
+        895
+      ],
+      "admitted": 874,
+      "targets": 960,
+      "samples": 707,
+      "fps": 59.018,
+      "p95_ms": 18.583,
+      "p99_ms": 19.948,
+      "max_gap_ms": 187.497,
+      "gaps_above_60hz": 340,
+      "gaps_above_30hz": 3,
+      "gaps_above_100ms": 2,
+      "gpu_span_p95_ms": 7.144,
+      "rhi_prepare_p95_ms": 1.612,
+      "submit_p95_ms": 0.768,
+      "build_p95_ms": 4.645,
+      "device_local_peak_mib": 4214.327,
+      "max_cluster_capacity": 34430407,
+      "peak_missing_sectors": 0,
+      "peak_uncovered_cells": 0,
+      "peak_failed_pages": 0,
+      "single_queue_frames": 706,
+      "pass_p95_ms": {
+        "Order voxel jobs": 1.693,
+        "Main voxel brick visibility trace": 0.921,
+        "GPU cluster cull": 1.007
+      },
+      "snap": {
+        "max_gap_ms": 187.497,
+        "max_prepare_ms": 162.525,
+        "list_allocations": 2,
+        "max_sync_list_free_ms": 89.489,
+        "taa_color_depth_prepare_upper_bound_ms": 69.943,
+        "previous_wind_allocations": 1,
+        "peak_dirty_sun_shadow_pages": 61
+      }
+    },
+    "original-tour": {
+      "mode": "gpu_only",
+      "extent": [
+        2560,
+        1440
+      ],
+      "admitted": 2053,
+      "targets": 2160,
+      "samples": 2027,
+      "fps": 58.264,
+      "p95_ms": 23.74,
+      "p99_ms": 29.895,
+      "max_gap_ms": 317.498,
+      "gaps_above_60hz": 778,
+      "gaps_above_30hz": 14,
+      "gaps_above_100ms": 5,
+      "gpu_span_p95_ms": 15.104,
+      "rhi_prepare_p95_ms": 3.886,
+      "submit_p95_ms": 0.767,
+      "build_p95_ms": 6.244,
+      "device_local_peak_mib": 4659.29,
+      "max_cluster_capacity": 37171414,
+      "peak_missing_sectors": 0,
+      "peak_uncovered_cells": 0,
+      "peak_failed_pages": 0,
+      "single_queue_frames": 2014,
+      "pass_p95_ms": {
+        "Order voxel jobs": 3.178,
+        "Main voxel brick visibility trace": 2.823,
+        "GPU cluster cull": 2.13
+      }
+    },
+    "before-turn": {
+      "mode": "gpu_only",
+      "extent": [
+        1620,
+        895
+      ],
+      "admitted": 867,
+      "targets": 960,
+      "samples": 718,
+      "fps": 59.931,
+      "p95_ms": 18.809,
+      "p99_ms": 20.109,
+      "max_gap_ms": 66.6,
+      "gaps_above_60hz": 343,
+      "gaps_above_30hz": 2,
+      "gaps_above_100ms": 0,
+      "gpu_span_p95_ms": 7.345,
+      "rhi_prepare_p95_ms": 1.54,
+      "submit_p95_ms": 0.801,
+      "build_p95_ms": 4.335,
+      "device_local_peak_mib": 4532.185,
+      "max_cluster_capacity": 34440353,
+      "peak_missing_sectors": 0,
+      "peak_uncovered_cells": 0,
+      "peak_failed_pages": 0,
+      "single_queue_frames": 715,
+      "pass_p95_ms": {
+        "Order voxel jobs": 1.756,
+        "Main voxel brick visibility trace": 0.858,
+        "GPU cluster cull": 0.976
+      },
+      "snap": {
+        "max_gap_ms": 31.233,
+        "max_prepare_ms": 8.58,
+        "list_allocations": 0,
+        "max_sync_list_free_ms": 0.0,
+        "taa_color_depth_prepare_upper_bound_ms": 3.075,
+        "previous_wind_allocations": 1,
+        "peak_dirty_sun_shadow_pages": 61
+      }
+    },
+    "before-tour": {
+      "mode": "gpu_only",
+      "extent": [
+        2560,
+        1440
+      ],
+      "admitted": 2062,
+      "targets": 2160,
+      "samples": 2034,
+      "fps": 58.185,
+      "p95_ms": 25.549,
+      "p99_ms": 30.352,
+      "max_gap_ms": 336.938,
+      "gaps_above_60hz": 669,
+      "gaps_above_30hz": 12,
+      "gaps_above_100ms": 5,
+      "gpu_span_p95_ms": 15.424,
+      "rhi_prepare_p95_ms": 2.866,
+      "submit_p95_ms": 0.851,
+      "build_p95_ms": 5.766,
+      "device_local_peak_mib": 4823.319,
+      "max_cluster_capacity": 37193652,
+      "peak_missing_sectors": 0,
+      "peak_uncovered_cells": 0,
+      "peak_failed_pages": 0,
+      "single_queue_frames": 2023,
+      "pass_p95_ms": {
+        "Order voxel jobs": 3.151,
+        "Main voxel brick visibility trace": 2.961,
+        "GPU cluster cull": 2.245
+      }
+    },
+    "result-tour-1": {
+      "mode": "gpu_only",
+      "extent": [
+        2560,
+        1440
+      ],
+      "admitted": 2134,
+      "targets": 2160,
+      "samples": 2099,
+      "fps": 59.998,
+      "p95_ms": 29.774,
+      "p99_ms": 32.456,
+      "max_gap_ms": 34.499,
+      "gaps_above_60hz": 1019,
+      "gaps_above_30hz": 11,
+      "gaps_above_100ms": 0,
+      "gpu_span_p95_ms": 16.685,
+      "rhi_prepare_p95_ms": 1.817,
+      "submit_p95_ms": 9.802,
+      "build_p95_ms": 6.315,
+      "device_local_peak_mib": 2044.103,
+      "max_cluster_capacity": 7683228,
+      "peak_missing_sectors": 0,
+      "peak_uncovered_cells": 0,
+      "peak_failed_pages": 0,
+      "single_queue_frames": 302,
+      "pass_p95_ms": {
+        "Order voxel jobs": 3.234,
+        "Main voxel brick visibility trace": 2.799,
+        "GPU cluster cull": 2.306
+      }
+    },
+    "result-tour-2": {
+      "mode": "gpu_only",
+      "extent": [
+        2560,
+        1440
+      ],
+      "admitted": 2115,
+      "targets": 2160,
+      "samples": 2078,
+      "fps": 59.425,
+      "p95_ms": 29.834,
+      "p99_ms": 32.532,
+      "max_gap_ms": 124.992,
+      "gaps_above_60hz": 1002,
+      "gaps_above_30hz": 14,
+      "gaps_above_100ms": 5,
+      "gpu_span_p95_ms": 16.738,
+      "rhi_prepare_p95_ms": 2.011,
+      "submit_p95_ms": 9.781,
+      "build_p95_ms": 6.187,
+      "device_local_peak_mib": 2425.556,
+      "max_cluster_capacity": 7735095,
+      "peak_missing_sectors": 0,
+      "peak_uncovered_cells": 0,
+      "peak_failed_pages": 0,
+      "single_queue_frames": 211,
+      "pass_p95_ms": {
+        "Order voxel jobs": 3.116,
+        "Main voxel brick visibility trace": 2.872,
+        "GPU cluster cull": 2.164
+      }
+    },
+    "control-one-queue": {
+      "mode": "gpu_only",
+      "extent": [
+        2560,
+        1440
+      ],
+      "admitted": 2133,
+      "targets": 2160,
+      "samples": 2095,
+      "fps": 59.884,
+      "p95_ms": 22.209,
+      "p99_ms": 24.784,
+      "max_gap_ms": 87.736,
+      "gaps_above_60hz": 1022,
+      "gaps_above_30hz": 3,
+      "gaps_above_100ms": 0,
+      "gpu_span_p95_ms": 14.942,
+      "rhi_prepare_p95_ms": 1.712,
+      "submit_p95_ms": 0.434,
+      "build_p95_ms": 6.139,
+      "device_local_peak_mib": 2409.822,
+      "max_cluster_capacity": 7683228,
+      "peak_missing_sectors": 0,
+      "peak_uncovered_cells": 0,
+      "peak_failed_pages": 0,
+      "single_queue_frames": 2096,
+      "pass_p95_ms": {
+        "Order voxel jobs": 3.136,
+        "Main voxel brick visibility trace": 3.113,
+        "GPU cluster cull": 2.151
+      }
+    },
+    "optimized-turn-1": {
+      "mode": "gpu_only",
+      "extent": [
+        1620,
+        895
+      ],
+      "admitted": 949,
+      "targets": 960,
+      "samples": 719,
+      "fps": 60.003,
+      "p95_ms": 18.671,
+      "p99_ms": 20.169,
+      "max_gap_ms": 54.817,
+      "gaps_above_60hz": 350,
+      "gaps_above_30hz": 1,
+      "gaps_above_100ms": 0,
+      "gpu_span_p95_ms": 7.121,
+      "rhi_prepare_p95_ms": 1.302,
+      "submit_p95_ms": 0.523,
+      "build_p95_ms": 4.257,
+      "device_local_peak_mib": 1623.043,
+      "max_cluster_capacity": 6373315,
+      "peak_missing_sectors": 0,
+      "peak_uncovered_cells": 0,
+      "peak_failed_pages": 0,
+      "single_queue_frames": 719,
+      "pass_p95_ms": {
+        "Order voxel jobs": 1.438,
+        "Main voxel brick visibility trace": 0.869,
+        "GPU cluster cull": 1.047
+      },
+      "snap": {
+        "max_gap_ms": 18.969,
+        "max_prepare_ms": 1.549,
+        "list_allocations": 0,
+        "max_sync_list_free_ms": 0.0,
+        "taa_color_depth_prepare_upper_bound_ms": 0.006,
+        "previous_wind_allocations": 0,
+        "peak_dirty_sun_shadow_pages": 61
+      }
+    },
+    "optimized-turn-2": {
+      "mode": "gpu_only",
+      "extent": [
+        1620,
+        895
+      ],
+      "admitted": 948,
+      "targets": 960,
+      "samples": 719,
+      "fps": 60.007,
+      "p95_ms": 18.401,
+      "p99_ms": 19.367,
+      "max_gap_ms": 58.269,
+      "gaps_above_60hz": 344,
+      "gaps_above_30hz": 1,
+      "gaps_above_100ms": 0,
+      "gpu_span_p95_ms": 7.211,
+      "rhi_prepare_p95_ms": 1.313,
+      "submit_p95_ms": 0.515,
+      "build_p95_ms": 4.315,
+      "device_local_peak_mib": 1621.697,
+      "max_cluster_capacity": 6373315,
+      "peak_missing_sectors": 0,
+      "peak_uncovered_cells": 0,
+      "peak_failed_pages": 0,
+      "single_queue_frames": 718,
+      "pass_p95_ms": {
+        "Order voxel jobs": 1.503,
+        "Main voxel brick visibility trace": 0.939,
+        "GPU cluster cull": 1.072
+      },
+      "snap": {
+        "max_gap_ms": 18.452,
+        "max_prepare_ms": 1.521,
+        "list_allocations": 0,
+        "max_sync_list_free_ms": 0.0,
+        "taa_color_depth_prepare_upper_bound_ms": 0.005,
+        "previous_wind_allocations": 0,
+        "peak_dirty_sun_shadow_pages": 61
+      }
+    },
+    "optimized-turn-3": {
+      "mode": "gpu_only",
+      "extent": [
+        1620,
+        895
+      ],
+      "admitted": 949,
+      "targets": 960,
+      "samples": 719,
+      "fps": 60.011,
+      "p95_ms": 29.501,
+      "p99_ms": 30.492,
+      "max_gap_ms": 43.332,
+      "gaps_above_60hz": 77,
+      "gaps_above_30hz": 1,
+      "gaps_above_100ms": 0,
+      "gpu_span_p95_ms": 7.015,
+      "rhi_prepare_p95_ms": 1.259,
+      "submit_p95_ms": 0.437,
+      "build_p95_ms": 4.885,
+      "device_local_peak_mib": 1623.714,
+      "max_cluster_capacity": 6373316,
+      "peak_missing_sectors": 0,
+      "peak_uncovered_cells": 0,
+      "peak_failed_pages": 0,
+      "single_queue_frames": 719,
+      "pass_p95_ms": {
+        "Order voxel jobs": 1.72,
+        "Main voxel brick visibility trace": 0.901,
+        "GPU cluster cull": 1.021
+      },
+      "snap": {
+        "max_gap_ms": 29.749,
+        "max_prepare_ms": 1.37,
+        "list_allocations": 0,
+        "max_sync_list_free_ms": 0.0,
+        "taa_color_depth_prepare_upper_bound_ms": 0.004,
+        "previous_wind_allocations": 0,
+        "peak_dirty_sun_shadow_pages": 61
+      }
+    },
+    "optimized-tour-1": {
+      "mode": "gpu_only",
+      "extent": [
+        2560,
+        1440
+      ],
+      "admitted": 2132,
+      "targets": 2160,
+      "samples": 2099,
+      "fps": 60.022,
+      "p95_ms": 22.46,
+      "p99_ms": 25.449,
+      "max_gap_ms": 36.009,
+      "gaps_above_60hz": 1031,
+      "gaps_above_30hz": 1,
+      "gaps_above_100ms": 0,
+      "gpu_span_p95_ms": 15.159,
+      "rhi_prepare_p95_ms": 1.908,
+      "submit_p95_ms": 0.523,
+      "build_p95_ms": 6.229,
+      "device_local_peak_mib": 2045.465,
+      "max_cluster_capacity": 7681500,
+      "peak_missing_sectors": 0,
+      "peak_uncovered_cells": 0,
+      "peak_failed_pages": 0,
+      "single_queue_frames": 2091,
+      "pass_p95_ms": {
+        "Order voxel jobs": 3.272,
+        "Main voxel brick visibility trace": 3.038,
+        "GPU cluster cull": 2.272
+      }
+    },
+    "optimized-tour-2": {
+      "mode": "gpu_only",
+      "extent": [
+        2560,
+        1440
+      ],
+      "admitted": 2132,
+      "targets": 2160,
+      "samples": 2099,
+      "fps": 60.013,
+      "p95_ms": 22.623,
+      "p99_ms": 28.111,
+      "max_gap_ms": 34.275,
+      "gaps_above_60hz": 954,
+      "gaps_above_30hz": 1,
+      "gaps_above_100ms": 0,
+      "gpu_span_p95_ms": 15.568,
+      "rhi_prepare_p95_ms": 1.666,
+      "submit_p95_ms": 0.543,
+      "build_p95_ms": 6.241,
+      "device_local_peak_mib": 2043.637,
+      "max_cluster_capacity": 7667626,
+      "peak_missing_sectors": 0,
+      "peak_uncovered_cells": 0,
+      "peak_failed_pages": 0,
+      "single_queue_frames": 2090,
+      "pass_p95_ms": {
+        "Order voxel jobs": 3.29,
+        "Main voxel brick visibility trace": 3.382,
+        "GPU cluster cull": 2.243
+      }
+    },
+    "optimized-present": {
+      "mode": "present",
+      "extent": [
+        1620,
+        895
+      ],
+      "admitted": 942,
+      "targets": 960,
+      "samples": 719,
+      "fps": 60.006,
+      "p95_ms": 18.37,
+      "p99_ms": 19.105,
+      "max_gap_ms": 21.514,
+      "gaps_above_60hz": 355,
+      "gaps_above_30hz": 0,
+      "gaps_above_100ms": 0,
+      "gpu_span_p95_ms": 6.391,
+      "rhi_prepare_p95_ms": 1.354,
+      "submit_p95_ms": 0.516,
+      "build_p95_ms": 4.139,
+      "device_local_peak_mib": 1590.583,
+      "max_cluster_capacity": 6373316,
+      "peak_missing_sectors": 0,
+      "peak_uncovered_cells": 0,
+      "peak_failed_pages": 0,
+      "single_queue_frames": 720,
+      "pass_p95_ms": {
+        "Order voxel jobs": 1.045,
+        "Main voxel brick visibility trace": 0.755,
+        "GPU cluster cull": 0.908
+      },
+      "snap": {
+        "max_gap_ms": 19.662,
+        "max_prepare_ms": 1.565,
+        "list_allocations": 0,
+        "max_sync_list_free_ms": 0.0,
+        "taa_color_depth_prepare_upper_bound_ms": 0.005,
+        "previous_wind_allocations": 0,
+        "peak_dirty_sun_shadow_pages": 61
+      }
+    },
+    "shipping-turn": {
+      "mode": "gpu_only",
+      "extent": [
+        1620,
+        895
+      ],
+      "admitted": 948,
+      "targets": 960,
+      "samples": 719,
+      "fps": 59.999,
+      "p95_ms": 18.358,
+      "p99_ms": 19.242,
+      "max_gap_ms": 56.256,
+      "gaps_above_60hz": 370,
+      "gaps_above_30hz": 1,
+      "gaps_above_100ms": 0,
+      "gpu_span_p95_ms": 7.001,
+      "rhi_prepare_p95_ms": 1.347,
+      "submit_p95_ms": 0.473,
+      "build_p95_ms": 4.037,
+      "device_local_peak_mib": 1623.033,
+      "max_cluster_capacity": 6373315,
+      "peak_missing_sectors": 0,
+      "peak_uncovered_cells": 0,
+      "peak_failed_pages": 0,
+      "single_queue_frames": 719,
+      "pass_p95_ms": {
+        "Order voxel jobs": 1.395,
+        "Main voxel brick visibility trace": 0.921,
+        "GPU cluster cull": 0.971
+      },
+      "snap": {
+        "max_gap_ms": 17.898,
+        "max_prepare_ms": 1.607,
+        "list_allocations": 0,
+        "max_sync_list_free_ms": 0.0,
+        "taa_color_depth_prepare_upper_bound_ms": 0.006,
+        "previous_wind_allocations": 0,
+        "peak_dirty_sun_shadow_pages": 61
+      }
+    },
+    "shipping-tour": {
+      "mode": "gpu_only",
+      "extent": [
+        2560,
+        1440
+      ],
+      "admitted": 2134,
+      "targets": 2160,
+      "samples": 2099,
+      "fps": 60.013,
+      "p95_ms": 21.987,
+      "p99_ms": 25.086,
+      "max_gap_ms": 29.972,
+      "gaps_above_60hz": 1030,
+      "gaps_above_30hz": 0,
+      "gaps_above_100ms": 0,
+      "gpu_span_p95_ms": 14.312,
+      "rhi_prepare_p95_ms": 1.688,
+      "submit_p95_ms": 0.483,
+      "build_p95_ms": 5.225,
+      "device_local_peak_mib": 2045.614,
+      "max_cluster_capacity": 7683228,
+      "peak_missing_sectors": 0,
+      "peak_uncovered_cells": 0,
+      "peak_failed_pages": 0,
+      "single_queue_frames": 2088,
+      "pass_p95_ms": {
+        "Order voxel jobs": 2.835,
+        "Main voxel brick visibility trace": 3.045,
+        "GPU cluster cull": 2.073
+      }
+    }
+  }
+}

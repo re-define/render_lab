@@ -1,5 +1,5 @@
 //! Render/RHI hand-off and completion queues for the primary and offscreen views.
-use super::{FrameResult, Input};
+use super::{FrameResult, FrameTarget, Input};
 use crate::{
     render::{FramePlan, post},
     rhi::{Backend, Frame, ManagedMemory, RayCapabilities},
@@ -72,7 +72,7 @@ impl Completions {
 
 struct Submission {
     plan: FramePlan,
-    window: Option<isize>,
+    target: FrameTarget,
     secondary: bool,
 }
 
@@ -223,10 +223,10 @@ fn run_rhi(
         match incoming {
             Ok(Submission {
                 plan,
-                window,
+                target,
                 secondary,
             }) => {
-                if window.is_none() {
+                if matches!(target, FrameTarget::Readback) {
                     while let Some(frame) = backend.retire_next() {
                         if report(frame, false) {
                             return;
@@ -244,9 +244,12 @@ fn run_rhi(
                     );
                     continue;
                 }
-                let result = match window {
-                    Some(window) => backend.enqueue(plan, &shared.pool, window),
-                    None => backend.execute(plan, &shared.pool).map(Some),
+                let result = match target {
+                    FrameTarget::Window { handle, .. } => {
+                        backend.enqueue(plan, &shared.pool, handle)
+                    }
+                    FrameTarget::GpuOnly => backend.enqueue(plan, &shared.pool, None),
+                    FrameTarget::Readback => backend.execute(plan, &shared.pool).map(Some),
                 };
                 let terminal = match result {
                     Ok(Some(frame)) => report(Ok(frame), secondary),
@@ -316,7 +319,11 @@ fn run_render(
         frame.snapshot.ray_caps = ray_caps;
         let secondary = frame.secondary.map(|view| {
             (
-                frame.snapshot.for_camera(view.camera, view.extent),
+                {
+                    let mut snapshot = frame.snapshot.for_camera(view.camera, view.extent);
+                    snapshot.selected = view.selected.map(|v| v.id);
+                    snapshot
+                },
                 view.post,
             )
         });
@@ -326,18 +333,25 @@ fn run_render(
         let views = std::iter::once((frame.snapshot, frame.post)).chain(secondary);
         for ((mut snapshot, settings), temporal) in views.zip(&mut sequences) {
             let secondary = snapshot.secondary_view;
-            let window = frame.window.filter(|_| !secondary);
+            let target = if secondary {
+                FrameTarget::Readback
+            } else {
+                frame.target
+            };
             temporal.assign(settings, &frame.technique, &mut snapshot);
             let result = shared.pool.install(|| {
                 let started = Instant::now();
                 let mut graph = frame.technique.build(&snapshot)?;
-                if window.is_some() {
+                if let FrameTarget::Window { capture, .. } = target {
                     let output = graph.present()?;
-                    if frame.readback {
+                    if capture {
                         graph.pass("Capture recording", crate::rdg::Op::HostRead(output));
                     }
                 }
-                let mut plan = graph.compile_with(Some(&mut compilers[usize::from(secondary)]))?;
+                let mut plan = graph.compile_with(
+                    Some(&mut compilers[usize::from(secondary)]),
+                    matches!(target, FrameTarget::GpuOnly),
+                )?;
                 plan.stamp = frame.stamp;
                 // Include finalizing skin batches, output validation and view products in build time.
                 plan.build_ms =
@@ -354,7 +368,7 @@ fn run_render(
                     if out
                         .send(Submission {
                             plan,
-                            window,
+                            target,
                             secondary,
                         })
                         .is_err()

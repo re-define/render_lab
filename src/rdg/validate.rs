@@ -317,10 +317,10 @@ impl Graph {
                 "incompatible draw attachments"
             );
         }
-        if let Op::Present(r) = p.op {
+        if let Op::Present(r) | Op::ExportBuffer(r) = p.op {
             ensure!(
                 matches!(self.resources.get(r.0), Some((_, Storage::Buffer { .. }))),
-                "presentation needs a pixel buffer"
+                "device output needs a buffer"
             );
         }
         if let Op::Counters {

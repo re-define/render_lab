@@ -447,6 +447,7 @@ mod tests {
     #[test]
     fn distant_gait_moves_without_a_physics_body_and_meets_the_near_pose() {
         let authored = Proxy {
+            appearance: Default::default(),
             id: 5500137,
             mesh: tag(2, 0.375),
             model: Mat4::from_rotation_translation(

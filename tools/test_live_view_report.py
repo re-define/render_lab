@@ -12,6 +12,15 @@ def viewport_frame(i):
 
 
 class LiveViewTests(unittest.TestCase):
+    def test_input_cadence_separates_retired_frames_from_overlapping_frames(self):
+        frames = [viewport_frame(i) for i in range(3)]
+        frames[0]["cpu_us"]["retired"] = 4_000
+        frames[1]["cpu_us"]["retired"] = 21_000
+        report = window_stats(frames, {})
+        self.assertEqual(report["accepted_tick_interval_ms"]["median"], 10)
+        self.assertEqual(report["idle_after_prior_retirement_ms"]["median"], 3)
+        self.assertEqual(report["idle_after_prior_retirement_ms"]["max"], 6)
+
     def test_display_feedback_and_cpu_submissions_have_independent_denominators(self):
         frames = [viewport_frame(i) for i in range(6)]
         reports = {i: {"first_pixel_out_ns": t, "clock": 7, "domain": 1, "chain": chain}

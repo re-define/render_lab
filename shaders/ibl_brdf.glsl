@@ -1,9 +1,12 @@
-vec3 environmentLighting(vec3 albedo,vec3 n,vec3 v,vec2 params) {
+#include "pbr_model.glsl"
+vec3 environmentLighting(vec3 albedo,vec3 n,vec3 v,vec2 params,float transmission) {
     float metal=clamp(params.x,0.0,1.0), roughness=clamp(params.y,0.0,1.0);
     float nv=clamp(dot(n,v),0.001,1.0);
-    vec3 f0=mix(vec3(0.04),albedo,metal);
-    vec3 f=f0+(max(vec3(1.0-roughness),f0)-f0)*pow(1.0-nv,5.0);
-    vec3 diffuse=iblSample(0u,n)*albedo*(1.0-f)*(1.0-metal);
+    vec3 f0=surfaceF0(albedo,metal);
+    vec3 f=diffuseFresnel(f0,roughness,nv);
+    vec3 irradiance=iblSample(0u,n);
+    if(transmission>0.) irradiance=mix(irradiance,iblSample(0u,-n),transmission);
+    vec3 diffuse=irradiance*albedo*(1.0-f)*(1.0-metal);
     vec3 reflection=reflect(-v,n);
     float level=roughness*6.0;
     uint lo=uint(level), hi=min(lo+1u,6u);

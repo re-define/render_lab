@@ -89,6 +89,12 @@ impl SceneExtractor {
             let index = old.and_then(|(_, _, index)| index);
             if index.is_some() || new.is_some() {
                 scene.stats.instances_updated += usize::from(new.is_some());
+                if index.is_some_and(|i| scene.instances[i].appearance.image_ink()) {
+                    scene.image_inks -= 1;
+                }
+                if new.as_ref().is_some_and(|i| i.appearance.image_ink()) {
+                    scene.image_inks += 1;
+                }
                 rows.push((id, index, new));
             }
         }

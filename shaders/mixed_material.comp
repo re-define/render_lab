@@ -5,7 +5,7 @@
 #ifndef LDR_OUTPUT
 #define HDR_OUTPUT
 #endif
-#define RESOLVE_BINDING_BYTES 52
+#define RESOLVE_BINDING_BYTES 56
 #include "resolve.glsl"
 #include "restir_types.glsl"
 #define IBL_TABLES 8
@@ -21,17 +21,30 @@ layout(set=0,binding=11,std430) readonly buffer PointLightControls {
 };
 
 layout(binding=12,std430) readonly buffer Indirect { vec4 indirectLight[]; };
+#define SCENE_LIGHT_BINDING 13
+#include "scene_lights.glsl"
 vec3 shadeLighting(uint pixel, vec3 albedo, vec3 position, vec3 n, vec3 v, Instance obj) {
     if((obj.tex.w&LIGHT_EMITTER)!=0u) return albedo*4.0;
     vec3 bounce=pixel<indirectLight.length() ? indirectLight[pixel].rgb*(directControls.x>0. ? directControls.x : 1.) : vec3(0);
     vec3 lighting=directControls.x>0.0 ? direct[pixel].color.rgb*directControls.x : vec3(0);
+    float transmission=0.;
 #ifdef CEL
     float energy=luma(lighting);
     float band=energy<0.18 ? 0.07 : energy<0.65 ? 0.40 : 0.84;
     lighting *= band/max(0.04,energy);
 #else
-    lighting*=1.-obj.params.x;
+    transmission=obj.params.w;
+    lighting*=(1.-obj.params.x)*(1.-transmission);
+    if(transmission>0.) {
+        vec3 scatter=vec3(0);
+        for(uint i=0u;i<lightHeader.x;++i) {
+            vec3 L; float distanceToLight;
+            vec3 irradiance=lightAt(lights[i],position,L,distanceToLight);
+            scatter+=irradiance*max(-dot(n,L),0.);
+        }
+        lighting+=scatter*(transmission*(1.-obj.params.x)/3.14159265);
+    }
 #endif
-    vec3 environment=controls.x>0. ? environmentLighting(albedo,n,v,obj.params.xy)*controls.x : vec3(0);
+    vec3 environment=controls.x>0. ? environmentLighting(albedo,n,v,obj.params.xy,transmission)*controls.x : vec3(0);
     return albedo*lighting+pbrDiffuse(albedo,obj.params.xy,dot(n,v))*bounce+environment;
 }

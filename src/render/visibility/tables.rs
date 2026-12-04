@@ -16,14 +16,16 @@ use glam::Mat4;
 #[derive(Default)]
 pub(super) struct OrdinarySlots {
     // [model slot, material slot, flags, override index], followed by geometry addresses.
-    draws: Vec<[[u32; 4]; 2]>,
+    draws: Vec<[[u32; 4]; 3]>,
     overrides: Vec<[u32; 20]>,
     placed_models: Vec<[f32; 16]>,
 }
 
 impl SurfaceRecords {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn register_scene(
         &mut self,
+        g: &mut FrameGraph,
         materials: &mut MaterialBindings,
         s: &Snapshot,
         i: &RenderInstance,
@@ -44,7 +46,8 @@ impl SurfaceRecords {
             self.placed_model(instance.model)?
         };
         let refs = self.geometry_addresses(geometry)?;
-        let flags = std::mem::take(&mut instance.tex[3]);
+        let flags = instance.tex[3];
+        instance.tex[3] &= 0xffff0000;
         let payload = &bytemuck::bytes_of(&instance)[SurfaceInstance::MATERIAL_OFFSET..];
         let extra = if payload == materials.material_rows(s)?.record(slot) {
             u32::MAX
@@ -62,9 +65,18 @@ impl SurfaceRecords {
             let (history, source) = motion.context("missing temporal surface registration")?;
             table.register(history, source)?;
         }
-        self.ordinary
-            .draws
-            .push([[model_slot, slot.try_into()?, flags, extra], refs]);
+        let mut appearance = i.appearance.gpu(i.id);
+        let mesh = &s.scene.meshes[&i.mesh];
+        if let Some(buffer) = mesh.surface_buffer(g) {
+            let slot = self.address(buffer)? + 1;
+            ensure!(slot < 1 << 26, "surface attribute address overflow");
+            appearance[3] |= slot << 5 | (u32::from(i.is_skinned()) << 31);
+        }
+        self.ordinary.draws.push([
+            [model_slot, slot.try_into()?, flags, extra],
+            refs,
+            appearance,
+        ]);
         Ok(id)
     }
     fn placed_model(&mut self, model: [f32; 16]) -> Result<u32> {

@@ -546,6 +546,7 @@ pub(super) struct Buffer {
     pub(super) class: Class,
     pub prefer_local: bool,
     pub prefer_host_cached: bool,
+    pub(super) retain_on_gap: bool,
     pub address: u64,
     pub table: Option<crate::rdg::rows::Rows>,
     // An unchanged source can be reused only if it initialized the entire visible range.
@@ -672,6 +673,7 @@ impl Buffer {
                 allocation: Default::default(),
                 prefer_local,
                 prefer_host_cached,
+                retain_on_gap: false,
                 class: tag.class,
                 address: 0,
                 table: None,
@@ -718,25 +720,34 @@ impl Buffer {
         self.backing.used
     }
     pub fn mapped<T>(&mut self, f: impl FnOnce(&mut [u8]) -> Result<T>) -> Result<T> {
+        self.mapped_prefix(self.size as usize, f)
+    }
+
+    pub(super) fn mapped_prefix<T>(
+        &mut self,
+        bytes: usize,
+        f: impl FnOnce(&mut [u8]) -> Result<T>,
+    ) -> Result<T> {
+        ensure!(bytes as u64 <= self.size, "mapping exceeds buffer capacity");
+        if bytes == 0 {
+            return f(&mut []);
+        }
         unsafe {
             if self.allocation.pooled {
                 // This Buffer exclusively owns this bound interval until after its last GPU use.
                 let data = self
                     .backing
-                    .host_slice(self.allocation.offset, self.size as usize)
+                    .host_slice(self.allocation.offset, bytes)
                     .context("buffer block is not host visible")?;
                 return f(data);
             }
             let ptr = self.gpu.dev.map_memory(
                 self.backing.memory,
                 0,
-                self.size,
+                bytes as u64,
                 vk::MemoryMapFlags::empty(),
             )?;
-            let res = f(std::slice::from_raw_parts_mut(
-                ptr.cast(),
-                self.size as usize,
-            ));
+            let res = f(std::slice::from_raw_parts_mut(ptr.cast(), bytes));
             self.gpu.dev.unmap_memory(self.backing.memory);
             res
         }

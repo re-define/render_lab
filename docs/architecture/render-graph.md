@@ -8,7 +8,7 @@
 
 - 一个 dispatch 列出着色器、按 binding 编号顺序排列的资源与访问模式，以及 push 常量。编译器缓存静态 SPIR-V 的反射信息，检查入口、阶段、描述符集合、缓冲或图像类别、格式、读写方向与 push 范围。原子读改写要求读写权限。同一次派发先初始化再读取的工作区可声明为 `ComputeWriteThenRead`，着色器自身须保证先写后读的顺序。[反射](../../src/rdg/spirv.rs) · [校验](../../src/rdg/validate.rs)
 - 缓冲可声明字节区间，图像视图可限定 mip 和数组层。编译器跟踪相交区间的冲突、初始化和布局，互不相交的写入可以独立进行。写入部分缓冲后的整段读取仍需覆盖所有字节的有效来源。[区间与屏障](../../src/rdg/ranges.rs)
-- 帧编译保留呈现、读回、计数器、历史写入和显式外部副作用，从这些节点反向保留依赖。没有消费者的临时工作可被裁剪。相同结构可以复用调度模板；当前资源规格、子区间和命令仍参与匹配。可设置 `RENDER_LAB_REFERENCE_RDG=1` 比较参考路径。[存活分析](../../src/rdg/liveness.rs) · [模板匹配](../../src/rdg/schedule_cache.rs)
+- 帧编译保留呈现、设备端缓冲输出、读回、计数器、历史写入和显式外部副作用，从这些节点反向保留依赖。离屏吞吐测试用设备端缓冲输出保留最终着色链。没有消费者的临时工作可被裁剪。相同结构可以复用调度模板，当前资源规格、子区间和命令仍参与匹配。可设置 `RENDER_LAB_REFERENCE_RDG=1` 比较参考路径。[存活分析](../../src/rdg/liveness.rs) · [模板匹配](../../src/rdg/schedule_cache.rs) · [吞吐测试](../../examples/render_throughput.rs)
 
 ## 准备和执行
 
@@ -18,7 +18,7 @@ RHI 为图资源准备内存、描述符堆和管线。瞬态缓冲和图像按�
 
 有些工作缓冲每帧的逻辑字节数会随可见实例数量变化。生产者可对普通瞬态缓冲调用 `Graph::retain_buffer_capacity(resource)`。每个帧槽在上一次使用结束后才能复用自己的分配。设备用途和放置要求必须匹配，着色器描述符绑定本帧的逻辑范围。保留物理容量不赋予内容跨帧有效性，追加列表每帧仍重置头部。标记的缓冲独占其绑定范围，分配出现内存压力时可按精确尺寸重试。当前使用者是当帧和前帧的蒙皮池，以及五个簇工作列表。[图接口](../../src/rdg.rs) · [分档及缩容](../../src/rhi/slot.rs) · [RHI 配置](../configuration.md)
 
-GPU 时间戳为队列成本估计提供历史样本。调度器比较独立计算带来的收益和交接开销，按显式依赖生成信号量等待与屏障。设备支持决定能否使用独立队列、内联查询、光追管线与硬件簇加速结构。Vulkan 后端检查网格着色器、描述符堆等必需特性，ReSTIR 在设备已启用的遍历方式中选择。[设备能力](../../src/rhi/device.rs) · [队列](../../src/rhi/queues.rs) · [光线策略](../../src/experiments/restir.rs)
+队列成本估计使用 GPU 各 pass 的时间戳和 RHI 线程提交 Vulkan 批次的实测耗时。额外批次的 CPU 开销按视图平滑，单队列运行期间逐步回到初始估计，以便后续负载重新尝试并行。调度器比较独立计算带来的收益和交接开销，按显式依赖生成信号量等待与屏障。设备支持决定能否使用独立队列、内联查询、光追管线与硬件簇加速结构。Vulkan 后端检查网格着色器、描述符堆等必需特性，ReSTIR 在设备已启用的遍历方式中选择。[设备能力](../../src/rhi/device.rs) · [队列](../../src/rhi/queues.rs) · [光线策略](../../src/experiments/restir.rs)
 
 ## 驻留资源怎样跨帧交接
 
@@ -44,3 +44,5 @@ let state = RasterState {
 ## 观察一帧
 
 控制台 `rdg` 显示 pass 及依赖，`timeline target/trace.json` 导出带 GPU 时间戳的 trace，`memory alloc` 和 `memory driver` 分别检查本引擎分配与驱动视角。查找瓶颈时同时比对 CPU 构图、RHI 准备、GPU 时间和呈现等待。Citadel 的着色方式和通用页预算分别来自两个模块文件。[控制台](../../src/console.rs) · [时间线](../../src/rhi/timeline.rs) · [Citadel 配置](../../config/citadel.json) · [流送配置](../../config/streaming.json)
+
+设置环境变量 `RENDER_LAB_PROFILE_GRAPH=1` 后，巡游基准的逐帧 JSON 附带 `build_stages_us`。几何分页总耗时包含目录核对、Streamer 的选择、复制登记和各资产页表绑定，父项与子项不可相加。需要所有页的消费者可以绑定完整地址表，虚拟几何只为本帧细层引用的页登记资源。待上传页在选择时登记复制依赖，旧帧的 lease 由渲染驻留对象和 RHI 持有。模板失效帧还记录首次结构差异和资源、pass 数量变化。正式吞吐测试在关闭该变量的独立进程中进行。[构图计时](../../src/render/pipeline/frame_graph.rs) · [驻留绑定](../../src/render/pipeline/stream_resources.rs) · [几何页目录](../../src/render/geometry/clusters/paging/catalog.rs) · [基准入口](../../examples/render_throughput.rs)

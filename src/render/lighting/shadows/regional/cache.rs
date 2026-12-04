@@ -234,7 +234,6 @@ mod tests {
         let source = RegionalCasters::new(
             cfg,
             [(1, mesh)].into(),
-            Default::default(),
             [(mesh, Arc::new(crate::assets::primitives::cube()))].into(),
             32,
         )?;
@@ -249,6 +248,7 @@ mod tests {
             ProxyBlock::new(
                 [0; 2],
                 [Proxy {
+                    appearance: Default::default(),
                     id,
                     mesh: 1,
                     model: Mat4::from_translation(Vec3::X * x),

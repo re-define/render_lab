@@ -36,6 +36,7 @@ impl Graph {
                     graph.passes[i].op,
                     Op::CopyImportedBuffer { .. }
                         | Op::HostRead(_)
+                        | Op::ExportBuffer(_)
                         | Op::Counters { .. }
                         | Op::Present(_)
                         | Op::Dlss(_)
@@ -194,6 +195,22 @@ mod tests {
             );
         }
         assert!(g.compile_frame().is_err());
+    }
+
+    #[test]
+    fn exporting_a_buffer_keeps_its_writer_without_a_host_read() -> Result<()> {
+        let mut g = Graph::new([1, 1]);
+        let out = g.input("out", vec![0; 4]);
+        let dead = g.input("dead", vec![0; 4]);
+        compute(&mut g, "discard me", dead, Access::ComputeWrite);
+        compute(&mut g, "final color", out, Access::ComputeWrite);
+        g.pass("export", Op::ExportBuffer(out));
+        let plan = g.compile_frame()?;
+        assert_eq!(plan.culled_passes, 1);
+        assert_eq!(plan.graph.passes[0].name, "final color");
+        assert!(matches!(plan.graph.passes[1].op, Op::ExportBuffer(r) if r == out));
+        assert_eq!(plan.steps[1].parents, [0]);
+        Ok(())
     }
 
     #[test]

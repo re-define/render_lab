@@ -17,6 +17,7 @@ pub(crate) struct Atlas {
     pub(in crate::render) pixels: Rows,
     pub(in crate::render) editable: bool,
     sources: Arc<BTreeMap<Id, Arc<Texture>>>,
+    pages: Arc<super::streamed::Library>,
     spans: BTreeMap<Id, std::ops::Range<usize>>,
     pub(in crate::render) revision: u64,
     pub(in crate::render) repacked: usize,
@@ -34,10 +35,9 @@ impl AtlasCache {
     ) -> Result<Arc<Atlas>> {
         let mut cache = self.0.lock().unwrap();
         let old = cache.as_deref();
-        if let Some(atlas) = cache
-            .as_ref()
-            .filter(|a| Arc::ptr_eq(&a.sources, &scene.textures))
-        {
+        if let Some(atlas) = cache.as_ref().filter(|a| {
+            Arc::ptr_eq(&a.sources, &scene.textures) && Arc::ptr_eq(&a.pages, &scene.texture_pages)
+        }) {
             return Ok(atlas.clone());
         }
         let mut spans = BTreeMap::new();
@@ -48,7 +48,7 @@ impl AtlasCache {
                 !data.is_empty() && data.len().is_multiple_of(4),
                 "invalid material payload"
             );
-            let words = data.len() / 4;
+            let words = (data.len() + scene.texture_pages.tail_mips(id).len()) / 4;
             if let Some(range) = old
                 .and_then(|a| a.spans.get(&id))
                 .filter(|r| words <= r.len())
@@ -89,13 +89,18 @@ impl AtlasCache {
             let range = &spans[&id];
             locations.insert(id, [range.start.try_into()?, t.width, t.height]);
             if old.is_some_and(|a| {
-                a.spans.get(&id) == Some(range)
+                Arc::ptr_eq(&a.pages, &scene.texture_pages)
+                    && a.spans.get(&id) == Some(range)
                     && a.sources.get(&id).is_some_and(|p| Arc::ptr_eq(p, t))
             }) {
                 continue;
             }
-            repacked +=
-                pixels.write_words(range.start, encoded.get(&id).copied().unwrap_or(&t.rgba));
+            let base = encoded.get(&id).copied().unwrap_or(&t.rgba);
+            repacked += pixels.write_words(range.start, base);
+            let mips = scene.texture_pages.tail_mips(id);
+            if !mips.is_empty() {
+                repacked += pixels.write_words(range.start + base.len() / 4, mips);
+            }
         }
         let same_layout = old.filter(|a| a.locations == locations);
         let revision = if let Some(a) = same_layout.filter(|a| a.pixels.identical(&pixels)) {
@@ -108,6 +113,7 @@ impl AtlasCache {
             materials: same_layout.map(|a| a.materials.clone()).unwrap_or_default(),
             repacked,
             sources: scene.textures.clone(),
+            pages: scene.texture_pages.clone(),
             locations,
             pixels,
             spans,

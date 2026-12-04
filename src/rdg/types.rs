@@ -494,6 +494,8 @@ pub enum Op {
         blases: Vec<Resource>,
     },
     HostRead(Resource),
+    /// Keep a produced buffer available for device use without transferring it to the host.
+    ExportBuffer(Resource),
     Present(Resource),
     Counters {
         buffer: Resource,
@@ -642,7 +644,7 @@ impl Op {
                 out.push((tlas, Access::ComputeAcceleration));
                 out.extend(blases.iter().map(|r| (*r, Access::ComputeAcceleration)));
             }
-            Self::Present(r) => out.push((r, Access::CopySrc)),
+            Self::Present(r) | Self::ExportBuffer(r) => out.push((r, Access::CopySrc)),
             Self::HostRead(r) | Self::Counters { buffer: r, .. } => out.push((r, Access::HostRead)),
             _ => (),
         }

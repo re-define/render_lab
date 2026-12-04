@@ -115,6 +115,8 @@ pub fn scene() -> Result<World> {
     let mat = w.spawn(Entity {
         name: PROGRAM.into(),
         material: Some(Material {
+            ink: false,
+            surface: Default::default(),
             alpha_mode: Default::default(),
             shading: Shading::Custom(PROGRAM.into()),
             texture: Some(shadow_id),

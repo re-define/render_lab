@@ -1,4 +1,5 @@
 pub(in crate::render) mod atlas;
+pub(in crate::render) mod streamed;
 use super::*;
 /// Shader resource order after the shared visibility-resolve bindings.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -8,6 +9,7 @@ pub enum LightingInput {
     Direct,
     DirectControls,
     IndirectDiffuse,
+    SceneLights,
 }
 impl LightingInput {
     pub const DIRECT_DIFFUSE: &'static [Self] =
@@ -20,6 +22,7 @@ impl LightingInput {
         Self::Direct,
         Self::DirectControls,
         Self::IndirectDiffuse,
+        Self::SceneLights,
     ];
 }
 

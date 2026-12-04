@@ -257,6 +257,12 @@ pub(in crate::render) fn evaluate(
         signals.run(layer, g, inputs)?;
     }
     let mut neutral = std::collections::HashMap::new();
+    if s.materials
+        .lighting()
+        .any(|(_, _, inputs, _)| inputs.contains(&LightingInput::SceneLights))
+    {
+        signals.scene_lights = Some(s.scene.lights.bind(g));
+    }
     for (bin, name, inputs, optional) in s.materials.lighting() {
         let mut bindings = Vec::with_capacity(inputs.len());
         for &input in inputs {

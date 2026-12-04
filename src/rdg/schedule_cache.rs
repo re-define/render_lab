@@ -378,14 +378,20 @@ mod tests {
     #[test]
     fn retained_capacity_is_validated_on_each_graph_and_survives_template_hits() -> Result<()> {
         let mut compiler = Compiler::new(Order::Local, true);
-        for (frame, retain) in [false, true, false].into_iter().enumerate() {
+        for (frame, hint) in [None, Some(0), Some(4096), Some(8192), None]
+            .into_iter()
+            .enumerate()
+        {
             let mut graph = dispatch_graph(1, 0, 8, Queue::Compute)?;
-            if retain {
-                graph.retain_buffer_capacity(Resource(1));
+            if let Some(bytes) = hint {
+                graph.reserve_buffer_capacity(Resource(1), bytes);
             }
             let plan = graph.compile_with(Some(&mut compiler))?;
             assert_eq!(plan.template_hit, frame > 0);
-            assert_eq!(plan.graph.retained_capacity.contains(&Resource(1)), retain);
+            assert_eq!(
+                plan.graph.retained_capacity.get(&Resource(1)).copied(),
+                hint
+            );
         }
         let mut graph = dispatch_graph(1, 0, 8, Queue::Compute)?;
         graph.retain_buffer_capacity(Resource(1));

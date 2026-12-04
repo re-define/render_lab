@@ -1,0 +1,10 @@
+{
+  "visual_horizon_metres": 650.0,
+  "sun_direction": [0.4, -0.85, 0.34],
+  "sun_color": [1.0, 0.97, 0.91],
+  "sun_intensity": 1.7,
+  "components": {
+    "lab.cluster_lod.pixel_error": 1.0,
+    "engine.vsm.regional": {"finest_page_metres": 11.0, "silhouette_triangles": 240}
+  }
+}

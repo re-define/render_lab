@@ -181,7 +181,7 @@ pub(super) fn receivers(
         technique.lights.bind(g)
     };
     let current = pixel_buffer(g, "World normal, position and instance ID", 32);
-    let surface_hits = pixel_buffer(g, "Visible surface UV and GI material", 8);
+    let surface_hits = pixel_buffer(g, "Visible surface UV and GI material", 16);
     pass(
         g,
         PassPhase::Lighting,
@@ -194,6 +194,12 @@ pub(super) fn receivers(
             (addresses, R),
             (camera, R),
             (surface_hits, W),
+            (
+                g.material
+                    .material_atlas
+                    .context("missing material texels")?,
+                R,
+            ),
         ],
         vec![],
     );

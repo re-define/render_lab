@@ -255,9 +255,18 @@ impl VisibilityRenderer {
                         selected,
                         palette: instance.palette.as_ref(),
                         palette_root: instance.palette_root,
-                        source_topology: instance.outline && asset.topology.is_some(),
-                        edges: if instance.outline {
-                            asset.topology.as_ref().map(|edges| edges.as_slice())
+                        source_topology: asset.surface_vertices.is_some()
+                            || matches!(
+                                instance.appearance.style,
+                                Some(crate::scene::InkStyle::Quad | crate::scene::InkStyle::Edges)
+                            )
+                            || (instance.edge_ink() && asset.topology.is_some()),
+                        edges: if instance.edge_ink() {
+                            if instance.appearance.style == Some(crate::scene::InkStyle::Edges) {
+                                Some(asset.outline_topology())
+                            } else {
+                                asset.topology.as_ref().map(|v| v.as_slice())
+                            }
                         } else {
                             None
                         },
@@ -481,6 +490,7 @@ impl<'a> SurfaceGeometry<'a> {
         };
         material.model = model.to_cols_array();
         let item = t.records.register_scene(
+            g,
             &mut t.materials,
             s,
             instance,
@@ -529,6 +539,8 @@ impl<'a> SurfaceGeometry<'a> {
                     .material
                     .map_or(0, |m| s.scene.routes.material_slots[&m] as u32),
             );
+            ray.surface_attributes = asset.surface_buffer(g);
+            ray.tint = instance.appearance.tint;
             if self.palette.is_some() {
                 ray.owner = Some(
                     instance.id.wrapping_mul(0x9e37_79b9_7f4a_7c15)
@@ -561,7 +573,22 @@ impl<'a> SurfaceGeometry<'a> {
         if !view.visible {
             return Ok(None);
         }
+        if instance.appearance.ink != crate::scene::Ink::Off
+            && let Some(mode @ (crate::scene::InkStyle::Hull | crate::scene::InkStyle::Quad)) =
+                instance.appearance.style
+        {
+            t.outlines.push((instance.mesh, surface, mode));
+        }
         if let Some(source) = source_material.filter(|m| m.alpha_mode != AlphaMode::Opaque) {
+            ensure!(
+                !matches!(
+                    (&source.alpha_mode, &source.shading),
+                    (AlphaMode::Blend, crate::scene::Shading::Custom(_))
+                ),
+                "custom material {:?} has no transparent pass on entity {}",
+                source.shading,
+                instance.id
+            );
             // A negative-scale glTF node reverses the front-face winding.
             let facing = u32::from(source.gi_hit.two_sided)
                 | (u32::from(instance.model.determinant() < 0.) << 1);

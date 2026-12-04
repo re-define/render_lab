@@ -96,8 +96,9 @@ impl Backend {
         plan: &FramePlan,
         index: usize,
         reuse: &transient::Reuse,
-        quantum: u64,
+        policy: crate::config::Rhi,
     ) -> Result<UploadBytes> {
+        let quantum = policy.transient_buffer_quantum_bytes;
         let stage = Instant::now();
         self.timelines.publish_stream_copies(&self.pending)?;
         self.prune_stream_pages();
@@ -189,7 +190,7 @@ impl Backend {
                 }
             })?;
         }
-        slot.bind_layout(graph);
+        slot.bind_layout(graph, &self.retired_buffers)?;
         self.paged_assets
             .retain(|_, entry| entry.strong_count() > 0);
         self.resident
@@ -269,11 +270,6 @@ impl Backend {
         let mut resource_times = BTreeMap::<&str, f64>::new();
         let mut buffers = BTreeMap::<&str, BufferPreparation>::new();
         let mut previous: Option<(&str, Instant)> = None;
-        // Only the selected output is copied to Frame.pixels. Present by itself uses a GPU copy.
-        let capture_output = graph
-            .passes
-            .iter()
-            .any(|p| matches!(p.op, Op::HostRead(r) if r == plan.output));
         for (i, (name, s)) in graph.resources.iter().enumerate() {
             if detailed {
                 let now = Instant::now();
@@ -314,6 +310,8 @@ impl Backend {
                 let sample = buffers.entry(name).or_default();
                 sample.requests += 1;
                 sample.requested_bytes += *bytes as u64;
+                sample.reserve_hint_bytes +=
+                    graph.retained_capacity.get(&resource).copied().unwrap_or(0);
                 timing = Some(sample);
             }
             let mut usage = vk::BufferUsageFlags::STORAGE_BUFFER
@@ -617,18 +615,25 @@ impl Backend {
                 continue;
             }
             let growable = graph.scratch_owners.contains_key(&resource);
-            let retained = graph.retained_capacity.contains(&resource);
-            let prefer_host_cached = resource == plan.output && capture_output;
+            let reserve = graph.retained_capacity.get(&resource).copied();
+            let retained = reserve.is_some();
+            let prefer_host_cached = resource == plan.output && plan.capture_output;
             let image_alias = reuse.image_aliases.get(&resource).copied();
             let matches = match (&slot.resources[i], s) {
                 (Physical::Buffer(b), Storage::Buffer { bytes, .. }) => {
                     let fits = if growable {
                         b.size >= *bytes as u64
-                    } else if retained {
-                        slot::transient_fits(b.size, *bytes as u64, quantum)
+                    } else if let Some(hint) = reserve {
+                        slot::retained_fits(b.size, *bytes as u64, hint, policy)
+                            || (quantum != 0
+                                && b.size > *bytes as u64
+                                && self.retired_buffers.delay_shrink(b))
                     } else {
                         b.size == *bytes as u64
                     };
+                    if !fits && let Some(sample) = timing.as_deref_mut() {
+                        sample.size_mismatches += 1;
+                    }
                     fits && b.prefer_local == prefer_local
                         && b.prefer_host_cached == prefer_host_cached
                         && b.usage == usage
@@ -652,17 +657,6 @@ impl Backend {
             };
             if !matches {
                 slot.heap.slots[i] = None;
-                if let Some(sample) = timing.as_deref_mut()
-                    && let (Physical::Buffer(old), Storage::Buffer { bytes, .. }) =
-                        (&slot.resources[i], s)
-                    && if retained {
-                        !slot::transient_fits(old.size, *bytes as u64, quantum)
-                    } else {
-                        old.size < *bytes as u64 || (!growable && old.size != *bytes as u64)
-                    }
-                {
-                    sample.size_mismatches += 1;
-                }
                 // Destroy any prior aliased VkImage before creating a replacement on the arena.
                 if retained && quantum != 0 {
                     let bytes = self.retired_buffers.take(&mut slot.resources[i])?;
@@ -679,10 +673,17 @@ impl Backend {
                                 slot::allocate_scratch(g, *bytes as u64, usage, tag)?,
                             ),
                             Storage::Buffer { bytes, .. } if retained => {
+                                let bytes = *bytes as u64;
+                                let padded = slot::reserved_capacity(
+                                    bytes,
+                                    reserve.unwrap_or_default(),
+                                    policy,
+                                    u64::from(g.limits.max_storage_buffer_range),
+                                );
                                 Physical::Buffer(slot::allocate_transient(
                                     g,
-                                    *bytes as u64,
-                                    quantum,
+                                    bytes,
+                                    padded,
                                     usage,
                                     prefer_local,
                                     prefer_host_cached,
@@ -789,7 +790,7 @@ impl Backend {
                         profiled(
                             &mut timing,
                             || {
-                                b.mapped(|p| {
+                                b.mapped_prefix(initialized, |p| {
                                     dynamic_bytes += data.len() as u64;
                                     p[..data.len()].copy_from_slice(data);
                                     p[data.len()..initialized].fill(0);
@@ -812,6 +813,10 @@ impl Backend {
                     unreachable!()
                 };
                 b.use_bytes(*bytes as u64);
+                b.retain_on_gap = retained
+                    && quantum != 0
+                    && !b.allocation.pooled
+                    && b.size > allocator::MAX_POOLED_BUFFER;
                 write_buffer_binding(&mut timing, &mut slot.heap, g, i, b, *bytes as u64)?;
             }
             if let Physical::Image(image, ..) = &slot.resources[i]
@@ -978,10 +983,10 @@ impl Backend {
         index: usize,
         reuse: &transient::Reuse,
     ) -> Result<UploadBytes> {
-        match self.prepare(plan, index, reuse, self.transient_buffer_quantum) {
+        match self.prepare(plan, index, reuse, self.buffer_policy) {
             Err(error)
                 if error.is::<memory::BudgetExceeded>()
-                    || (self.transient_buffer_quantum != 0
+                    || (self.buffer_policy.transient_buffer_quantum_bytes != 0
                         && slot::memory_pressure(&error)
                         && (self.retired_buffers.has_pending()
                             || !plan.graph.retained_capacity.is_empty()
@@ -991,7 +996,11 @@ impl Backend {
                 self.release_idle_resources();
                 // An earlier rounded allocation can leave too little room for a later
                 // exact request. The recovery pass must not consume that slack again.
-                let retry = self.prepare(plan, index, reuse, 0);
+                let exact = crate::config::Rhi {
+                    transient_buffer_quantum_bytes: 0,
+                    ..self.buffer_policy
+                };
+                let retry = self.prepare(plan, index, reuse, exact);
                 if retry.is_err() {
                     self.release_idle_resources();
                 }

@@ -35,18 +35,23 @@ impl SurfaceInstance {
 pub(crate) struct ShadeItem {
     pub(in crate::render) instance: SurfaceInstance,
     pub(in crate::render) refs: [u32; 4],
+    pub(in crate::render) appearance: [u32; 4],
 }
 pub(in crate::render) struct MaterialTable {
     layout: Weak<scene::GeometryRoutes>,
     programs: Weak<MaterialPrograms>,
     sources: Weak<BTreeMap<MaterialId, Arc<Material>>>,
     rows: Rows,
+    surface: Option<Rows>,
+    has_ink: bool,
 }
 
 pub(crate) struct MaterialBindings {
     pub(in crate::render) texture: Resource,
     atlas: Arc<Atlas>,
     shared_materials: Option<Rows>,
+    surface: Option<Rows>,
+    has_ink: bool,
     tables: Option<(Resource, Resource)>,
 }
 
@@ -59,6 +64,8 @@ impl MaterialBindings {
             texture,
             atlas,
             shared_materials: None,
+            surface: None,
+            has_ink: false,
             tables: None,
         }
     }
@@ -101,16 +108,75 @@ impl MaterialBindings {
                     );
                     rows.set(slot, &row);
                 }
+                let surface = ids
+                    .iter()
+                    .any(|id| {
+                        id.and_then(|id| s.scene.materials.get(&id))
+                            .is_some_and(|m| !m.surface.is_default())
+                    })
+                    .then(|| {
+                        let mut descriptors = Vec::with_capacity(ids.len());
+                        for &id in ids {
+                            let maps = id
+                                .and_then(|id| s.scene.materials.get(&id))
+                                .map(|m| m.surface)
+                                .unwrap_or_default();
+                            let region = |id: Option<Id>| {
+                                id.map(|id| self.atlas.locations[&id]).unwrap_or_default()
+                            };
+                            let [n, nw, nh] = region(maps.normal);
+                            let [e, ew, eh] = region(maps.emissive);
+                            let uv = u32::from(maps.secondary_mr)
+                                | (u32::from(maps.secondary_normal) << 1)
+                                | (u32::from(maps.secondary_emissive) << 2);
+                            let [r, g, b] = maps.emission.map(f32::to_bits);
+                            descriptors.push([
+                                n,
+                                nw,
+                                nh,
+                                maps.normal_scale.unwrap_or(1.).to_bits(),
+                                e,
+                                ew,
+                                eh,
+                                uv,
+                                r,
+                                g,
+                                b,
+                                0,
+                            ]);
+                        }
+                        Rows::new(&descriptors)
+                    });
+                let has_ink = ids.iter().any(|id| {
+                    id.and_then(|id| s.scene.materials.get(&id))
+                        .is_some_and(|m| m.ink)
+                });
                 *cache = Some(MaterialTable {
+                    has_ink,
+                    surface,
                     layout,
                     programs,
                     sources,
                     rows,
                 });
             }
+            self.has_ink = cache.as_ref().unwrap().has_ink;
+            self.surface = cache.as_ref().unwrap().surface.clone();
             self.shared_materials = Some(cache.as_ref().unwrap().rows.clone());
         }
         Ok(self.shared_materials.as_ref().unwrap())
+    }
+    pub(in crate::render) fn surface_table(
+        &mut self,
+        g: &mut FrameGraph,
+        s: &Snapshot,
+    ) -> Result<Option<Resource>> {
+        self.material_rows(s)?;
+        g.material.default_ink = self.has_ink;
+        Ok(self
+            .surface
+            .as_ref()
+            .map(|rows| g.table("Physical material surfaces", rows)))
     }
     pub(crate) fn scene_tables(
         &mut self,
@@ -120,8 +186,10 @@ impl MaterialBindings {
         if let Some(tables) = self.tables {
             return Ok(tables);
         }
+        let stage = FrameGraph::profile_start();
         let materials = g.table("Shared material slots", self.material_rows(s)?);
         let models = g.table("Current instance slots", &s.scene.models);
+        g.profile_end("material_model_tables", stage);
         self.tables = Some((models, materials));
         Ok((models, materials))
     }
@@ -153,7 +221,7 @@ impl MaterialBindings {
             self.material_value(s, m, slot)?
         };
         result.model = model.to_cols_array();
-        result.tex[3] = i.surface_flags()
+        result.tex[3] |= i.surface_flags()
             | if reactive {
                 SurfaceInstance::TEMPORAL_REACTIVE
             } else {
@@ -171,8 +239,13 @@ impl MaterialBindings {
         Ok(SurfaceInstance {
             model: Mat4::IDENTITY.to_cols_array(),
             color: m.base_color,
-            params: [m.metallic, m.roughness, 1., 0.],
-            tex: [tex[0], tex[1], tex[2], 0],
+            params: [m.metallic, m.roughness, 1., m.surface.diffuse_transmission],
+            tex: [
+                tex[0],
+                tex[1],
+                tex[2],
+                (u32::from(m.ink) << 16) | (s.scene.texture_pages.handle(m.texture) << 17),
+            ],
             metallic_roughness: {
                 let [offset, w, h] = self.atlas.pbr_region(m);
                 [offset, w, h, u32::try_from(slot)?]
@@ -187,6 +260,8 @@ impl MaterialBindings {
 
 #[derive(Default)]
 pub(crate) struct FrameAtlas {
+    pub(crate) scene_ink: bool,
+    pub(crate) default_ink: bool,
     pub(crate) material_atlas: Option<Resource>,
     pub(crate) atlas_build: (u64, usize),
 }

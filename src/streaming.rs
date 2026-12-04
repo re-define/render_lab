@@ -10,6 +10,7 @@ use feedback::{PRIORITY_MASK, Reports};
 pub use policy::StreamStats;
 use policy::{Admission, Metrics, RefinementDependencies};
 mod package;
+pub mod texture;
 
 use anyhow::{Context, Result, ensure};
 pub(crate) use disk::Upload;

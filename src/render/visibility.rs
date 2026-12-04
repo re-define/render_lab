@@ -60,11 +60,19 @@ pub(in crate::render) fn resolve(
 ) -> Result<ResolveInputs> {
     let ids = targets.ids;
     let objects = records.shading_table(g, materials, s)?;
+    let surface_table = materials
+        .surface_table(g, s)?
+        .map(|r| records.address(r))
+        .transpose()?
+        .unwrap_or(u32::MAX);
+    let virtual_pages = s.scene.texture_pages.bind(g, s, &mut records.addresses)?;
     let addresses = g.address_slice_table(records.addresses);
     let mut camera = s.view_projection().to_cols_array().to_vec();
     camera.extend(s.camera.eye().extend(1.).to_array());
     let mut view = bytemuck::cast_slice(&camera).to_vec();
     view.extend(bytemuck::cast_slice(&s.extent));
+    view.extend_from_slice(&virtual_pages.map_or(u32::MAX, |p| p.0).to_ne_bytes());
+    view.extend_from_slice(&surface_table.to_ne_bytes());
     let view = g.input("Resolve camera", view);
     let mut inputs = ResolveInputs {
         ids,
@@ -74,6 +82,9 @@ pub(in crate::render) fn resolve(
         depth: targets.depth,
         motion: None,
     };
+    if let Some((_, requests)) = virtual_pages {
+        s.scene.texture_pages.feedback(g, s, inputs, requests);
+    }
     if let Some((table, frame)) = records.motion.take().zip(s.temporal.as_ref()) {
         inputs.motion = Some(
             table.resolve(

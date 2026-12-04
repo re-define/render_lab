@@ -23,6 +23,7 @@
   "retry_frames": 60,
   "vsm_updates": 80,
   "cluster_pixel_error": 1.0,
+  "texture_pages": { "requests": 64, "upload_pages": 32, "in_flight": 96, "pool_pages": 1536 },
   "cluster_pages": { "requests": 64, "upload_pages": 32, "in_flight": 64, "pool_pages": 512, "cache_frames": 24 },
   "woodland": {
     "visual_radius": 192.0,

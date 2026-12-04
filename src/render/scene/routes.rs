@@ -67,15 +67,15 @@ impl RenderInstance {
             .is_some_and(|m| m.alpha_mode != AlphaMode::Opaque)
     }
     pub(crate) fn surface_flags(&self) -> u32 {
-        u32::from(self.outline)
+        u32::from(self.edge_ink())
             | if self.emitter {
                 crate::render::SurfaceInstance::LIGHT_EMITTER
             } else {
                 0
             }
     }
-    pub(crate) fn gpu_model(&self) -> [u32; 20] {
-        let mut words = [0; 20];
+    pub(crate) fn gpu_model(&self) -> [u32; 24] {
+        let mut words = [0; 24];
         words[..16].copy_from_slice(&self.model.to_cols_array().map(f32::to_bits));
         words[16] = meshoptimizer_rs::clusterlod::cut::max_scale(
             glam::Mat3::from_mat4(self.model)
@@ -83,6 +83,7 @@ impl RenderInstance {
                 .to_cols_array_2d(),
         )
         .to_bits();
+        words[20..].copy_from_slice(&self.appearance.gpu(self.id));
         words[19] = self.surface_flags();
         words[17] = self.transform_version as u32;
         words[18] = (self.transform_version >> 32) as u32;

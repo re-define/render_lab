@@ -118,8 +118,19 @@ fn resolve(entity: &mut Entity, root: Id, count: usize, hooks: &[PrefabReference
         g.source_mesh = map(g.source_mesh);
         g.shadow_mesh = g.shadow_mesh.map(map);
     }
+    if let Some(i) = &mut entity.material_instance {
+        i.definition = map(i.definition);
+        i.parameters.texture = i.parameters.texture.map(map);
+        i.parameters.emissive = i.parameters.emissive.map(map);
+        i.parameters.normal = i.parameters.normal.map(map);
+        if let Some(p) = &mut i.parameters.pbr_map {
+            p.remap(map);
+        }
+    }
     if let Some(m) = &mut entity.material {
         m.texture = m.texture.map(map);
+        m.surface.normal = m.surface.normal.map(map);
+        m.surface.emissive = m.surface.emissive.map(map);
         if let Some(p) = &mut m.pbr_map {
             p.remap(map);
         }
@@ -287,7 +298,7 @@ impl WorldIndex {
                 ensure!(
                     lookup(i.mesh).is_some_and(|e| e.mesh.is_some())
                         && i.material
-                            .is_none_or(|id| lookup(id).is_some_and(|e| e.material.is_some()))
+                            .is_none_or(|id| lookup(id).is_some_and(Entity::has_material))
                         && i.geometry_assets.is_none_or(
                             |id| lookup(id).is_some_and(|e| e.geometry_assets.is_some())
                         ),

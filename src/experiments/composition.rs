@@ -522,7 +522,8 @@ mod tests {
             let overlay = graph.passes[ink].op.program().unwrap();
             assert_eq!(overlay.bindings[2].0, display);
             let push: &[u32] = bytemuck::cast_slice(&overlay.push);
-            assert_eq!(push[1..3], [320, 180]);
+            assert_eq!(push[..2], [320, 180]);
+            assert_eq!(overlay.bindings.len(), 4);
             if mode == Mode::Dlss {
                 assert!(matches!(&graph.passes[reconstruction].op, Op::Dlss(d) if d.hdr));
                 assert_ne!(graph.extent, graph.output_extent());

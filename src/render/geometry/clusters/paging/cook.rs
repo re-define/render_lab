@@ -1,6 +1,6 @@
 //! Offline `.clod` v2 virtualization: partitions cooked `Streams` into a compact resident
 //! root DAG cut (`page_slot = 0`) plus 64 KiB physical pages (`Package` `.pages` + `.index`).
-use super::{PagingMeta, VirtualPaging, VirtualizedStreams};
+use super::{PagingMeta, VirtualPaging, VirtualizedStreams, group_work};
 use crate::{
     render::clusters::bvh::{Cluster, GROUP_RESIDENT, Group, NONE, Streams},
     streaming::{PAGE_BYTES, Package},
@@ -298,10 +298,10 @@ pub(in crate::render::geometry::clusters) fn virtualize_streams(
         group_parents,
     };
     let paging = Arc::new(VirtualPaging {
-        path: pages_path.to_owned(),
+        path: pages_path.into(),
         package: cooked_pkg,
         total_pages: asset_page_cursor,
-        base_groups: base_groups_marked,
+        base_groups: group_work(&base_groups_marked, &new_clusters)?,
         meta: meta.clone(),
         group_variants: Mutex::default(),
     });

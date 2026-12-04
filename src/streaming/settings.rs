@@ -52,6 +52,7 @@ pub(crate) struct Settings {
     pub shared: SharedLimits,
     pub regions: Regions,
     pub pages: Budget,
+    pub texture_pages: Budget,
     pub cache_frames: u64,
     pub target_fps: f64,
     pub retry_frames: u64,
@@ -131,6 +132,7 @@ impl Settings {
             "region I/O, row, time and retry budgets must be positive"
         );
         self.pages.validate()?;
+        self.texture_pages.validate()?;
         self.cluster_pages.validate()?;
         ensure!(
             self.target_fps.is_finite()

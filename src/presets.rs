@@ -1,8 +1,8 @@
 //! Named experiments and file-backed scenes accepted by the executable and runtime map transitions.
 use crate::{
     experiments::{
-        citadel, city, effects, gaussian, hair, highlands, mistwood, motion, texture, vegetation,
-        windward,
+        citadel, city, effects, gaussian, hair, highlands, melbourne, mistwood, motion, texture,
+        vegetation, windward,
     },
     import,
     render::clusters,
@@ -68,6 +68,9 @@ pub fn load(name: &str, path: Option<&Path>, npcs: Option<usize>) -> Result<Worl
         if let Some((_, build)) = PRESETS.iter().find(|(key, _)| *key == name) {
             return build();
         }
+        if name == "melbourne" {
+            bail!("melbourne requires --scene pointing to its cooked survey directory");
+        }
         bail!("unknown experiment {name:?}; use --list-experiments");
     };
     let saved = path
@@ -75,6 +78,7 @@ pub fn load(name: &str, path: Option<&Path>, npcs: Option<usize>) -> Result<Worl
         .is_some_and(|e| e.eq_ignore_ascii_case("json"));
     match name {
         "gaussian" => gaussian::scene(Some(path)),
+        "melbourne" => Ok(melbourne::world(path, false)?.0),
         "" | "clusters" => {
             let mut world = if saved {
                 World::load(path)?
@@ -88,7 +92,7 @@ pub fn load(name: &str, path: Option<&Path>, npcs: Option<usize>) -> Result<Worl
             }
             Ok(world)
         }
-        _ => bail!("--scene supports the default, clusters and gaussian loaders"),
+        _ => bail!("--scene supports the default, clusters, melbourne and gaussian loaders"),
     }
 }
 

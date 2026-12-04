@@ -19,6 +19,16 @@ pub(super) struct RetiredBuffers {
 }
 
 impl RetiredBuffers {
+    /// An optional shrink can wait for the next retired use of the slot. Leave
+    /// oversized allocations that can never enter this queue on the normal path.
+    pub(super) fn delay_shrink(&self, buffer: &Buffer) -> bool {
+        let bytes = buffer.allocation.allocated_bytes;
+        !buffer.allocation.pooled
+            && bytes > allocator::MAX_POOLED_BUFFER
+            && bytes <= self.limit
+            && self.pending.load(Ordering::Acquire) > self.limit - bytes
+    }
+
     pub fn new(limit: u64) -> Result<Self> {
         let pending = Arc::new(AtomicU64::new(0));
         let mut queue = Self {

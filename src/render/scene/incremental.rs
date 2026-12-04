@@ -3,6 +3,7 @@ use super::*;
 /// Reverse edges needed to propagate a change without walking all scene entities.
 #[derive(Default)]
 pub(super) struct Dependencies {
+    pub material_users: BTreeMap<Id, Vec<Id>>,
     pub light_count: usize,
     pub pose_nodes: std::collections::HashMap<usize, transforms::SkinUsers>,
     pub skins: Vec<SkinDependency>,
@@ -87,7 +88,7 @@ impl RenderScene {
     }
 
     fn same_bindings(&self, id: Id, entity: &Entity) -> bool {
-        if self.materials.contains_key(&MaterialId(id)) != entity.material.is_some() {
+        if self.materials.contains_key(&MaterialId(id)) != entity.has_material() {
             return false;
         }
         match (
@@ -104,6 +105,7 @@ impl RenderScene {
                     && old.material == instance.material.map(MaterialId)
                     && old.outline == instance.outline
                     && old.regional_hlod == super::parse_regional_hlod(entity)
+                    && old.receiver_only == crate::render::lighting::shadows::receiver_only(entity)
             }
             (None, None) => true,
             _ => false,
@@ -329,7 +331,28 @@ impl SceneExtractor {
                     Arc::make_mut(&mut scene.textures)
                         .insert(id, entity.texture.clone().context("missing texture asset")?);
                 }
-                EntityWrite::Local | EntityWrite::Material => (),
+                EntityWrite::Local | EntityWrite::Material | EntityWrite::Appearance => (),
+            }
+            if matches!(kind, EntityWrite::Inspect | EntityWrite::Appearance)
+                && let Some(index) = scene.instance_index(id)
+                && let Some(instance) = &entity.instance
+                && scene.instances[index].appearance != instance.appearance
+            {
+                if scene.instances[index].appearance.style != instance.appearance.style
+                    || (instance.appearance.style.is_some()
+                        && scene.instances[index].appearance.ink != instance.appearance.ink)
+                    || (instance.outline
+                        && scene.instances[index].appearance.ink != instance.appearance.ink)
+                {
+                    return Ok(None);
+                }
+                let slot = scene.routes.model_slots[&id];
+                let row = Arc::make_mut(Arc::make_mut(&mut scene.instances).edit(index));
+                scene.image_inks -= usize::from(row.appearance.image_ink());
+                scene.image_inks += usize::from(instance.appearance.image_ink());
+                row.appearance = instance.appearance;
+                scene.models.set(slot, &row.gpu_model());
+                scene.stats.instances_updated += 1;
             }
             if matches!(kind, EntityWrite::Inspect | EntityWrite::Local) {
                 // A direct edit can overlap a pose or undo it. The entity row
@@ -340,19 +363,41 @@ impl SceneExtractor {
                     world.interpolated_local(id, self.substep_interpolation),
                 ));
             }
-            if matches!(kind, EntityWrite::Inspect | EntityWrite::Material)
-                && let Some(material) = &entity.material
-                && scene.materials[&MaterialId(id)].as_ref() != material
+            if matches!(kind, EntityWrite::Inspect | EntityWrite::Material) && entity.has_material()
             {
-                // Cluster visibility only handles opaque geometry. A coverage mode change
-                // can move every instance using this material between geometry routes.
-                if (scene.materials[&MaterialId(id)].alpha_mode == AlphaMode::Opaque)
-                    != (material.alpha_mode == AlphaMode::Opaque)
+                // Raw edits may reparent an instance, so rebuild its reverse dependency edge.
+                if matches!(kind, EntityWrite::Inspect)
+                    && (entity.material_instance.is_some()
+                        || self
+                            .dependencies
+                            .material_users
+                            .values()
+                            .any(|users| users.contains(&id)))
                 {
                     return Ok(None);
                 }
-                Arc::make_mut(&mut scene.materials)
-                    .insert(MaterialId(id), Arc::new(material.clone()));
+                for user in std::iter::once(&id).chain(
+                    self.dependencies
+                        .material_users
+                        .get(&id)
+                        .into_iter()
+                        .flatten(),
+                ) {
+                    let material = world.entities[user]
+                        .resolved_material(world)?
+                        .context("missing material")?;
+                    let old = &scene.materials[&MaterialId(*user)];
+                    if old.as_ref() == material.as_ref() {
+                        continue;
+                    }
+                    if (old.alpha_mode == AlphaMode::Opaque)
+                        != (material.alpha_mode == AlphaMode::Opaque)
+                    {
+                        return Ok(None);
+                    }
+                    Arc::make_mut(&mut scene.materials)
+                        .insert(MaterialId(*user), Arc::new(material.into_owned()));
+                }
             }
         }
 

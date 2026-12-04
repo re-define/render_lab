@@ -13,35 +13,33 @@ fn material_uv(m: &gltf::Material<'_>) -> u32 {
         .base_color_texture()
         .or_else(|| m.emissive_texture())
         .or_else(|| m.pbr_metallic_roughness().metallic_roughness_texture())
-        .map_or(0, |t| t.tex_coord())
+        .map(|t| t.tex_coord())
+        .or_else(|| m.normal_texture().map(|t| t.tex_coord()))
+        .unwrap_or(0)
 }
-fn imported_hit_material(m: &gltf::Material<'_>, textures: &[Id]) -> GiHitMaterial {
-    let mut hit = GiHitMaterial {
-        two_sided: m.double_sided(),
-        ..Default::default()
-    };
-    let factor = m.emissive_factor();
-    if factor == [0.; 3] {
-        return hit;
-    }
-    if let Some(map) = m.emissive_texture() {
-        // Ray vertices currently carry one UV channel, selected with the same rule as raster.
-        if map.tex_coord() == material_uv(m) {
-            hit.model = GiHitModel::Program {
-                nodes: vec![
-                    GiNode::Texture(GiTexture::Inherit),
-                    GiNode::Texture(GiTexture::Texture(textures[map.texture().source().index()])),
-                    GiNode::Constant(factor),
-                    GiNode::Multiply([1, 2]),
-                ],
-                diffuse: 0,
-                emission: 3,
-            };
+fn secondary_uv(m: &gltf::Material<'_>) -> Result<Option<u32>> {
+    let primary = material_uv(m);
+    let mut sets = BTreeSet::new();
+    for set in [
+        m.normal_texture().map(|t| t.tex_coord()),
+        m.emissive_texture().map(|t| t.tex_coord()),
+        m.pbr_metallic_roughness()
+            .metallic_roughness_texture()
+            .map(|t| t.tex_coord()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if set != primary {
+            sets.insert(set);
         }
-    } else {
-        hit.emission = factor;
     }
-    hit
+    anyhow::ensure!(
+        sets.len() <= 1,
+        "material {:?} requires more than two texture coordinate sets",
+        m.index()
+    );
+    Ok(sets.pop_first())
 }
 fn texture_from_image(image: gltf::image::Data) -> Result<Texture> {
     let (channels, bytes) = match image.format {
@@ -111,8 +109,32 @@ pub fn import(target: &mut World, path: &Path) -> Result<Vec<Id>> {
             w.spawn(Entity {
                 name: m.name().unwrap_or("Material").into(),
                 material: Some(Material {
+                    ink: false,
+                    surface: SurfaceMaps {
+                        normal: m
+                            .normal_texture()
+                            .map(|t| textures[t.texture().source().index()]),
+                        normal_scale: m.normal_texture().map(|t| t.scale()),
+                        emissive: m
+                            .emissive_texture()
+                            .map(|t| textures[t.texture().source().index()]),
+                        emission: m.emissive_factor(),
+                        diffuse_transmission: 0.,
+                        secondary_normal: m
+                            .normal_texture()
+                            .is_some_and(|t| t.tex_coord() != material_uv(&m)),
+                        secondary_emissive: m
+                            .emissive_texture()
+                            .is_some_and(|t| t.tex_coord() != material_uv(&m)),
+                        secondary_mr: p
+                            .metallic_roughness_texture()
+                            .is_some_and(|t| t.tex_coord() != material_uv(&m)),
+                    },
                     shading: Shading::Pbr,
-                    gi_hit: imported_hit_material(&m, &textures),
+                    gi_hit: GiHitMaterial {
+                        two_sided: m.double_sided(),
+                        ..Default::default()
+                    },
                     base_color: p.base_color_factor(),
                     alpha_mode: match m.alpha_mode() {
                         gltf::material::AlphaMode::Opaque => AlphaMode::Opaque,
@@ -123,7 +145,6 @@ pub fn import(target: &mut World, path: &Path) -> Result<Vec<Id>> {
                     },
                     pbr_map: p
                         .metallic_roughness_texture()
-                        .filter(|t| t.tex_coord() == material_uv(&m))
                         .map(|t| PbrMap::MetallicRoughness(textures[t.texture().source().index()])),
                     metallic: p.metallic_factor(),
                     roughness: p.roughness_factor(),
@@ -167,9 +188,35 @@ pub fn import(target: &mut World, path: &Path) -> Result<Vec<Id>> {
                     .collect(),
                 other => bail!("unsupported glTF primitive mode {other:?}"),
             };
-            let uv_set = material_uv(&p.material());
+            let material = p.material();
+            let uv_set = material_uv(&material);
+            let secondary = secondary_uv(&material)?
+                .map(|set| {
+                    r.read_tex_coords(set)
+                        .with_context(|| {
+                            format!(
+                                "mesh {} primitive {} lacks TEXCOORD_{set}",
+                                mesh.index(),
+                                p.index()
+                            )
+                        })
+                        .map(|uv| uv.into_f32().collect())
+                })
+                .transpose()?
+                .unwrap_or_default();
+            let tangents = material
+                .normal_texture()
+                .and_then(|_| r.read_tangents())
+                .map(Iterator::collect)
+                .unwrap_or_default();
+            let attributes = SurfaceVertices {
+                secondary_uv: secondary,
+                tangents,
+            };
+            let extended = !attributes.secondary_uv.is_empty() || !attributes.tangents.is_empty();
             let id = w.spawn(Entity {
                 name: mesh.name().unwrap_or("Mesh").into(),
+                surface_vertices: extended.then(|| Arc::new(attributes)),
                 mesh: Some(Arc::new(Mesh {
                     positions,
                     indices,

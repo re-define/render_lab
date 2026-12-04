@@ -123,7 +123,7 @@ pub fn prepare_selected(world: &mut World, select: impl Fn(Id, &Entity) -> bool)
         .filter(|inst| {
             inst.material
                 .and_then(|m| staged.entities.get(&m))
-                .and_then(|m| m.material.as_ref())
+                .and_then(|e| e.resolved_material(&staged).ok().flatten())
                 .is_some_and(|m| matches!(m.pbr_map, Some(PbrMap::SurfacePalette(_))))
         })
         .map(|inst| inst.mesh)
@@ -135,7 +135,7 @@ pub fn prepare_selected(world: &mut World, select: impl Fn(Id, &Entity) -> bool)
             if staged
                 .entities
                 .get(&binding.material)
-                .and_then(|e| e.material.as_ref())
+                .and_then(|e| e.resolved_material(&staged).ok().flatten())
                 .is_some_and(|m| matches!(m.pbr_map, Some(PbrMap::SurfacePalette(_))))
             {
                 palette_meshes.insert(binding.mesh);
@@ -144,6 +144,7 @@ pub fn prepare_selected(world: &mut World, select: impl Fn(Id, &Entity) -> bool)
     }
     for (id, e) in staged.entities.iter_mut().filter(|(id, e)| {
         e.mesh.is_some()
+            && e.surface_vertices.is_none()
             && select(**id, e)
             && e.hierarchy.is_none()
             && !e

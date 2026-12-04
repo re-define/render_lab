@@ -362,6 +362,7 @@ impl Effects {
         }
         mat.tex[3] |= SurfaceInstance::TEMPORAL_REACTIVE;
         let item = t.records.register_scene(
+            g,
             &mut t.materials,
             s,
             i,

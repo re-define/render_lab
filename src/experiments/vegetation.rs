@@ -190,6 +190,8 @@ fn material(
     world.spawn(Entity {
         name: name.into(),
         material: Some(Material {
+            ink: false,
+            surface: Default::default(),
             alpha_mode: Default::default(),
             shading: Shading::Custom(shader.into()),
             base_color: Vec3::from(color).extend(1.).into(),

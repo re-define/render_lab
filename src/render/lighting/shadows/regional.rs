@@ -2,6 +2,7 @@
 //! Light-space bins include off-camera casters and survive a placement's coarse/fine ID change.
 use super::*;
 mod cache;
+mod silhouettes;
 use crate::{
     render::{MeshId, SceneLayers, clusters, vertex_matrix},
     scene::{Entity, Id, LightKind, Mesh, World},
@@ -33,7 +34,7 @@ impl RegionalVsmSettings {
     }
 }
 
-fn receiver_only(entity: &Entity) -> bool {
+pub(crate) fn receiver_only(entity: &Entity) -> bool {
     entity
         .components
         .get(RECEIVER_ONLY)
@@ -46,15 +47,16 @@ struct Shape {
     bounds: (Vec3, Vec3),
     indices: Vec<u32>,
     mesh: Arc<Mesh>,
+    signature: u32,
 }
 
 pub(crate) struct RegionalCasters {
     cfg: VsmConfig,
+    triangle_target: usize,
     generation: u64,
     views: [std::sync::Mutex<ShadowView>; 2],
     anchor: std::sync::Mutex<Option<[i64; 2]>>,
     tags: BTreeMap<Id, MeshId>,
-    excluded_instances: BTreeSet<Id>,
     shapes: BTreeMap<MeshId, Shape>,
     vertices: Arc<[u8]>,
 }
@@ -132,6 +134,7 @@ fn append_foliage_crown_hull(mesh: &Mesh, lo: Vec3, hi: Vec3, out: &mut Vec<[f32
 
 #[derive(Default)]
 struct ShadowView {
+    streamed: silhouettes::Streamed,
     proxies: cache::ProxyCache,
     bins: Option<PageBins>,
 }
@@ -195,6 +198,98 @@ impl PageBins {
     }
 }
 
+impl Shape {
+    fn build(
+        mesh: Arc<Mesh>,
+        source: &[u32],
+        triangle_target: usize,
+        vertices: &mut Vec<[f32; 4]>,
+        workspace: &mut Workspace,
+    ) -> Result<Self> {
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        for &index in source {
+            let raw = mesh
+                .positions
+                .get(index as usize)
+                .context("invalid shadow vertex")?;
+            let p = Vec3::from(*raw);
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+        let start_vertex: u32 = vertices.len().try_into()?;
+        let kept_indices = if source.len() <= triangle_target * 3 {
+            source.to_vec()
+        } else {
+            let pos = Positions::from_packed(&mesh.positions);
+            let mut reduced =
+                simplify_sloppy(source, pos, None, triangle_target * 3, 0.08, workspace)?.indices;
+            if reduced.len() > triangle_target * 12 {
+                let coarser = simplify_sloppy(
+                    source,
+                    Positions::from_packed(&mesh.positions),
+                    None,
+                    triangle_target * 3,
+                    0.25,
+                    workspace,
+                )?
+                .indices;
+                if coarser.len() >= 24 {
+                    reduced = coarser;
+                }
+            }
+            if reduced.len() >= 24 && reduced.len() <= triangle_target * 24 {
+                reduced
+            } else if !mesh.joints.is_empty() {
+                // Posed silhouettes need original vertex indices to look up skin weights.
+                source.to_vec()
+            } else {
+                append_foliage_crown_hull(&mesh, lo, hi, vertices);
+                Vec::new()
+            }
+        };
+        for &i in &kept_indices {
+            vertices.push(Vec3::from(mesh.positions[i as usize]).extend(1.).to_array());
+        }
+        let tri_count: u32 = ((vertices.len() as u32) - start_vertex) / 3;
+
+        let signature = vertices[start_vertex as usize..]
+            .iter()
+            .flatten()
+            .fold(2166136261, |h, v| mix(h, v.to_bits()));
+        Ok(Self {
+            range: [start_vertex, tri_count],
+            bounds: (lo, hi),
+            indices: kept_indices,
+            mesh,
+            signature,
+        })
+    }
+    fn project(&self, model: Mat4, world_offset: Vec3, basis: Mat4) -> cache::Projected {
+        let anchored_model = Mat4::from_translation(world_offset) * model;
+        let to_sun = basis * anchored_model;
+        let (lo, hi) = self.bounds;
+        let center = to_sun.transform_point3((lo + hi) * 0.5).truncate();
+        let half = (hi - lo) * 0.5;
+        let radius = (to_sun.x_axis.abs() * half.x
+            + to_sun.y_axis.abs() * half.y
+            + to_sun.z_axis.abs() * half.z)
+            .truncate()
+            .truncate();
+        let sig = anchored_model
+            .to_cols_array()
+            .iter()
+            .fold(self.signature, |h, x| mix(h, x.to_bits()));
+        cache::Projected {
+            caster: Caster {
+                to_sun: to_sun.to_cols_array(),
+                range: [self.range[0], self.range[1], 0, 0],
+            },
+            rect: (center - radius, center + radius),
+            signature: sig,
+        }
+    }
+}
 impl RegionalCasters {
     pub fn from_world(w: &World, settings: RegionalVsmSettings) -> Result<Self> {
         settings.validate()?;
@@ -221,17 +316,16 @@ impl RegionalCasters {
             .transpose()?
             .unwrap_or_default();
 
-        let tags = bindings
-            .iter()
-            .filter(|b| {
-                b.cast_shadows
-                    && w.entities[&b.material]
-                        .material
-                        .as_ref()
-                        .is_none_or(|m| m.solid_caster())
-            })
-            .map(|b| (b.tag, MeshId(b.mesh)))
-            .collect::<BTreeMap<_, _>>();
+        let mut tags = BTreeMap::new();
+        for b in &bindings {
+            if b.cast_shadows
+                && w.entities[&b.material]
+                    .resolved_material(w)?
+                    .is_none_or(|m| m.solid_caster())
+            {
+                tags.insert(b.tag, MeshId(b.mesh));
+            }
+        }
         let mut meshes = tags.values().copied().collect::<BTreeSet<_>>();
         for e in w.entities.values().filter(|e| !receiver_only(e)).chain(
             w.regions
@@ -254,20 +348,12 @@ impl RegionalCasters {
                 ))
             })
             .collect::<Result<_>>()?;
-        // Receiver-only backdrops (horizon hills/water/quay/forest belts) own their own
-        // distant coverage and may share primitive meshes (such as cubes) with active props.
-        let backdrop = w
-            .entities
-            .iter()
-            .filter_map(|(&id, e)| (e.instance.is_some() && receiver_only(e)).then_some(id))
-            .collect();
-        Self::new(cfg, tags, backdrop, meshes, settings.silhouette_triangles)
+        Self::new(cfg, tags, meshes, settings.silhouette_triangles)
     }
 
     pub fn new(
         cfg: VsmConfig,
         tags: BTreeMap<Id, MeshId>,
-        excluded_instances: BTreeSet<Id>,
         meshes: BTreeMap<MeshId, Arc<Mesh>>,
         triangle_target: usize,
     ) -> Result<Self> {
@@ -276,83 +362,27 @@ impl RegionalCasters {
         let mut vertices = Vec::<[f32; 4]>::new();
         let mut workspace = Workspace::default();
         for (id, mesh) in meshes {
-            if mesh.positions.is_empty() || mesh.indices.is_empty() {
-                continue;
-            }
-            let mut lo = Vec3::splat(f32::INFINITY);
-            let mut hi = Vec3::splat(f32::NEG_INFINITY);
-            for &raw in &mesh.positions {
-                let p = Vec3::from(raw);
-                lo = lo.min(p);
-                hi = hi.max(p);
-            }
-            let start_vertex: u32 = vertices.len().try_into()?;
-            let mut kept_indices = Vec::new();
-            if mesh.indices.len() <= triangle_target * 3 {
-                kept_indices = mesh.indices.clone();
-                for &i in &kept_indices {
-                    vertices.push(Vec3::from(mesh.positions[i as usize]).extend(1.).to_array());
-                }
-            } else {
-                let pos = Positions::from_packed(&mesh.positions);
-                let mut reduced = simplify_sloppy(
+            if !mesh.positions.is_empty() && !mesh.indices.is_empty() {
+                let shape = Shape::build(
+                    mesh.clone(),
                     &mesh.indices,
-                    pos,
-                    None,
-                    triangle_target * 3,
-                    0.08,
+                    triangle_target,
+                    &mut vertices,
                     &mut workspace,
-                )?
-                .indices;
-                if reduced.len() > triangle_target * 12 {
-                    let coarser = simplify_sloppy(
-                        &mesh.indices,
-                        Positions::from_packed(&mesh.positions),
-                        None,
-                        triangle_target * 3,
-                        0.25,
-                        &mut workspace,
-                    )?
-                    .indices;
-                    if coarser.len() >= 24 {
-                        reduced = coarser;
-                    }
-                }
-                if reduced.len() >= 24 && reduced.len() <= triangle_target * 24 {
-                    for &i in &reduced {
-                        vertices.push(Vec3::from(mesh.positions[i as usize]).extend(1.).to_array());
-                    }
-                    kept_indices = reduced;
-                } else {
-                    // Disconnected botanical leaf cards collapse under edge/grid simplification;
-                    // build a tight 6x5x6 volumetric octahedral hull over occupied canopy boughs.
-                    append_foliage_crown_hull(&mesh, lo, hi, &mut vertices);
-                }
+                )?;
+                shapes.insert(id, shape);
             }
-            let tri_count: u32 = ((vertices.len() as u32) - start_vertex) / 3;
-            if tri_count == 0 {
-                continue;
-            }
-            shapes.insert(
-                id,
-                Shape {
-                    range: [start_vertex, tri_count],
-                    bounds: (lo, hi),
-                    indices: kept_indices,
-                    mesh,
-                },
-            );
         }
         if vertices.is_empty() {
             vertices.push([0.; 4]);
         }
         Ok(Self {
             cfg,
+            triangle_target,
             generation: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             anchor: Default::default(),
             views: Default::default(),
             tags,
-            excluded_instances,
             shapes,
             vertices: bytemuck::cast_slice(&vertices).into(),
         })
@@ -366,28 +396,7 @@ impl RegionalCasters {
         basis: Mat4,
     ) -> Option<cache::Projected> {
         let shape = self.shapes.get(&id)?;
-        let anchored_model = Mat4::from_translation(world_offset) * model;
-        let to_sun = basis * anchored_model;
-        let (lo, hi) = shape.bounds;
-        let center = to_sun.transform_point3((lo + hi) * 0.5).truncate();
-        let half = (hi - lo) * 0.5;
-        let radius = (to_sun.x_axis.abs() * half.x
-            + to_sun.y_axis.abs() * half.y
-            + to_sun.z_axis.abs() * half.z)
-            .truncate()
-            .truncate();
-        let sig = anchored_model
-            .to_cols_array()
-            .iter()
-            .fold(mix(2166136261, id.0 as u32), |h, x| mix(h, x.to_bits()));
-        Some(cache::Projected {
-            caster: Caster {
-                to_sun: to_sun.to_cols_array(),
-                range: [shape.range[0], shape.range[1], 0, 0],
-            },
-            rect: (center - radius, center + radius),
-            signature: sig,
-        })
+        Some(shape.project(model, world_offset, basis))
     }
 
     pub(super) fn map(
@@ -397,6 +406,7 @@ impl RegionalCasters {
         depth: Resource,
         stats: Resource,
     ) -> Result<VirtualShadowMap> {
+        let stage = FrameGraph::profile_start();
         let anchor = {
             let mut slot = self.anchor.lock().unwrap();
             match *slot {
@@ -415,29 +425,44 @@ impl RegionalCasters {
             .transform_point3(s.camera.eye() + world_offset)
             .truncate();
         let mut view = self.views[usize::from(s.secondary_view)].lock().unwrap();
-        let ShadowView { proxies, bins } = &mut *view;
+        let ShadowView {
+            proxies,
+            bins,
+            streamed,
+        } = &mut *view;
+        streamed.update_catalog(&s.scene.meshes);
         let bins = bins.get_or_insert_with(|| PageBins::new(self.cfg, center));
         bins.reset(self.cfg, center);
         // A promoted live instance and its proxy must never both cast a shadow.
         g.shadows.shadow_proxy_pages = proxies.append(self, s, anchor, basis, bins);
         let mut posed = Vec::<[f32; 4]>::new();
         for inst in s.scene.instances.iter() {
-            if self.excluded_instances.contains(&inst.id) {
+            if inst.receiver_only {
                 continue;
             }
-            if inst
-                .material
-                .is_some_and(|id| !s.scene.materials[&id].solid_caster())
-            {
-                continue;
-            }
-            let Some(shape) = self.shapes.get(&inst.mesh) else {
+            let Some(mesh) = s.scene.shadow_mesh(inst) else {
                 continue;
             };
-            let Some(palette) = inst.palette.as_ref() else {
-                if let Some(shape) = self.project(inst.mesh, inst.model, world_offset, basis) {
-                    shape.bin(bins, self.cfg);
-                }
+            let asset = &s.scene.meshes[&mesh];
+            if asset.mesh.indices.is_empty() {
+                continue;
+            }
+            let shape = match self
+                .shapes
+                .get(&mesh)
+                .filter(|shape| Arc::ptr_eq(&shape.mesh, &asset.mesh))
+            {
+                Some(shape) => shape,
+                None => streamed.resolve(mesh, asset, self.triangle_target, &self.vertices)?,
+            };
+            let Some(palette) = inst
+                .palette
+                .as_ref()
+                .filter(|_| !shape.mesh.joints.is_empty())
+            else {
+                shape
+                    .project(inst.model, world_offset, basis)
+                    .bin(bins, self.cfg);
                 continue;
             };
             let anchored_root = Mat4::from_translation(world_offset) * inst.palette_root;
@@ -465,7 +490,12 @@ impl RegionalCasters {
                 self.cfg,
                 Caster {
                     to_sun: Mat4::IDENTITY.to_cols_array(),
-                    range: [start.try_into()?, shape.range[1], 1, 0],
+                    range: [
+                        start.try_into()?,
+                        (shape.indices.len() / 3).try_into()?,
+                        1,
+                        0,
+                    ],
                 },
                 (lo, hi),
                 sig,
@@ -511,7 +541,7 @@ impl RegionalCasters {
             "Regional shadow membership",
             bytemuck::cast_slice(&members).into(),
         );
-        let shapes = g.resident_input("Regional shadow silhouette library", self.vertices.clone());
+        let shapes = streamed.bind(g, &self.vertices);
         let instances = g.frame_input(
             "Regional shadow instance poses",
             bytemuck::cast_slice(&bins.casters).into(),
@@ -545,6 +575,7 @@ impl RegionalCasters {
                 offset: 12,
             },
         );
+        g.profile_end("regional_shadow_map", stage);
         Ok(core.output())
     }
 

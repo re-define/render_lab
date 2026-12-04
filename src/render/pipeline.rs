@@ -23,6 +23,7 @@ use std::sync::Arc;
 
 /// Mutable inputs used together only while submitting geometry.
 pub(crate) struct DrawContext {
+    pub(in crate::render) outlines: Vec<(super::MeshId, SurfaceBuffers, crate::scene::InkStyle)>,
     pub(crate) targets: VisibilityTargets,
     pub(crate) records: SurfaceRecords,
     pub(crate) materials: MaterialBindings,
@@ -114,9 +115,64 @@ pub(crate) struct SceneLayers {
 /// Visibility and depth keep their original render resolution.
 #[derive(Clone, Copy)]
 pub(crate) struct DisplayLayers {
+    pub objects: Resource,
     pub ids: Resource,
     pub depth: Resource,
     pub color: Resource,
+}
+pub(crate) enum InkFilter {
+    Scene,
+    Selection(crate::scene::Id),
+    Explicit,
+    Authored,
+}
+impl DisplayLayers {
+    pub(crate) fn ink(
+        self,
+        g: &mut FrameGraph,
+        width: f32,
+        relative_depth: f32,
+        filter: InkFilter,
+    ) {
+        use crate::rdg::{Access, Dispatch, Op, PassPhase};
+        let [w, h] = g.output_extent();
+        let (mode, id) = match filter {
+            InkFilter::Scene => (0, 0),
+            InkFilter::Selection(id) => (1, id),
+            InkFilter::Explicit => (2, 0),
+            InkFilter::Authored => (3, 0),
+        };
+        g.pass_in(
+            PassPhase::Overlay,
+            if mode == 1 {
+                "Selection outline"
+            } else {
+                "Image-space outlines"
+            },
+            Op::Compute {
+                program: Dispatch {
+                    shader: Shader::Compute(crate::render::spirv!("outline_image.comp")),
+                    bindings: vec![
+                        (self.ids, Access::ComputeSample),
+                        (self.depth, Access::ComputeSample),
+                        (self.color, Access::ComputeReadWrite),
+                        (self.objects, Access::ComputeRead),
+                    ],
+                    push: bytemuck::bytes_of(&[
+                        w,
+                        h,
+                        width.to_bits(),
+                        relative_depth.to_bits(),
+                        id as u32,
+                        (id >> 32) as u32,
+                        mode,
+                    ])
+                    .to_vec(),
+                },
+                groups: [w.div_ceil(8), h.div_ceil(8), 1],
+            },
+        );
+    }
 }
 pub(crate) fn build_frame_with_post(
     s: &Snapshot,
@@ -146,6 +202,7 @@ pub(crate) fn build_frame_with_lighting(
     let mut g = FrameGraph::for_scene(s)?;
     g.display_extent = (s.output_extent() != s.extent).then(|| s.output_extent());
     let mut t = DrawContext {
+        outlines: Vec::new(),
         targets: VisibilityTargets {
             ids: g.resource("Visibility IDs", Storage::Color),
             depth: g.resource("Scene depth", Storage::Depth),
@@ -159,6 +216,14 @@ pub(crate) fn build_frame_with_lighting(
     let ray_view = accel::view(s);
     g.accel.request_ray_proxies = ray_view.is_some();
     build(&mut g, &mut t)?;
+    if !t.outlines.is_empty() {
+        let defaults = super::outline::Settings::configured()?;
+        let view =
+            super::outline::view(&mut g, s, defaults.width_pixels, defaults.geometry_bias_ndc);
+        for (mesh, surface, mode) in t.outlines.drain(..) {
+            super::outline::draw(&mut g, &t.targets, view, s, (mesh, surface), mode)?;
+        }
+    }
     if let Some(mode) = ray_view {
         let output = accel::inspect(&mut g, s, mode)?;
         g.set_output(output);
@@ -225,14 +290,37 @@ pub(crate) fn build_frame_with_lighting(
     } else {
         color.resource
     };
-    display(
-        &mut g,
-        DisplayLayers {
-            ids: inputs.ids,
-            depth,
-            color,
-        },
-    )?;
+    let output = DisplayLayers {
+        ids: inputs.ids,
+        objects: inputs.objects,
+        depth,
+        color,
+    };
+    display(&mut g, output)?;
+    let object_ink = s.scene.image_inks != 0 || s.region_proxies.iter().any(|b| b.image_ink);
+    if object_ink || (g.material.default_ink && !g.material.scene_ink) {
+        let filter = if g.material.scene_ink {
+            InkFilter::Explicit
+        } else {
+            InkFilter::Authored
+        };
+        let defaults = super::outline::Settings::configured()?;
+        output.ink(
+            &mut g,
+            defaults.width_pixels,
+            defaults.relative_depth_step,
+            filter,
+        );
+    }
+    if let Some(id) = s.selected {
+        let defaults = super::outline::Settings::configured()?;
+        output.ink(
+            &mut g,
+            defaults.width_pixels,
+            defaults.relative_depth_step,
+            InkFilter::Selection(id),
+        );
+    }
     g.set_output(color);
     Ok(g)
 }

@@ -1,7 +1,7 @@
-//! Drive the same tour from a wall clock without waiting for each frame or running an encoder.
+//! Measure wall-clock frame pacing along a tour or at a stationary viewpoint.
 use anyhow::{Context, Result, ensure};
 use render_lab::{
-    experiments::{self, highlands, windward},
+    experiments::{self, highlands, mistwood, windward},
     render::post::Mode,
     rhi::Frame,
 };
@@ -64,15 +64,32 @@ impl Drop for HiddenViewport {
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let present = args.iter().any(|arg| arg == "--present");
+    let gpu_only = args.iter().any(|arg| arg == "--gpu-only");
+    ensure!(!(gpu_only && present), "select one output mode");
     let highlands = args.iter().any(|arg| arg == "--highlands");
+    let forest = args.iter().any(|arg| arg == "--mistwood");
+    ensure!(!(forest && highlands), "select one scene");
     let fixed_camera = args.iter().any(|arg| arg == "--fixed-camera");
-    let extent = if highlands { [1280, 720] } else { [1920, 1080] };
-    let mut args = args
-        .into_iter()
-        .filter(|arg| arg != "--present" && arg != "--highlands" && arg != "--fixed-camera");
+    let turn = args.iter().any(|arg| arg == "--turn");
+    ensure!(!(fixed_camera && turn), "select one camera motion");
+    let (scene_name, extent) = if forest {
+        ("mistwood", [2560, 1440])
+    } else if highlands {
+        ("highlands", [1280, 720])
+    } else {
+        ("windward", [1920, 1080])
+    };
+    let mut args = args.into_iter().filter(|arg| {
+        arg != "--present"
+            && arg != "--gpu-only"
+            && arg != "--highlands"
+            && arg != "--mistwood"
+            && arg != "--fixed-camera"
+            && arg != "--turn"
+    });
     let path = PathBuf::from(
         args.next()
-            .context("usage: windward_pacing [--present] [--highlands] [--fixed-camera] OUT.jsonl [seconds] [Hz]")?,
+            .context("usage: windward_pacing [--present|--gpu-only] [--highlands|--mistwood] [--fixed-camera|--turn] OUT.jsonl [seconds] [Hz] [WxH]")?,
     );
     let seconds = args
         .next()
@@ -84,14 +101,26 @@ fn main() -> Result<()> {
         .map(|s| s.to_string_lossy().parse::<u32>())
         .transpose()?
         .unwrap_or(30);
+    let extent = if let Some(size) = args.next() {
+        let size = size.to_string_lossy();
+        let (width, height) = size.split_once('x').context("expected WxH")?;
+        [width.parse()?, height.parse()?]
+    } else {
+        extent
+    };
     ensure!(
-        (1..=300).contains(&seconds) && (1..=120).contains(&hz) && args.next().is_none(),
+        (1..=300).contains(&seconds)
+            && (1..=120).contains(&hz)
+            && extent.iter().all(|v| (1..=16384).contains(v))
+            && args.next().is_none(),
         "invalid pacing interval"
     );
     // Drop the engine first so its RHI thread releases the surface while the HWND is alive.
     let viewport = present.then(|| HiddenViewport::open(extent)).transpose()?;
     let setup = Instant::now();
-    let mut world = if highlands {
+    let mut world = if forest {
+        mistwood::scene()?
+    } else if highlands {
         highlands::scene()?
     } else {
         windward::scene()?
@@ -170,6 +199,7 @@ fn main() -> Result<()> {
                 *timings.entry(&pass.name).or_default() += pass.ms;
             }
             record["gpu_pass_ms"] = serde_json::json!(timings);
+            record["counters"] = serde_json::json!(f.counters);
         }
         if !p.rhi_slow_resources_ms.is_empty() {
             record["rhi_slow_resources_ms"] = serde_json::json!(p.rhi_slow_resources_ms);
@@ -199,19 +229,38 @@ fn main() -> Result<()> {
             collect(frame.map_err(anyhow::Error::msg)?, &mut records);
         }
         let slot = ((origin.elapsed().as_secs_f64() * f64::from(hz)) as u32).clamp(next, slots - 1);
-        let progress = if fixed_camera {
+        let progress = if fixed_camera || turn {
             0.
         } else {
             slot as f32 / (slots - 1).max(1) as f32
         };
         engine.camera = engine.route_camera(route, progress);
+        if turn {
+            let eye = engine.camera.eye();
+            // Rotate through the forward hemisphere, then snap to a previously unseen direction.
+            let sweep = ((slot as f32 / hz as f32 - seconds as f32 * 0.25)
+                / (seconds as f32 * 0.25))
+                .clamp(0., 1.);
+            let yaw = if slot >= slots * 3 / 4 {
+                -120.
+            } else {
+                sweep * 90.
+            };
+            engine.camera.yaw += f32::to_radians(yaw);
+            engine.camera.target += eye - engine.camera.eye();
+        }
         let dt = if ticks == 0 {
             0.
         } else {
             (slot - next + 1) as f32 / hz as f32
         };
         let tick_start_ms = origin.elapsed().as_secs_f64() * 1000.;
-        if engine.tick(dt, extent)? {
+        let submitted = if gpu_only {
+            engine.try_tick_headless(dt, extent)?
+        } else {
+            engine.tick(dt, extent)?
+        };
+        if submitted {
             let simulation=engine.schedule.tick_profile().zip(engine.schedule.system_profile()).map(|(tick,systems)|{
                 let ms=|d:Duration|d.as_secs_f64()*1000.;
                 let per_system:std::collections::BTreeMap<_,_>=systems.iter().map(|(&name,&d)|(name,ms(d))).collect();
@@ -268,6 +317,8 @@ fn main() -> Result<()> {
             }
             record["uncovered_cells"] = c.uncovered_cells.into();
             record["failed_pages"] = c.failed_pages.into();
+            record["visual_sectors"] = c.visual_sectors.into();
+            record["missing_visual_sectors"] = c.missing_visual_sectors.into();
             record["deferred_rows"] = c.deferred_rows.into();
             record["proxy_pages_checked"] = c.proxy_pages_checked.into();
             record["actor_migrations"] = c.actor_migrations.into();
@@ -284,12 +335,16 @@ fn main() -> Result<()> {
     writeln!(
         out,
         "{}",
-        serde_json::json!({"kind":"summary","experiment":if highlands { "highlands" } else { "windward" },"seconds":seconds,"hz":hz,"extent":extent,
-        "mode":if present {"present"} else {"offscreen"},"present_requests":present_requests,"readback_frames":readback_frames,
-        "fixed_camera":fixed_camera,"setup_ms":setup_ms,"initial_view":engine.initial_view,"target_slots":slots,"ticks":ticks,"submitted":admitted,"missed_tick_slots":slots-ticks,"skipped_tick_samples":skipped_samples,
+        serde_json::json!({"kind":"summary","experiment":scene_name,"seconds":seconds,"hz":hz,"extent":extent,
+        "mode":if present {"present"} else if gpu_only {"gpu_only"} else {"offscreen"},"present_requests":present_requests,"readback_frames":readback_frames,
+        "fixed_camera":fixed_camera,"turn":turn,"setup_ms":setup_ms,"initial_view":engine.initial_view,"target_slots":slots,"ticks":ticks,"submitted":admitted,"missed_tick_slots":slots-ticks,"skipped_tick_samples":skipped_samples,
         "rejected_ticks":ticks as usize-admitted})
     )?;
     out.flush()?;
+    ensure!(
+        !gpu_only || (readback_frames == 0 && present_requests == 0 && admitted > 0),
+        "GPU-only pacing must complete frames without readback or presentation"
+    );
     ensure!(
         !present || present_requests > 0,
         "no swapchain present request during the run"

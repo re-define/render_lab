@@ -91,10 +91,22 @@ impl RayScene {
                 let hit_streams = if hit_attributes {
                     let pointers = surfaces
                         .iter()
-                        .flat_map(|s| [s.geometry.vertex_address(), s.geometry.faces.into()])
+                        .flat_map(|s| {
+                            [
+                                s.geometry.vertex_address(),
+                                s.geometry.faces.into(),
+                                s.surface_attributes.unwrap_or(s.geometry.faces).into(),
+                            ]
+                        })
                         .collect();
                     let mut slots = vec![u32::try_from(surfaces.len())?];
-                    slots.extend(surfaces.iter().map(|s| s.material_slot));
+                    slots.extend(surfaces.iter().flat_map(|s| {
+                        [
+                            s.material_slot,
+                            u32::from(s.surface_attributes.is_some()),
+                            u32::from_le_bytes([s.tint[0], s.tint[1], s.tint[2], 255]),
+                        ]
+                    }));
                     Some([
                         g.address_slice_table(pointers),
                         g.input(
