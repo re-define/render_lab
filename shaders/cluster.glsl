@@ -6,6 +6,8 @@ struct View { mat4 vp; vec4 eyeFocal; uvec4 screen; vec4 settings; vec4 foliage;
 const uint LIGHT_EMITTER=8192u;
 const uint NONE=0xffffffffu;
 const uint PLANT=64u;
+const uint WEIGHTED_VERTICES=16384u;
+const uint SKELETAL_POSE=32768u;
 const uint HAS_VOXEL=256u;
 const uint GEOMETRY_VIEW=512u;
 const uint TEMPORAL_REACTIVE=1024u;

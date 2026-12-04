@@ -182,7 +182,7 @@ void main(){
             windPhase=floatBitsToUint(view.settings.z);
         }
     }
-    uvec4 version=uvec4(transform,floatBitsToUint(wind),windPhase);
+    uvec4 version=uvec4(transform,floatBitsToUint(wind), (obj.tex.w & SKELETAL_POSE)!=0u ? frameToken : windPhase);
     uvec4 oldGeometry=stamps[id].geometry;
     uint oldPageKey=atomicAdd(stamps[id].epoch.y,0u);
     bool valid=cacheSlotHit && atomicAdd(stamps[id].epoch.x,0u)==generation &&
@@ -202,7 +202,7 @@ void main(){
     uint dstRecord=atomicAdd(builds,1u);
     record(dstRecord,id,span.w,span.y,f,v);
     for(uint j=0u;j<span.y;j++){
-        vec3 p_world=(obj.model*clusterPosition(asset,obj,cluster,voxel,j)).xyz;
+        vec3 p_world=(obj.tex.w & WEIGHTED_VERTICES)!=0u ? clusterWeightedPosition(asset,obj,cluster,j).xyz : (obj.model*clusterPosition(asset,obj,cluster,voxel,j)).xyz;
         points[3u*(v+j)]=p_world.x;points[3u*(v+j)+1u]=p_world.y;points[3u*(v+j)+2u]=p_world.z;
     }
     // Native indexBufferStride is per INDEX. Pack three consecutive bytes per

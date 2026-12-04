@@ -98,8 +98,6 @@ pub(super) struct Region {
     #[serde(alias = "terrain_ids")]
     pub(super) contact_ids: Vec<u32>,
     #[serde(skip)]
-    pub(super) has_coarse: bool,
-    #[serde(skip)]
     pub(super) local_templates: Arc<BTreeMap<u32, catalog::ContactTemplate>>,
 }
 impl Region {
@@ -461,7 +459,6 @@ impl WorldIndex {
                         .collect::<BTreeSet<_>>()
                         .into_iter()
                         .collect(),
-                    has_coarse: false,
                     local_templates: Default::default(),
                     pack: String::new(),
                 });

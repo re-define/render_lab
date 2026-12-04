@@ -66,8 +66,11 @@ pub fn register_bound(
         spec,
     });
     let actor_component = spec.actor_component;
+    let previous = Mutex::new(None);
     systems.install(schedule, spec.domain, w, COLLIDER, move |w| {
-        let binding = Arc::new(CollisionBinding::new(w, actor_component)?);
+        let mut last = previous.lock().expect("character collision binding cache");
+        let binding = Arc::new(CollisionBinding::new(w, actor_component, last.as_deref())?);
+        *last = Some(binding.clone());
         let owners: Vec<_> = binding.parents.keys().copied().collect();
         let shape_version = [
             w.binding_version(COLLIDER),
@@ -117,7 +120,11 @@ impl DynamicPublisher {
         {
             return Ok(cached.binding.clone());
         }
-        let binding = Arc::new(CollisionBinding::new(w, self.spec.actor_component)?);
+        let binding = Arc::new(CollisionBinding::new(
+            w,
+            self.spec.actor_component,
+            guard.as_ref().map(|c| c.binding.as_ref()),
+        )?);
         *guard = Some(CachedDynamic {
             hierarchy_source: src.clone(),
             hierarchy_revision: rev,

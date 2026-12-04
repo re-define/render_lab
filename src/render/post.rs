@@ -153,11 +153,11 @@ pub(crate) struct TemporalFrame {
 impl TemporalFrame {
     #[cfg(test)]
     fn region_history(&self, id: Id, tag: Id) -> Result<super::motion::SurfaceHistory<'_>> {
-        let location = self.regions.index().rows[&(id, tag)];
+        let location = self.regions.find(id, Some(tag)).unwrap();
         self.region_history_at(location)
     }
 
-    /// Token of row zero in a shared immutable page. A moved/rebased or replaced page
+    /// Token of row zero in a shared immutable page. A replaced page
     /// resolves its prior model by placement identity using the regular handoff path.
     pub(super) fn region_page_tokens(&self, page: usize, tag: Id) -> Result<(u32, Option<u32>)> {
         let now = &self.regions;
@@ -168,7 +168,7 @@ impl TemporalFrame {
         let prior = match &self.previous_regions {
             None => Some(0),
             Some(_) if self.changed_region_assets.contains(&tag) => Some(0),
-            Some(old) if old.shift == glam::Vec3::ZERO => {
+            Some(old) => {
                 let owner = &now.pages.owners[page];
                 let previous = if old
                     .pages
@@ -185,17 +185,16 @@ impl TemporalFrame {
                                 .owners
                                 .iter()
                                 .enumerate()
-                                .map(|(i, p)| (p.as_ptr() as usize, i))
+                                .map(|(i, p)| (Arc::as_ptr(p) as usize, i))
                                 .collect()
                         })
-                        .get(&(owner.as_ptr() as usize))
+                        .get(&(Arc::as_ptr(owner) as usize))
                         .copied()
                 };
                 previous
                     .map(|i| super::motion::token(old.base + old.pages.offsets[i]))
                     .transpose()?
             }
-            Some(_) => None,
         };
         Ok((token, prior))
     }
@@ -220,7 +219,7 @@ impl TemporalFrame {
                 {
                     [page, row]
                 } else {
-                    *r.index().rows.get(&(id, tag))?
+                    r.find(id, Some(tag))?
                 };
                 Some(r.sample(location))
             })
@@ -259,7 +258,7 @@ impl TemporalFrame {
             return None;
         }
         let regions = self.previous_regions.as_ref()?;
-        let &[page, row] = regions.index().by_id.get(&instance.id)?;
+        let [page, row] = regions.find(instance.id, None)?;
         let tag = regions.pages.owners[page][row].mesh;
         let (slot, model) = regions.sample([page, row]);
         if self.changed_region_assets.contains(&tag) {
@@ -295,6 +294,7 @@ impl TemporalFrame {
             .ok()?;
         let prior = &scene.instances[index];
         if prior.incarnation != instance.incarnation
+            || prior.skin != instance.skin
             || prior.mesh != instance.mesh
             || !current.meshes[&instance.mesh].same_motion_geometry(&scene.meshes[&prior.mesh])
             || prior.palette.is_some() != instance.palette.is_some()
@@ -317,23 +317,14 @@ struct Previous {
 
 // Immutable sector pages already carry the transforms. Look up a moved placement by
 // identity only when the previous page and row no longer identify the same object.
-#[derive(Default)]
-struct RegionIndex {
-    rows: std::collections::HashMap<
-        (Id, Id),
-        [usize; 2],
-        std::hash::BuildHasherDefault<crate::scene::IdHasher>,
-    >,
-    by_id: crate::scene::IdMap<[usize; 2]>,
-}
-
 struct HistoryPages {
     owners: crate::scene::regions::ProxySet,
     offsets: Vec<usize>,
     positions: std::sync::OnceLock<std::collections::HashMap<usize, usize>>,
-    index: std::sync::OnceLock<RegionIndex>,
+    index: std::sync::OnceLock<crate::scene::IdMap<Vec<usize>>>,
 }
 struct RegionHistory {
+    origin: [i64; 2],
     pages: Arc<HistoryPages>,
     base: usize,
     shift: glam::Vec3,
@@ -345,6 +336,7 @@ impl RegionHistory {
             .map(|p| &p.regions)
             .filter(|r| Arc::ptr_eq(&view.region_proxies, &r.pages.owners));
         if let Some(r) = shared
+            && r.origin == view.region_origin
             && r.base == base
             && r.shift == glam::Vec3::ZERO
         {
@@ -371,33 +363,41 @@ impl RegionHistory {
         Arc::new(Self {
             pages,
             base,
+            origin: view.region_origin,
             shift: glam::Vec3::ZERO,
         })
     }
-    fn index(&self) -> &RegionIndex {
-        self.pages.index.get_or_init(|| {
-            let count = self.pages.owners.iter().map(|p| p.len()).sum();
-            let mut index = RegionIndex::default();
-            index.rows.reserve(count);
-            index.by_id.reserve(count);
-            for (page, rows) in self.pages.owners.iter().enumerate() {
-                for (row, p) in rows.iter().enumerate() {
-                    index.rows.insert((p.id, p.mesh), [page, row]);
-                    index.by_id.insert(p.id, [page, row]);
+    fn find(&self, id: Id, tag: Option<Id>) -> Option<[usize; 2]> {
+        let index = self.pages.index.get_or_init(|| {
+            let mut index = crate::scene::IdMap::<Vec<usize>>::default();
+            for (i, page) in self.pages.owners.iter().enumerate() {
+                for &bucket in page.identity_buckets() {
+                    index.entry(bucket).or_default().push(i);
                 }
             }
             index
-        })
+        });
+        let bucket = crate::scene::regions::ProxyBlock::identity_bucket(id);
+        // Match the last published row, including during coarse/fine handoff.
+        index
+            .get(&bucket)?
+            .iter()
+            .rev()
+            .find_map(|&page| Some([page, self.pages.owners[page].find_row(id, tag)?]))
     }
     fn sample(&self, [page, row]: [usize; 2]) -> (usize, glam::Mat4) {
         let mut model = self.pages.owners[page][row].model;
-        model.w_axis -= self.shift.extend(0.);
+        model.w_axis +=
+            (crate::scene::regions::cell_offset(self.pages.owners[page].cell, self.origin)
+                - self.shift)
+                .extend(0.);
         (self.base + self.pages.offsets[page] + row, model)
     }
     fn rebased(&self, shift: glam::Vec3) -> Arc<Self> {
         Arc::new(Self {
             pages: self.pages.clone(),
             base: self.base,
+            origin: self.origin,
             shift: self.shift + shift,
         })
     }
@@ -611,6 +611,34 @@ mod tests {
     use crate::{rdg::Op, render::Forward, scene::World};
 
     #[test]
+    fn regional_identity_directory_resolves_collisions_and_duplicate_tags() -> Result<()> {
+        use crate::scene::regions::{Proxy, ProxyBlock};
+        let row = |id, mesh| Proxy {
+            id,
+            mesh,
+            model: glam::Mat4::IDENTITY,
+            interest_cell: None,
+        };
+        let mut view = Snapshot::new(
+            &World::default(),
+            Camera::default(),
+            [32, 32],
+            Default::default(),
+        )?;
+        view.region_proxies = Arc::new(vec![
+            ProxyBlock::new([0; 2], [row(257, 8), row(u64::MAX, 4)]),
+            ProxyBlock::new([1, 0], [row(258, 8), row(257, 4), row(257, 4)]),
+        ]);
+        let history = RegionHistory::capture(&view, None);
+        assert_eq!(history.find(257, None), Some([1, 2]));
+        assert_eq!(history.find(257, Some(8)), Some([0, 0]));
+        assert_eq!(history.find(257, Some(4)), Some([1, 2]));
+        assert_eq!(history.find(258, Some(4)), None);
+        assert_eq!(history.find(u64::MAX, None), Some([0, 1]));
+        Ok(())
+    }
+
+    #[test]
     fn regional_history_follows_identity_across_reordering_and_drops_absent_surfaces() -> Result<()>
     {
         use crate::scene::regions::Proxy;
@@ -627,11 +655,17 @@ mod tests {
             mesh: 7,
             model: Mat4::from_translation(Vec3::X * x),
         };
-        snapshot.region_proxies = Arc::new(vec![Arc::from([proxy(1, 1.), proxy(2, 2.)])]);
+        snapshot.region_proxies = Arc::new(vec![crate::scene::regions::ProxyBlock::new(
+            [0; 2],
+            [proxy(1, 1.), proxy(2, 2.)],
+        )]);
         sequence.assign(settings, &technique, &mut snapshot);
         let first = snapshot.temporal.as_ref().unwrap().region_history(2, 7)?;
         let prev_token = first.tokens[0];
-        snapshot.region_proxies = Arc::new(vec![Arc::from([proxy(2, 3.), proxy(3, 1.)])]);
+        snapshot.region_proxies = Arc::new(vec![crate::scene::regions::ProxyBlock::new(
+            [0; 2],
+            [proxy(2, 3.), proxy(3, 1.)],
+        )]);
         sequence.assign(settings, &technique, &mut snapshot);
         let history = snapshot.temporal.as_ref().unwrap();
         let kept = history.region_history(2, 7)?;
@@ -1021,15 +1055,15 @@ mod tests {
         };
         let mut snap1 = Snapshot::new(&world, cam_before, [128, 72], Default::default())?;
         snap1.region_origin = [0, 0];
-        snap1.region_proxies = Arc::new(vec![
-            vec![Proxy {
+        snap1.region_proxies = Arc::new(vec![crate::scene::regions::ProxyBlock::new(
+            [0; 2],
+            [Proxy {
                 interest_cell: Some([1024., -512.]),
                 id: (1u64 << 48) + 42,
                 mesh: 1,
                 model: Mat4::from_translation(Vec3::new(1028., 0., -508.)),
-            }]
-            .into(),
-        ]);
+            }],
+        )]);
         sequence.assign(settings, &technique, &mut snap1);
         let key_frame1 = snap1.temporal.as_ref().unwrap().generation_key();
 
@@ -1052,15 +1086,7 @@ mod tests {
         cam_after.target -= shift;
         let mut snap3 = Snapshot::new(&world, cam_after, [128, 72], Default::default())?;
         snap3.region_origin = [32, -16];
-        snap3.region_proxies = Arc::new(vec![
-            vec![Proxy {
-                interest_cell: Some([0., 0.]),
-                id: (1u64 << 48) + 42,
-                mesh: 1,
-                model: Mat4::from_translation(Vec3::new(4., 0., 4.)),
-            }]
-            .into(),
-        ]);
+        snap3.region_proxies = snap1.region_proxies.clone();
         sequence.assign(settings, &technique, &mut snap3);
         let temporal = snap3.temporal.as_ref().unwrap();
         assert_eq!(

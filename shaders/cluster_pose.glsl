@@ -25,7 +25,7 @@ vec4 clusterPosition(Asset asset, Instance obj,Cluster cluster,bool voxel,uint i
     }
     uint v = (cluster.meta.z >> 8u) == 0u ? asset.indices.data[span.x+i] : (span.x+i);
     if((obj.tex.w&PLANT)!=0u){
-        PlantVertex vertex=PlantVertices(vPtr).data[v];
+        WeightedVertex vertex=WeightedVertices(vPtr).data[v];
         vec4 p=vec4(vertex.p.xyz,1.);
         if(deform){
             mat4 pose=mat4(0.);

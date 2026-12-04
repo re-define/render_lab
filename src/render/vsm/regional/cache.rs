@@ -1,6 +1,8 @@
 //! Retain projected proxy silhouettes and their clipped page memberships for each view.
 use super::*;
-use crate::scene::regions::{Proxy, ProxySet};
+#[cfg(test)]
+use crate::scene::regions::Proxy;
+use crate::scene::regions::{ProxyBlock, ProxySet, cell_offset};
 use std::{collections::HashMap, sync::Weak};
 
 pub(super) struct Projected {
@@ -14,9 +16,9 @@ impl Projected {
     }
 }
 struct CachedPage {
-    _owner: Arc<[Proxy]>,
+    owner: Arc<ProxyBlock>,
     shapes: Vec<(Id, Projected)>,
-    bounds: (Vec2, Vec2),
+    bounds: [(IVec2, IVec2); LEVELS],
     excluded: Vec<usize>,
     origins: Option<[Option<IVec2>; LEVELS]>,
     casters: Vec<Caster>,
@@ -24,7 +26,7 @@ struct CachedPage {
 }
 impl CachedPage {
     fn project(
-        owner: &Arc<[Proxy]>,
+        owner: &Arc<ProxyBlock>,
         source: &RegionalCasters,
         world_offset: Vec3,
         basis: Mat4,
@@ -41,9 +43,14 @@ impl CachedPage {
             |(lo, hi), (_, p)| (lo.min(p.rect.0), hi.max(p.rect.1)),
         );
         Self {
-            _owner: owner.clone(),
+            owner: owner.clone(),
             shapes,
-            bounds,
+            bounds: std::array::from_fn(|l| {
+                (
+                    source.cfg.page_xy(bounds.0, l),
+                    source.cfg.page_xy(bounds.1, l),
+                )
+            }),
             excluded: Vec::new(),
             origins: None,
             casters: Vec::new(),
@@ -78,36 +85,95 @@ impl CachedPage {
         }
     }
 }
+fn append_bins(target: &mut PageBins, casters: &[Caster], parts: &[(usize, Bin)]) {
+    let base = target.casters.len() as u32;
+    target.casters.extend_from_slice(casters);
+    for (slot, part) in parts {
+        let bin = &mut target.pages[*slot];
+        if bin.members.is_empty() {
+            target.touched.push(*slot);
+        }
+        bin.revision = bin.revision.wrapping_add(part.revision);
+        bin.members.extend(part.members.iter().map(|&i| i + base));
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ProxyCache {
-    pages: HashMap<usize, CachedPage>,
-    owners: Weak<Vec<Arc<[Proxy]>>>,
-    coordinates: Option<([i64; 2], [i64; 2])>,
+    #[expect(
+        clippy::vec_box,
+        reason = "splicing a changed range moves handles for the retained suffix instead of whole page caches"
+    )]
+    pages: Vec<Box<CachedPage>>,
+    origins: Option<[IVec2; LEVELS]>,
+    owners: Weak<Vec<Arc<ProxyBlock>>>,
+    anchor: Option<[i64; 2]>,
     layout: Weak<()>,
     live: crate::scene::IdMap<()>,
 }
 impl ProxyCache {
+    // Most publications replace only the animated tail or a short range of static pages.
+    // Keep their projections in publication order and look up only the part that moved.
+    fn sync_pages(
+        &mut self,
+        owners: &ProxySet,
+        source: &RegionalCasters,
+        anchor: [i64; 2],
+        basis: Mat4,
+    ) {
+        let key = Arc::downgrade(owners);
+        if self.owners.ptr_eq(&key) {
+            return;
+        }
+        let prefix = self
+            .pages
+            .iter()
+            .zip(owners.iter())
+            .take_while(|(page, owner)| Arc::ptr_eq(&page.owner, owner))
+            .count();
+        let suffix = self.pages[prefix..]
+            .iter()
+            .rev()
+            .zip(owners[prefix..].iter().rev())
+            .take_while(|(page, owner)| Arc::ptr_eq(&page.owner, owner))
+            .count();
+        let old_end = self.pages.len() - suffix;
+        let new_end = owners.len() - suffix;
+        let mut moved: HashMap<_, _> = self
+            .pages
+            .drain(prefix..old_end)
+            .map(|p| (Arc::as_ptr(&p.owner), p))
+            .collect();
+        self.pages.splice(
+            prefix..prefix,
+            owners[prefix..new_end].iter().map(|owner| {
+                moved.remove(&Arc::as_ptr(owner)).unwrap_or_else(|| {
+                    Box::new(CachedPage::project(
+                        owner,
+                        source,
+                        cell_offset(owner.cell, anchor),
+                        basis,
+                    ))
+                })
+            }),
+        );
+        self.owners = key;
+    }
+
     pub(super) fn append(
         &mut self,
         source: &RegionalCasters,
         s: &Snapshot,
         anchor: [i64; 2],
-        world_offset: Vec3,
         basis: Mat4,
         bins: &mut PageBins,
     ) -> usize {
-        let coordinates = (s.region_origin, anchor);
-        if self.coordinates.replace(coordinates) != Some(coordinates) {
+        if self.anchor.replace(anchor) != Some(anchor) {
             self.pages.clear();
+            self.origins = None;
+            self.owners = Weak::new();
         }
-        let owners: &ProxySet = &s.region_proxies;
-        let key = Arc::downgrade(owners);
-        if !self.owners.ptr_eq(&key) {
-            let active: std::collections::HashSet<_> =
-                owners.iter().map(|p| p.as_ptr() as usize).collect();
-            self.pages.retain(|id, _| active.contains(id));
-            self.owners = key;
-        }
+        self.sync_pages(&s.region_proxies, source, anchor, basis);
         let layout = s.scene.instances.layout_key();
         let changed = !self.layout.ptr_eq(&layout);
         if changed {
@@ -118,45 +184,36 @@ impl ProxyCache {
         }
         let mut rebuilt = 0;
         let mut scratch = None;
-        for owner in owners.iter().filter(|p| !p.is_empty()) {
-            let page = self
-                .pages
-                .entry(owner.as_ptr() as usize)
-                .or_insert_with(|| CachedPage::project(owner, source, world_offset, basis));
+        let scrolled = self.origins.replace(bins.origins) != Some(bins.origins);
+        for page in &mut self.pages {
             if page.shapes.is_empty() {
                 continue;
             }
             if changed || page.origins.is_none() {
-                let excluded = page
+                let excluded: Vec<_> = page
                     .shapes
                     .iter()
                     .enumerate()
                     .filter_map(|(i, (id, _))| self.live.contains_key(id).then_some(i))
-                    .collect::<Vec<_>>();
+                    .collect();
                 if excluded != page.excluded {
                     page.excluded = excluded;
                     page.origins = None;
                 }
             }
-            // A near clipmap scrolling cannot affect a page which only overlaps the far levels.
-            let origins = std::array::from_fn(|l| {
-                let origin = bins.origins[l];
-                let lo = source.cfg.page_xy(page.bounds.0, l);
-                let hi = source.cfg.page_xy(page.bounds.1, l);
-                (hi.cmpge(origin).all() && lo.cmplt(origin + IVec2::splat(GRID as i32)).all())
-                    .then_some(origin)
-            });
-            if page.origins != Some(origins) {
-                page.rebin(source.cfg, origins, bins.origins, &mut scratch);
-                rebuilt += 1;
+            if scrolled || page.origins.is_none() {
+                let origins = std::array::from_fn(|l| {
+                    let origin = bins.origins[l];
+                    let (lo, hi) = page.bounds[l];
+                    (hi.cmpge(origin).all() && lo.cmplt(origin + IVec2::splat(GRID as i32)).all())
+                        .then_some(origin)
+                });
+                if page.origins != Some(origins) {
+                    page.rebin(source.cfg, origins, bins.origins, &mut scratch);
+                    rebuilt += 1;
+                }
             }
-            let base = bins.casters.len() as u32;
-            bins.casters.extend_from_slice(&page.casters);
-            for (slot, part) in &page.bins {
-                let bin = &mut bins.pages[*slot];
-                bin.revision = bin.revision.wrapping_add(part.revision);
-                bin.members.extend(part.members.iter().map(|&i| i + base));
-            }
+            append_bins(bins, &page.casters, &page.bins);
         }
         rebuilt
     }
@@ -189,20 +246,24 @@ mod tests {
             Default::default(),
         )?;
         let page = |id, x| {
-            Arc::<[Proxy]>::from([Proxy {
-                id,
-                mesh: 1,
-                model: Mat4::from_translation(Vec3::X * x),
-                interest_cell: None,
-            }])
+            ProxyBlock::new(
+                [0; 2],
+                [Proxy {
+                    id,
+                    mesh: 1,
+                    model: Mat4::from_translation(Vec3::X * x),
+                    interest_cell: None,
+                }],
+            )
         };
         let fixed = page(10, 0.);
         let far = page(20, 22.);
         snap.region_proxies = Arc::new(vec![fixed.clone(), far.clone()]);
         let mut cache = ProxyCache::default();
+        let mut cached = PageBins::new(cfg, Vec2::ZERO);
         let mut check = |s: &Snapshot, center: Vec2| {
-            let mut cached = PageBins::new(cfg, center);
-            let rebuilt = cache.append(&source, s, [0; 2], Vec3::ZERO, basis, &mut cached);
+            cached.reset(cfg, center);
+            let rebuilt = cache.append(&source, s, [0; 2], basis, &mut cached);
             let mut direct = PageBins::new(cfg, center);
             for placement in s.region_proxies.iter().flat_map(|page| page.iter()) {
                 source
@@ -228,6 +289,17 @@ mod tests {
         assert_eq!(check(&snap, Vec2::ZERO), 1);
         let scrolled = Vec2::splat(16.);
         assert!(check(&snap, scrolled) > 0);
+        assert_eq!(check(&snap, scrolled), 0);
+        // Reordering, duplicate owners and removal of an earlier caster change later indices.
+        let mut pages: Vec<_> = (0..75).map(|i| page(100 + i, (i % 9) as f32)).collect();
+        pages[60] = pages[5].clone();
+        snap.region_proxies = Arc::new(pages);
+        assert!(check(&snap, Vec2::ZERO) > 0);
+        Arc::make_mut(&mut snap.region_proxies)[0] = page(100, 400.);
+        check(&snap, Vec2::ZERO);
+        check(&snap, scrolled);
+        assert_eq!(check(&snap, scrolled), 0);
+        snap.region_proxies = Default::default();
         assert_eq!(check(&snap, scrolled), 0);
         Ok(())
     }

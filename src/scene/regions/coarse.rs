@@ -16,6 +16,12 @@ fn code(tile: [i64; 2], width: u16) -> u16 {
 }
 const ROW_BYTES: usize = 82;
 
+/// Immutable manifest lookup; residency of a package is checked again each tick.
+#[derive(Clone, Copy)]
+pub(super) enum CellSource {
+    Inline,
+    Package(usize),
+}
 impl WorldIndex {
     pub fn package_coarse_geometry(&mut self) -> Result<()> {
         if self.coarse.is_empty() {
@@ -67,6 +73,17 @@ impl WorldIndex {
         self.packages
             .binary_search_by_key(&self.sector_of(tile), |p| p.tile)
             .ok()
+    }
+    pub(super) fn coarse_source(&self, tile: [i64; 2]) -> Option<CellSource> {
+        if let Some(i) = self.package(tile) {
+            self.packages[i]
+                .cells
+                .binary_search(&code(tile, self.sector_cells()))
+                .ok()?;
+            return Some(CellSource::Package(i));
+        }
+        self.coarse.binary_search_by_key(&tile, |p| p.tile).ok()?;
+        Some(CellSource::Inline)
     }
     pub(super) fn has_coarse(&self, tile: [i64; 2]) -> bool {
         self.coarse.binary_search_by_key(&tile, |p| p.tile).is_ok()
@@ -200,6 +217,13 @@ impl CoarseStream {
                 .index
                 .package(tile)
                 .is_some_and(|i| self.failures.contains_key(&i))
+    }
+    pub fn available(&self, source: Option<CellSource>) -> bool {
+        match source {
+            Some(CellSource::Inline) => true,
+            Some(CellSource::Package(i)) => self.ready.contains_key(&i),
+            None => false,
+        }
     }
     pub fn rows(&self, tile: [i64; 2]) -> (usize, &[CellProxy]) {
         let index = &self.index;

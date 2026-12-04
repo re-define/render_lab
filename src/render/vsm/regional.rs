@@ -51,7 +51,7 @@ struct Shape {
 pub(crate) struct RegionalCasters {
     cfg: VsmConfig,
     generation: u64,
-    proxies: [std::sync::Mutex<cache::ProxyCache>; 2],
+    views: [std::sync::Mutex<ShadowView>; 2],
     anchor: std::sync::Mutex<Option<[i64; 2]>>,
     tags: BTreeMap<Id, MeshId>,
     excluded_instances: BTreeSet<Id>,
@@ -130,6 +130,12 @@ fn append_foliage_crown_hull(mesh: &Mesh, lo: Vec3, hi: Vec3, out: &mut Vec<[f32
     }
 }
 
+#[derive(Default)]
+struct ShadowView {
+    proxies: cache::ProxyCache,
+    bins: Option<PageBins>,
+}
+
 struct PageBins {
     origins: [IVec2; LEVELS],
     touched: Vec<usize>,
@@ -140,12 +146,22 @@ struct PageBins {
 impl PageBins {
     fn new(cfg: VsmConfig, center: Vec2) -> Self {
         Self {
-            origins: std::array::from_fn(|l| {
-                cfg.page_xy(center, l) - IVec2::splat(GRID as i32 / 2)
-            }),
+            origins: Self::origins(cfg, center),
             touched: Vec::new(),
             pages: (0..PAGES).map(|_| Bin::default()).collect(),
             casters: Vec::new(),
+        }
+    }
+
+    fn origins(cfg: VsmConfig, center: Vec2) -> [IVec2; LEVELS] {
+        std::array::from_fn(|l| cfg.page_xy(center, l) - IVec2::splat(GRID as i32 / 2))
+    }
+    fn reset(&mut self, cfg: VsmConfig, center: Vec2) {
+        self.origins = Self::origins(cfg, center);
+        self.casters.clear();
+        for i in self.touched.drain(..) {
+            self.pages[i].members.clear();
+            self.pages[i].revision = 0;
         }
     }
 
@@ -334,7 +350,7 @@ impl RegionalCasters {
             cfg,
             generation: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             anchor: Default::default(),
-            proxies: Default::default(),
+            views: Default::default(),
             tags,
             excluded_instances,
             shapes,
@@ -395,18 +411,15 @@ impl RegionalCasters {
         };
         let world_offset = crate::scene::regions::cell_offset(s.region_origin, anchor);
         let basis = self.cfg.light_space();
-        let mut bins = PageBins::new(
-            self.cfg,
-            basis
-                .transform_point3(s.camera.eye() + world_offset)
-                .truncate(),
-        );
-        // A region may use a transition proxy or a promoted instance. Each logical placement
-        // contributes once even during handoff. Immutable templates are independent of fine pages.
-        g.products.shadow_proxy_pages = self.proxies[usize::from(s.secondary_view)]
-            .lock()
-            .unwrap()
-            .append(self, s, anchor, world_offset, basis, &mut bins);
+        let center = basis
+            .transform_point3(s.camera.eye() + world_offset)
+            .truncate();
+        let mut view = self.views[usize::from(s.secondary_view)].lock().unwrap();
+        let ShadowView { proxies, bins } = &mut *view;
+        let bins = bins.get_or_insert_with(|| PageBins::new(self.cfg, center));
+        bins.reset(self.cfg, center);
+        // A promoted live instance and its proxy must never both cast a shadow.
+        g.products.shadow_proxy_pages = proxies.append(self, s, anchor, basis, bins);
         let mut posed = Vec::<[f32; 4]>::new();
         for inst in s.scene.instances.iter() {
             if self.excluded_instances.contains(&inst.id) {
@@ -423,7 +436,7 @@ impl RegionalCasters {
             };
             let Some(palette) = inst.palette.as_ref() else {
                 if let Some(shape) = self.project(inst.mesh, inst.model, world_offset, basis) {
-                    shape.bin(&mut bins, self.cfg);
+                    shape.bin(bins, self.cfg);
                 }
                 continue;
             };
@@ -459,15 +472,15 @@ impl RegionalCasters {
             );
         }
         let mut rows = Vec::with_capacity(PAGES);
-        let mut members = Vec::new();
-        for bin in bins.pages {
+        let mut members = Vec::with_capacity(bins.pages.iter().map(|bin| bin.members.len()).sum());
+        for bin in &bins.pages {
             rows.push([
                 members.len() as u32,
                 bin.members.len() as u32,
                 bin.revision,
                 0,
             ]);
-            members.extend(bin.members);
+            members.extend_from_slice(&bin.members);
         }
         let core = VsmCore::prepare_anchored(
             g,
@@ -490,23 +503,24 @@ impl RegionalCasters {
                 range: [0; 4],
             });
         }
-        let directory = g.input(
+        let directory = g.frame_input(
             "Regional shadow caster ranges",
-            bytemuck::cast_slice(&rows).to_vec(),
+            bytemuck::cast_slice(&rows).into(),
         );
-        let members = g.input(
+        let members = g.frame_input(
             "Regional shadow membership",
-            bytemuck::cast_slice(&members).to_vec(),
+            bytemuck::cast_slice(&members).into(),
         );
         let shapes = g.resident_input("Regional shadow silhouette library", self.vertices.clone());
-        let instances = g.input(
+        let instances = g.frame_input(
             "Regional shadow instance poses",
-            bytemuck::cast_slice(&bins.casters).to_vec(),
+            bytemuck::cast_slice(&bins.casters).into(),
         );
-        let posed = g.input(
+        let posed = g.frame_input(
             "Regional shadow posed silhouettes",
-            bytemuck::cast_slice(&posed).to_vec(),
+            bytemuck::cast_slice(&posed).into(),
         );
+        drop(view);
         core.mark_receivers(g, s, (depth, None));
         core.allocate_and_clear(g, directory);
         g.pass_in(

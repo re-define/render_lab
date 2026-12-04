@@ -36,6 +36,10 @@ void main(){
     Indices iBuf = Indices(clusterIdxPtr(asset, cluster));
 #endif
     for(uint i=gl_LocalInvocationID.x;i<span.y;i+=32){
+        if ((obj.tex.w & WEIGHTED_VERTICES)!=0u) {
+            gl_MeshVerticesEXT[i].gl_Position=view.vp*clusterWeightedPosition(asset,obj,cluster,i);
+            continue;
+        }
 #ifdef PLANTS
         gl_MeshVerticesEXT[i].gl_Position=clip*clusterPosition(asset,obj,cluster,false,i);
 #else

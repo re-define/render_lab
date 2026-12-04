@@ -448,7 +448,7 @@ pub(super) fn install_vsm_passes_anchored(
 /// Octahedron proxy casters for streamed vegetation canopies.
 pub struct ProxyCasters {
     cfg: VsmConfig,
-    proxies: Option<ProxySet>,
+    proxies: Option<(ProxySet, [i64; 2], u64)>,
     trees: Vec<(u64, Mat4)>,
     vertices: Arc<[u8]>,
     pub(crate) bins: BTreeMap<PageKey, Bin>,
@@ -474,23 +474,21 @@ impl ProxyCasters {
     }
 
     /// Page revisions depend on every intersecting caster, including trees outside the main frustum.
-    pub fn refresh(&mut self, proxies: &ProxySet, mesh: u64) -> Result<()> {
-        if self
-            .proxies
-            .as_ref()
-            .is_some_and(|old| Arc::ptr_eq(old, proxies))
-        {
+    pub fn refresh(&mut self, proxies: &ProxySet, mesh: u64, origin: [i64; 2]) -> Result<()> {
+        if self.proxies.as_ref().is_some_and(|(old, base, tag)| {
+            *tag == mesh && *base == origin && Arc::ptr_eq(old, proxies)
+        }) {
             return Ok(());
         }
         let mut trees: Vec<_> = proxies
             .iter()
-            .flat_map(|batch| batch.iter())
+            .flat_map(|batch| batch.in_frame(origin))
             .filter(|p| p.mesh == mesh)
             .map(|p| (p.id, p.model))
             .collect();
         trees.sort_unstable_by_key(|t| t.0);
         if self.proxies.is_some() && trees == self.trees {
-            self.proxies = Some(proxies.clone());
+            self.proxies = Some((proxies.clone(), origin, mesh));
             return Ok(());
         }
         let revision = self
@@ -539,7 +537,7 @@ impl ProxyCasters {
         self.trees = trees;
         self.bins = bins;
         self.revision = revision;
-        self.proxies = Some(proxies.clone());
+        self.proxies = Some((proxies.clone(), origin, mesh));
         Ok(())
     }
 
@@ -552,7 +550,7 @@ impl ProxyCasters {
         depths: (Resource, Option<Resource>),
         stats: Option<Resource>,
     ) -> Result<VirtualShadowMap> {
-        self.refresh(&s.region_proxies, mesh)?;
+        self.refresh(&s.region_proxies, mesh, s.region_origin)?;
         Ok(install_vsm_passes(
             g,
             s,

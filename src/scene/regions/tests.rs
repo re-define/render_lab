@@ -37,6 +37,27 @@ fn settle(rt: &mut Residency, w: &mut World, views: &[Vec3], actors: &[Vec3]) ->
 }
 
 #[test]
+fn stationary_visual_pages_survive_an_origin_change() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut w = world(dir.path())?;
+    let mut rt = Residency::open(&w)?.unwrap();
+    settle(&mut rt, &mut w, &[Vec3::ZERO], &[])?;
+    let before = rt.proxies();
+    assert!(before.iter().any(|b| b.iter().any(|p| p.mesh == 2)));
+    let new = [14, -7];
+    let shift = w.rebase_regions(new)?;
+    rt.rebase(new);
+    settle(&mut rt, &mut w, &[-shift], &[])?;
+    let after = rt.proxies();
+    for page in before.iter().filter(|b| b.iter().any(|p| p.mesh == 2)) {
+        assert!(after.iter().any(|b| Arc::ptr_eq(b, page)));
+        for (old, new_row) in page.in_frame([0, 0]).zip(page.in_frame(new)) {
+            assert_eq!(new_row.model.w_axis, old.model.w_axis - shift.extend(0.));
+        }
+    }
+    Ok(())
+}
+#[test]
 fn proxy_membership_tracks_raw_edits_and_branches_without_scanning_live_rows() {
     let mut world = World::default();
     world.entities.insert(FIRST, Entity::default());
@@ -372,7 +393,7 @@ fn prefetched_region_enters_the_visible_set_without_another_read() -> Result<()>
     assert!(
         rt.proxies()
             .iter()
-            .flat_map(|p| p.iter())
+            .flat_map(|p| p.in_frame(w.region_origin))
             .any(|p| p.model.w_axis.x == 90.)
     );
     Ok(())

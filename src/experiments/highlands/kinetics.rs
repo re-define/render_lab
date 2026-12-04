@@ -438,6 +438,10 @@ pub(super) fn spawn_all(
     }
 
     // 3. Eight 11-bone GPU-skinned Shrine Wardens patrolling key highway plazas & gates.
+    let warden_mesh =
+        crate::render::clusters::archive::load(std::path::Path::new(super::scans::WARDEN))?
+            .spawn_archived(w, "Shrine warden clustered skin", super::scans::WARDEN);
+    let warden_mat = worker_rig::workwear_material(w);
     for (w_idx, &(wx, wz, limit_m)) in [
         (615.0f32, 11.2f32, 16.0f32),
         (775.0, 20.8, 18.0),
@@ -454,7 +458,7 @@ pub(super) fn spawn_all(
         if wx >= max_x {
             continue;
         }
-        let rig = worker_rig::build(w)?;
+        let skin = worker_rig::skeleton(w);
         let start_pos = Vec3::new(wx, 0.04, wz);
         let dir = if w_idx % 2 == 0 { 1.0 } else { -1.0 };
         let speed = 1.85;
@@ -465,14 +469,14 @@ pub(super) fn spawn_all(
             speed_m_s: speed,
             stride_m: 1.36,
             phase: (w_idx as f32 * 0.23).fract(),
-            palette: rig.skin,
+            palette: skin,
         };
         let yaw = if dir > 0. { 0. } else { std::f32::consts::PI };
         let entity_id = w.spawn(Entity {
             name: format!("Highland shrine warden {w_idx}"),
             local: Mat4::from_rotation_translation(Quat::from_rotation_y(yaw), start_pos),
-            instance: Some(Instance::new(rig.mesh, Some(rig.material))),
-            skin_binding: Some(rig.skin),
+            instance: Some(Instance::new(warden_mesh, Some(warden_mat))),
+            skin_binding: Some(skin),
             ..Default::default()
         });
         w.set_motion_policy(entity_id, MotionPolicy::KINEMATIC)?;

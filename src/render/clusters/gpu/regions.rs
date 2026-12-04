@@ -1,7 +1,7 @@
 //! Immutable regional model records. Views select ranges; only changed proxy pages repack models.
 use super::*;
 use crate::rdg::rows::Rows;
-use crate::scene::regions::{CELL, Proxy, ProxySet};
+use crate::scene::regions::{CELL, ProxyBlock, ProxySet, cell_offset};
 use std::{
     collections::{BTreeSet, HashMap},
     ops::Range,
@@ -24,13 +24,13 @@ struct Group {
     shared_cell: bool,
 }
 struct Page {
-    owner: Arc<[Proxy]>,
+    owner: Arc<ProxyBlock>,
     start: usize,
     order: Vec<usize>,
     groups: Vec<Group>,
 }
 impl Page {
-    fn pack(owner: &Arc<[Proxy]>, start: usize, models: &mut Rows) -> Self {
+    fn pack(owner: &Arc<ProxyBlock>, start: usize, models: &mut Rows) -> Self {
         let mut order: Vec<_> = (0..owner.len()).collect();
         order.sort_by_key(|&i| owner[i].mesh);
         let mut groups = Vec::new();
@@ -80,7 +80,7 @@ impl Page {
 }
 
 pub(in crate::render::clusters) struct RegionTables {
-    owners: Weak<Vec<Arc<[Proxy]>>>,
+    owners: Weak<Vec<Arc<ProxyBlock>>>,
     pages: HashMap<usize, Page>,
     models: Rows,
 }
@@ -93,8 +93,8 @@ impl Default for RegionTables {
         }
     }
 }
-fn key(page: &Arc<[Proxy]>) -> usize {
-    page.as_ptr() as usize
+fn key(page: &Arc<ProxyBlock>) -> usize {
+    Arc::as_ptr(page) as usize
 }
 
 impl RegionTables {
@@ -162,20 +162,22 @@ impl RegionTables {
         Ok(packed)
     }
 
-    pub(super) fn visible(
-        &self,
+    pub(super) fn visible<'a>(
+        &'a self,
         s: &Snapshot,
         visits: &mut usize,
-    ) -> BTreeMap<MeshId, VisibleGroup> {
+    ) -> BTreeMap<MeshId, VisibleGroup<'a>> {
         let mut groups = BTreeMap::<MeshId, VisibleGroup>::new();
         let camera = s.camera.eye();
-        let eye = glam::Vec2::new(camera.x, camera.z);
         for (page_index, owner) in s
             .region_proxies
             .iter()
             .enumerate()
             .filter(|(_, p)| !p.is_empty())
         {
+            let offset = cell_offset(owner.cell, s.region_origin);
+            let camera = camera - offset;
+            let eye = glam::Vec2::new(camera.x, camera.z);
             let page = &self.pages[&key(owner)];
             for batch in &page.groups {
                 let Some(&(mesh, material)) = s.scene.routes.region_assets.get(&batch.tag) else {
@@ -185,7 +187,9 @@ impl RegionTables {
                     let group = groups.entry(mesh).or_default();
                     group.count += rows.len();
                     group.spans.push(Span {
-                        page: page_index,
+                        page,
+                        page_index,
+                        offset,
                         material,
                         tag: batch.tag,
                         rows,
@@ -225,23 +229,25 @@ impl RegionTables {
     }
 }
 
-struct Span {
-    page: usize,
+struct Span<'a> {
+    page: &'a Page,
+    page_index: usize,
+    offset: Vec3,
     material: MaterialId,
     tag: Id,
     rows: Range<usize>,
 }
 #[derive(Default)]
-pub(super) struct VisibleGroup {
+pub(super) struct VisibleGroup<'a> {
     pub(super) count: usize,
-    spans: Vec<Span>,
+    spans: Vec<Span<'a>>,
 }
 
 pub(super) struct Draws {
     first_draw: u32,
     first_bone: u32,
     // RegionSpan in cluster_tables.comp: source/destination/count/asset, material/bone base/
-    // bone stride/token base, then previous token base/history exception offset plus padding.
+    // bone stride/token base, then previous token base/history exception offset and page XZ offset.
     blocks: Vec<[[u32; 4]; 3]>,
     previous: Vec<[u32; 20]>,
 }
@@ -257,7 +263,6 @@ impl Draws {
     pub(super) fn append(
         &mut self,
         s: &Snapshot,
-        tables: &RegionTables,
         group: &VisibleGroup,
         asset: u32,
         bones: u32,
@@ -265,11 +270,11 @@ impl Draws {
     ) -> Result<usize> {
         let previous_rows = self.previous.len();
         for span in &group.spans {
-            let page = &tables.pages[&key(&s.region_proxies[span.page])];
+            let page = span.page;
             let (token, prior) = s
                 .temporal
                 .as_ref()
-                .map(|f| f.region_page_tokens(span.page, span.tag))
+                .map(|f| f.region_page_tokens(span.page_index, span.tag))
                 .transpose()?
                 .unwrap_or((0, Some(0)));
             let material = u32::try_from(s.scene.routes.material_slots[&span.material])?;
@@ -283,9 +288,11 @@ impl Draws {
                     let start = u32::try_from(self.previous.len())?;
                     let frame = s.temporal.as_ref().unwrap();
                     for &row in &page.order[i..i + len] {
-                        let history = frame.region_history_at([span.page, row])?;
-                        let mut data =
-                            model_record(history.previous_model.unwrap_or(page.owner[row].model));
+                        let history = frame.region_history_at([span.page_index, row])?;
+                        let mut data = [0; 20];
+                        if let Some(model) = history.previous_model {
+                            data[..16].copy_from_slice(&model.to_cols_array().map(f32::to_bits));
+                        }
                         data[19] = history.tokens[1];
                         self.previous.push(data);
                     }
@@ -301,7 +308,12 @@ impl Draws {
                         asset,
                     ],
                     [material, self.first_bone, bones, token],
-                    [prior.unwrap_or(0), old, 0, 0],
+                    [
+                        prior.unwrap_or(0),
+                        old,
+                        span.offset.x.to_bits(),
+                        span.offset.z.to_bits(),
+                    ],
                 ]);
                 self.first_draw += len as u32;
                 self.first_bone += len as u32 * bones;
@@ -331,6 +343,7 @@ impl Draws {
 mod tests {
     use super::*;
     use crate::render::post::{Mode, Sequence, Settings};
+    use crate::scene::regions::Proxy;
 
     fn proxy(id: Id, x: f32) -> Proxy {
         Proxy {
@@ -342,13 +355,13 @@ mod tests {
     }
     #[test]
     fn replacing_one_page_keeps_other_rows_and_in_flight_versions() -> Result<()> {
-        let fixed: Arc<[Proxy]> = Arc::from([proxy(1, 1.)]);
-        let first = Arc::new(vec![fixed.clone(), Arc::from([proxy(2, 2.)])]);
+        let fixed: Arc<ProxyBlock> = ProxyBlock::new([0; 2], [proxy(1, 1.)]);
+        let first = Arc::new(vec![fixed.clone(), ProxyBlock::new([0; 2], [proxy(2, 2.)])]);
         let mut tables = RegionTables::default();
         assert_eq!(tables.sync(&first)?, 2);
         let previous = tables.models.clone();
         let slot = tables.pages[&key(&fixed)].start;
-        let moving = Arc::new(vec![Arc::from([proxy(2, 9.)]), fixed.clone()]);
+        let moving = Arc::new(vec![ProxyBlock::new([0; 2], [proxy(2, 9.)]), fixed.clone()]);
         assert_eq!(tables.sync(&moving)?, 1);
         assert_eq!(tables.pages[&key(&fixed)].start, slot);
         assert_eq!(tables.sync(&moving)?, 0);
@@ -387,11 +400,22 @@ mod tests {
         let mut seq = Sequence::default();
         let mut settings = Settings::default();
         settings.select(Mode::Taa);
-        let fixed: Arc<[Proxy]> = (0..66).map(|i| proxy(1000 + i, i as f32)).collect();
-        view.region_proxies = Arc::new(vec![fixed.clone(), Arc::from([proxy(2000, 3.)])]);
+        let fixed = ProxyBlock::new(
+            [0; 2],
+            (0..66)
+                .map(|i| proxy(1000 + i, i as f32))
+                .collect::<Vec<_>>(),
+        );
+        view.region_proxies = Arc::new(vec![
+            fixed.clone(),
+            ProxyBlock::new([0; 2], [proxy(2000, 3.)]),
+        ]);
         seq.assign(settings, &technique, &mut view);
         technique.build(&view)?;
-        view.region_proxies = Arc::new(vec![Arc::from([proxy(2000, 8.), proxy(2001, 7.)]), fixed]);
+        view.region_proxies = Arc::new(vec![
+            ProxyBlock::new([0; 2], [proxy(2000, 8.), proxy(2001, 7.)]),
+            fixed,
+        ]);
         seq.assign(settings, &technique, &mut view);
         let mut g = technique.build(&view)?;
         assert_eq!(g.products.region_model_rows, 2);
@@ -427,6 +451,54 @@ mod tests {
                     0
                 ]
             );
+        }
+        // Freeze the placement set and change only the camera-relative origin.
+        let next_origin = [32, -16];
+        let shift = cell_offset(next_origin, view.region_origin);
+        seq.rebase(shift);
+        view.camera.target -= shift;
+        view.region_origin = next_origin;
+        seq.assign(settings, &technique, &mut view);
+        let mut g = technique.build(&view)?;
+        assert_eq!(g.products.region_model_rows, 0);
+        let output = g
+            .resources
+            .iter()
+            .position(|(n, _)| n == "Cluster and ordinary motion")
+            .unwrap();
+        g.display_extent = Some([20, (count + 68) as u32]);
+        g.set_output(Resource(output));
+        let bytes = crate::rhi::Backend::open()?
+            .execute(g.compile()?, &workers)?
+            .pixels;
+        for i in 0..68 {
+            let row = bytemuck::pod_read_unaligned::<[u32; 20]>(
+                &bytes[(count + i) * 80..(count + i + 1) * 80],
+            );
+            let token = crate::render::motion::token(base + i)?;
+            assert_eq!(&row[16..19], &[token, token, 0]);
+        }
+        let mut g = technique.build(&view)?;
+        let output = g
+            .resources
+            .iter()
+            .position(|(n, _)| n == "Cluster instances")
+            .unwrap();
+        let stride = size_of::<SurfaceInstance>();
+        g.display_extent = Some([(stride / 4) as u32, (count + 68) as u32]);
+        g.set_output(Resource(output));
+        let bytes = crate::rhi::Backend::open()?
+            .execute(g.compile()?, &workers)?
+            .pixels;
+        for (i, x) in [8., 7.]
+            .into_iter()
+            .chain((0..66).map(|j| j as f32))
+            .enumerate()
+        {
+            let at = (count + i) * stride;
+            let model =
+                bytemuck::pod_read_unaligned::<SurfaceInstance>(&bytes[at..at + stride]).model;
+            assert_eq!([model[12], model[14]], [x - shift.x, -shift.z]);
         }
         Ok(())
     }

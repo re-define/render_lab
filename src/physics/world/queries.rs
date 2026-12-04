@@ -3,6 +3,7 @@
 use super::*;
 use crate::physics::{depenetrate_capsule, sweep_capsule};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 #[derive(Clone, Copy)]
 pub struct QueryFilter {

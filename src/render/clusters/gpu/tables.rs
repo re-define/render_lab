@@ -102,6 +102,10 @@ pub(super) fn prepare(
             16
         },
     );
+    // Visibility writes only the current logical rows. Let the frame slot keep its backing
+    // allocation as streaming adds and removes placements.
+    g.retain_buffer_capacity(cull);
+    g.retain_buffer_capacity(shading);
     let palette = wind.map(|r| t.motion_address(r)).transpose()?.unwrap_or(0);
     let valid = if matches!(history, ClusterHistory::Remapped(_)) {
         2

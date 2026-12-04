@@ -57,7 +57,7 @@ void surfaceTriangleWithPalette(Item item, uint primitive, uvec2 palette,
             PlantBrick brick=loadBrick(words,c.span.x,(cell.location>>6u)&127u);
             vec4 bounds=cellBounds(brick,cell.location);
             uvec3 corners=voxelIndices(face,hit);
-            mat4 pose=deform ? PlantPalette(palette).data[obj.routing.w+brick.joint] : mat4(1.);
+            mat4 pose=deform ? JointPalette(palette).data[obj.routing.w+brick.joint] : mat4(1.);
             vec3 normal=normalize(nm * mat3(pose) * cellNormal(cell,face));
             for(uint j=0u;j<3u;++j) {
                 pos[j] = (obj.model * pose * vec4(voxelCorner(bounds,corners[j]),1.0)).xyz;
@@ -79,9 +79,19 @@ void surfaceTriangleWithPalette(Item item, uint primitive, uvec2 palette,
         mask=index.v[4*primitive+3];
     }
     for(int j=0;j<3;j++){
+        if ((obj.tex.w & WEIGHTED_VERTICES) != 0u) {
+            WeightedVertex v=WeightedVertices(vertAddr).data[tri[j]];
+            mat4 transform=obj.model;
+            if ((obj.tex.w & SKELETAL_POSE)!=0u) transform=skeletalTransform(v,JointPalette(palette),obj.routing.w);
+            vec4 p=transform*vec4(v.p.xyz,1.);
+            pos[j]=p.xyz; clip[j]=vp*p; uv[j]=vec2(v.p.w,v.n.w);
+            vec3 n=transpose(inverse(mat3(transform)))*v.n.xyz;
+            norms[j]=dot(n,n)>0. ? normalize(n) : vec3(0.);
+            continue;
+        }
         if ((obj.tex.w & PLANT) != 0u) {
-            PlantVertex v = PlantVertices(vertAddr).data[tri[j]];
-            mat4 pose = deform ? plantMatrix(v,PlantPalette(palette),obj.routing.w) : mat4(1.0);
+            WeightedVertex v = WeightedVertices(vertAddr).data[tri[j]];
+            mat4 pose = deform ? plantMatrix(v,JointPalette(palette),obj.routing.w) : mat4(1.0);
             vec4 p = obj.model * pose * vec4(v.p.xyz,1.0);
             clip[j]=vp*p;pos[j]=p.xyz;
             norms[j]=normalize(nm * mat3(pose) * v.n.xyz);
@@ -95,6 +105,6 @@ void surfaceTriangleWithPalette(Item item, uint primitive, uvec2 palette,
 
 void surfaceTriangle(Item item, uint primitive, out mat3x4 clip, out mat3 pos,
                      out mat3 norms, out mat3x2 uv, out uint mask) {
-    uvec2 palette = (item.obj.tex.w & WIND_DEFORM) != 0u ? addr[item.obj.routing.z] : uvec2(0u);
+    uvec2 palette = (item.obj.tex.w & (WIND_DEFORM | SKELETAL_POSE)) != 0u ? addr[item.obj.routing.z] : uvec2(0u);
     surfaceTriangleWithPalette(item, primitive, palette, clip, pos, norms, uv, mask);
 }

@@ -14,7 +14,7 @@ void main() {
     Instance obj = instances[id];
     if (obj.routing.z == NONE) return;
     vec4 bounds = assets[obj.routing.z].tree.data[0].geometry;
-    if (outsideCasterVolume(obj.model,bounds,view)) return;
+    if (clusterOutside(assets[obj.routing.z],obj,bounds,view)) return;
     uint slot = atomicAdd(counts[0], 1u);
     roots[slot] = uvec2(id, 0);
     atomicAdd(counters[0], 1u);

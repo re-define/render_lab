@@ -172,6 +172,40 @@ impl SkinnedLods {
         })
     }
 
+    pub(in crate::render) fn joint_count(&self) -> usize {
+        self.joints.last().map_or(0, |(j, _)| usize::from(*j) + 1)
+    }
+    pub(in crate::render) fn sphere(&self, rigid: Mat4, bones: &[Mat4]) -> Option<[f32; 4]> {
+        let b = self.posed_bounds(rigid, |joint| bones.get(joint).copied())?;
+        Some(
+            ((b.lo + b.hi) * 0.5)
+                .extend((b.hi - b.lo).length() * 0.5)
+                .to_array(),
+        )
+    }
+    fn posed_bounds(
+        &self,
+        model: Mat4,
+        joint_matrix: impl Fn(usize) -> Option<Mat4>,
+    ) -> Option<Bounds> {
+        let mut b = Bounds::empty();
+        if let Some(rigid) = self.rigid {
+            b.include(rigid, model);
+        }
+        // A normalized, nonnegative blend lies inside the union's AABB. This also covers
+        // joints animated beyond the bind-pose mesh and skins with independently moving roots.
+        for &(joint, local) in &self.joints {
+            let world = joint_matrix(usize::from(joint))?;
+            if !world.is_finite() {
+                return None;
+            }
+            b.include(local, world);
+        }
+        if !b.lo.is_finite() || !b.hi.is_finite() {
+            return None;
+        }
+        Some(b)
+    }
     pub(super) fn view(
         &self,
         instance: &RenderInstance,
@@ -185,25 +219,11 @@ impl SkinnedLods {
         let Some(palette) = &instance.palette else {
             return View::FULL;
         };
-        let mut b = Bounds::empty();
-        if let Some(rigid) = self.rigid {
-            b.include(rigid, instance.model);
-        }
-        // A normalized, nonnegative blend lies inside the union's AABB. This also covers
-        // joints animated beyond the bind-pose mesh and skins with independently moving roots.
-        for &(joint, local) in &self.joints {
-            let Some(&m) = palette.get(usize::from(joint)) else {
-                return View::FULL;
-            };
-            let world = instance.palette_root * m;
-            if !world.is_finite() {
-                return View::FULL;
-            }
-            b.include(local, world);
-        }
-        if !b.lo.is_finite() || !b.hi.is_finite() {
+        let Some(b) = self.posed_bounds(instance.model, |j| {
+            Some(instance.palette_root * *palette.get(j)?)
+        }) else {
             return View::FULL;
-        }
+        };
         let mut lo = Vec2::splat(f32::INFINITY);
         let mut hi = -lo;
         let mut near = false;

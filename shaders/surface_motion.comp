@@ -23,6 +23,7 @@ const uint RIGID = 1u;
 const uint SKINNED = 2u;
 const uint WIND = 3u;
 const uint UNAVAILABLE = 4u;
+const uint CLUSTER_SKIN = 5u;
 
 void main() {
     uvec2 xy = gl_GlobalInvocationID.xy;
@@ -50,6 +51,10 @@ void main() {
             samples[i] = sampleValue;
             return;
         }
+        if (kind == CLUSTER_SKIN && JointPalette(previousAddr[prior.info.w]).data[item.obj.routing.w][3].w==0.) {
+            samples[i]=sampleValue;
+            return;
+        }
         sampleValue.previousTag = prior.info.y | type;
         if (kind == 0u && sameProjection != 0u) {
             // Exactly zero even on distant static surfaces and across jitter phases.
@@ -59,14 +64,16 @@ void main() {
         } else if (kind == RIGID) {
             world = prior.transform * world;
             sampleValue.flags |= MOTION_TRACKED;
-        } else if (kind == SKINNED || kind == WIND) {
+        } else if (kind == SKINNED || kind == WIND || kind == CLUSTER_SKIN) {
             mat3x4 clip;
             mat3 positions, normals;
             mat3x2 uv;
             uint mask;
             surfaceTriangle(item,id.y,clip,positions,normals,uv,mask);
             vec3 b = barycentric(clip,ndc);
-            if (kind == WIND) {
+            if (kind == CLUSTER_SKIN) {
+                surfaceTriangleWithPalette(item,id.y,previousAddr[prior.info.w],clip,positions,normals,uv,mask);
+            } else if (kind == WIND) {
                 item.obj.model = prior.transform;
                 item.obj.tex.w |= WIND_DEFORM;
                 surfaceTriangleWithPalette(item,id.y,previousAddr[prior.info.w],clip,positions,normals,uv,mask);

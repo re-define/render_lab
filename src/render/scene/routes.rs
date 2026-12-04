@@ -195,14 +195,15 @@ impl GeometryRoutes {
                 .plant
                 .as_ref()
                 .map_or(0, |p| p.bones.len() as u32);
-            for &slot in slots {
+            let skeletal = meshes[id].plant.is_none() && !meshes[id].mesh.weights.is_empty();
+            for (ordinal, &slot) in slots.iter().enumerate() {
                 let i = &instances[slot];
                 let m = i.material.map_or(0, |id| material_slots[&id]);
                 bindings.push([
                     u32::try_from(model_slots[&i.id])?,
                     asset.try_into()?,
                     m.try_into()?,
-                    bone,
+                    if skeletal { ordinal.try_into()? } else { bone },
                     u32::try_from(slot + 1)?
                         .checked_mul(4)
                         .context("motion slot overflow")?,

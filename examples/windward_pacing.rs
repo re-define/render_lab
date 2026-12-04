@@ -118,6 +118,8 @@ fn main() -> Result<()> {
     if !highlands {
         engine.prepare_initial_view(extent)?;
     }
+    let profile_main = std::env::var_os("RENDER_LAB_PROFILE_MAIN").is_some();
+    let mut skipped_samples = Vec::new();
     let profile_passes = std::env::var_os("RENDER_LAB_PROFILE_PASSES").is_some();
     engine
         .schedule
@@ -145,6 +147,10 @@ fn main() -> Result<()> {
             "output_readback_ms":p.output_readback_ms,
             "device_local_peak_bytes":f.memory.managed.peak_device_local_bytes,
             "present_requested":present_requested,"presentation":f.presentation,"readback":readback});
+        if profile_main {
+            record["extraction"] = serde_json::json!({"full_rebuild":p.extraction_full_rebuild,"entities_visited":p.extracted_entities,
+                "transforms_updated":p.updated_transforms,"palettes_updated":p.updated_palettes});
+        }
         if let Some(change) = p.rdg_template_miss {
             record["template_miss"] = change;
         }
@@ -217,9 +223,15 @@ fn main() -> Result<()> {
                 tick_start_ms,
                 engine.world.region_origin,
                 engine.residency.as_ref().map(|r| r.counts()),
+                engine.world_step_us(),
                 simulation,
             ));
             admitted += 1;
+        } else if profile_main {
+            skipped_samples.push(
+                serde_json::json!({"target_slot": slot, "world_step_us": engine.world_step_us(),
+                "region": engine.residency.as_ref().map(|r| r.counts())}),
+            );
         }
         ticks += 1;
         next = slot + 1;
@@ -239,13 +251,21 @@ fn main() -> Result<()> {
     }
     let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
     records.sort_by_key(|r| r["submission"].as_u64());
-    for (mut record, (slot, started, region_origin, counts, simulation)) in
+    for (mut record, (slot, started, region_origin, counts, world_step_us, simulation)) in
         records.into_iter().zip(region_samples)
     {
         record["region_origin"] = serde_json::json!(region_origin);
         record["target_slot"] = slot.into();
         record["tick_start_ms"] = started.into();
+        if profile_main {
+            record["world_step_us"] = serde_json::json!(world_step_us);
+        }
         if let Some(c) = counts {
+            if profile_main {
+                record["region_stages_us"] = serde_json::json!(c.stages_us);
+                record["activated"] = c.activated.into();
+                record["hibernated"] = c.hibernated.into();
+            }
             record["uncovered_cells"] = c.uncovered_cells.into();
             record["failed_pages"] = c.failed_pages.into();
             record["deferred_rows"] = c.deferred_rows.into();
@@ -266,7 +286,7 @@ fn main() -> Result<()> {
         "{}",
         serde_json::json!({"kind":"summary","experiment":if highlands { "highlands" } else { "windward" },"seconds":seconds,"hz":hz,"extent":extent,
         "mode":if present {"present"} else {"offscreen"},"present_requests":present_requests,"readback_frames":readback_frames,
-        "fixed_camera":fixed_camera,"setup_ms":setup_ms,"initial_view":engine.initial_view,"target_slots":slots,"ticks":ticks,"submitted":admitted,"missed_tick_slots":slots-ticks,
+        "fixed_camera":fixed_camera,"setup_ms":setup_ms,"initial_view":engine.initial_view,"target_slots":slots,"ticks":ticks,"submitted":admitted,"missed_tick_slots":slots-ticks,"skipped_tick_samples":skipped_samples,
         "rejected_ticks":ticks as usize-admitted})
     )?;
     out.flush()?;

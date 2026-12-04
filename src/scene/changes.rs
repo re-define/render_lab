@@ -567,8 +567,29 @@ impl Entities {
         self.hierarchy_revision = self.hierarchy_revision.wrapping_add(1);
         self.touch_proxy(id);
         let new = self.rows.get(&id);
+        // Removed rows can include components exported from the typed pool. Only remove
+        // IDs actually present in the raw index, and rebuild mixed lists on demand.
+        self.mixed_owners.take();
+        if let Some(owners) = self.raw_owners.get_mut() {
+            for key in old.into_iter().flat_map(|e| e.components.keys()) {
+                if !new.is_some_and(|e| e.components.contains_key(key))
+                    && let Some(ids) = owners.get_mut(key)
+                    && let Ok(index) = ids.binary_search(&id)
+                {
+                    ids.remove(index);
+                    if ids.is_empty() {
+                        owners.remove(key);
+                    }
+                }
+            }
+            for key in new.into_iter().flat_map(|e| e.components.keys()) {
+                let ids = owners.entry(key.clone()).or_default();
+                if let Err(index) = ids.binary_search(&id) {
+                    ids.insert(index, id);
+                }
+            }
+        }
         if !old.into_iter().chain(new).all(Self::plain_leaf) {
-            self.clear_raw_owners();
             self.journal.invalidate();
             return;
         }
@@ -579,21 +600,6 @@ impl Entities {
             let after = new.is_some_and(|e| e.components.contains_key(key));
             if before || after {
                 writes.insert((id, Write::Component(key)));
-            }
-            if before != after
-                && let Some(owners) = self.raw_owners.get_mut()
-            {
-                if after {
-                    let ids = owners.entry(key.into()).or_default();
-                    if let Err(index) = ids.binary_search(&id) {
-                        ids.insert(index, id);
-                    }
-                } else if let Some(ids) = owners.get_mut(key)
-                    && let Ok(index) = ids.binary_search(&id)
-                {
-                    ids.remove(index);
-                }
-                self.mixed_owners.take();
             }
         }
     }
@@ -749,6 +755,29 @@ impl World {
 #[cfg(test)]
 mod component_index_tests {
     use super::*;
+    #[test]
+    fn replacement_and_removal_reconcile_raw_and_typed_owners() {
+        let mut w = World::default();
+        let a = w.spawn(Entity::default());
+        let b = w.spawn(Entity::default());
+        w.set_typed_component(a, "shared", 1u32);
+        w.set_setting(b, "shared", 2.into());
+        assert_eq!(w.entities.component_owners("shared"), [a, b]);
+        let replacement = Entity {
+            components: [
+                ("shared".into(), 3.into()),
+                ("plugin.new".into(), true.into()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        w.entities.insert(a, replacement);
+        assert_eq!(w.entities.component_owners("shared"), [a, b]);
+        assert_eq!(w.entities.component_owners("plugin.new"), [a]);
+        w.entities.remove(&a);
+        assert_eq!(w.entities.component_owners("shared"), [b]);
+        assert!(w.entities.component_owners("plugin.new").is_empty());
+    }
     #[test]
     fn owner_index_tracks_membership_for_sparse_and_unrestricted_edits() {
         let mut w = World::default();

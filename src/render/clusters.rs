@@ -44,6 +44,76 @@ pub fn prepare(world: &mut World) -> Result<()> {
     prepare_selected(world, |_, _| true)
 }
 
+/// Weights are comparable along an edge only when their lanes name the same bones.
+/// Canonicalize the influences, then pin endpoints at a change of bone set.
+fn skin_attributes(
+    mesh: &crate::scene::Mesh,
+) -> Result<(Vec<[f32; 4]>, Vec<meshoptimizer_rs::VertexFlags>)> {
+    use meshoptimizer_rs::VertexFlags;
+    ensure!(
+        mesh.joints.len() == mesh.positions.len() && mesh.weights.len() == mesh.positions.len(),
+        "incomplete cluster skin"
+    );
+    let mut sets = Vec::with_capacity(mesh.positions.len());
+    let mut weights = Vec::with_capacity(mesh.positions.len());
+    for (js, ws) in mesh.joints.iter().zip(&mesh.weights) {
+        ensure!(
+            ws.iter().all(|w| w.is_finite() && *w >= 0.),
+            "invalid cluster skin weight"
+        );
+        let mut lanes = std::array::from_fn::<_, 4, _>(|i| {
+            (
+                if ws[i] > 0. {
+                    u32::from(js[i])
+                } else {
+                    u32::MAX
+                },
+                ws[i],
+            )
+        });
+        lanes.sort_by_key(|v| v.0);
+        let total: f32 = ws.iter().sum();
+        sets.push(lanes.map(|v| v.0));
+        weights.push(lanes.map(|v| if total > 0. { v.1 / total } else { 0. }));
+    }
+    let mut locks = vec![VertexFlags::EMPTY; sets.len()];
+    // Preserve the extent of every articulated region even in the coarsest resident cut.
+    // A small hand or foot may otherwise vanish entirely in a disconnected costume mesh.
+    let mut extrema = BTreeMap::<u32, [usize; 6]>::new();
+    for (i, set) in sets.iter().enumerate() {
+        for &joint in set.iter().take_while(|&&j| j != u32::MAX) {
+            let ends = extrema.entry(joint).or_insert([i; 6]);
+            for axis in 0..3 {
+                if mesh.positions[i][axis] < mesh.positions[ends[axis * 2]][axis] {
+                    ends[axis * 2] = i;
+                }
+                if mesh.positions[i][axis] > mesh.positions[ends[axis * 2 + 1]][axis] {
+                    ends[axis * 2 + 1] = i;
+                }
+            }
+        }
+    }
+    for ends in extrema.values() {
+        for &i in ends {
+            locks[i] = VertexFlags::LOCK;
+        }
+    }
+    for tri in mesh.indices.chunks_exact(3) {
+        for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+            let (a, b) = (a as usize, b as usize);
+            ensure!(
+                a < sets.len() && b < sets.len(),
+                "cluster skin index out of range"
+            );
+            if sets[a] != sets[b] {
+                locks[a] = VertexFlags::LOCK;
+                locks[b] = VertexFlags::LOCK;
+            }
+        }
+    }
+    Ok((weights, locks))
+}
+
 pub fn prepare_selected(world: &mut World, select: impl Fn(Id, &Entity) -> bool) -> Result<()> {
     let mut staged = world.clone();
     let mut palette_meshes: std::collections::BTreeSet<Id> = staged
@@ -92,39 +162,45 @@ pub fn prepare_selected(world: &mut World, select: impl Fn(Id, &Entity) -> bool)
             && e.plant.is_none()
             && mesh.normals.len() == mesh.positions.len()
             && mesh.uv.len() == mesh.positions.len();
-        let interleaved = if use_palette_attrs {
-            let mut buf = Vec::with_capacity(mesh.positions.len() * 5);
-            for (n, uv) in mesh.normals.iter().zip(&mesh.uv) {
-                buf.extend_from_slice(&[n[0], n[1], n[2], uv[0], uv[1]]);
+        let skin = (e.plant.is_none() && !mesh.weights.is_empty())
+            .then(|| skin_attributes(mesh))
+            .transpose()?;
+        let mut weights = Vec::new();
+        if use_palette_attrs {
+            weights.extend([0.5, 0.5, 0.5, 1.5, 0.6]);
+        }
+        if skin.is_some() {
+            weights.extend([1.; 4]);
+        }
+        let mut interleaved = Vec::with_capacity(mesh.positions.len() * weights.len());
+        for i in 0..mesh.positions.len() {
+            if use_palette_attrs {
+                interleaved.extend(mesh.normals[i]);
+                interleaved.extend(mesh.uv[i]);
             }
-            buf
-        } else {
-            Vec::new()
-        };
-        let attributes = use_palette_attrs
+            if let Some((values, _)) = &skin {
+                interleaved.extend(values[i]);
+            }
+        }
+        let attributes = (!weights.is_empty())
             .then(|| {
                 meshoptimizer_rs::Attributes::from_interleaved(
                     &interleaved,
                     mesh.positions.len(),
-                    5,
-                    5,
+                    weights.len(),
+                    weights.len(),
                     0,
                 )
             })
             .transpose()?;
-        let weights: &[f32] = if use_palette_attrs {
-            &[0.5, 0.5, 0.5, 1.5, 0.6]
-        } else {
-            &[]
-        };
         let groups = cl::build(
             config,
             cl::Mesh {
                 indices: &mesh.indices,
                 positions: &mut mesh.positions,
                 attributes,
-                vertex_lock: None,
-                attribute_weights: weights,
+                vertex_lock: skin.as_ref().map(|(_, locks)| locks.as_slice()),
+                attribute_weights: &weights,
                 attribute_protect_mask: if use_palette_attrs { 1 << 3 } else { 0 },
             },
             &mut Workspace::default(),

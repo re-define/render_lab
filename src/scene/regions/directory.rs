@@ -88,7 +88,6 @@ impl Directory {
                 pages.extend(cell.pages.into_iter().map(|page| Region {
                     tile,
                     contact_ids: page.contact_ids,
-                    has_coarse: false,
                     local_templates: Default::default(),
                     count: page.count,
                     contact_only: page.contact_only,

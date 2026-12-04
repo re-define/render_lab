@@ -2,10 +2,7 @@
 use super::{CollisionBinding, CollisionWorld, Placement};
 use crate::scene::Id;
 use glam::Mat4;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::{collections::BTreeSet, sync::Arc};
 
 pub(crate) struct History(Option<Samples>);
 
@@ -24,7 +21,7 @@ struct Remap {
 
 impl Remap {
     fn between(old: &CollisionBinding, current: &CollisionBinding) -> Self {
-        let old_indices: BTreeMap<_, _> = old
+        let old_indices: crate::scene::IdMap<_> = old
             .nodes
             .iter()
             .enumerate()

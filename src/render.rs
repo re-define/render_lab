@@ -686,7 +686,6 @@ impl VisibilityRenderer {
             Shader::Compute(spirv!("ordinary_slots.comp")),
             Shader::Compute(spirv!("ordinary_placed.comp")),
             Shader::Compute(spirv!("surface_tail.comp")),
-            Shader::Compute(spirv!("regional_surface_tail.comp")),
             Shader::Compute(spirv!("skin.comp")),
             Shader::Compute(spirv!("skin_previous.comp")),
             Shader::Compute(spirv!("ordinary_cull.comp")),

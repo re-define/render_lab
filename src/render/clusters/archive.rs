@@ -37,9 +37,11 @@ const FLAG_PLANT: u8 = 1 << 0;
 const FLAG_STREAMS: u8 = 1 << 1;
 const FLAG_PAGED: u8 = 1 << 2;
 const FLAG_MIXED: u8 = 1 << 3;
+const FLAG_SKIN: u8 = 1 << 4;
 
 /// Engine-wide component key storing a pre-cooked `.clod` path or logical URI so serialized
 /// `World` files omit raw mesh/DAG payloads and rehydrate automatically on load.
+pub(crate) const WEIGHTED: &str = "engine.clusters.weighted";
 pub const ARCHIVE: &str = "engine.clusters.archive";
 const LEGACY_ARCHIVES: &[&str] = &["lab.windward_reach.clod", "lab.highlands.clod"];
 const LEGACY_BASALT: &str = "lab.windward_reach.basalt";
@@ -69,7 +71,12 @@ pub struct CookedAsset {
 
 impl CookedAsset {
     pub fn into_entity(self, name: impl Into<String>) -> Entity {
+        let mut components = crate::scene::ComponentSet::default();
+        if self.plant.is_none() && !self.mesh.weights.is_empty() {
+            components.insert(WEIGHTED.into(), true.into());
+        }
         Entity {
+            components,
             name: name.into(),
             mesh: Some(self.mesh),
             meshlets: Some(self.meshlets),
@@ -156,6 +163,86 @@ pub fn restore_world(world: &mut World) -> Result<()> {
     Ok(())
 }
 
+/// Cook skinned primitives once, retaining mesh IDs so instances, materials, skins and
+/// animation clips keep their authored bindings. Morph surfaces retain their mutable mesh.
+pub fn cook_skinned_world(world: &mut World, directory: &Path) -> Result<Vec<(Id, CookedSummary)>> {
+    world.validate()?;
+    let meshes: std::collections::BTreeSet<_> = world
+        .entities
+        .values()
+        .filter(|e| e.skin_binding.is_some())
+        .filter_map(|e| e.instance.as_ref().map(|i| i.mesh))
+        .collect();
+    let mut staged = world.clone();
+    let mut result = Vec::new();
+    std::fs::create_dir_all(directory)?;
+    for id in meshes {
+        let e = &staged.entities[&id];
+        if e.hierarchy.is_some()
+            || e.plant.is_some()
+            || staged
+                .entities
+                .has_component(id, crate::animation::playback::morph::SURFACE)
+            || e.components
+                .get(crate::scene::ORDINARY)
+                .and_then(|v| v.as_bool())
+                == Some(true)
+        {
+            continue;
+        }
+        let mesh = e.mesh.as_ref().context("missing skinned primitive")?;
+        if mesh.weights.is_empty() {
+            continue;
+        }
+        let palette = staged
+            .entities
+            .values()
+            .filter_map(|e| e.instance.as_ref())
+            .filter(|i| i.mesh == id)
+            .filter_map(|i| {
+                i.material
+                    .and_then(|m| staged.entities[&m].material.as_ref())
+            })
+            .any(|m| matches!(m.pbr_map, Some(crate::scene::PbrMap::SurfacePalette(_))));
+        let mut hash = Sha256::new();
+        hash.update(b"weighted-mesh-v1");
+        hash.update([u8::from(palette)]);
+        for stream in [
+            bytemuck::cast_slice::<_, u8>(&mesh.positions),
+            bytemuck::cast_slice(&mesh.normals),
+            bytemuck::cast_slice(&mesh.uv),
+            bytemuck::cast_slice(&mesh.joints),
+            bytemuck::cast_slice(&mesh.weights),
+            bytemuck::cast_slice(&mesh.indices),
+        ] {
+            hash.update((stream.len() as u64).to_le_bytes());
+            hash.update(stream);
+        }
+        let path = directory.join(format!("mesh-{:x}.clod", hash.finalize()));
+        let cooked = match load(&path) {
+            Ok(asset) => asset,
+            Err(_) => {
+                cook_and_save(&path, (**mesh).clone(), None, palette)?;
+                load(&path)?
+            }
+        };
+        let summary = cooked.summary.clone();
+        let e = staged.entities.get_mut(&id).unwrap();
+        e.mesh = Some(cooked.mesh);
+        e.meshlets = Some(cooked.meshlets);
+        e.hierarchy = Some(cooked.hierarchy);
+        e.components.insert(
+            ARCHIVE.into(),
+            path.to_string_lossy().replace('\\', "/").into(),
+        );
+        e.components.insert(WEIGHTED.into(), true.into());
+        result.push((id, summary));
+    }
+    staged.validate()?;
+    *world = staged;
+    Ok(result)
+}
+
 /// Cook a raw `Mesh` (and optional `PlantGeometry` wind/voxel recipe) through Cluster LOD
 /// and optional 4x4x4 hybrid voxel brick construction, then atomically persist `.clod`.
 pub fn cook_and_save(
@@ -205,8 +292,11 @@ pub fn cook_and_save(
         .is_some_and(|p| p.voxel_cell_size.is_some());
     let packed = Packed::build(&asset, mixed)?;
     let pages_path = path.with_extension("pages");
-    let (paged_streams, paged_info) =
-        virtualize_streams(&packed.streams, asset.plant.is_some(), &pages_path)?;
+    let (paged_streams, paged_info) = virtualize_streams(
+        &packed.streams,
+        asset.plant.is_some() || !asset.mesh.weights.is_empty(),
+        &pages_path,
+    )?;
     let (streamed_units, streamed_pages, paging_meta) = match paged_info {
         Some((vp, meta)) => (vp.num_units(), vp.total_pages, Some(meta)),
         None => (0, 0, None),
@@ -335,6 +425,9 @@ fn encode_payload(
 ) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(1024 * 1024);
     let mut flags = FLAG_STREAMS;
+    if asset.plant.is_none() && !asset.mesh.weights.is_empty() {
+        flags |= FLAG_SKIN;
+    }
     if asset.plant.is_some() {
         flags |= FLAG_PLANT;
     }
@@ -476,6 +569,10 @@ fn decode_payload(clod_path: &Path, payload: &[u8]) -> Result<CookedAsset> {
         indices: r.pod_vec()?,
     });
 
+    ensure!(
+        flags & (FLAG_PLANT | FLAG_SKIN) != 0 || mesh.weights.is_empty(),
+        "weighted cluster archive needs recooking"
+    );
     let plant = if flags & FLAG_PLANT != 0 {
         let bone_count = r.u32()? as usize;
         let mut bones = Vec::with_capacity(bone_count);

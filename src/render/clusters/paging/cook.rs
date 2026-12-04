@@ -20,7 +20,7 @@ const MAX_UNITS_PER_ASSET: usize = 24;
 /// `Package` (`pages_path` + `.index`) when streamable refinement data exceeds `MIN_STREAMABLE_BYTES`.
 pub(in crate::render::clusters) fn virtualize_streams(
     streams: &Streams,
-    is_plant: bool,
+    weighted_vertices: bool,
     pages_path: &Path,
 ) -> Result<VirtualizedStreams> {
     let base_groups: &[Group] = bytemuck::cast_slice(&streams.groups);
@@ -56,7 +56,7 @@ pub(in crate::render::clusters) fn virtualize_streams(
         return Ok((mark_all_groups_resident(streams), None));
     }
 
-    let vertex_words = if is_plant { 16usize } else { 8usize };
+    let vertex_words = if weighted_vertices { 16usize } else { 8usize };
 
     // Estimate per-group payload words so we can pack streamable groups cleanly into <= MAX_UNITS_PER_ASSET units.
     let mut group_words = vec![0usize; num_groups];

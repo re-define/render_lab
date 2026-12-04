@@ -127,7 +127,7 @@ fn bytes<T: Pod>(v: &[T]) -> Arc<[u8]> {
     bytemuck::cast_slice(v).into()
 }
 
-fn append_vertex(words: &mut Vec<u32>, mesh: &Mesh, i: usize, plant: bool) -> Result<()> {
+fn append_vertex(words: &mut Vec<u32>, mesh: &Mesh, i: usize, weighted: bool) -> Result<()> {
     let p = mesh
         .positions
         .get(i)
@@ -135,17 +135,17 @@ fn append_vertex(words: &mut Vec<u32>, mesh: &Mesh, i: usize, plant: bool) -> Re
     let n = mesh.normals.get(i).copied().unwrap_or_default();
     let uv = mesh.uv.get(i).copied().unwrap_or_default();
     words.extend([p[0], p[1], p[2], uv[0], n[0], n[1], n[2], uv[1]].map(f32::to_bits));
-    if plant {
+    if weighted {
         words.extend(
             mesh.joints
                 .get(i)
-                .context("missing cluster plant joints")?
+                .context("missing cluster joint indices")?
                 .map(u32::from),
         );
         words.extend(
             mesh.weights
                 .get(i)
-                .context("missing cluster plant weights")?
+                .context("missing cluster joint weights")?
                 .map(f32::to_bits),
         );
     }
@@ -505,11 +505,11 @@ impl Packed {
                 cluster_count: 0,
             })
             .collect::<Vec<_>>();
-        let mut vertices = Vec::<u32>::with_capacity(
-            mesh.positions.len() * if e.plant.is_some() { 16 } else { 8 },
-        );
+        let weighted = e.plant.is_some() || !mesh.weights.is_empty();
+        let mut vertices =
+            Vec::<u32>::with_capacity(mesh.positions.len() * if weighted { 16 } else { 8 });
         for i in 0..mesh.positions.len() {
-            append_vertex(&mut vertices, mesh, i, e.plant.is_some())?;
+            append_vertex(&mut vertices, mesh, i, weighted)?;
         }
         let padding = e
             .plant

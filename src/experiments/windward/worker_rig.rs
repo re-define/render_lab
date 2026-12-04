@@ -38,7 +38,7 @@ fn local(i: usize) -> Vec3 {
     rest(i) - BONES[i].1.map_or(Vec3::ZERO, rest)
 }
 
-pub(crate) fn build(world: &mut World) -> Result<Rig> {
+pub(crate) fn skeleton(world: &mut World) -> Id {
     let skin = world.spawn(Entity {
         name: "Inspector skin palette".into(),
         ..Default::default()
@@ -60,6 +60,10 @@ pub(crate) fn build(world: &mut World) -> Result<Rig> {
             .collect(),
     });
     world.set_typed_component(skin, RIG, joints);
+    skin
+}
+
+pub(crate) fn workwear_material(world: &mut World) -> Id {
     // Workwear palette indexed by each part's UV. The regular material pipeline samples it.
     let swatches = [
         [26, 42, 53],
@@ -71,7 +75,12 @@ pub(crate) fn build(world: &mut World) -> Result<Rig> {
         [37, 69, 75],
         [161, 158, 148],
     ];
-    let material = uniform(world, "Harbour pilot wool and oilskin", swatches);
+    uniform(world, "Harbour pilot wool and oilskin", swatches)
+}
+
+pub(crate) fn build(world: &mut World) -> Result<Rig> {
+    let skin = skeleton(world);
+    let material = workwear_material(world);
     let mesh = workwear_mesh(&primitives::sphere(18, 12), false);
     let mut fallback = mesh.clone();
     fallback.joints.clear();

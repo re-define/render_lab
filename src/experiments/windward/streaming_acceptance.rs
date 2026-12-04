@@ -120,7 +120,7 @@ fn windward_streaming_acceptance() -> Result<()> {
             let mut terrain = BTreeSet::new();
             let mut unbound = 0;
             for block in rt.proxies().iter() {
-                for p in block.iter() {
+                for p in block.in_frame(w.region_origin) {
                     if !views.iter().any(|&eye| p.visible_from(eye, radius)) {
                         continue;
                     }

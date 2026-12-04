@@ -232,7 +232,7 @@ impl Technique for Forest {
             *state = Some(self.activate()?);
         }
         let vp = s.view_projection();
-        let visible = |p: &&crate::scene::regions::Proxy| {
+        let visible = |p: &crate::scene::regions::Proxy| {
             let local = p.model.w_axis.truncate() + Vec3::Y * 3.;
             if local.distance_squared(s.camera.eye()) > self.policy.woodland.tree_distance.powi(2) {
                 return false;
@@ -244,7 +244,7 @@ impl Technique for Forest {
         let trees = s
             .region_proxies
             .iter()
-            .flat_map(|b| b.iter())
+            .flat_map(|b| b.in_frame(s.region_origin))
             .filter(|p| p.mesh == self.mesh);
         let models: Vec<_> = trees
             .filter(visible)
@@ -253,7 +253,7 @@ impl Technique for Forest {
         let grass: Vec<_> = s
             .region_proxies
             .iter()
-            .flat_map(|b| b.iter())
+            .flat_map(|b| b.in_frame(s.region_origin))
             .filter(|p| p.mesh == GRASS)
             .filter(visible)
             .map(|p| p.model.to_cols_array())

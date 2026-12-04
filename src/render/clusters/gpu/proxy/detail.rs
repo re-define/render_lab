@@ -214,6 +214,8 @@ impl Detail {
             n: k,
             indices: Some((order, 0)),
             plant_vertices: Some(vertices),
+            weighted: false,
+            pose: None,
         }];
         if k < n {
             batches.push(Batch {

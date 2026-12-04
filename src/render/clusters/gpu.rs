@@ -11,6 +11,7 @@ mod hiz;
 mod mega;
 pub(super) mod proxy;
 mod regions;
+mod skeleton;
 mod tables;
 use hiz::Pyramid;
 pub(super) use regions::RegionTables;
@@ -303,7 +304,7 @@ impl ClusterScene {
         let mut first_instance = 0u32;
         enum Placements<'a> {
             Scene(&'a [usize]),
-            Regional(&'a regions::VisibleGroup),
+            Regional(&'a regions::VisibleGroup<'a>),
         }
         let groups = objects
             .iter()
@@ -331,13 +332,24 @@ impl ClusterScene {
                 .as_deref()
                 .and_then(|vp| frame_paging.asset_binding(vp))
                 .map_or((None, None), |(pt, gb)| (Some(pt), Some(gb)));
+            let skeleton = if e.plant.is_none()
+                && !e.mesh.weights.is_empty()
+                && let Placements::Scene(slots) = &group
+                && slots
+                    .iter()
+                    .any(|&i| s.scene.instances[i].palette.is_some())
+            {
+                Some(skeleton::upload(g, s, e, slots)?)
+            } else {
+                None
+            };
             let geometry = upload_streams(
                 g,
                 streams,
                 groups_override,
                 page_table,
                 frame_paging.placeholder,
-                bones,
+                skeleton.as_ref().map(|p| p.current).or(bones),
                 &mut addresses,
             );
             let n: u32 = match group {
@@ -404,7 +416,21 @@ impl ClusterScene {
                     .context("global BVH frontier exceeds 32-bit indexing")?;
             }
             let asset_index = u32::try_from(resolve_assets.len())?;
-            resolve_assets.push(view.asset(t, s, e, geometry, palette_address)?);
+            let mut binding = view.asset(t, s, e, geometry, palette_address)?;
+            if e.plant.is_none() && !e.mesh.weights.is_empty() {
+                binding[4] |= 1 << 14; // WEIGHTED_VERTICES
+                if let Some(pose) = &skeleton {
+                    binding[4] |= 1 << 15; // SKELETAL_POSE
+                    binding[5] = t.address(pose.current)?;
+                    binding[6] = pose
+                        .previous
+                        .map(|p| t.motion_address(p))
+                        .transpose()?
+                        .unwrap_or(0);
+                    binding[7] = pose.stride;
+                }
+            }
+            resolve_assets.push(binding);
             match group {
                 Placements::Scene(objects) => {
                     voxel_replacements = voxel_replacements
@@ -421,7 +447,11 @@ impl ClusterScene {
                                 detail.batches(g, s, objects, first_instance, verts_res, data);
                             proxies.extend(batches.into_iter().map(|batch| (*id, batch)));
                         } else {
-                            proxies.push((*id, proxy::Batch::coarse(data, first_instance, n)));
+                            let mut batch = proxy::Batch::coarse(data, first_instance, n);
+                            if e.plant.is_none() && !e.mesh.weights.is_empty() {
+                                batch = batch.with_skin(skeleton.as_ref().map(|p| p.current));
+                            }
+                            proxies.push((*id, batch));
                         }
                         first_instance = first_instance
                             .checked_add(n)
@@ -432,7 +462,6 @@ impl ClusterScene {
                     let bones = e.plant.as_ref().map_or(0, |p| p.bones.len()) as u32;
                     g.products.instance_visits += draws.append(
                         s,
-                        regional,
                         placements,
                         asset_index,
                         bones,
@@ -582,6 +611,7 @@ impl ClusterScene {
             .checked_add(widths[1])
             .ok_or_else(|| anyhow::anyhow!("global BVH node list exceeds 32-bit indexing"))?;
         let nodes = g.local_buffer("Global BVH node list", 8 * slots as usize);
+        g.retain_buffer_capacity(nodes);
         let levels = self.level_widths.len();
         let counts = g.input("BVH frontier counts", vec![0; 4 * levels]);
         g.prefer_local_buffer(counts);
@@ -1153,7 +1183,7 @@ mod region_tests {
     }
 
     #[test]
-    fn only_visibility_work_lists_request_retained_capacity() -> Result<()> {
+    fn visibility_lists_and_shading_rows_retain_physical_capacity() -> Result<()> {
         let mut world = World::demo();
         crate::render::clusters::prepare(&mut world)?;
         let s = Snapshot::new(&world, Camera::default(), [96, 96], Default::default())?;
@@ -1165,19 +1195,25 @@ mod region_tests {
         let graph = plan.graph();
         let mut retained = Vec::new();
         for &resource in &graph.retained_capacity {
-            assert!(graph.append_lists.contains(&resource));
             assert!(graph.local_buffers.contains(&resource));
             let (name, storage) = &graph.resources[resource.0];
-            assert!(
-                matches!(storage, Storage::Buffer { initial: Some(header), .. } if header.as_ref() == [0; 16])
-            );
+            if graph.append_lists.contains(&resource) {
+                assert!(
+                    matches!(storage, Storage::Buffer { initial: Some(header), .. } if header.as_ref() == [0; 16])
+                );
+            } else {
+                assert!(matches!(storage, Storage::Buffer { initial: None, .. }));
+            }
             retained.push(name.as_str());
         }
         retained.sort_unstable();
         assert_eq!(
             retained,
             [
+                "Cluster and ordinary surfaces",
+                "Cluster instances",
                 "Deferred clusters",
+                "Global BVH node list",
                 "Global cluster candidates",
                 "LOD selected clusters",
                 "Main visible clusters",
@@ -1224,7 +1260,10 @@ mod region_tests {
             mesh: 4,
             model: Mat4::from_translation(camera.eye() + Vec3::X * x),
         };
-        snap.region_proxies = Arc::new(vec![Arc::from([proxy(220.), proxy(290.)])]);
+        snap.region_proxies = Arc::new(vec![crate::scene::regions::ProxyBlock::new(
+            [0; 2],
+            [proxy(220.), proxy(290.)],
+        )]);
         let mut tables = RegionTables::default();
         assert_eq!(tables.sync(&snap.region_proxies)?, 2);
         let mut visited = 0;

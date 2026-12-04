@@ -5,7 +5,7 @@ use crate::render::{MeshAsset, SurfaceBuffers, rays};
 pub(super) fn prototype(asset: &MeshAsset) -> Arc<[u8]> {
     let mesh = &asset.mesh;
     if asset.plant.is_none() {
-        // Preserve the shape of rigid clustered meshes with the coarsest complete DAG cut.
+        // Preserve the coarsest complete cut and its original skin influences.
         let groups = asset.hierarchy.as_ref().expect("cluster hierarchy");
         let clusters = asset.meshlets.as_ref().expect("meshlets");
         let children: std::collections::BTreeSet<_> =
@@ -20,8 +20,14 @@ pub(super) fn prototype(asset: &MeshAsset) -> Arc<[u8]> {
                 for &face in &clusters[slot as usize].triangles {
                     for &v in &mesh.indices[face as usize * 3..face as usize * 3 + 3] {
                         points.push(Vec3::from(mesh.positions[v as usize]).extend(0.).to_array());
-                        let [u, v] = mesh.uv.get(v as usize).copied().unwrap_or_default();
-                        points.push([u, v, 0., 0.]);
+                        let [u, tex_v] = mesh.uv.get(v as usize).copied().unwrap_or_default();
+                        points.push([u, tex_v, 0., 0.]);
+                        if !mesh.weights.is_empty() {
+                            points.push(
+                                mesh.joints[v as usize].map(|j| f32::from_bits(u32::from(j))),
+                            );
+                            points.push(mesh.weights[v as usize]);
+                        }
                     }
                 }
             }
@@ -94,6 +100,8 @@ pub(super) struct Batch {
     n: u32,
     indices: Option<(Resource, u32)>,
     plant_vertices: Option<Resource>,
+    weighted: bool,
+    pose: Option<Resource>,
 }
 impl Batch {
     pub(super) fn coarse(data: Arc<[u8]>, first: u32, n: u32) -> Self {
@@ -103,11 +111,20 @@ impl Batch {
             n,
             indices: None,
             plant_vertices: None,
+            weighted: false,
+            pose: None,
         }
+    }
+    pub(super) fn with_skin(mut self, pose: Option<Resource>) -> Self {
+        self.weighted = true;
+        self.pose = pose;
+        self
     }
     fn face_counts(&self) -> Result<(u32, u32)> {
         let stride = if self.plant_vertices.is_some() {
             12
+        } else if self.weighted {
+            192
         } else {
             96
         };
@@ -141,12 +158,14 @@ impl Batch {
             n,
             indices,
             plant_vertices,
+            weighted,
+            pose,
         } = self;
         if count == 0 {
             return Ok(());
         }
         let src = g.resident_input("Plant shadow proxy prototype", data);
-        let palette = palette.unwrap_or_else(|| {
+        let palette = pose.or(palette).unwrap_or_else(|| {
             g.input(
                 "Ray proxy rest pose",
                 bytemuck::bytes_of(&Mat4::IDENTITY.to_cols_array()).to_vec(),
@@ -168,7 +187,11 @@ impl Batch {
             (layout, R),
         ];
         let mut push = vec![first, n, per];
-        let mut shader: &'static [u8] = spirv!("plant_proxy.comp");
+        let mut shader: &'static [u8] = if weighted {
+            spirv!("skeletal_proxy.comp")
+        } else {
+            spirv!("plant_proxy.comp")
+        };
         if let Some((order, start)) = indices {
             bindings.push((order, R));
             push.push(start);

@@ -15,10 +15,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Quat, Vec3};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::{collections::BTreeMap, sync::Arc};
 
 pub const CHARACTER_COLLISION: &str = "engine.physics.character_query";
 pub const LINEAR_COLLISION: &str = "engine.physics.linear_query";
@@ -34,6 +31,7 @@ pub(crate) struct TerrainShape {
     pub id: Id,
     pub node: usize,
     pub field: HeightField,
+    raw_source: Option<crate::scene::ComponentSet>,
     pub local_bounds: Bounds,
 }
 
@@ -46,30 +44,43 @@ pub(crate) struct CollisionBinding {
 }
 
 impl CollisionBinding {
-    pub fn new(w: &World, actor_component: &'static str) -> Result<Self> {
+    pub fn new(w: &World, actor_component: &'static str, previous: Option<&Self>) -> Result<Self> {
         fn collect(
             id: Id,
             w: &World,
             items: &mut Vec<(Id, Option<usize>)>,
-            lookup: &mut BTreeMap<Id, usize>,
-            mut path: BTreeSet<Id>,
+            lookup: &mut crate::scene::IdMap<usize>,
+            path: &mut Vec<Id>,
         ) -> Result<usize> {
-            if let Some(&i) = lookup.get(&id) {
-                return Ok(i);
+            path.clear();
+            let mut next = Some(id);
+            let mut parent = None;
+            while let Some(node) = next {
+                if let Some(&slot) = lookup.get(&node) {
+                    ensure!(slot != usize::MAX, "collider hierarchy cycle");
+                    parent = Some(slot);
+                    break;
+                }
+                // Nodes on the current path have no final transform slot yet.
+                lookup.insert(node, usize::MAX);
+                path.push(node);
+                next = w
+                    .entities
+                    .get(&node)
+                    .context("missing collider ancestor")?
+                    .parent;
             }
-            ensure!(path.insert(id), "collider hierarchy cycle");
-            let e = w.entities.get(&id).context("missing collider ancestor")?;
-            let parent = e
-                .parent
-                .map(|p| collect(p, w, items, lookup, path))
-                .transpose()?;
-            let i = items.len();
-            items.push((id, parent));
-            lookup.insert(id, i);
-            Ok(i)
+            for &node in path.iter().rev() {
+                let slot = items.len();
+                items.push((node, parent));
+                lookup.insert(node, slot);
+                parent = Some(slot);
+            }
+            Ok(parent.expect("at least the requested collider node"))
         }
         let mut nodes = Vec::new();
-        let mut lookup = BTreeMap::new();
+        let mut lookup = crate::scene::IdMap::default();
+        let mut path = Vec::new();
         let mut boxes = Vec::new();
         let mut parents = BTreeMap::new();
         for &id in w.entities.component_owners(COLLIDER) {
@@ -79,29 +90,47 @@ impl CollisionBinding {
             shape.validate()?;
             boxes.push(Shape {
                 id,
-                node: collect(id, w, &mut nodes, &mut lookup, BTreeSet::new())?,
+                node: collect(id, w, &mut nodes, &mut lookup, &mut path)?,
                 collider: shape,
             });
         }
         let mut terrain = Vec::new();
         for &id in w.entities.component_owners(HEIGHTFIELD) {
-            let h = w
-                .typed_component::<HeightField>(id, HEIGHTFIELD)?
-                .context("missing terrain")?
-                .into_owned();
-            h.validate()?;
-            let local_bounds = h.local_bounds();
+            let raw = &w.entities[&id].components;
+            // A streamed tile may stay resident through hundreds of unrelated actor changes.
+            // COW storage identity proves that its serialized grid and bounds are unchanged.
+            let raw_source = raw.contains_key(HEIGHTFIELD).then_some(raw);
+            let previous_tile = previous.and_then(|p| {
+                let slot = p.terrain.binary_search_by_key(&id, |t| t.id).ok()?;
+                Some(&p.terrain[slot])
+            });
+            let (field, local_bounds) = if let Some(tile) = previous_tile.filter(|tile| {
+                raw_source
+                    .zip(tile.raw_source.as_ref())
+                    .is_some_and(|(new, old)| new.shares_storage(old))
+            }) {
+                (tile.field.clone(), tile.local_bounds)
+            } else {
+                let field = w
+                    .typed_component::<HeightField>(id, HEIGHTFIELD)?
+                    .context("missing terrain")?
+                    .into_owned();
+                field.validate()?;
+                let bounds = field.local_bounds();
+                (field, bounds)
+            };
             terrain.push(TerrainShape {
                 id,
-                node: collect(id, w, &mut nodes, &mut lookup, BTreeSet::new())?,
-                field: h,
+                node: collect(id, w, &mut nodes, &mut lookup, &mut path)?,
+                field,
+                raw_source: raw_source.cloned(),
                 local_bounds,
             });
         }
         for &id in w.entities.component_owners(actor_component) {
             let index = w.entities[&id]
                 .parent
-                .map(|p| collect(p, w, &mut nodes, &mut lookup, BTreeSet::new()))
+                .map(|p| collect(p, w, &mut nodes, &mut lookup, &mut path))
                 .transpose()?;
             parents.insert(id, index);
         }
@@ -569,7 +598,16 @@ pub(super) fn publish_snapshot(
             .collect();
         Arc::new(BoxIndex::build(&bounds))
     };
-    let hierarchy = match last {
+    let same_box_slots = last.or_else(|| {
+        snapshot.filter(|q| {
+            q.binding
+                .boxes
+                .iter()
+                .map(|s| s.id)
+                .eq(binding.boxes.iter().map(|s| s.id))
+        })
+    });
+    let hierarchy = match same_box_slots {
         None => Arc::new(BoxIndex::build(&bounds)),
         Some(q) if !moved && !q.swept => q.hierarchy.clone(),
         Some(q) => {
@@ -612,6 +650,38 @@ mod terrain_index_tests {
             .clone()
     }
 
+    #[test]
+    fn raw_heightfield_cache_tracks_edits_and_typed_replacement() -> Result<()> {
+        let mut w = World::default();
+        let id = w.spawn(Entity::default());
+        let mut field = HeightField {
+            size: [2, 2],
+            spacing: glam::Vec2::ONE,
+            layers: 1,
+            heights: vec![0.; 4].into(),
+        };
+        w.set_setting(id, HEIGHTFIELD, serde_json::to_value(&field)?);
+        let first = CollisionBinding::new(&w, "test.actor", None)?;
+        w.spawn(Entity::default());
+        let second = CollisionBinding::new(&w, "test.actor", Some(&first))?;
+        assert!(Arc::ptr_eq(
+            &first.terrain[0].field.heights,
+            &second.terrain[0].field.heights
+        ));
+        w.entities
+            .get_mut(&id)
+            .unwrap()
+            .components
+            .get_mut(HEIGHTFIELD)
+            .unwrap()["heights"][0] = 3.into();
+        let edited = CollisionBinding::new(&w, "test.actor", Some(&second))?;
+        assert_eq!(edited.terrain[0].local_bounds.hi.y, 3.);
+        field.heights = vec![5.; 4].into();
+        w.set_heightfield(id, field)?;
+        let typed = CollisionBinding::new(&w, "test.actor", Some(&edited))?;
+        assert_eq!(typed.terrain[0].local_bounds.lo.y, 5.);
+        Ok(())
+    }
     #[test]
     fn terrain_bvh_survives_box_rebind_but_tracks_terrain_edits() -> Result<()> {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build()?;

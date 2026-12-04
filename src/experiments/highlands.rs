@@ -5,6 +5,8 @@
 //! ~900 interactive roadside crates, 9 perpetual kinetic cascade plazas (162 dynamic rigid bodies,
 //! 36 reactive springs, 18 turntables), and 24 keyframe-animated windmills.
 mod cells;
+mod scans;
+pub use scans::cook_assets;
 mod far;
 mod kinetics;
 mod scenery;
@@ -120,6 +122,8 @@ pub(crate) enum Form {
     Courtyard,
     Scrub,
     Pavilion,
+    Boulder,
+    Stump,
 }
 
 fn terrain_tag(tag: Id) -> bool {
@@ -406,7 +410,7 @@ fn build(cfg: Settings, dir: &Path) -> Result<World> {
         coast::buildings::scrub(),
     );
 
-    // Exact `Form` order (0..=24).
+    // Prototype slots follow Form order.
     let static_bindings = vec![
         (cube, road_mat),                 // 0: Deck
         (cube, plaza_stone),              // 1: Terrace
@@ -433,6 +437,8 @@ fn build(cfg: Settings, dir: &Path) -> Result<World> {
         (courtyard, village_mat),         // 22: Courtyard
         (scrub, village_mat),             // 23: Scrub
         (roof_mesh, copper_mat),          // 24: Pavilion
+        scans::spawn(&mut w, "boulder_01")?,
+        scans::spawn(&mut w, "tree_stump_01")?,
     ];
 
     // Persistent Cluster-LOD mountain/lake terrain districts + water + kinetic plazas + windmills.
@@ -585,7 +591,7 @@ fn build(cfg: Settings, dir: &Path) -> Result<World> {
     let recipe = serde_json::to_vec(&(cfg, &prototypes, terrain::TERRAIN_VERSION))?;
     let index_dir = dir.join(crate::assets::key_name(&crate::assets::content_key(
         "highlands-cells",
-        9,
+        10,
         &recipe,
     )));
     let mut index = WorldIndex::open_or_cook_with_interest(

@@ -24,6 +24,39 @@ uvec2 clusterIdxPtr(Asset asset, Cluster c) {
     return pageSlot == 0u ? uvec2(asset.indices) : asset.pages.pages[pageSlot - 1u];
 }
 
+#include "weighted_geometry.glsl"
+
+vec4 clusterWeightedPosition(Asset asset, Instance obj, Cluster c, uint local) {
+    uint v = (c.meta.z >> 8u) == 0u ? asset.indices.data[c.span.x+local] : c.span.x+local;
+    WeightedVertex vertex = WeightedVertices(clusterVertPtr(asset,c)).data[v];
+    mat4 transform = obj.model;
+    if ((obj.tex.w & SKELETAL_POSE)!=0u)
+        transform = skeletalTransform(vertex,JointPalette(uvec2(asset.bones)),obj.routing.w);
+    return transform*vec4(vertex.p.xyz,1.);
+}
+vec4 actorSphere(Asset asset, Instance obj) {
+    return JointPalette(uvec2(asset.bones)).data[obj.routing.w][0];
+}
+// All groups of a posed actor use the same conservative distance. This keeps the
+// parent/child LOD decision consistent when joints move away from the instance origin.
+float clusterDistance(Asset asset, Instance obj, vec4 bound, View view) {
+    if ((obj.tex.w & SKELETAL_POSE)!=0u) {
+        vec4 world=actorSphere(asset,obj);
+        return max(view.settings.y,length(world.xyz-view.eyeFocal.xyz)-world.w);
+    }
+    return max(view.settings.y,length((obj.model*vec4(bound.xyz,1.)).xyz-view.eyeFocal.xyz)-bound.w*obj.params.z);
+}
+float clusterRefinement(Asset asset,float error,vec4 bound,Instance obj,View view) {
+    if ((obj.tex.w & SKELETAL_POSE)==0u) return refinementWeight(error,bound,obj,view);
+    if (view.settings.x==0. || error>=3.4028234e38) return 1.;
+    float scale=JointPalette(uvec2(asset.bones)).data[obj.routing.w][1].x;
+    return float(error*scale*view.eyeFocal.w > view.settings.x*clusterDistance(asset,obj,bound,view));
+}
+bool clusterOutside(Asset asset, Instance obj, vec4 bound, View view) {
+    if ((obj.tex.w & SKELETAL_POSE)!=0u)
+        return outsideCasterVolume(mat4(1.),actorSphere(asset,obj),view);
+    return outsideCasterVolume(obj.model,bound,view);
+}
 // Shared by palette generation and CLAS geometry-version selection.
 float plantWindWeight(Instance obj, vec4 bounds, View view) {
     vec3 center = (obj.model * vec4(bounds.xyz, 1)).xyz;

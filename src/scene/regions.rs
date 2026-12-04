@@ -87,28 +87,23 @@ fn contact_shape(e: &Entity) -> Result<Option<crate::physics::BoxCollider>> {
     let mut lo = Vec3::splat(f32::INFINITY);
     let mut hi = -lo;
     if let Some(v) = e.components.get(COLLIDER) {
-        let shape: BoxCollider = serde_json::from_value(v.clone())?;
+        let shape = BoxCollider::deserialize(v)?;
         shape.validate()?;
         lo = shape.center - shape.half_extents;
         hi = shape.center + shape.half_extents;
     }
     if let Some(v) = e.components.get(CAPSULE) {
-        let capsule: Capsule = serde_json::from_value(v.clone())?;
+        let capsule = Capsule::deserialize(v)?;
         capsule.validate()?;
         lo = lo.min(Vec3::new(-capsule.radius, 0., -capsule.radius));
         hi = hi.max(Vec3::new(capsule.radius, capsule.height, capsule.radius));
     }
     if let Some(v) = e.components.get(HEIGHTFIELD) {
-        let h: HeightField = serde_json::from_value(v.clone())?;
+        let h = HeightField::deserialize(v)?;
         h.validate()?;
-        let min = h.heights.iter().copied().fold(f32::INFINITY, f32::min);
-        let max = h.heights.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        lo = lo.min(Vec3::new(0., min, 0.));
-        hi = hi.max(Vec3::new(
-            (h.size[0] - 1) as f32 * h.spacing.x,
-            max,
-            (h.size[1] - 1) as f32 * h.spacing.y,
-        ));
+        let bounds = h.local_bounds();
+        lo = lo.min(bounds.lo);
+        hi = hi.max(bounds.hi);
     }
     if let Some(source) = e.components.get(terrain::SOURCE) {
         let source: terrain::FieldSource = serde_json::from_value(source.clone())?;
@@ -228,7 +223,79 @@ impl Proxy {
         }
     }
 }
-pub type ProxySet = Arc<Vec<Arc<[Proxy]>>>;
+/// Published placement rows share an integer anchor, independently of the current simulation origin.
+#[derive(Default)]
+pub struct ProxyBlock {
+    pub cell: [i64; 2],
+    rows: Box<[Proxy]>,
+    identities: std::sync::OnceLock<ProxyIdentities>,
+}
+
+// The coarse identity directory in each temporal snapshot references these immutable page indices.
+struct ProxyIdentities {
+    rows: Vec<usize>,
+    buckets: Vec<Id>,
+}
+impl ProxyBlock {
+    pub fn new(cell: [i64; 2], rows: impl Into<Box<[Proxy]>>) -> Arc<Self> {
+        Arc::new(Self {
+            cell,
+            rows: rows.into(),
+            identities: Default::default(),
+        })
+    }
+    pub(crate) fn identity_bucket(id: Id) -> Id {
+        id >> 8
+    }
+    fn identities(&self) -> &ProxyIdentities {
+        self.identities.get_or_init(|| {
+            let mut rows: Vec<_> = (0..self.len()).collect();
+            rows.sort_unstable_by_key(|&i| (self[i].id, i));
+            let mut buckets = Vec::new();
+            for &row in &rows {
+                let bucket = Self::identity_bucket(self[row].id);
+                if buckets.last() != Some(&bucket) {
+                    buckets.push(bucket);
+                }
+            }
+            ProxyIdentities { rows, buckets }
+        })
+    }
+    pub(crate) fn identity_buckets(&self) -> &[Id] {
+        &self.identities().buckets
+    }
+    pub(crate) fn find_row(&self, id: Id, mesh: Option<Id>) -> Option<usize> {
+        let rows = &self.identities().rows;
+        let end = rows.partition_point(|&row| self[row].id <= id);
+        rows[..end]
+            .iter()
+            .rev()
+            .copied()
+            .take_while(|&row| self[row].id == id)
+            .find(|&row| mesh.is_none_or(|tag| self[row].mesh == tag))
+    }
+    pub fn in_frame(&self, origin: [i64; 2]) -> impl Iterator<Item = Proxy> + '_ {
+        let offset = cell_offset(self.cell, origin);
+        self.iter().map(move |proxy| proxy.translated(offset))
+    }
+}
+impl std::ops::Deref for ProxyBlock {
+    type Target = [Proxy];
+    fn deref(&self) -> &[Proxy] {
+        &self.rows
+    }
+}
+impl Proxy {
+    fn translated(mut self, offset: Vec3) -> Self {
+        self.model.w_axis += offset.extend(0.);
+        if let Some(cell) = &mut self.interest_cell {
+            cell[0] += offset.x;
+            cell[1] += offset.z;
+        }
+        self
+    }
+}
+pub type ProxySet = Arc<Vec<Arc<ProxyBlock>>>;
 /// Lightweight motion for distant render representatives. The callback receives clock
 /// seconds and distance beyond the simulation retention radius; live actors use their solver.
 #[derive(Clone, Copy)]
@@ -244,6 +311,22 @@ impl World {
             self.region_proxy_motion.push(policy);
         }
     }
+}
+/// Exclusive wall-clock stages of one residency update, in microseconds.
+#[derive(Default, Clone, Copy, Debug, Serialize)]
+pub struct ResidencyTimings {
+    pub catalog: u64,
+    pub visual_interest: u64,
+    pub contact_interest: u64,
+    pub page_io: u64,
+    pub candidates: u64,
+    pub activate: u64,
+    pub hibernate: u64,
+    pub readiness: u64,
+    pub proxy_pages: u64,
+    pub proxy_motion: u64,
+    pub coverage: u64,
+    pub visual_packages: u64,
 }
 #[derive(Default, Clone, Copy, Debug, Serialize)]
 pub struct Counts {
@@ -284,12 +367,15 @@ pub struct Counts {
     /// Visible proxy pages whose authored rows were checked against live and saved entities this tick.
     pub proxy_pages_checked: usize,
     pub advance_us: u64,
+    pub stages_us: ResidencyTimings,
+    pub activated: usize,
+    pub hibernated: usize,
 }
 struct ProxyPage {
     // Only keyed placements can disappear in response to a live entity or saved override.
     keys: Option<[Id; 2]>,
     omitted: Vec<Id>,
-    rows: Arc<[Proxy]>,
+    rows: Arc<ProxyBlock>,
     animated: Vec<(Proxy, ProxyMotion)>,
 }
 #[derive(Default)]
@@ -334,16 +420,16 @@ impl SectorGrid {
     fn within(&self, p: Vec3, radius: f32, origin: [i64; 2], mut emit: impl FnMut(&[usize])) {
         let lo = absolute(origin, tile(p - Vec3::splat(radius)));
         let hi = absolute(origin, tile(p + Vec3::splat(radius)));
-        self.within_cells(lo, hi, &mut emit);
+        self.within_cells(lo, hi, |_, pages| emit(pages));
     }
-    fn within_cells(&self, lo: [i64; 2], hi: [i64; 2], mut emit: impl FnMut(&[usize])) {
+    fn within_cells(&self, lo: [i64; 2], hi: [i64; 2], mut emit: impl FnMut([i64; 2], &[usize])) {
         let a = lo.map(|v| v.div_euclid(Self::BUCKET_CELLS));
         let b = hi.map(|v| v.div_euclid(Self::BUCKET_CELLS));
         for x in a[0]..=b[0] {
             for (_, sector) in self.sectors.range([x, a[1]]..=[x, b[1]]) {
                 for (cell, pages) in sector.range([lo[0], i64::MIN]..=[hi[0], i64::MAX]) {
                     if (lo[1]..=hi[1]).contains(&cell[1]) {
-                        emit(pages);
+                        emit(*cell, pages);
                     }
                 }
             }
@@ -372,7 +458,7 @@ pub struct Residency {
     proxy_pages: BTreeMap<usize, ProxyPage>,
     proxy_membership: ProxyMembership,
     coarse_pages: BTreeMap<[i64; 2], ProxyPage>,
-    overrides: Arc<[Proxy]>,
+    overrides: Arc<ProxyBlock>,
     proxies: ProxySet,
     counts: Counts,
     coverage_holes: Arc<[[i32; 2]]>,
@@ -707,13 +793,6 @@ impl Residency {
             return;
         }
         let shift = cell_offset(origin, self.origin);
-        let shift_proxy = |p: &mut Proxy| {
-            p.model.w_axis -= shift.extend(0.);
-            if let Some(cell) = &mut p.interest_cell {
-                cell[0] -= shift.x;
-                cell[1] -= shift.z;
-            }
-        };
         for p in self.previous.values_mut() {
             *p -= shift;
         }
@@ -721,23 +800,6 @@ impl Residency {
             *p -= shift;
         }
         self.origin = origin;
-        self.proxies = Default::default();
-        for page in self
-            .proxy_pages
-            .values_mut()
-            .chain(self.coarse_pages.values_mut())
-        {
-            for proxy in Arc::make_mut(&mut page.rows) {
-                shift_proxy(proxy);
-            }
-            for (proxy, _) in &mut page.animated {
-                shift_proxy(proxy);
-            }
-        }
-        for proxy in Arc::make_mut(&mut self.overrides) {
-            shift_proxy(proxy);
-        }
-        self.publish_proxy_blocks();
     }
     fn publish_proxy_blocks(&mut self) {
         let mut blocks: Vec<_> = self
@@ -940,6 +1002,13 @@ impl Residency {
         focus: &[Vec3],
         now: Instant,
     ) -> Result<()> {
+        let mut mark = Instant::now();
+        let mut lap = || {
+            let now = Instant::now();
+            let elapsed = now.duration_since(mark).as_micros() as u64;
+            mark = now;
+            elapsed
+        };
         self.rebase(world.region_origin);
         ensure!(
             views.iter().chain(actors).all(|p| p.is_finite()),
@@ -990,8 +1059,13 @@ impl Residency {
             &self.policy,
             &mut self.staging,
         )?;
-        self.catalog
-            .refresh_view_pages(self.origin, views, &self.predicted_views, reach);
+        self.catalog.refresh_view_pages(
+            &self.index,
+            self.origin,
+            views,
+            &self.predicted_views,
+            reach,
+        );
         let mut changed_cells = BTreeSet::new();
         for (&id, live) in &world.region_live {
             if self.index.is_actor(live.prototype) {
@@ -1026,12 +1100,14 @@ impl Residency {
             &self.policy,
             &mut self.staging,
         )?;
+        let catalog = lap();
         let detail_radius = self.index.visual_radius * self.policy.detail_radius_fraction;
-        let mut visual = BTreeSet::new();
+        let mut visual = std::collections::HashSet::new();
         let mut preload = BTreeSet::new();
         let mut visible_cells = BTreeSet::new();
-        for &i in &self.catalog.view_pages {
-            let r = &self.catalog.descriptors[&i];
+        let mut visible = Vec::new();
+        for (slot, r) in self.catalog.view_cells.iter().enumerate() {
+            let pages = &self.catalog.view_pages[r.pages.clone()];
             let local = cell_offset(r.tile, self.origin);
             let cell_distance = |p: Vec3| {
                 let d = p - local;
@@ -1045,12 +1121,14 @@ impl Residency {
                 .map(cell_distance)
                 .fold(f32::INFINITY, f32::min);
             let in_view = dist <= self.index.visual_radius * self.index.visual_radius;
+            let fine = !r.has_coarse || dirty(&r.tile) || self.coarse_stream.failed(r.tile);
+            let selected = fine || dist <= detail_radius * detail_radius;
             if in_view {
                 visible_cells.insert(r.tile);
-            }
-            let fine = !r.has_coarse || dirty(&r.tile) || self.coarse_stream.failed(r.tile);
-            if in_view && (fine || dist <= detail_radius * detail_radius) {
-                visual.insert(i);
+                visible.push((slot, selected));
+                if selected {
+                    visual.extend(pages.iter().copied());
+                }
             }
             let finer = detail_radius + self.index.prefetch_margin;
             if fine
@@ -1060,9 +1138,10 @@ impl Residency {
                     .iter()
                     .any(|&p| cell_distance(p) <= finer * finer)
             {
-                preload.insert(i);
+                preload.extend(pages.iter().copied());
             }
         }
+        let visual_interest = lap();
         let mut npc_pages = BTreeSet::new();
         for &p in focus {
             self.catalog.actors.within(
@@ -1126,6 +1205,7 @@ impl Residency {
             .copied()
             .chain(npc_pages.iter().copied())
             .collect();
+        let contact_interest = lap();
         let (mut pages_published, mut published_bytes) = (0, 0);
         self.failures.retain(|id, _| wanted.contains(id));
         for (id, result) in self.replies.try_iter() {
@@ -1208,6 +1288,7 @@ impl Residency {
                 }
             }
         }
+        let page_io = lap();
         let near = |model: Mat4, shape, r: f32| {
             let b = footprint(shape, model);
             actors.iter().any(|&a| intersects(b, a, r))
@@ -1361,6 +1442,7 @@ impl Residency {
             }
         }
 
+        let candidates = lap();
         let mut just_activated = BTreeSet::new();
         for activation in spawn {
             if spawn_budget == 0
@@ -1375,6 +1457,7 @@ impl Residency {
             }
             spawn_budget -= 1;
         }
+        let activate = lap();
         let requested_departures = departing.len();
         let mut demote_budget = self.policy.rows_per_tick;
         for id in departing {
@@ -1387,6 +1470,7 @@ impl Residency {
             world.hibernate_placement(id)?;
             demote_budget -= 1;
         }
+        let hibernate = lap();
         required.retain(|(id, _)| !world.region_live.contains_key(id));
         let missing_contact: Vec<_> = contact
             .iter()
@@ -1439,11 +1523,10 @@ impl Residency {
                 world.region_blocked.insert(*id);
             }
         }
-        let missing_visual = visual
-            .iter()
-            .filter(|i| !self.pages.contains_key(i))
-            .count();
+        let readiness = lap();
+        let mut missing_visual = 0;
         let mut coarse = BTreeSet::new();
+        let mut fine_pages = BTreeSet::new();
         let motions = &world.region_proxy_motion;
         let now_s = world.time_seconds();
         let simulation_radius =
@@ -1466,26 +1549,47 @@ impl Residency {
                 .find(|m| (m.accepts)(p.mesh))
                 .map_or(p, |&m| sample(p, m))
         };
-        for &tile in &visible_cells {
-            if world.region_dirty_cells.contains(&tile)
-                || world.region_changes.displaced.contains_key(&tile)
-                || changed_cells.contains(&tile)
+        let (mut detailed_cells, mut partial_cells, mut uncovered_cells) = (0, 0, 0);
+        let mut holes = Vec::new();
+        for (slot, selected) in visible {
+            let cell = &self.catalog.view_cells[slot];
+            let pages = &self.catalog.view_pages[cell.pages.clone()];
+            let ready = pages.iter().filter(|i| self.pages.contains_key(i)).count();
+            if selected {
+                missing_visual += pages.len() - ready;
+            }
+            let tile = cell.tile;
+            if (!selected || ready != pages.len())
+                && !world.region_dirty_cells.contains(&tile)
+                && !world.region_changes.displaced.contains_key(&tile)
+                && !changed_cells.contains(&tile)
+                && self.coarse_stream.available(cell.coarse)
             {
+                coarse.insert(tile);
                 continue;
             }
-            if self.coarse_stream.rows(tile).1.is_empty() {
-                continue;
+            if selected {
+                fine_pages.extend(pages.iter().copied());
             }
-            if self
-                .catalog
-                .grid
-                .pages(tile)
-                .iter()
-                .all(|i| visual.contains(i) && self.pages.contains_key(i))
+            if ready != pages.len()
+                && !world.region_dirty_cells.contains(&tile)
+                && !world.region_changes.displaced.contains_key(&tile)
             {
-                continue;
+                let [x, z] = tile;
+                if let (Ok(x), Ok(z)) = (
+                    i32::try_from(i128::from(x) - i128::from(self.origin[0])),
+                    i32::try_from(i128::from(z) - i128::from(self.origin[1])),
+                ) {
+                    holes.push([x, z]);
+                }
             }
-            coarse.insert(tile);
+            if ready == pages.len() {
+                detailed_cells += 1;
+            } else if ready == 0 {
+                uncovered_cells += 1;
+            } else {
+                partial_cells += 1;
+            }
         }
         let before_coarse = self.coarse_pages.len();
         self.coarse_pages.retain(|t, _| coarse.contains(t));
@@ -1534,9 +1638,7 @@ impl Residency {
             {
                 continue;
             }
-            let c = cell_offset(tile, self.origin);
-            let interest_cell = Some([c.x, c.z]);
-            let cell_xf = Mat4::from_translation(c);
+            let interest_cell = Some([0.; 2]);
             let mut proxies = Vec::new();
             let mut animated = Vec::new();
             for (n, proxy) in rows.iter().enumerate() {
@@ -1550,7 +1652,7 @@ impl Residency {
                     interest_cell,
                     id,
                     mesh: proxy.mesh,
-                    model: cell_xf * proxy.local,
+                    model: proxy.local,
                 };
                 if let Some(&motion) = motions.iter().find(|m| (m.accepts)(p.mesh)) {
                     animated.push((p, motion));
@@ -1563,17 +1665,16 @@ impl Residency {
                 ProxyPage {
                     keys: key_bounds(rows.iter().filter_map(|p| p.key.map(|key| FIRST + key))),
                     omitted,
-                    rows: proxies.into(),
+                    rows: ProxyBlock::new(tile, proxies),
                     animated,
                 },
             );
             coarse_rebuild = true;
         }
-        visual.retain(|&i| !coarse.contains(&self.catalog.descriptors[&i].tile));
         let before = self.proxy_pages.len();
-        self.proxy_pages.retain(|i, _| visual.contains(i));
+        self.proxy_pages.retain(|i, _| fine_pages.contains(i));
         let mut rebuild = coarse_rebuild || before != self.proxy_pages.len();
-        for &i in &visual {
+        for i in fine_pages {
             let Some(rows) = self.pages.get(&i) else {
                 continue;
             };
@@ -1601,10 +1702,7 @@ impl Residency {
                 continue;
             }
             let tile = self.catalog.descriptors[&i].tile;
-            let interest_cell = self.index.has_coarse(tile).then(|| {
-                let c = cell_offset(tile, self.origin);
-                [c.x, c.z]
-            });
+            let interest_cell = self.index.has_coarse(tile).then_some([0.; 2]);
             let mut proxies = Vec::new();
             let mut animated = Vec::new();
             for row in rows.iter() {
@@ -1614,7 +1712,7 @@ impl Residency {
                 {
                     continue;
                 }
-                let local = row.model(self.origin);
+                let local = row.model(tile);
                 let p = Proxy {
                     interest_cell,
                     id,
@@ -1636,12 +1734,13 @@ impl Residency {
                 ProxyPage {
                     keys: key_bounds(rows.iter().map(Placement::id)),
                     omitted,
-                    rows: proxies.into(),
+                    rows: ProxyBlock::new(tile, proxies),
                     animated,
                 },
             );
             rebuild = true;
         }
+        let proxy_pages = lap();
         let dynamic_proxy = |id: Id, prototype: u32, model: Mat4, mesh: Option<Id>| {
             if self.index.shared(prototype)?.contact_only() {
                 return None;
@@ -1688,7 +1787,12 @@ impl Residency {
             })
             .collect();
         for page in self.proxy_pages.values().chain(self.coarse_pages.values()) {
-            overrides.extend(page.animated.iter().map(|&(p, m)| sample(p, m)));
+            let offset = cell_offset(page.rows.cell, self.origin);
+            overrides.extend(
+                page.animated
+                    .iter()
+                    .map(|&(p, m)| sample(p.translated(offset), m)),
+            );
         }
         for (&id, row) in &world.region_live {
             if let Some(e) = world.entities.get(&id)
@@ -1703,42 +1807,17 @@ impl Residency {
                 overrides.push(proxy);
             }
         }
-        if self.overrides.as_ref() != overrides.as_slice() {
-            self.overrides = overrides.into();
+        if self.overrides[..] != overrides[..]
+            || (!overrides.is_empty() && self.overrides.cell != self.origin)
+        {
+            self.overrides = ProxyBlock::new(self.origin, overrides);
             rebuild = true;
         }
         if rebuild {
             self.publish_proxy_blocks();
         }
         self.proxy_membership = next_membership;
-        let (mut detailed_cells, mut partial_cells, mut uncovered_cells) = (0, 0, 0);
-        let mut holes = Vec::new();
-        for cell in &visible_cells {
-            if coarse.contains(cell) {
-                continue;
-            }
-            let pages = self.catalog.grid.pages(*cell);
-            let ready = pages.iter().filter(|i| self.pages.contains_key(i)).count();
-            if ready != pages.len()
-                && !world.region_dirty_cells.contains(cell)
-                && !world.region_changes.displaced.contains_key(cell)
-            {
-                let [x, z] = *cell;
-                if let (Ok(x), Ok(z)) = (
-                    i32::try_from(i128::from(x) - i128::from(self.origin[0])),
-                    i32::try_from(i128::from(z) - i128::from(self.origin[1])),
-                ) {
-                    holes.push([x, z]);
-                }
-            }
-            if ready == pages.len() {
-                detailed_cells += 1;
-            } else if ready == 0 {
-                uncovered_cells += 1;
-            } else {
-                partial_cells += 1;
-            }
-        }
+        let proxy_motion = lap();
         if !self.catalog.missing.is_empty() {
             for &eye in views {
                 visit(eye, self.index.visual_radius, self.origin, |cell| {
@@ -1768,9 +1847,11 @@ impl Residency {
         if self.coverage_holes.as_ref() != holes {
             self.coverage_holes = holes.into();
         }
+        let coverage = lap();
         let scenery = self
             .scenery
             .advance(world, views, now, &self.policy, &mut self.staging)?;
+        let visual_packages = lap();
         self.counts = Counts {
             visual_sectors: scenery.resident,
             missing_visual_sectors: scenery.missing,
@@ -1802,6 +1883,22 @@ impl Residency {
                 - (self.policy.rows_per_tick - demote_budget),
             proxy_pages_checked,
             advance_us: 0,
+            stages_us: ResidencyTimings {
+                catalog,
+                visual_interest,
+                contact_interest,
+                page_io,
+                candidates,
+                activate,
+                hibernate,
+                readiness,
+                proxy_pages,
+                proxy_motion,
+                coverage,
+                visual_packages,
+            },
+            activated: spawn_cap - spawn_budget,
+            hibernated: self.policy.rows_per_tick - demote_budget,
             detailed_cells,
             partial_cells,
             uncovered_cells,

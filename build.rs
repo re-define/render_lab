@@ -186,6 +186,11 @@ fn main() {
             &["-DACTOR_DEPTH"],
         ),
         (
+            "skeletal_proxy.comp",
+            "plant_proxy.comp",
+            &["-DSKELETAL_PROXY"],
+        ),
+        (
             "plant_proxy_indexed.comp",
             "plant_proxy.comp",
             &["-DINDEXED"],

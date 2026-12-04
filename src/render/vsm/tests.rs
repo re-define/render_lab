@@ -27,7 +27,8 @@ fn compute(
 }
 
 fn trees(list: &[(u64, Vec3)]) -> ProxySet {
-    Arc::new(vec![
+    Arc::new(vec![crate::scene::regions::ProxyBlock::new(
+        [0; 2],
         list.iter()
             .map(|&(id, pos)| Proxy {
                 interest_cell: None,
@@ -35,8 +36,8 @@ fn trees(list: &[(u64, Vec3)]) -> ProxySet {
                 mesh: 1,
                 model: Mat4::from_translation(pos),
             })
-            .collect(),
-    ])
+            .collect::<Vec<_>>(),
+    )])
 }
 
 fn probe_receiver_visibility(
@@ -108,9 +109,9 @@ fn absolute_page_versions_follow_caster_footprints() -> Result<()> {
     let mut c = ProxyCasters::default();
     let cfg = c.cfg;
     let far = Vec3::X * 40.;
-    c.refresh(&trees(&[(1, Vec3::ZERO), (2, far)]), 1)?;
+    c.refresh(&trees(&[(1, Vec3::ZERO), (2, far)]), 1, [0; 2])?;
     let initial = c.revision;
-    c.refresh(&trees(&[(2, far), (1, Vec3::ZERO)]), 1)?;
+    c.refresh(&trees(&[(2, far), (1, Vec3::ZERO)]), 1, [0; 2])?;
     assert_eq!(c.revision, initial);
     let key = |w| {
         let xy = cfg.page_xy(
@@ -121,10 +122,10 @@ fn absolute_page_versions_follow_caster_footprints() -> Result<()> {
         );
         (0, xy.x, xy.y)
     };
-    c.refresh(&trees(&[(1, Vec3::X * 0.1), (2, far)]), 1)?;
+    c.refresh(&trees(&[(1, Vec3::X * 0.1), (2, far)]), 1, [0; 2])?;
     assert_ne!(c.bins[&key(Vec3::ZERO)].revision, initial);
     assert_eq!(c.bins[&key(far)].revision, initial);
-    c.refresh(&trees(&[(2, far)]), 1)?;
+    c.refresh(&trees(&[(2, far)]), 1, [0; 2])?;
     assert!(!c.bins.contains_key(&key(Vec3::ZERO)));
     assert_eq!(c.bins[&key(far)].revision, initial);
     Ok(())
@@ -485,6 +486,15 @@ fn regional_vsm_preserves_cached_pages_with_zero_dirty_across_floating_origin_re
     let workers = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
     let world = World::default();
 
+    let trees = Arc::new(vec![crate::scene::regions::ProxyBlock::new(
+        [10, -20],
+        [Proxy {
+            id: 99,
+            mesh: 1,
+            model: Mat4::from_translation(Vec3::new(1040., 2., -500.)),
+            interest_cell: None,
+        }],
+    )]);
     let mut run = |origin: [i64; 2], shift: Vec3| -> Result<(u32, u64, u64)> {
         let camera = Camera {
             near_floor: 0.1,
@@ -500,10 +510,14 @@ fn regional_vsm_preserves_cached_pages_with_zero_dirty_across_floating_origin_re
             Arc::new(crate::render::MaterialPrograms::default()),
         )?;
         snap.region_origin = origin;
-        snap.region_proxies = trees(&[(99, Vec3::new(1040., 2., -500.) - shift)]);
+        snap.region_proxies = trees.clone();
         let receiver = (Vec3::new(1040.7, 0., -501.) - shift).extend(0.);
         probe_filter(gpu, &workers, receiver, |g, depth, stats| {
-            cache.map(g, &snap, depth, stats)
+            let result = cache.map(g, &snap, depth, stats)?;
+            if shift != Vec3::ZERO {
+                assert_eq!(g.products.shadow_proxy_pages, 0);
+            }
+            Ok(result)
         })
     };
 

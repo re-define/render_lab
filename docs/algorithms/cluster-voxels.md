@@ -1,5 +1,15 @@
 # 三角簇、体素砖与屏幕误差
 
+## 蒙皮三角形接入虚拟几何
+
+`cargo run --release --example cook_skinned_scene -- INPUT.gltf OUTPUT_DIRECTORY` 导入角色，给使用骨骼的不可变网格分别生成 `.clod`、可选的 `.pages/.index` 和保留原有实例、骨架、材质及动作绑定的 `scene.json`。多名角色可以引用同一几何资产。程序内可直接调用 `archive::cook_skinned_world`。[预处理入口](../../src/render/clusters/archive.rs) · [命令行示例](../../examples/cook_skinned_scene.rs)
+
+1. 离线阶段在绑定姿势上生成簇 DAG。简化器比较归一化权重，锁定跨骨骼影响集合的边界顶点及各关节的轴向极值。常驻层和细节页都携带位置、法线、UV 和四组关节索引及权重。
+2. 帧内按角色更新骨骼矩阵，合并逐关节变换后的包围盒。GPU 用这个保守范围剔除角色，再按屏幕误差及共享页池驻留情况选择完整的簇集合。细页尚未就绪时，常驻层也能跟随角色动作。
+3. Mesh Shader 对选中簇的顶点做线性混合蒙皮。可见性缓冲保存实例、簇和三角形 ID。着色从同一页恢复表面，运动向量使用同一三角形和上一帧骨骼姿态重建前一位置。[GPU 姿态](../../src/render/clusters/gpu/skeleton.rs) · [着色](../../shaders/surface.glsl) · [运动向量](../../shaders/surface_motion.comp)
+
+共享页池按预算上传 GPU 三角形细页。读取归档时 CPU 仍保留完整源网格，供回退绘制、阴影及源拓扑查询使用。骨骼矩阵按角色准备，簇剔除使用整个角色的姿态包围球，局部肢体遮挡仍有优化空间。glTF 导入读取 `JOINTS_0/WEIGHTS_0`。动态 morph 网格沿用动画模块的可写表面，透明覆盖和需要原始拓扑的描边沿用现有绘制路径。
+
 簇层级允许同一个资产在不同实例和视图中选择不同细节。植物还可在适合的内部区域用稀疏体素表示。节点保存边界、误差、替换关系及绘制载荷引用；骨骼风变形和保守边界影响实际可见性。[层级准备](../../src/render/clusters.rs) · [混合层级](../../src/render/clusters/bvh/voxels.rs)
 
 ## 离线构建

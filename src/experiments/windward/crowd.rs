@@ -424,7 +424,7 @@ pub fn census(world: &World, residency: &Residency, camera: Camera, extent: [u32
         .map_or(0., |index| index.visual_radius);
     for block in residency.proxies().iter() {
         for p in block
-            .iter()
+            .in_frame(world.region_origin)
             .filter(|p| is_crowd_mesh(p.mesh) && p.visible_from(eye, radius))
         {
             out.represented += 1;
@@ -577,7 +577,10 @@ mod tests {
             rt.complete_actor_step(Arc::make_mut(&mut w));
             let mut ids = BTreeSet::new();
             for block in rt.proxies().iter() {
-                for p in block.iter().filter(|p| is_crowd_mesh(p.mesh)) {
+                for p in block
+                    .in_frame(w.region_origin)
+                    .filter(|p| is_crowd_mesh(p.mesh))
+                {
                     assert!(ids.insert(p.id), "resident and proxy are both visible");
                     poses.entry(p.id).or_default().insert(p.mesh);
                     let position = p.model.w_axis.truncate();

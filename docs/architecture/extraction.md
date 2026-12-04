@@ -7,4 +7,6 @@
 3. 同一可动根下的骨架可以建立 `PoseSpace`。角色根移动时可单独更新根矩阵；关节变化时重算相关子树与调色板槽位。跨越多个独立可动根的皮肤使用通用路径。
 4. 视觉姿态预算决定本次提取更新哪些角色。投影尺寸决定绘制使用的蒙皮几何 LOD；距离还会影响光追几何。动画求值频率、视觉调色板更新频率和最终三角形数是三个独立指标。[增量更新](../../src/render/scene/incremental.rs) · [骨架空间](../../src/render/scene/pose_space.rs) · [蒙皮几何 LOD](../../src/render/geometry/skinned_lod.rs)
 
+Highlands 巡游在取得帧槽后记录提取耗时 `extract_ms`。开启 `RENDER_LAB_PROFILE_MAIN` 可将本帧的全量重建标志、访问实体数、更新变换数和调色板数，与同一 tick 的放置激活及休眠数对应起来。
+
 排查卡顿可先读 `ExtractionStats` 中的重建标志、访问实体数、更新的实例/调色板、检查的关节数和延期角色数。镜头切换、加载和连续运动应分别比较。[计数器定义](../../src/render/scene.rs) · [模块参数](../configuration.md)

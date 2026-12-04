@@ -467,3 +467,102 @@ fn dragon_farm_shares_geometry_and_displays_different_lod_cuts() -> Result<()> {
     assert_ne!(fine.pixels, coarse.pixels);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Vulkan mesh shader"]
+fn cooked_skin_preserves_blended_and_unweighted_vertices_and_bindings() -> Result<()> {
+    let mut w = World::default();
+    let mesh = w.spawn(Entity {
+        mesh: Some(Arc::new(Mesh {
+            positions: vec![
+                [-0.8, -0.8, 0.],
+                [0.8, -0.8, 0.],
+                [0.8, 0.8, 0.],
+                [-0.8, 0.8, 0.],
+            ],
+            normals: vec![[0., 0., 1.]; 4],
+            uv: vec![],
+            indices: vec![0, 1, 2, 2, 3, 0],
+            joints: vec![[0, 1, 0, 0]; 4],
+            weights: vec![
+                [0.; 4],
+                [0.2, 0.8, 0., 0.],
+                [0.7, 0.3, 0., 0.],
+                [1., 0., 0., 0.],
+            ],
+        })),
+        ..Default::default()
+    });
+    let a = w.spawn(Entity {
+        local: Mat4::from_rotation_z(0.28),
+        ..Default::default()
+    });
+    let b = w.spawn(Entity {
+        local: Mat4::from_translation(Vec3::X * 0.5),
+        ..Default::default()
+    });
+    let skin = w.spawn(Entity {
+        skin: Some(Skin {
+            joints: vec![a, b],
+            inverse_bind: vec![Mat4::IDENTITY; 2],
+        }),
+        ..Default::default()
+    });
+    let material = w.spawn(Entity {
+        material: Some(Material::default()),
+        ..Default::default()
+    });
+    let actor = w.spawn(Entity {
+        local: Mat4::from_translation(Vec3::Y * 0.32),
+        skin_binding: Some(skin),
+        instance: Some(Instance::new(mesh, Some(material))),
+        ..Default::default()
+    });
+    let snapshot = |w: &World| {
+        Snapshot::new(
+            w,
+            Camera {
+                target: Vec3::ZERO,
+                distance: 3.,
+                yaw: 0.,
+                pitch: 0.,
+                ..Default::default()
+            },
+            [200, 150],
+            Default::default(),
+        )
+    };
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
+    let mut gpu = Backend::open()?;
+    let reference = gpu.execute(Forward::default().build(&snapshot(&w)?)?.compile()?, &pool)?;
+    let dir = tempfile::tempdir()?;
+    assert_eq!(
+        clusters::archive::cook_skinned_world(&mut w, dir.path())?.len(),
+        1
+    );
+    assert_eq!(w.entities[&actor].skin_binding, Some(skin));
+    let path = dir.path().join("scene.json");
+    w.save(&path)?;
+    let mut reloaded = World::load(&path)?;
+    clusters::archive::restore_world(&mut reloaded)?;
+    let graph = clusters::ClusterLod::default().build(&snapshot(&reloaded)?)?;
+    assert!(
+        graph
+            .resources
+            .iter()
+            .any(|(n, _)| n == "Cluster skeletal poses")
+    );
+    let frame = gpu.execute(graph.compile()?, &pool)?;
+    assert!(frame.counters["PBR pixels"] > 1000);
+    let changed = frame
+        .pixels
+        .chunks_exact(4)
+        .zip(reference.pixels.chunks_exact(4))
+        .filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 2))
+        .count();
+    assert!(
+        changed <= 4,
+        "blended or zero-weight skin differs at {changed} pixels"
+    );
+    Ok(())
+}

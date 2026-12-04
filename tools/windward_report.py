@@ -346,20 +346,27 @@ def summarize(frames):
     }
 
 
-def present_tail_stages(rows, budget_ms):
-    """Largest increase in stage duration for the slowest 1% of consecutive slots."""
+def present_pairs(rows, budget_ms):
+    """Align stages by target slot. A missing slot has no measured intermediate tick."""
     stages = ("tick", "snapshot", "render", "plan", "rhi", "acquire", "submit", "present_return")
-    frames = [(row["target_slot"], row["cpu_times_us"]) for row in rows
-              if "target_slot" in row and (row.get("cpu_times_us") or {}).get("present_return") is not None]
-    frames.sort(key=lambda frame: frame[0])
-    samples = []
-    for (slot, prev), (next_slot, curr) in zip(frames, frames[1:]):
-        if next_slot != slot + 1:
+    ordered = sorted((r for r in rows if "target_slot" in r
+                      and (r.get("cpu_times_us") or {}).get("present_return") is not None),
+                     key=lambda r: r["target_slot"])
+    for prev, curr in zip(ordered, ordered[1:]):
+        p, c = prev["cpu_times_us"], curr["cpu_times_us"]
+        gap = c["present_return"] - p["present_return"]
+        if curr["target_slot"] != prev["target_slot"] + 1:
+            yield prev, curr, gap, None
             continue
-        increases = {"tick_start": curr["tick"] - prev["tick"] - budget_ms * 1000}
+        increases = {"tick_start": c["tick"] - p["tick"] - budget_ms * 1000}
         for start, end in zip(stages, stages[1:]):
-            increases[f"{start}_to_{end}"] = (curr[end] - curr[start]) - (prev[end] - prev[start])
-        samples.append((curr["present_return"] - prev["present_return"], max(increases, key=increases.get)))
+            increases[f"{start}_to_{end}"] = (c[end] - c[start]) - (p[end] - p[start])
+        yield prev, curr, gap, max(increases, key=increases.get)
+
+
+def present_tail_stages(pairs):
+    """Largest increase in stage duration for the slowest 1% of consecutive slots."""
+    samples = [(gap, stage) for _, _, gap, stage in pairs if stage is not None]
     if not samples:
         return {}
     tail = sorted(samples, key=lambda sample: sample[0], reverse=True)[:math.ceil(len(samples) / 100)]
@@ -368,6 +375,56 @@ def present_tail_stages(rows, budget_ms):
         counts[stage] = counts.get(stage, 0) + 1
     return {"consecutive_pairs": len(samples), "tail_pairs": len(tail),
             "minimum_interval_ms": tail[-1][0] / 1000, "largest_stage_increase_counts": counts}
+
+
+def main_thread_profile(rows, pairs):
+    if not rows or not all("world_step_us" in r for r in rows):
+        return {}
+    def durations(row):
+        tick = row["cpu_times_us"]
+        stages = {key: us / 1000 for key, us in row["world_step_us"].items()}
+        stages["extraction"] = row["extract_ms"]
+        total = (tick["snapshot"] - tick["tick"]) / 1000
+        # Microsecond timestamps are rounded independently.
+        stages["other"] = max(0, total - sum(stages.values()))
+        return stages
+    def stage_summary(samples):
+        return {key: distribution(s[key] for s in samples) for key in samples[0]} if samples else {}
+    world = [durations(row) for row in rows]
+    regions = [{k: us / 1000 for k, us in r["region_stages_us"].items()}
+               for r in rows if "region_stages_us" in r]
+    main_tails = {}
+    pipeline_tails = {}
+    for prev, curr, gap, stage in pairs:
+        if gap <= 20_000:
+            continue
+        name = stage or "nonconsecutive_slots"
+        pipeline_tails[name] = pipeline_tails.get(name, 0) + 1
+        if stage == "tick_to_snapshot":
+            before, after = durations(prev), durations(curr)
+            key = max(after, key=lambda k: after[k] - before[k])
+            main_tails[key] = main_tails.get(key, 0) + 1
+    lifecycle = {}
+    if all("activated" in r and "hibernated" in r for r in rows):
+        for changed in (False, True):
+            group = [r for r in rows if bool(r["activated"] or r["hibernated"]) == changed]
+            if not group:
+                continue
+            entry = {"frames": len(group), "activated": sum(r["activated"] for r in group),
+                     "hibernated": sum(r["hibernated"] for r in group),
+                     "simulation_ms": distribution(r["world_step_us"]["simulation"] / 1000 for r in group),
+                     "extraction_ms": distribution(r["extract_ms"] for r in group)}
+            for channel in ("schedule_ms", "cpu_system_ms"):
+                names = sorted({k for r in group for k in r.get(channel, {})})
+                if names:
+                    entry[channel] = {k: distribution(r.get(channel, {}).get(k, 0) for r in group)
+                                      for k in names}
+            lifecycle["changed" if changed else "unchanged"] = entry
+    return {"tick_to_snapshot_ms": distribution(
+                (r["cpu_times_us"]["snapshot"] - r["cpu_times_us"]["tick"]) / 1000 for r in rows),
+            "world_stages_ms": stage_summary(world), "residency_stages_ms": stage_summary(regions),
+            "placement_membership": lifecycle,
+            "over_20ms_by_pipeline_stage": pipeline_tails, "main_over_20ms_by_stage": main_tails}
 
 
 def frame_budget(frames, summary):
@@ -388,9 +445,11 @@ def frame_budget(frames, summary):
             values = [b - a for a, b in zip(times, times[1:])]
             return {**distribution(values), "over_budget": sum(t > budget for t in values),
                     "over_two_periods": sum(t > 2 * budget for t in values)}
+        pairs = list(present_pairs(rows, budget))
         return {"frames": len(rows), "retirement_interval_ms": intervals(retired),
                 "present_return_interval_ms": intervals(sorted(requests)),
-                "present_tail_stages": present_tail_stages(rows, budget),
+                "present_tail_stages": present_tail_stages(pairs),
+                "main_thread": main_thread_profile(rows, pairs),
                 "render_build_and_compile_ms": distribution(r["build_ms"] + r["compile_ms"] for r in rows),
                 "gpu_ms": distribution(r["gpu_ms"] for r in rows)}
 
@@ -503,14 +562,18 @@ def verify_video(path, frame_count):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("trace", type=Path)
+    parser.add_argument("trace", type=Path, nargs="?")
     parser.add_argument("output", type=Path)
     parser.add_argument("--video", type=Path)
     parser.add_argument("--pacing", type=Path)
     parser.add_argument("--present-pacing", type=Path)
     args = parser.parse_args()
-    frames = read_jsonl(args.trace)
-    report = summarize(frames)
+    if not (args.trace or args.pacing or args.present_pacing):
+        parser.error("provide a recording or pacing trace")
+    if args.video and not args.trace:
+        parser.error("--video requires a recording trace")
+    frames = read_jsonl(args.trace) if args.trace else []
+    report = summarize(frames) if args.trace else {}
     if args.video:
         report["video"] = verify_video(args.video, len(frames))
     if args.pacing:

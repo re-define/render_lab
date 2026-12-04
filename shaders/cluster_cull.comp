@@ -17,13 +17,13 @@ void main() {
     Instance obj = instances[job.x];
     Asset asset = assets[obj.routing.z];
     Cluster cluster = asset.clusters.data[job.y];
-    if (outsideCasterVolume(obj.model,cluster.sphere,view)) return;
+    if (clusterOutside(assets[obj.routing.z],obj,cluster.sphere,view)) return;
     float low = 0.0;
     if (cluster.meta.y != NONE) {
         Group finer = asset.groups.data[cluster.meta.y];
         uint finerUnit = finer.level >> 9u;
         if (finerUnit != 0u) {
-            float dist = max(view.settings.y, length((obj.model * vec4(finer.sphere.xyz, 1.0)).xyz - view.eyeFocal.xyz) - finer.sphere.w * obj.params.z);
+            float dist = clusterDistance(asset,obj,finer.sphere,view);
             float threshold = max(foliageLod(obj) ? view.foliage.x : view.settings.x, 1e-4);
             float ratio = (finer.error * obj.params.z * view.eyeFocal.w) / (threshold * dist);
             if (ratio >= 0.35) {
@@ -31,7 +31,7 @@ void main() {
             }
         }
         if ((finer.level & GROUP_RESIDENT) != 0u) {
-            low = refinementWeight(finer.error, finer.sphere, obj, view);
+            low = clusterRefinement(asset,finer.error, finer.sphere, obj, view);
             if (low >= 1.0) return;
         }
     }

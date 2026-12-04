@@ -69,8 +69,14 @@ void main(){
     uvec2 pair=candidates[idx];
     Instance obj=instances[pair.x];
     Cluster c=assets[obj.routing.z].clusters.data[pair.y];
-    if(view.foliage.y!=0. && outsideFrustum(view.vp*obj.model,c.sphere))return;
-    if(hidden(c.sphere,obj.model)){
+    mat4 model=obj.model;
+    vec4 bounds=c.sphere;
+    if ((obj.tex.w & SKELETAL_POSE)!=0u) {
+        model=mat4(1.);
+        bounds=actorSphere(assets[obj.routing.z],obj);
+    }
+    if(view.foliage.y!=0. && outsideFrustum(view.vp*model,bounds))return;
+    if(hidden(bounds,model)){
 #ifndef POST
         uint slot=atomicAdd(deferredHead.x,1);
         deferred[slot]=pair;

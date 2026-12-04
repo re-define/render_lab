@@ -4,7 +4,7 @@ use crate::scene::Mesh;
 use glam::Vec3;
 
 const TARGETS: &str = "animation.morph_targets";
-const SURFACE: &str = "animation.morph_surface";
+pub(crate) const SURFACE: &str = "animation.morph_surface";
 
 pub(super) fn restore(w: &mut World) -> Result<()> {
     w.hydrate_components::<Vec<Delta>>(TARGETS)?;

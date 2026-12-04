@@ -74,6 +74,16 @@ struct Input {
     technique: Arc<dyn Technique>,
     post: post::Settings,
 }
+/// Exclusive main-thread world stages, in microseconds. Snapshot extraction is timed per frame.
+#[derive(Clone, Copy, Default, serde::Serialize)]
+pub struct WorldStepTimings {
+    pub transition_audio: u64,
+    pub residency: u64,
+    pub simulation: u64,
+    pub ownership: u64,
+    pub portals_rebase: u64,
+}
+
 pub struct Engine {
     pub initial_view: Option<InitialView>,
     opening_settled: bool,
@@ -105,6 +115,7 @@ pub struct Engine {
     pub tasks: Arc<ThreadPool>,
     origin: Instant,
     tick_id: u64,
+    world_step_us: WorldStepTimings,
     snapshot_id: u64,
     skipped: u64,
     pub(crate) extraction: SceneExtractor,
@@ -172,6 +183,7 @@ impl Engine {
             cluster_pager,
             origin: Instant::now(),
             tick_id: 0,
+            world_step_us: Default::default(),
             snapshot_id: 0,
             skipped: 0,
             extraction,
@@ -293,16 +305,21 @@ impl Engine {
         Ok(())
     }
 
+    pub fn world_step_us(&self) -> WorldStepTimings {
+        self.world_step_us
+    }
     fn advance_world_step(
         &mut self,
         dt: f32,
         mut secondary_camera: Option<Camera>,
     ) -> Result<glam::Vec3> {
+        let started = Instant::now();
         let mut total_shift = glam::Vec3::ZERO;
         if !self.transition.spatial_request() && transition::poll_and_commit(self)? {
             secondary_camera = None;
         }
         self.audio.update();
+        let residency_start = Instant::now();
         if let Some(residency) = &mut self.residency {
             let mut views = Vec::new();
             self.technique.residency_views(self.camera, &mut views);
@@ -316,6 +333,7 @@ impl Engine {
                 dt,
             )?;
         }
+        let simulation_start = Instant::now();
         if self.sim_lod.enabled {
             self.sim_lod.camera_eye = self.camera.eye();
             self.sim_lod.focused_actor = self.movement.target(&self.world);
@@ -342,9 +360,11 @@ impl Engine {
                 .insert(crate::animation::SIM_LOD_CONFIG, Arc::new(self.sim_lod));
         }
         self.schedule.tick(&mut self.world, dt, &self.tasks)?;
+        let ownership_start = Instant::now();
         if let Some(rt) = &mut self.residency {
             rt.complete_actor_step(Arc::make_mut(&mut self.world));
         }
+        let portals_start = Instant::now();
         self.tick_id += 1;
         if !transition::step_portals(self)?
             && self.auto_rebase_cells > 0
@@ -367,6 +387,14 @@ impl Engine {
                 }
             }
         }
+        let us = |end: Instant, begin: Instant| (end - begin).as_micros() as u64;
+        self.world_step_us = WorldStepTimings {
+            transition_audio: us(residency_start, started),
+            residency: us(simulation_start, residency_start),
+            simulation: us(ownership_start, simulation_start),
+            ownership: us(portals_start, ownership_start),
+            portals_rebase: us(Instant::now(), portals_start),
+        };
         Ok(total_shift)
     }
 
@@ -497,6 +525,7 @@ impl Engine {
             snapshot.region_holes = Some(residency.coverage_holes());
         }
         self.snapshot_id += 1;
+        let ready = Instant::now();
         let frame = Input {
             world_epoch: self.world_epoch,
             region_origin: self.world.region_origin,
@@ -509,12 +538,12 @@ impl Engine {
                 skipped_ticks: self.skipped,
                 has_secondary: secondary.is_some(),
                 tick_started: Some(started),
-                snapshot_ready: Some(Instant::now()),
+                snapshot_ready: Some(ready),
                 ..Default::default()
             },
             readback: self.capture_viewport,
             main_ms: (extraction_started - started).as_secs_f64() * 1000.,
-            extract_ms: extraction_started.elapsed().as_secs_f64() * 1000.,
+            extract_ms: (ready - extraction_started).as_secs_f64() * 1000.,
             window: self.window,
             snapshot,
             technique: self.technique.clone(),

@@ -3,11 +3,10 @@ use super::*;
 use serde::{Serializer, ser::SerializeMap};
 use std::{borrow::Cow, ops::Index};
 
-/// Pointer-sized `Option<Box<...>>` niche keeps empty entities at 8 bytes instead of 24 bytes.
+/// Cloning a row shares its serialized components until either copy is edited.
 #[derive(Default, Clone, PartialEq, Deserialize)]
 #[serde(from = "BTreeMap<String, Value>")]
-#[allow(clippy::box_collection)]
-pub struct ComponentSet(Option<Box<BTreeMap<String, Value>>>);
+pub struct ComponentSet(Option<Arc<BTreeMap<String, Value>>>);
 
 impl Serialize for ComponentSet {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
@@ -24,7 +23,7 @@ impl Serialize for ComponentSet {
 
 impl From<BTreeMap<String, Value>> for ComponentSet {
     fn from(values: BTreeMap<String, Value>) -> Self {
-        Self((!values.is_empty()).then(|| Box::new(values)))
+        Self((!values.is_empty()).then(|| Arc::new(values)))
     }
 }
 
@@ -42,6 +41,12 @@ impl Index<&str> for ComponentSet {
 }
 
 impl ComponentSet {
+    pub(crate) fn shares_storage(&self, other: &Self) -> bool {
+        self.0
+            .as_ref()
+            .zip(other.0.as_ref())
+            .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+    }
     pub fn keys(&self) -> impl Iterator<Item = &String> {
         self.0.iter().flat_map(|m| m.keys())
     }
@@ -55,15 +60,16 @@ impl ComponentSet {
         self.0.as_ref()?.get(key)
     }
     pub fn get_mut(&mut self, key: &str) -> Option<&mut Value> {
-        self.0.as_mut()?.get_mut(key)
+        Arc::make_mut(self.0.as_mut()?).get_mut(key)
     }
     pub fn insert(&mut self, key: String, value: Value) {
-        self.0
-            .get_or_insert_with(Default::default)
-            .insert(key, value);
+        Arc::make_mut(self.0.get_or_insert_with(Default::default)).insert(key, value);
     }
     pub fn remove(&mut self, key: &str) -> Option<Value> {
-        let map = self.0.as_mut()?;
+        if !self.contains_key(key) {
+            return None;
+        }
+        let map = Arc::make_mut(self.0.as_mut()?);
         let removed = map.remove(key);
         if map.is_empty() {
             self.0 = None;
@@ -75,7 +81,7 @@ impl ComponentSet {
         key: &str,
     ) -> Result<Option<Cow<'_, T>>> {
         self.get(key)
-            .map(|v| Ok(Cow::Owned(serde_json::from_value(v.clone())?)))
+            .map(|v| Ok(Cow::Owned(T::deserialize(v)?)))
             .transpose()
     }
 }
@@ -83,6 +89,15 @@ impl ComponentSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cloned_raw_components_detach_before_an_edit() {
+        let original = ComponentSet::from([("grid".into(), serde_json::json!([1, 2]))]);
+        let mut copy = original.clone();
+        assert!(copy.shares_storage(&original));
+        copy.get_mut("grid").unwrap()[0] = 7.into();
+        assert!(!copy.shares_storage(&original));
+        assert_eq!(original["grid"], serde_json::json!([1, 2]));
+    }
     #[test]
     fn raw_edits_and_archive_see_same_typed_row() -> Result<()> {
         assert_eq!(size_of::<ComponentSet>(), size_of::<usize>());

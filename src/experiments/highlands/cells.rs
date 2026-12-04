@@ -146,6 +146,20 @@ pub(super) fn near_special_plaza(x: f32, z: f32, margin: f32) -> bool {
 }
 
 pub(super) fn populate_world(auth: &mut Authoring, cfg: &Settings) -> Result<()> {
+    // Small outcrops and felled stumps at the edge of the road, shared by both visual tiers.
+    for c in (1..cfg.length_cells).step_by(6) {
+        let x = c as f32 * CELL + 9.;
+        for (offset, form, scale) in [(0., Form::Boulder, 2.4), (5., Form::Stump, 1.8)] {
+            let wx = x + offset;
+            let wz = if c % 12 == 1 { -17. } else { 22. };
+            let xf = Mat4::from_scale_rotation_translation(
+                Vec3::splat(scale),
+                Quat::from_rotation_y(unit(hash(c as i32, offset as i32, 73)) * TAU),
+                Vec3::new(wx, terrain::height(wx, wz), wz),
+            );
+            auth.landmark(form, xf);
+        }
+    }
     // 1. Foothill Astral Sanctuary Temples every 640 m along z = -100 m.
     let temple_count = ((cfg.length_cells as f32 * CELL - 320.) / 640.).floor() as i32 + 1;
     for k in 0..temple_count.max(0) {

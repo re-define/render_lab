@@ -189,7 +189,6 @@ fn load(index: &WorldIndex, i: usize) -> Result<Vec<Arc<Region>>> {
         .into_iter()
         .map(|mut r| {
             r.local_templates = templates.clone();
-            r.has_coarse = index.has_coarse(r.tile);
             Arc::new(r)
         })
         .collect())
@@ -220,9 +219,16 @@ fn request_rank(
         .min()
 }
 
+pub(super) struct ViewCell {
+    pub tile: [i64; 2],
+    pub pages: std::ops::Range<usize>,
+    pub has_coarse: bool,
+    pub coarse: Option<coarse::CellSource>,
+}
 pub(super) struct Catalog {
     view_ranges: Vec<([i64; 2], [i64; 2])>,
     pub view_pages: Vec<usize>,
+    pub view_cells: Vec<ViewCell>,
     pub descriptors: std::collections::HashMap<usize, Arc<Region>>,
     pub grid: SectorGrid,
     pub actors: SectorGrid,
@@ -256,6 +262,7 @@ impl Catalog {
         let mut c = Self {
             view_ranges: vec![],
             view_pages: vec![],
+            view_cells: vec![],
             descriptors: Default::default(),
             grid: Default::default(),
             contacts: Default::default(),
@@ -271,9 +278,7 @@ impl Catalog {
             missing: vec![],
         };
         for (i, r) in index.regions.iter().enumerate() {
-            let mut r = r.clone();
-            r.has_coarse = index.has_coarse(r.tile);
-            c.install(i, Arc::new(r));
+            c.install(i, Arc::new(r.clone()));
         }
         for (i, s) in index.shards.iter().enumerate() {
             let lo = index.sector_of(absolute(
@@ -322,6 +327,7 @@ impl Catalog {
     }
     pub fn refresh_view_pages(
         &mut self,
+        index: &WorldIndex,
         origin: [i64; 2],
         views: &[Vec3],
         predictions: &[Vec3],
@@ -339,21 +345,28 @@ impl Catalog {
             .collect::<Vec<_>>();
         ranges.sort_unstable();
         ranges.dedup();
-        if ranges.is_empty() {
-            self.view_pages.clear();
-            self.view_ranges = ranges;
+        if !ranges.is_empty() && ranges == self.view_ranges {
             return;
         }
-        if ranges == self.view_ranges {
-            return;
-        }
-        self.view_pages.clear();
+        let mut tiles = Vec::new();
         for &(lo, hi) in &ranges {
-            self.grid
-                .within_cells(lo, hi, |ids| self.view_pages.extend_from_slice(ids));
+            self.grid.within_cells(lo, hi, |cell, _| tiles.push(cell));
         }
-        self.view_pages.sort_unstable();
-        self.view_pages.dedup();
+        tiles.sort_unstable();
+        tiles.dedup();
+        self.view_cells.clear();
+        self.view_pages.clear();
+        for tile in tiles {
+            let pages = self.grid.pages(tile);
+            let start = self.view_pages.len();
+            self.view_pages.extend_from_slice(pages);
+            self.view_cells.push(ViewCell {
+                tile,
+                pages: start..self.view_pages.len(),
+                has_coarse: index.has_coarse(tile),
+                coarse: index.coarse_source(tile),
+            });
+        }
         self.view_ranges = ranges;
     }
     pub fn advance(

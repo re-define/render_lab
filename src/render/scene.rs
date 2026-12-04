@@ -31,6 +31,7 @@ pub struct MaterialId(pub Id);
 
 pub struct MeshAsset {
     ordinary: bool,
+    weighted_clusters: bool,
     pub(super) skinned_lods: std::sync::OnceLock<Option<super::geometry::SkinnedLods>>,
     draw_template: std::sync::OnceLock<super::draw_list::MeshTemplate>,
     pub mesh: Arc<Mesh>,
@@ -49,6 +50,13 @@ fn same_arc<T: ?Sized>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
 }
 
 impl MeshAsset {
+    fn weighted_clusters(entity: &Entity) -> bool {
+        entity
+            .components
+            .get(super::clusters::archive::WEIGHTED)
+            .and_then(Value::as_bool)
+            == Some(true)
+    }
     fn clustered(&self, outline: bool) -> bool {
         !self.ordinary
             && self.meshlets.is_some()
@@ -80,6 +88,7 @@ impl MeshAsset {
         let mesh = entity.mesh.clone()?;
         Some(Self {
             ordinary: Self::ordinary(entity),
+            weighted_clusters: Self::weighted_clusters(entity),
             skinned_lods: Default::default(),
             draw_template: Default::default(),
             mesh,
@@ -101,6 +110,7 @@ impl MeshAsset {
     fn matches(&self, mesh: &Arc<Mesh>, entity: &Entity) -> bool {
         Arc::ptr_eq(&self.mesh, mesh)
             && self.ordinary == Self::ordinary(entity)
+            && self.weighted_clusters == Self::weighted_clusters(entity)
             && same_arc(&self.meshlets, &entity.meshlets)
             && same_arc(&self.hierarchy, &entity.hierarchy)
             && same_arc(&self.topology, &entity.topology)
@@ -140,7 +150,7 @@ pub struct RenderInstance {
     pub palette_root: Mat4,
     pub(crate) emitter: bool,
     pub(crate) regional_hlod: Option<f32>,
-    skinned: bool,
+    pub(super) skin: Option<Id>,
     /// Revision of the resolved world matrix as seen by this extractor.
     pub transform_version: u64,
     pub(super) incarnation: u64,
@@ -168,17 +178,18 @@ impl RenderInstance {
             palette_root,
             emitter: entities.has_component(transform.id, crate::scene::EMITTER),
             regional_hlod: parse_regional_hlod(entity),
-            skinned: entity.skin_binding.is_some(),
+            skin: entity.skin_binding,
             transform_version: transform.version,
         }
     }
     pub fn is_skinned(&self) -> bool {
-        self.skinned
+        self.skin.is_some()
     }
 
     pub fn geometry_path(&self, asset: &MeshAsset, cluster_lod: bool) -> GeometryPath {
         if cluster_lod
-            && !self.skinned
+            && (self.skin.is_none()
+                || (self.palette.is_some() && asset.weighted_clusters && asset.plant.is_none()))
             && self.regional_hlod.is_none()
             && asset.clustered(self.outline)
         {
@@ -528,7 +539,7 @@ impl SceneExtractor {
                         && prior.outline == next.outline
                         && prior.emitter == next.emitter
                         && prior.regional_hlod == next.regional_hlod
-                        && prior.skinned == next.skinned
+                        && prior.skin == next.skin
                         && prior.palette_root == next.palette_root
                         && same_arc(&prior.palette, &next.palette)
                 });

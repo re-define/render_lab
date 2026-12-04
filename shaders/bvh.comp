@@ -39,8 +39,8 @@ void main() {
     if (lane >= max(parent.children, 1u)) return;
     uint child = parent.children == 0u ? job.y : parent.first + lane;
     Node node = tree.data[child];
-    if (outsideCasterVolume(obj.model,node.geometry,view)
-        || refinementWeight(node.error, node.projection, obj, view) <= 0.0) return;
+    if (clusterOutside(assets[obj.routing.z],obj,node.geometry,view)
+        || clusterRefinement(assets[obj.routing.z],node.error, node.projection, obj, view) <= 0.0) return;
 
 #ifndef LAST_LEVEL
     if (node.children != 0u) {
@@ -53,7 +53,7 @@ void main() {
     Group group = assets[obj.routing.z].groups.data[node.group];
     uint streamUnit = group.level >> 9u;
     if (streamUnit != 0u) {
-        float dist = max(view.settings.y, length((obj.model * vec4(group.sphere.xyz, 1.0)).xyz - view.eyeFocal.xyz) - group.sphere.w * obj.params.z);
+        float dist = clusterDistance(assets[obj.routing.z],obj,group.sphere,view);
         float threshold = max(foliageLod(obj) ? view.foliage.x : view.settings.x, 1e-4);
         float prio = (group.error * obj.params.z * view.eyeFocal.w) / (threshold * dist);
         requestStreamUnit(streamUnit - 1u, 1u, uint(clamp(prio * 4096.0, 1.0, 16777215.0)));

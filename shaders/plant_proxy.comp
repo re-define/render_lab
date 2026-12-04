@@ -50,6 +50,23 @@ void main(){
             pos=skinned;
         }
         uv[j]=vec2(v.p.w,v.n.w);
+#elif defined(SKELETAL_PROXY)
+        vec4 pos=vec4(points[4u*corner].xyz,1.);
+        uv[j]=points[4u*corner+1u].xy;
+        uvec4 joints=floatBitsToUint(points[4u*corner+2u]);
+        vec4 weights=points[4u*corner+3u];
+        mat4 transform=obj.model;
+        if ((obj.tex.w & SKELETAL_POSE)!=0u) {
+            uint base=obj.routing.w;
+            float total=dot(weights,vec4(1.));
+            transform=bones[base+1u];
+            if (total>0.) {
+                transform=mat4(0.);
+                for(uint k=0u;k<4u;++k) if(weights[k]!=0.) transform+=bones[base+2u+joints[k]]*(weights[k]/total);
+            }
+        }
+        world[j]=(transform*pos).xyz;
+        continue;
 #else
         vec4 v=points[2u*corner];
         vec4 pos=vec4(v.xyz,1);

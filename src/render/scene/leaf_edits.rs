@@ -18,7 +18,7 @@ impl SceneExtractor {
                 }
                 if let Some(index) = self.transforms.rows[slot].instance {
                     let row = &scene.instances[index];
-                    if row.skinned
+                    if row.is_skinned()
                         || row.geometry_path(&scene.meshes[&row.mesh], true)
                             != GeometryPath::Ordinary
                     {

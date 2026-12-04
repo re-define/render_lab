@@ -1,10 +1,4 @@
-struct PlantVertex {
-    vec4 p;
-    vec4 n;
-    uvec4 joints;
-    vec4 weights;
-};
-layout(buffer_reference, std430, buffer_reference_align=16) readonly buffer PlantVertices { PlantVertex data[]; };
+#include "weighted_geometry.glsl"
 // Mirrors voxels::write_bricks. A brick and all its occupied cells share one pose.
 layout(buffer_reference, std430, buffer_reference_align=4) readonly buffer BrickWords { uint word[]; };
 struct PlantBrick { vec4 originSize; uvec2 occupancy; uint first; uint joint; uint bounds; };
@@ -42,9 +36,7 @@ vec3 cellNormal(PlantCell cell,uint face) {
     if(dot(sum,sum)>1e-6) return normalize(sum);
     vec3 fallback=vec3(0);fallback[axis]=signFace;return fallback;
 }
-layout(buffer_reference, std430, buffer_reference_align=16) readonly buffer PlantPalette { mat4 data[]; };
-
-mat4 plantMatrix(PlantVertex vertex, PlantPalette palette, uint base) {
+mat4 plantMatrix(WeightedVertex vertex, JointPalette palette, uint base) {
     mat4 matrix = mat4(0.0);
     for (uint i = 0u; i < 4u; ++i) {
         if (vertex.weights[i] != 0.0)
