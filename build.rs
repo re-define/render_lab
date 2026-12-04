@@ -123,6 +123,8 @@ fn main() {
         "brick.frag",
         "brick_seed.comp",
         "brick_raster.comp",
+        "brick_bin_prefix.comp",
+        "brick_bin_scatter.comp",
         "brick_resolve.comp",
         "brick_compare.comp",
         "brick_clas.comp",
@@ -387,6 +389,7 @@ fn main() {
             &["-DACTOR_DEPTH"],
         ),
         ("hiz_depth.comp", "hiz.comp", &["-DSOURCE_DEPTH"]),
+        ("hiz_winners.comp", "hiz.comp", &["-DSOURCE_WINNERS"]),
         ("cluster_plant.mesh", "cluster.mesh", &["-DPLANTS"]),
         ("occlusion_bricks.comp", "occlusion.comp", &["-DBRICKS"]),
         (

@@ -129,6 +129,11 @@ pub(super) fn prepare(
             valid,
             u32::from(wind.is_some()),
             palette,
+            s.camera.eye().x.to_bits(),
+            s.camera.eye().z.to_bits(),
+            s.region_visual_radius.unwrap_or(0.).to_bits(),
+            s.hlod_handoff().to_bits(),
+            crate::scene::regions::cell_pattern(s.region_origin),
         ];
         g.pass_in(
             PassPhase::Raster,

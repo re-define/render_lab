@@ -1,0 +1,12 @@
+#version 460
+layout(local_size_x=64) in;
+layout(binding=0,std430) buffer Jobs { uvec4 head; uvec4 jobs[]; };
+layout(binding=1,std430) buffer DepthBins { uint bins[]; };
+layout(push_constant) uniform Params { layout(offset=8) uint post; } p;
+void main() {
+    uint i=(gl_WorkGroupID.y*32768u+gl_WorkGroupID.x)*64u+gl_LocalInvocationID.x;
+    if(i>=head[p.post]) return;
+    uint base=p.post==0u?0u:head.x;
+    uint bin=jobs[base+i].z>>16u;
+    jobs[base+atomicAdd(bins[bin],1u)].w=base+i;
+}

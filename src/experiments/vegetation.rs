@@ -506,22 +506,18 @@ mod tests {
         assert!(auto.counters["Plant clusters in transition"] > 0);
         assert!(auto.counters["Visible voxel bricks"] >= auto.counters["Voxel plant clusters"]);
         let pass_index = |name: &str| auto.passes.iter().position(|p| p.name == name).unwrap();
-        let final_raster = if atomic64 {
-            "Final voxel brick visibility trace"
+        let [main_raster, post_raster] = if atomic64 {
+            [
+                "Main voxel brick visibility trace",
+                "Post voxel brick visibility trace",
+            ]
         } else {
-            "Final voxel brick visibility"
+            ["Main voxel brick visibility", "Post voxel brick visibility"]
         };
-        assert!(pass_index("Main mesh visibility") < pass_index("Current Hi-Z mip 1"));
+        assert!(pass_index(main_raster) < pass_index("Current Hi-Z mip 1"));
         assert!(pass_index("Current Hi-Z mip 1") < pass_index("Post Hi-Z retest"));
-        assert!(pass_index("Post Hi-Z retest") < pass_index("Post mesh visibility"));
-        assert!(pass_index("Post mesh visibility") < pass_index(final_raster));
-        assert!(pass_index(final_raster) < pass_index("History Hi-Z mip 1"));
-        assert!(!auto.passes.iter().any(|p| p.name.ends_with("depth bins")));
-        assert!(
-            auto.passes[..pass_index("Post mesh visibility")]
-                .iter()
-                .all(|p| !p.name.contains("voxel brick visibility"))
-        );
+        assert!(pass_index("Post Hi-Z retest") < pass_index(post_raster));
+        assert!(pass_index(post_raster) < pass_index("History Hi-Z mip 1"));
 
         settings.wind = 0.;
         render(settings)?;

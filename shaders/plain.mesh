@@ -16,6 +16,7 @@ float eyeX; float eyeZ; float radius;
 #ifdef PARTIAL_COVERAGE
 ivec2 anchor; uint missingCount;
 #endif
+float band; uint originSeed;
 #endif
 } p;
 layout(location=0) perprimitiveEXT flat out uvec2 id[];
@@ -25,6 +26,10 @@ layout(location=1) out vec2 uv[];
 #ifdef DISSOLVE
 layout(location=1) out vec3 restPosition[];
 layout(location=2) perprimitiveEXT flat out float threshold[];
+#endif
+#ifdef DISTRICT_HLOD
+#include "regional_handoff.glsl"
+layout(location=1) perprimitiveEXT flat out uvec2 transition[];
 #endif
 #ifdef PARTIAL_COVERAGE
 bool needsFallback(ivec2 cell) {
@@ -57,7 +62,10 @@ void main(){
 #ifdef PARTIAL_COVERAGE
     if(covered) covered=!needsFallback(p.anchor+cell);
 #endif
-    gl_MeshPrimitivesEXT[lane].gl_CullPrimitiveEXT=covered;
+    float weight=covered?(p.band>0.?nearCellWeight(lo,eye,p.radius,p.band):1.):0.;
+    uint threshold=uint(round(weight*65535.));
+    gl_MeshPrimitivesEXT[lane].gl_CullPrimitiveEXT=threshold==65535u;
+    transition[lane]=uvec2(0xffff0000u|threshold,cellPattern(cell,p.originSeed));
 #endif
     for(uint j=0;j<3;j++){
         vec3 position=data[2u*(p.vertexOffset+faces[tri][j])].xyz;

@@ -35,6 +35,7 @@ impl Pyramid {
         &self,
         g: &mut FrameGraph,
         depth: Resource,
+        voxel_winners: Option<Resource>,
         h: Resource,
         view: Resource,
         name: &str,
@@ -42,8 +43,13 @@ impl Pyramid {
         for (i, &params) in self.levels.iter().enumerate() {
             let mut bindings = vec![(h, RW), (view, R)];
             let shader: &'static [u8] = if i == 0 {
-                bindings.push((depth, Access::ComputeSample));
-                spirv!("hiz_depth.comp")
+                if let Some(winners) = voxel_winners {
+                    bindings.push((winners, R));
+                    spirv!("hiz_winners.comp")
+                } else {
+                    bindings.push((depth, Access::ComputeSample));
+                    spirv!("hiz_depth.comp")
+                }
             } else {
                 spirv!("hiz.comp")
             };
@@ -122,27 +128,46 @@ mod tests {
             };
             expected.extend(view.vp);
             expected.push(1.);
-            let mut graph = FrameGraph::new([w, h]);
-            graph.display_extent = Some([expected.len() as u32, 1]);
-            let src = graph.input("input depth", bytemuck::cast_slice(&depth).into());
-            let image = graph.resource("sampled depth", Storage::Depth);
-            graph.pass("upload depth", Op::WritePixels { buffer: src, image });
-            let camera = graph.input("camera", bytemuck::bytes_of(&view).into());
-            let mips = graph.resource(
-                "mips",
-                Storage::Buffer {
-                    bytes: expected.len() * 4,
-                    initial: Some(vec![0; expected.len() * 4].into()),
-                },
-            );
-            pyramid.build(&mut graph, image, mips, camera, "test Hi-Z")?;
-            graph.set_output(mips);
-            let frame = gpu.execute(graph.compile()?, &tasks)?;
-            assert_eq!(
-                frame.pixels.as_slice(),
-                bytemuck::cast_slice::<f32, u8>(&expected),
-                "{w}x{h}"
-            );
+            for use_winners in [false, true] {
+                let mut graph = FrameGraph::new([w, h]);
+                graph.display_extent = Some([expected.len() as u32, 1]);
+                // When software depth is selected a stale, empty hardware depth must not be sampled.
+                let hardware = if use_winners {
+                    vec![0.; depth.len()]
+                } else {
+                    depth.clone()
+                };
+                let src = graph.input("input depth", bytemuck::cast_slice(&hardware).into());
+                let image = graph.resource("sampled depth", Storage::Depth);
+                graph.pass("upload depth", Op::WritePixels { buffer: src, image });
+                let camera = graph.input("camera", bytemuck::bytes_of(&view).into());
+                let mips = graph.resource(
+                    "mips",
+                    Storage::Buffer {
+                        bytes: expected.len() * 4,
+                        initial: Some(vec![0; expected.len() * 4].into()),
+                    },
+                );
+                let winners = use_winners.then(|| {
+                    let pairs: Vec<[u32; 2]> = depth
+                        .iter()
+                        .enumerate()
+                        .map(|(i, z)| [i as u32 + 1, z.to_bits()])
+                        .collect();
+                    graph.input(
+                        "Software depth and visibility",
+                        bytemuck::cast_slice(&pairs).to_vec(),
+                    )
+                });
+                pyramid.build(&mut graph, image, winners, mips, camera, "test Hi-Z")?;
+                graph.set_output(mips);
+                let frame = gpu.execute(graph.compile()?, &tasks)?;
+                assert_eq!(
+                    frame.pixels.as_slice(),
+                    bytemuck::cast_slice::<f32, u8>(&expected),
+                    "{w}x{h}"
+                );
+            }
         }
         Ok(())
     }

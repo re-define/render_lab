@@ -22,10 +22,10 @@ const METRICS: &[&str] = &[
     "Brick rejects by voxel in same cluster",
 ];
 
-/// Seed once from complete opaque triangle depth, then resolve the combined brick list.
+/// Keep the primary voxel winners across the HZB retest and merge with final triangle depth.
 pub(super) struct SoftwareRaster {
     triangle_depth: Resource,
-    winners: Resource,
+    pub(super) winners: Resource,
     ranges: Resource,
     metrics: Option<Resource>,
 }
@@ -41,7 +41,7 @@ impl SoftwareRaster {
         let winners = g.local_buffer("Voxel depth and hit handles", w as usize * h as usize * 8);
         g.pass_in(
             PassPhase::Raster,
-            "Final voxel brick visibility seed",
+            "Main voxel brick visibility seed",
             Op::Compute {
                 program: compute(
                     spirv!("brick_seed.comp"),
@@ -83,7 +83,11 @@ impl SoftwareRaster {
         for (push, offset) in jobs.dispatches() {
             g.pass_in(
                 PassPhase::Raster,
-                "Final voxel brick visibility trace",
+                if jobs.post {
+                    "Post voxel brick visibility trace"
+                } else {
+                    "Main voxel brick visibility trace"
+                },
                 Op::ComputeIndirect {
                     program: compute(shader, &bindings, push),
                     args: jobs.args,
@@ -98,7 +102,7 @@ impl SoftwareRaster {
         g: &mut FrameGraph,
         t: &crate::render::visibility::VisibilityTargets,
         scene: &ClusterScene,
-        jobs: &BrickJobs,
+        jobs: &[BrickJobs; 2],
     ) {
         let [w, h] = g.extent;
         let pixels = w as usize * h as usize;
@@ -136,7 +140,9 @@ impl SoftwareRaster {
                     buffer: before,
                 },
             );
-            jobs.draw_mesh(g, t, scene);
+            for phase in jobs {
+                phase.draw_mesh(g, t, scene);
+            }
             g.pass_in(
                 PassPhase::Counters,
                 "Compare same-list voxel IDs and depth",
@@ -178,10 +184,12 @@ pub(super) struct BrickJobs {
     items: Resource,
     args: Resource,
     pages: u32,
+    bins: Resource,
+    post: bool,
 }
 
 impl BrickJobs {
-    pub(super) fn new(g: &mut FrameGraph, capacity: u32) -> Option<Self> {
+    pub(super) fn new(g: &mut FrameGraph, capacity: u32) -> Option<[Self; 2]> {
         if capacity == 0 {
             return None;
         }
@@ -189,18 +197,52 @@ impl BrickJobs {
         g.prefer_local_buffer(items);
         g.retain_buffer_capacity(items);
         let pages = capacity.div_ceil(DRAW_PAGE_SIZE);
-        let args = arguments(g, "Voxel brick indirect arguments", pages);
-        Some(Self { items, args, pages })
+        Some([false, true].map(|post| Self {
+            items,
+            pages,
+            post,
+            args: arguments(g, "Voxel brick indirect arguments", pages),
+            bins: g.input("Voxel depth bucket counts", vec![0; 256 * 4]),
+        }))
     }
 
-    pub(super) fn outputs(&self) -> [(Resource, Access); 2] {
-        [(self.items, RW), (self.args, RW)]
+    pub(super) fn outputs(&self) -> [(Resource, Access); 3] {
+        [(self.items, RW), (self.args, RW), (self.bins, RW)]
+    }
+
+    pub(super) fn order(&self, g: &mut FrameGraph) {
+        let dispatch = g.local_buffer("Voxel bin scatter dispatch", 16);
+        g.pass_in(
+            PassPhase::Culling,
+            "Prefix voxel depth bins",
+            Op::Compute {
+                program: compute(
+                    spirv!("brick_bin_prefix.comp"),
+                    &[(self.bins, RW), (dispatch, W)],
+                    vec![],
+                ),
+                groups: [1, 1, 1],
+            },
+        );
+        g.pass_in(
+            PassPhase::Culling,
+            "Order voxel jobs",
+            Op::ComputeIndirect {
+                program: compute(
+                    spirv!("brick_bin_scatter.comp"),
+                    &[(self.items, RW), (self.bins, RW)],
+                    u32::from(self.post).to_ne_bytes().to_vec(),
+                ),
+                args: dispatch,
+                offset: 0,
+            },
+        );
     }
 
     fn dispatches(&self) -> impl Iterator<Item = (Vec<u8>, u64)> {
         (0..self.pages).map(|page| {
             (
-                bytemuck::bytes_of(&(page * DRAW_PAGE_SIZE)).to_vec(),
+                bytemuck::bytes_of(&[page * DRAW_PAGE_SIZE, u32::from(self.post)]).to_vec(),
                 16 * u64::from(page),
             )
         })
@@ -216,7 +258,11 @@ impl BrickJobs {
         for (push, offset) in self.dispatches() {
             g.pass_in(
                 PassPhase::Raster,
-                "Final voxel brick visibility",
+                if self.post {
+                    "Post voxel brick visibility"
+                } else {
+                    "Main voxel brick visibility"
+                },
                 Op::Draw {
                     program: Dispatch {
                         shader: Shader::Mesh(spirv!("brick.mesh"), spirv!("brick.frag")),

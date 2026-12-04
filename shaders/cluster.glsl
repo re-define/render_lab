@@ -3,6 +3,12 @@ struct Cluster { uvec4 span; vec4 sphere; uvec4 meta; };
 struct Group { vec4 sphere; float error; uint level; uint firstCluster; uint clusterCount; };
 struct Node { vec4 geometry; vec4 projection; uint children; uint first; uint group; float error; };
 struct View { mat4 vp; vec4 eyeFocal; uvec4 screen; vec4 settings; vec4 foliage; vec4 casterRays[2]; mat4 inverseVP; };
+uvec2 cameraCoverage(Instance obj,uvec2 transition) {
+    uint regional=obj.routing.x;
+    if((regional&0x80000000u)==0u) return transition;
+    float weight=float(regional&65535u)/65535.;
+    return uvec2(packUnorm2x16(unpackUnorm2x16(transition.x)*weight),(regional>>16u)&32767u);
+}
 const uint LIGHT_EMITTER=8192u;
 const uint NONE=0xffffffffu;
 const uint PLANT=64u;

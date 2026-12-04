@@ -1,6 +1,7 @@
 #version 460
 #include "cluster.glsl"
 #include "scene_slots.glsl"
+#include "regional_handoff.glsl"
 layout(local_size_x=64) in;
 
 struct Asset { uvec4 refs; uvec4 flags; };
@@ -26,6 +27,7 @@ layout(push_constant) uniform Params {
     uint valid;
     uint oldWind;
     uint motionPalette;
+    float eyeX; float eyeZ; float radius; float band; uint originSeed;
 } p;
 
 void main() {
@@ -85,7 +87,20 @@ void main() {
     }
 #endif
     if ((obj.tex.w & SKELETAL_POSE) != 0u) obj.routing.w *= asset.flags.w;
+    // Shading rows retain their material route. In culling rows the same word carries
+    // the regional coverage and stable pattern used by both triangle and voxel visibility.
+    uint coverage=0u;
+#ifdef REGIONAL_SLOTS
+    vec2 corner=uintBitsToFloat(now.data.zw)+uintBitsToFloat(span.history.zw);
+    if(!any(isnan(corner))) {
+        // Keep the DAG pattern stable even when the regional distance fade is disabled.
+        float weight=p.band>0.?nearCellWeight(corner,vec2(p.eyeX,p.eyeZ),p.radius,p.band):1.;
+        uint seed=cellPattern(ivec2(round(corner/32.)),p.originSeed);
+        coverage=0x80000000u|(seed<<16u)|uint(round(weight*65535.));
+    }
+#endif
     instances[i] = obj;
+    instances[i].routing.x=coverage;
 
     obj.routing.y = 0u;
     if ((obj.tex.w & (PLANT | SKELETAL_POSE)) != 0u) obj.routing.z = asset.flags.y;

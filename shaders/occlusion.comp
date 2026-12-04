@@ -12,6 +12,7 @@ layout(set=0,binding=8,std430) buffer Deferred{uvec4 deferredHead;uvec2 deferred
 layout(set=0,binding=9,std430) buffer Dispatch{uvec4 postArgs;};
 #endif
 #ifdef BRICKS
+#include "brick_bins.glsl"
 #ifdef POST
 #define BRICK_BASE 8
 #else
@@ -19,6 +20,7 @@ layout(set=0,binding=9,std430) buffer Dispatch{uvec4 postArgs;};
 #endif
 layout(set=0,binding=BRICK_BASE,std430) buffer BrickJobs { uvec4 brickHead; uvec4 brickJobs[]; };
 layout(set=0,binding=BRICK_BASE+1,std430) buffer BrickDispatch { uvec4 brickArgs[]; };
+layout(set=0,binding=BRICK_BASE+2,std430) buffer DepthBins { uint bins[]; };
 #ifdef POST
 const uint RECOVERED_JOB=1u;
 #else
@@ -28,7 +30,7 @@ const uint RECOVERED_JOB=0u;
 
 #ifndef POST
 #ifdef BRICKS
-#define REBASE_OFFSET 48
+#define REBASE_OFFSET 52
 #else
 #define REBASE_OFFSET 40
 #endif
@@ -99,8 +101,18 @@ void main(){
     if ((c.meta.w & VOXEL_CLUSTER) != 0u) {
         uint groups=((c.meta.w>>1u)+7u)/8u;
         atomicAdd(counters[26],c.meta.w>>1u);
+        // Clip W is forward camera distance in the perspective projection.
+        float viewZ=(view.vp*model*vec4(bounds.xyz,1)).w;
+        uint bucket=voxelDepthBucket(viewZ);
+        atomicAdd(bins[bucket],groups);
+#ifdef POST
+        uint slot=atomicAdd(brickHead.y,groups);
+        uint base=brickHead.x+slot;
+#else
         uint slot=atomicAdd(brickHead.x,groups);
-        for(uint i=0u;i<groups;i++) brickJobs[slot+i]=uvec4(pair,8u*i,RECOVERED_JOB);
+        uint base=slot;
+#endif
+        for(uint i=0u;i<groups;i++) brickJobs[base+i]=uvec4(pair,(bucket<<16u)|(8u*i),0u);
         // Page only to bound indirect mesh workgroup counts. A reservation
         // can straddle a page even though all its jobs belong to one cluster.
         uint job=slot, remaining=groups;

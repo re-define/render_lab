@@ -19,16 +19,16 @@
 ## 一帧的选择与绘制
 
 1. 收集场景实例和 `WorldIndex` 区域原型绑定，区域模型随不可变代理页驻留。CPU 按视图可视半径提交最长 64 行的连续范围，GPU 展开实例表并执行视锥和簇剔除。遍历簇层级时，GPU 根据模型尺度、到边界的距离、投影焦距和组误差决定是否细化。细组及必需祖先均驻留时才替换父层。缺页会发出未来帧的请求。[实例与遍历](../../src/render/geometry/clusters/gpu.rs) · [区域范围](../../src/render/geometry/clusters/gpu/regions.rs) · [页状态](../../src/render/geometry/clusters/paging.rs)
-2. 上一帧的层次深度用于首轮剔除。新的可见三角写入本帧 Reverse-Z 深度后，可重新检验并补绘被遮挡的候选。常规三角几何与簇几何都能贡献场景的可见表面。[两阶段绘制](../../src/render/geometry/clusters/gpu.rs)
-3. Compute 砖路径以已完成的不透明三角深度初始化竞争缓冲。着色器投影砖、裁剪屏幕矩形，在像素射线进入砖后按 DDA 检查占用掩码。深度和紧凑命中标识组成 64 位原子比较值，最后解析胜者。引擎另有网格着色器砖路径和对比模式。[绘制装配](../../src/render/geometry/clusters/gpu/bricks.rs) · [DDA](../../shaders/brick_trace.glsl) · [像素光栅](../../shaders/brick_raster.comp)
+2. 首轮用历史 Hi-Z 将被遮挡的簇暂缓。通过的三角形写入当前深度，体素任务按簇中心的相机前向深度分成 256 个对数桶（10–1,000 米，两端钳位）。GPU 统计各桶的砖任务数，计算前缀和，按由近到远的桶顺序生成间接工作索引。桶内顺序由 GPU 调度决定。[集群遮挡](../../shaders/occlusion.comp) · [分桶](../../shaders/brick_bins.glsl) · [工作重排](../../shaders/brick_bin_scatter.comp)
+3. Compute 路径用已画三角深度初始化每像素胜者，随后绘制首轮体素。中间 Hi-Z 直接读取胜者的 Reverse-Z 深度。只有实际射中占用体素的像素会提供遮挡，树冠空隙仍能看到后面。网格光栅路径直接将首轮砖写入深度图。用这一轮的 Hi-Z 复查暂缓的簇，补绘三角形及体素。Compute 路径最后合并补绘的三角深度、解析胜者并发布可见性。最终深度用于下一帧。[两阶段绘制](../../src/render/geometry/clusters/gpu.rs) · [深度归约](../../shaders/hiz.comp) · [胜者解析](../../shaders/brick_resolve.comp)
 
 ### 重叠树冠在哪一层被剔除
 
-BVH 先做视锥和屏幕误差筛选。进入遮挡阶段的每个逻辑簇用包围球外接盒投影去查上一帧的 Hi-Z。被挡住的候选推迟到当前帧复查。当前帧先绘制不透明三角形，再生成复查用的深度金字塔；通过复查的体素簇与首轮可见体素簇一起进入砖块队列。砖绘制完成后，引擎才生成下一帧使用的历史深度。因此两片纯体素树冠相互遮挡时，前冠能影响历史判定，但这一帧单靠前冠无法在复查阶段淘汰整个后簇。枝叶之间的空隙也会使整簇的保守遮挡测试放行。[集群遮挡](../../shaders/occlusion.comp) · [管线顺序](../../src/render/geometry/clusters/gpu.rs)
+簇的保守包围盒投影必须整体被挡住，Hi-Z 才能省掉该簇的所有砖任务。部分被挡住的簇仍须投影砖。Compute 光栅逐像素比较砖最近深度与已有胜者，确定该像素的整个砖都在后面时跳过逐格求交（DDA）。桶排序增加先写入近处遮挡物的机会。[整簇测试](../../shaders/occlusion.comp) · [像素求交](../../shaders/brick_raster.comp)
 
-Compute 路径逐像素比较砖包围盒最近深度与该像素已有胜者。如果整个砖在胜者之后，就跳过该砖在这个像素上的体素遍历。同一轮中先写入的前景体素也能成为胜者。通过这一关的像素才沿射线用 DDA（逐格遍历）求交。队列按可见性任务追加，未做全局从近到远排序。[砖投影](../../shaders/brick_project.glsl) · [求交前深度测试](../../shaders/brick_raster.comp)
+`vegetation raster compare` 会重放相同砖任务，并区分三角深度足以解释、其他实例体素、同实例其他簇体素、同簇体素四种提前退出。四者之和是 `Brick early depth rejects`。通过覆盖筛选的砖像素数等于这一项加 `Brick DDA calls`；覆盖筛选同时包含 DAG 混合和可选的区域交接。最终整簇淘汰看 `Hi-Z rejected voxel clusters`。对比模式额外重放硬件网格光栅，正式耗时使用普通模式。[计数器](../../src/render/geometry/clusters/gpu/bricks.rs)
 
-`vegetation raster compare` 将这类提前退出分成四组。凡原始三角深度本就足以挡住该砖的像素都计入三角形；其余按胜者的紧凑命中标识，分为另一实例、同实例另一簇、同簇。四组的和等于 `Brick early depth rejects`。通过 LOD 的砖像素候选数等于这一项加 `Brick DDA calls`。整簇复查另看 `Hi-Z rejected voxel clusters`。对比模式会额外重放网格光栅并读回计数，正式帧耗时应使用普通模式。[计数器](../../src/render/geometry/clusters/gpu/bricks.rs)
+实现参考 Epic 官方 UE 5.8.4 的 `FRenderer` 主/补绘阶段、`BuildHZBFurthest` 和体素深度分桶。本引擎沿用自己的可见性编码、4³ 稀疏砖和 RDG 资源模型。源码链接需要 Epic 仓库访问权限。[UE 两阶段装配](https://github.com/EpicGames/UnrealEngine/blob/f45729c0b6f097038e72b52d366a62baeca3275b/Engine/Source/Runtime/Renderer/Private/Nanite/NaniteCullRaster.cpp#L7008) · [深度桶选择](https://github.com/EpicGames/UnrealEngine/blob/f45729c0b6f097038e72b52d366a62baeca3275b/Engine/Shaders/Private/Nanite/NaniteClusterCulling.usf#L316) · [桶前缀和及分配](https://github.com/EpicGames/UnrealEngine/blob/f45729c0b6f097038e72b52d366a62baeca3275b/Engine/Shaders/Private/Nanite/NaniteRasterBinning.usf#L253) · [公开的 Nanite Foliage 说明](https://dev.epicgames.com/documentation/en-us/unreal-engine/nanite-foliage)
 
 ## 改什么、看什么
 

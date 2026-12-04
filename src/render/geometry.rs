@@ -627,6 +627,14 @@ impl<'a> SurfaceGeometry<'a> {
             } else {
                 (spirv!("district.mesh").as_slice(), None)
             };
+            let anchor = [
+                s.region_origin[0].wrapping_add(origin.x as i64),
+                s.region_origin[1].wrapping_add(origin.z as i64),
+            ];
+            params.extend([
+                s.hlod_handoff().to_bits(),
+                crate::scene::regions::cell_pattern(anchor),
+            ]);
             super::raster_surface(
                 g,
                 &mut t.targets,
@@ -634,7 +642,7 @@ impl<'a> SurfaceGeometry<'a> {
                 &surface,
                 item,
                 (
-                    Shader::Mesh(shader, spirv!("visibility.frag")),
+                    Shader::Mesh(shader, spirv!("visibility_plant.frag")),
                     bytemuck::cast_slice(&params),
                     holes,
                 ),
@@ -786,6 +794,8 @@ mod district_tests {
         geometry.uv = vec![[0., pack_hlod_cell(0, 0)]; geometry.positions.len()];
         let row = world.entities.get_mut(&district).unwrap();
         row.components.insert(REGIONAL_HLOD.into(), 1000.0.into());
+        row.components
+            .insert(crate::scene::regions::HLOD_HANDOFF.into(), 4.0.into());
         row.instance.as_mut().unwrap().outline = false;
         let mut gpu = crate::rhi::Backend::open()?;
         let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
@@ -795,22 +805,32 @@ mod district_tests {
             world.set_local(district, Mat4::from_translation(p))?;
             let camera = Camera {
                 target: p,
+                yaw: -0.8,
+                distance: 16.,
                 ..Camera::default()
             };
             let mut snap = Snapshot::new(&world, camera, [96, 96], Default::default())?;
-            snap.region_visual_radius = Some(128.);
-            let mut draw = |holes: Option<Arc<[[i32; 2]]>>| -> Result<Vec<u8>> {
+
+            let mut draw = |holes: Option<Arc<[[i32; 2]]>>, radius| -> Result<Vec<u8>> {
+                snap.region_visual_radius = Some(radius);
                 snap.region_holes = holes;
                 Ok(gpu
                     .execute(renderer.build(&snap)?.compile()?, &pool)?
                     .pixels)
             };
-            let full = draw(None)?;
-            let covered = draw(Some(Arc::from([])))?;
+            let full = draw(None, 128.)?;
+            let covered = draw(Some(Arc::from([])), 128.)?;
+            let eye = camera.eye() - p;
+            let xz = glam::Vec2::new(eye.x, eye.z);
+            let distance = xz.distance(xz.clamp(glam::Vec2::ZERO, glam::Vec2::splat(CELL)));
+            let half = draw(Some(Arc::from([])), distance + 2.)?;
+            assert_ne!(half, covered);
+            assert_ne!(half, full);
+            assert_eq!(draw(Some(Arc::from([anchor])), distance + 2.)?, full);
             assert_ne!(full, covered);
-            assert_eq!(draw(Some(Arc::from([anchor])))?, full);
+            assert_eq!(draw(Some(Arc::from([anchor])), 128.)?, full);
             assert_eq!(
-                draw(Some(Arc::from([[anchor[0] - 1, anchor[1] + 1]])))?,
+                draw(Some(Arc::from([[anchor[0] - 1, anchor[1] + 1]])), 128.)?,
                 covered
             );
         }
@@ -951,7 +971,10 @@ pub(in crate::render) fn prewarm(shaders: &mut Vec<crate::rdg::Shader>) {
         Shader::Compute(spirv!("ordinary_work.comp")),
         Shader::Mesh(spirv!("ordinary.mesh"), spirv!("visibility.frag")),
         Shader::Compute(spirv!("count_region_visibility.comp")),
-        Shader::Mesh(spirv!("district.mesh"), spirv!("visibility.frag")),
-        Shader::Mesh(spirv!("district_partial.mesh"), spirv!("visibility.frag")),
+        Shader::Mesh(spirv!("district.mesh"), spirv!("visibility_plant.frag")),
+        Shader::Mesh(
+            spirv!("district_partial.mesh"),
+            spirv!("visibility_plant.frag"),
+        ),
     ]);
 }

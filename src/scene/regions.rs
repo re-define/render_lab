@@ -44,6 +44,14 @@ pub const LOCAL_SIMULATION: &str = "engine.regions.local_simulation";
 /// Per-instance horizon cull & 2D cell-coverage cutover setting for distant regional HLOD meshes
 /// whose vertex `uv.y` carries [`pack_hlod_cell`].
 pub const REGIONAL_HLOD: &str = "engine.regions.hlod";
+/// Width inside the visual radius over which cell-owned cluster detail replaces the district mesh.
+pub const HLOD_HANDOFF: &str = "engine.regions.hlod_handoff_m";
+
+pub(crate) fn cell_pattern([x, z]: [i64; 2]) -> u32 {
+    (x as u32)
+        .wrapping_mul(73856093)
+        .wrapping_add((z as u32).wrapping_mul(19349663))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

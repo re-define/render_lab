@@ -1,0 +1,222 @@
+{
+  "device": "RTX 5070",
+  "extent": [
+    1280,
+    720
+  ],
+  "frames": 1080,
+  "first_frame_included": 60,
+  "seconds": 36,
+  "npcs": 8,
+  "source_ref": "UE5.8.4 f45729c0b6f097038e72b52d366a62baeca3275b",
+  "baseline_ref": "a289421",
+  "ordinary": {
+    "baseline": {
+      "gpu_ms": {
+        "p50": 2.9311,
+        "p95": 3.6679,
+        "p99": 7.0359,
+        "max": 33.324
+      },
+      "gpu_over_16_67": 5,
+      "trace_gpu_median_ms": 0.197,
+      "peak_pending_sectors": 0,
+      "peak_failed_pages": 0,
+      "counts": {
+        "Main clusters": 18732085,
+        "Deferred clusters": 69251,
+        "Recovered clusters": 51551,
+        "Voxel plant clusters": 2406088,
+        "Hi-Z rejected voxel clusters": 1033,
+        "Visible voxel bricks": 87541468
+      }
+    },
+    "old-repeat": {
+      "gpu_ms": {
+        "p50": 3.032,
+        "p95": 3.6044,
+        "p99": 3.7502,
+        "max": 4.5185
+      },
+      "gpu_over_16_67": 0,
+      "trace_gpu_median_ms": 0.1757,
+      "peak_pending_sectors": 0,
+      "peak_failed_pages": 0,
+      "counts": {
+        "Main clusters": 18732619,
+        "Deferred clusters": 69251,
+        "Recovered clusters": 51551,
+        "Voxel plant clusters": 2406088,
+        "Hi-Z rejected voxel clusters": 1033,
+        "Visible voxel bricks": 87541468
+      }
+    },
+    "occlusion-only": {
+      "gpu_ms": {
+        "p50": 3.1617,
+        "p95": 3.7525,
+        "p99": 7.4873,
+        "max": 31.6531
+      },
+      "gpu_over_16_67": 5,
+      "trace_gpu_median_ms": 0.1714,
+      "peak_pending_sectors": 0,
+      "peak_failed_pages": 0,
+      "counts": {
+        "Main clusters": 18729342,
+        "Deferred clusters": 69205,
+        "Recovered clusters": 48001,
+        "Voxel plant clusters": 2405933,
+        "Hi-Z rejected voxel clusters": 1293,
+        "Visible voxel bricks": 87532592
+      }
+    },
+    "default": {
+      "gpu_ms": {
+        "p50": 3.1263,
+        "p95": 3.6422,
+        "p99": 3.879,
+        "max": 4.2937
+      },
+      "gpu_over_16_67": 0,
+      "trace_gpu_median_ms": 0.1683,
+      "peak_pending_sectors": 0,
+      "peak_failed_pages": 0,
+      "counts": {
+        "Main clusters": 18732544,
+        "Deferred clusters": 69326,
+        "Recovered clusters": 48302,
+        "Voxel plant clusters": 2405804,
+        "Hi-Z rejected voxel clusters": 1317,
+        "Visible voxel bricks": 87526230
+      }
+    },
+    "final-repeat": {
+      "gpu_ms": {
+        "p50": 3.1024,
+        "p95": 3.8126,
+        "p99": 6.8929,
+        "max": 32.4312
+      },
+      "gpu_over_16_67": 5,
+      "trace_gpu_median_ms": 0.1699,
+      "peak_pending_sectors": 0,
+      "peak_failed_pages": 0,
+      "counts": {
+        "Main clusters": 18731377,
+        "Deferred clusters": 69326,
+        "Recovered clusters": 48302,
+        "Voxel plant clusters": 2405804,
+        "Hi-Z rejected voxel clusters": 1317,
+        "Visible voxel bricks": 87526230
+      }
+    }
+  },
+  "instrumented": {
+    "occlusion-only-counts": {
+      "gpu_ms": {
+        "p50": 5.5533,
+        "p95": 7.0361,
+        "p99": 8.6994,
+        "max": 35.2075
+      },
+      "gpu_over_16_67": 5,
+      "trace_gpu_median_ms": 0.8694,
+      "peak_pending_sectors": 0,
+      "peak_failed_pages": 0,
+      "counts": {
+        "Main clusters": 18730746,
+        "Deferred clusters": 69251,
+        "Recovered clusters": 48037,
+        "Voxel plant clusters": 2405828,
+        "Hi-Z rejected voxel clusters": 1293,
+        "Visible voxel bricks": 87529913,
+        "Brick candidate pixels": 4018813486,
+        "Brick LOD rejects": 1704140567,
+        "Brick DDA calls": 654956021,
+        "Brick early depth rejects": 1659716898,
+        "Brick rejects covered by triangle depth": 954039679,
+        "Brick rejects by voxel in another instance": 477932948,
+        "Brick rejects by another cluster in same instance": 137837244,
+        "Brick rejects by voxel in same cluster": 89907027,
+        "Brick coverage differences": 1045,
+        "Brick depth differences over 1e-5": 2060,
+        "Compute brick changed pixels": 160006850
+      }
+    },
+    "compare": {
+      "gpu_ms": {
+        "p50": 5.224,
+        "p95": 6.5642,
+        "p99": 9.5647,
+        "max": 33.9029
+      },
+      "gpu_over_16_67": 5,
+      "trace_gpu_median_ms": 0.7194,
+      "peak_pending_sectors": 0,
+      "peak_failed_pages": 0,
+      "counts": {
+        "Main clusters": 18724134,
+        "Deferred clusters": 69328,
+        "Recovered clusters": 48305,
+        "Voxel plant clusters": 2405952,
+        "Hi-Z rejected voxel clusters": 1317,
+        "Visible voxel bricks": 87528583,
+        "Brick candidate pixels": 4019337488,
+        "Brick LOD rejects": 2012959703,
+        "Brick DDA calls": 593817067,
+        "Brick early depth rejects": 1412560718,
+        "Brick rejects covered by triangle depth": 829968646,
+        "Brick rejects by voxel in another instance": 377353051,
+        "Brick rejects by another cluster in same instance": 127709507,
+        "Brick rejects by voxel in same cluster": 77529514,
+        "Brick coverage differences": 934,
+        "Brick depth differences over 1e-5": 1870,
+        "Compute brick changed pixels": 142751312
+      }
+    },
+    "before": {
+      "counts": {
+        "Main clusters": 18732619,
+        "Deferred clusters": 69251,
+        "Recovered clusters": 51551,
+        "Hi-Z rejected voxel clusters": 1033,
+        "Voxel plant clusters": 2406088,
+        "Visible voxel bricks": 87541468,
+        "Brick candidate pixels": 4018862413,
+        "Brick LOD rejects": 1704164222,
+        "Brick early depth rejects": 1490960324,
+        "Brick DDA calls": 823737867,
+        "Brick rejects covered by triangle depth": 954313258,
+        "Brick rejects by voxel in another instance": 294905368,
+        "Brick rejects by another cluster in same instance": 124065928,
+        "Brick rejects by voxel in same cluster": 117675770
+      }
+    }
+  },
+  "boundary_probe": {
+    "size": [
+      1280,
+      720
+    ],
+    "fixed_eye": [
+      12.297074317932129,
+      15.143680572509766,
+      -575.0
+    ],
+    "cell_origin_m": [
+      64,
+      -480
+    ],
+    "radii_m": [
+      108.05818176269531,
+      108.2581787109375
+    ],
+    "handoff_m": 32.0,
+    "stationary_warmup_frames": 224,
+    "max_channel_difference_threshold": 32,
+    "hard_changed_pixels": 1246,
+    "fade_changed_pixels": 49,
+    "legacy_draw_index_hard_cut_pixels": 15283
+  }
+}

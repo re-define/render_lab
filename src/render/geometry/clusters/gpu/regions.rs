@@ -58,6 +58,12 @@ impl Page {
                 shared_cell &= proxy.interest_cell == lead.interest_cell;
                 let mut record = model_record(proxy.model);
                 record[17] = row as u32;
+                record[18..20].copy_from_slice(
+                    &proxy
+                        .interest_cell
+                        .unwrap_or([f32::NAN; 2])
+                        .map(f32::to_bits),
+                );
                 models.set(start + first + offset, &record);
             }
             let end = first + group.len();

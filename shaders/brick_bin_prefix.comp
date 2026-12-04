@@ -1,0 +1,24 @@
+#version 460
+#include "brick_bins.glsl"
+layout(local_size_x=16) in;
+layout(binding=0,std430) buffer DepthBins { uint bins[BRICK_DEPTH_BINS]; };
+layout(binding=1,std430) writeonly buffer Dispatch { uvec4 args; };
+shared uint blockOffsets[16];
+void main() {
+    uint lane=gl_LocalInvocationID.x, first=lane*16u, sum=0u;
+    for(uint i=first;i<first+16u;i++) {
+        uint count=bins[i]; bins[i]=sum; sum+=count;
+    }
+    blockOffsets[lane]=sum;
+    barrier();
+    if(lane==0u) {
+        uint total=0u;
+        for(uint i=0u;i<16u;i++) {
+            uint count=blockOffsets[i]; blockOffsets[i]=total; total+=count;
+        }
+        uint groups=total/64u+uint(total%64u!=0u);
+        args=uvec4(min(groups,32768u),(groups+32767u)/32768u,1u,0u);
+    }
+    barrier();
+    for(uint i=first;i<first+16u;i++) bins[i]+=blockOffsets[lane];
+}

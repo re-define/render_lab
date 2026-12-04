@@ -278,6 +278,18 @@ pub struct Snapshot {
     pub(crate) previous_deformation: Option<Arc<RenderScene>>,
 }
 impl Snapshot {
+    pub(crate) fn hlod_handoff(&self) -> f32 {
+        if self.region_holes.is_none() {
+            return 0.;
+        }
+        let width = self
+            .scene
+            .setting(crate::scene::regions::HLOD_HANDOFF)
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.) as f32;
+        width.max(0.).min(self.region_visual_radius.unwrap_or(0.))
+    }
+
     pub fn new(
         world: &World,
         camera: Camera,

@@ -6,6 +6,7 @@
   "patrols": 8,
   "visual_radius_m": 112.0,
   "prefetch_m": 48.0,
+  "handoff_m": 32.0,
   "horizon_m": 880.0,
   "tour_seconds": 36.0,
   "foliage_error_px": 2.8,

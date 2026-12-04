@@ -9,7 +9,7 @@ layout(binding=3,std430) readonly buffer Jobs { uvec4 header; uvec4 jobs[]; };
 layout(binding=4,std430) readonly buffer Palettes { mat4 jointPalette[]; };
 #include "cluster_pose.glsl"
 #include "brick_project.glsl"
-layout(push_constant) uniform Params { layout(offset=20) uint pageBase; } p;
+layout(push_constant) uniform Params { layout(offset=20) uint pageBase; uint post; } p;
 layout(local_size_x=32) in;
 layout(triangles,max_vertices=96,max_primitives=32) out;
 layout(location=0) perprimitiveEXT flat out vec4 gridEyeNear[];
@@ -24,10 +24,11 @@ layout(location=8) perprimitiveEXT flat out vec3 rayY[];
 
 void main() {
     uint slot=p.pageBase+linearGroup();
-    bool valid=slot<header.x;
+    bool valid=slot<header[p.post];
     // A nonempty indirect draw can pad its last row. Inactive groups still
     // need a valid asset until every invocation reaches SetMeshOutputsEXT.
-    uvec4 job=jobs[valid?slot:0u];
+    uvec4 job=jobs[valid?jobs[(p.post==0u?0u:header.x)+slot].w:0u];
+    job.z &= 0xffffu;
     Instance obj=instances[job.x];
     Asset asset=assets[obj.routing.z];
     Cluster cluster=asset.clusters.data[job.y];
@@ -49,7 +50,7 @@ void main() {
     if(any(equal(dims,ivec2(0)))) return;
     uvec4 mask=uvec4(brick.occupancy,brickPtr);
     uint first=cellAddress(words,stream,brick.first);
-    uvec2 transition=clusterFade(asset,obj,cluster,view);
+    uvec2 transition=cameraCoverage(obj,clusterFade(asset,obj,cluster,view));
     mat4 rows=transpose(clip);
     mat3 basis=brickRayBasis(toLocal,brick.originSize.w);
     if(dims.x<=4 && dims.y<=4 && dims.x*dims.y<=4) {

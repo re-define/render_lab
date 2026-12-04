@@ -24,7 +24,7 @@ shared uvec4 laneOccluders[32];
 #else
 #define PUSH_OFFSET 28
 #endif
-layout(push_constant) uniform Params { layout(offset=PUSH_OFFSET) uint pageBase; } p;
+layout(push_constant) uniform Params { layout(offset=PUSH_OFFSET) uint pageBase; uint post; } p;
 #include "cluster_pose.glsl"
 #include "brick_project.glsl"
 
@@ -41,8 +41,9 @@ shared uint ends[8];
 
 void main() {
     uint slot=p.pageBase+linearGroup(), lane=gl_LocalInvocationID.x;
-    if(slot>=header.x) return;
-    uvec4 job=jobs[slot];
+    if(slot>=header[p.post]) return;
+    uvec4 job=jobs[jobs[(p.post==0u?0u:header.x)+slot].w];
+    job.z &= 0xffffu;
     Instance obj=instances[job.x];
     Asset asset=assets[obj.routing.z];
     Cluster cluster=asset.clusters.data[job.y];
@@ -66,7 +67,7 @@ void main() {
     barrier();
     if(lane==0u) for(uint i=1u;i<8u;i++) ends[i]+=ends[i-1u];
     barrier();
-    uvec2 fade=clusterFade(asset,obj,cluster,view);
+    uvec2 fade=cameraCoverage(obj,clusterFade(asset,obj,cluster,view));
     uvec4 range=ranges[obj.routing.z];
     uint base=1u+range.y+(job.x-range.x)*range.z-(range.w<<6u);
 #ifdef MEASURE
@@ -141,7 +142,7 @@ void main() {
         uint total=0u;
         for(uint i=0u;i<32u;i++) total+=laneMetrics[(lane/3u)*32u+i][lane%3u];
         if(total!=0u) atomicAdd(stats[lane],total);
-        if(job.w!=0u && total!=0u && (lane==0u || lane==3u)) atomicAdd(stats[13u+lane/3u],total);
+        if(p.post!=0u && total!=0u && (lane==0u || lane==3u)) atomicAdd(stats[13u+lane/3u],total);
     }
 #endif
 }

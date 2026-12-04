@@ -774,7 +774,7 @@ impl ClusterScene {
                         spirv!("visibility_plant.frag"),
                     )
                 } else {
-                    (spirv!("cluster.mesh"), spirv!("visibility.frag"))
+                    (spirv!("cluster.mesh"), spirv!("visibility_plant.frag"))
                 };
             let program = Dispatch {
                 shader: Shader::Mesh(mesh, fragment),
@@ -996,32 +996,50 @@ impl ClusterLod {
             selected,
             main,
             Some(deferred),
-            bricks.as_ref(),
+            bricks.as_ref().map(|pair| &pair[0]),
             hiz_shift,
         );
         scene.draw(g, &mut t.targets, main, "Main mesh visibility");
         ordinary(g, t)?;
 
-        // A triangle-only intermediate pyramid is conservative. Main and
-        // recovered brick jobs wait for the final opaque triangle depth.
-        pyramid.build(g, t.targets.depth, history, view, "Current Hi-Z")?;
+        let software = bricks
+            .as_ref()
+            .and(scene.voxel_hit_ranges)
+            .map(|ranges| bricks::SoftwareRaster::new(g, &t.targets, ranges, compare));
+        if let Some([main, _]) = &bricks {
+            main.order(g);
+            if let Some(raster) = &software {
+                raster.trace(g, &scene, main);
+            } else {
+                main.draw_mesh(g, &t.targets, &scene);
+            }
+        }
+        pyramid.build(
+            g,
+            t.targets.depth,
+            software.as_ref().map(|r| r.winners),
+            history,
+            view,
+            "Current Hi-Z",
+        )?;
         scene.visibility(
             g,
             history,
             deferred,
             post,
             None,
-            bricks.as_ref(),
+            bricks.as_ref().map(|pair| &pair[1]),
             Vec3::ZERO,
         );
         scene.draw(g, &mut t.targets, post, "Post mesh visibility");
-        if let Some(jobs) = &bricks {
-            if let Some(ranges) = scene.voxel_hit_ranges {
-                let raster = bricks::SoftwareRaster::new(g, &t.targets, ranges, compare);
-                raster.trace(g, &scene, jobs);
-                raster.finish(g, &t.targets, &scene, jobs);
+        if let Some(pair) = &bricks {
+            let post = &pair[1];
+            post.order(g);
+            if let Some(raster) = software {
+                raster.trace(g, &scene, post);
+                raster.finish(g, &t.targets, &scene, pair);
             } else {
-                jobs.draw_mesh(g, &t.targets, &scene);
+                post.draw_mesh(g, &t.targets, &scene);
             }
         }
         g.pass(
@@ -1036,7 +1054,7 @@ impl ClusterLod {
                 },
             },
         );
-        pyramid.build(g, t.targets.depth, history, view, "History Hi-Z")?;
+        pyramid.build(g, t.targets.depth, None, history, view, "History Hi-Z")?;
         Ok(())
     }
     pub(crate) fn atmosphere(
@@ -1075,8 +1093,11 @@ impl Technique for ClusterLod {
             Shader::Compute(spirv!("occlusion_bricks.comp")),
             Shader::Compute(spirv!("occlusion_bricks_post.comp")),
             Shader::Compute(spirv!("hiz_depth.comp")),
+            Shader::Compute(spirv!("hiz_winners.comp")),
+            Shader::Compute(spirv!("brick_bin_prefix.comp")),
+            Shader::Compute(spirv!("brick_bin_scatter.comp")),
             Shader::Compute(spirv!("hiz.comp")),
-            Shader::Mesh(spirv!("cluster.mesh"), spirv!("visibility.frag")),
+            Shader::Mesh(spirv!("cluster.mesh"), spirv!("visibility_plant.frag")),
             Shader::Mesh(
                 spirv!("cluster_plant.mesh"),
                 spirv!("visibility_plant.frag"),

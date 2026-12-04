@@ -36,10 +36,15 @@ struct Settings {
     patrols: usize,
     visual_radius_m: f32,
     prefetch_m: f32,
+    #[serde(default, skip_serializing_if = "zero_width")]
+    handoff_m: f32,
     horizon_m: f32,
     tour_seconds: f32,
     foliage_error_px: f32,
     wind: f32,
+}
+fn zero_width(width: &f32) -> bool {
+    *width == 0.
 }
 impl Settings {
     fn validate(&self) -> Result<()> {
@@ -50,6 +55,7 @@ impl Settings {
                 && self.understory_per_cell <= 32
                 && self.patrols <= 32
                 && (32.0..=384.).contains(&self.visual_radius_m)
+                && (0.0..=self.visual_radius_m).contains(&self.handoff_m)
                 && (0.0..=192.).contains(&self.prefetch_m)
                 && (self.visual_radius_m + self.prefetch_m..=2048.).contains(&self.horizon_m)
                 && (2.0..=180.).contains(&self.tour_seconds)
@@ -115,7 +121,10 @@ fn build(cfg: Settings, cache: &Path) -> Result<World> {
     super::effects::river::install(&mut w);
     clusters::set_region_bindings(&mut w, &palette.bindings)?;
     let recipe = serde_json::to_vec(&(
-        cfg,
+        Settings {
+            handoff_m: 0.,
+            ..cfg
+        },
         &palette.bindings,
         palette.soil,
         palette.water,
@@ -144,6 +153,10 @@ fn build(cfg: Settings, cache: &Path) -> Result<World> {
         light: Some(Light::directional([1., 0.91, 0.76], 2.15)),
         components: [
             (KEY.into(), serde_json::to_value(cfg)?),
+            (
+                crate::scene::regions::HLOD_HANDOFF.into(),
+                cfg.handoff_m.into(),
+            ),
             (post::POST_MODE.into(), "taa".into()),
             (
                 PLANT_SETTING.into(),

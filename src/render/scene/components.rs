@@ -204,6 +204,7 @@ impl SnapshotRegistry {
                 SkinnedLodSettings::COMPONENT,
                 SnapshotComponent::setting(accel::VIEW),
                 clusters::SNAPSHOT,
+                SnapshotComponent::setting(crate::scene::regions::HLOD_HANDOFF),
                 SnapshotComponent::setting(clusters::REGION_BINDINGS_SETTING),
                 SnapshotComponent::setting(clusters::COUNTED_REGION_TAGS),
                 SnapshotComponent::setting(clusters::STREAM_BUDGET_SETTING),
