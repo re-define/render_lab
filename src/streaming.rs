@@ -990,7 +990,7 @@ mod tests {
             let mut g = FrameGraph::new([1, 1]);
             let a_view = g.bind_stream(&mut a, &s);
             let b_view = g.bind_stream(&mut b, &s);
-            assert!(g.products.stream_reads <= 1 && a_view.uploads + b_view.uploads <= 1);
+            assert!(g.residency.stream_reads <= 1 && a_view.uploads + b_view.uploads <= 1);
             for (_, ticket) in g.residency.upload_sources.values() {
                 ticket.lease.complete.store(true, Ordering::Release);
             }

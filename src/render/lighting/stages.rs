@@ -2,7 +2,7 @@
 use super::{Backdrop, FrameGraph, LightingInput, MaterialPrograms, ResolveInputs, Resource};
 use crate::{
     rdg::{Access, Dispatch, Op, PassPhase, Shader},
-    render::rays::RayScene,
+    render::accel::RayScene,
 };
 use anyhow::{Context, Result, bail, ensure};
 
@@ -79,7 +79,7 @@ impl<'a> AddLight<'a> {
     }
 }
 
-pub(super) fn order<'a>(
+pub(in crate::render) fn order<'a>(
     mut stages: Vec<AddLight<'a>>,
     materials: &MaterialPrograms,
 ) -> Result<Vec<AddLight<'a>>> {
@@ -137,7 +137,7 @@ pub struct Products {
     raw: Option<Samples>,
     direct: Option<(Resource, Resource)>,
     indirect: Option<Resource>,
-    pub(super) environment: Option<((Resource, Resource), Option<Backdrop>)>,
+    pub(super) environment: Option<super::Environment>,
 }
 pub struct Reads<'a> {
     products: &'a Products,

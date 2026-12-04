@@ -371,7 +371,7 @@ mod tests {
             sequence.assign(Default::default(), &engine.technique, &mut view);
             let graph = engine.technique.build(&view)?;
             let vertices = |g: &crate::render::FrameGraph| {
-                g.products
+                g.geometry
                     .skinned_surfaces
                     .values()
                     .map(|surface| u64::from(surface.vertex_count))

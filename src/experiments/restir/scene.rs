@@ -1,5 +1,5 @@
 use super::*;
-use crate::render::{GpuLight, pack_lights};
+use crate::render::lights::LightTable;
 use crate::{
     assets::primitives::{cube, sphere},
     scene::{EMITTER, Entity, Instance, Material, Mesh, Shading},
@@ -13,31 +13,28 @@ fn random(seed: &mut u32) -> f32 {
     (*seed >> 8) as f32 * (1. / 16777216.)
 }
 
-pub(super) fn lights() -> Arc<[u8]> {
+pub(super) fn lights() -> LightTable {
     let mut seed = 0x19875a77;
-    let lights = (0..LIGHT_MAX)
-        .map(|i| {
-            let bank = i % 6;
-            let side = if bank % 2 == 0 { -1. } else { 1. };
-            let x = side * (0.93 + 0.78 * (bank / 2) as f32 + random(&mut seed) * 0.88);
-            let y = 2.65 + random(&mut seed) * 1.35;
-            let z = 3.2 - random(&mut seed) * 17.0;
-            let color = match (bank, (z < -5.) as u32) {
-                (0 | 2, 0) => Vec3::new(1., 0.32, 0.045),
-                (1 | 3, 0) => Vec3::new(0.12, 0.57, 1.),
-                (0 | 4, 1) => Vec3::new(0.33, 0.42, 1.),
-                (1 | 5, 1) => Vec3::new(0.12, 1., 0.6),
-                _ => Vec3::new(1., 0.78, 0.56),
-            };
-            let pulse = if i.is_multiple_of(13) {
-                9.5 + 3.5 * random(&mut seed)
-            } else {
-                0.09 + 0.26 * random(&mut seed)
-            };
-            GpuLight::point(Vec3::new(x, y, z), color * pulse * 34., 0.)
-        })
-        .collect::<Vec<_>>();
-    pack_lights(&lights)
+    LightTable::points((0..LIGHT_MAX).map(|i| {
+        let bank = i % 6;
+        let side = if bank % 2 == 0 { -1. } else { 1. };
+        let x = side * (0.93 + 0.78 * (bank / 2) as f32 + random(&mut seed) * 0.88);
+        let y = 2.65 + random(&mut seed) * 1.35;
+        let z = 3.2 - random(&mut seed) * 17.0;
+        let color = match (bank, (z < -5.) as u32) {
+            (0 | 2, 0) => Vec3::new(1., 0.32, 0.045),
+            (1 | 3, 0) => Vec3::new(0.12, 0.57, 1.),
+            (0 | 4, 1) => Vec3::new(0.33, 0.42, 1.),
+            (1 | 5, 1) => Vec3::new(0.12, 1., 0.6),
+            _ => Vec3::new(1., 0.78, 0.56),
+        };
+        let pulse = if i.is_multiple_of(13) {
+            9.5 + 3.5 * random(&mut seed)
+        } else {
+            0.09 + 0.26 * random(&mut seed)
+        };
+        (Vec3::new(x, y, z), color * pulse * 34., 0.)
+    }))
 }
 
 pub fn scene() -> Result<World> {

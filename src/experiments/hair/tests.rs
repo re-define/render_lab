@@ -232,10 +232,10 @@ fn vulkan_particles_and_display_palettes_match_reference() -> Result<()> {
                 .position(|(name, _)| name == "Groom Verlet history")
                 .unwrap(),
         );
-        let [current, previous] = g.gpu_poses[&mount.display];
+        let [current, previous] = g.geometry.gpu_poses[&mount.display];
         assert_eq!(previous.is_none(), cold);
         for part in mount.followers {
-            assert_eq!(g.gpu_poses[&part], [current, previous]);
+            assert_eq!(g.geometry.gpu_poses[&part], [current, previous]);
         }
         let output = g.input(
             "Read groom test positions and matrices",

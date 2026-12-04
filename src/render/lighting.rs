@@ -1,16 +1,16 @@
 //! Independent light producers attach named inputs to material bins after visibility.
+pub mod ibl;
+pub(crate) mod shadows;
 use crate::render::FrameGraph;
 use crate::{
     rdg::{Access, Resource},
     render::{
-        Atlas, Camera, Forward, FrameLighting, LightingInput, MaterialInputs, MaterialPrograms,
-        PosedSurface, RenderScene, ResolveInputs, Snapshot, Technique, build_frame_with_lighting,
+        Camera, Forward, LightingInput, MaterialPrograms, PosedSurface, RenderScene, ResolveInputs,
+        Snapshot, Technique,
     },
     scene::{Shading, World},
 };
 use anyhow::Result;
-use glam::Mat4;
-use std::cell::Cell;
 #[cfg(test)]
 use std::sync::Arc;
 
@@ -49,6 +49,7 @@ pub type OverlayFn = fn(&mut FrameGraph, &Snapshot, Resource, Resource) -> Resul
 pub mod denoise;
 pub mod diffuse_gi;
 mod stages;
+pub(in crate::render) use stages::order;
 pub use stages::{AddLight, Contribution, Samples, Signal, SurfaceLighting, pass, pixel_buffer};
 
 pub trait Producer: Send + Sync {
@@ -215,7 +216,7 @@ impl Technique for LightStack {
     fn build(&self, s: &Snapshot) -> Result<FrameGraph> {
         let surfaces = Forward::default().posed_surfaces(s, |_| true)?;
         let layers = self.layers(s, &surfaces)?;
-        build(
+        crate::render::pipeline::build_lit_surfaces(
             s,
             surfaces,
             layers,
@@ -241,99 +242,49 @@ impl LightStack {
         Ok(layers)
     }
 }
-pub fn draw_surfaces(
-    g: &mut FrameGraph,
-    t: &mut crate::render::Targets,
-    s: &Snapshot,
-    surfaces: Vec<PosedSurface<'_>>,
-) -> Result<()> {
-    let mut draws = crate::render::OrdinaryDrawList::default();
-    for surface in surfaces {
-        let item = t.material(s, surface.instance, Mat4::IDENTITY)?;
-        surface.draw(g, t, s, item, &mut draws)?;
-    }
-    draws.emit(g, t, s)
-}
-pub(crate) fn build(
-    s: &Snapshot,
-    surfaces: Vec<PosedSurface<'_>>,
-    layers: Vec<AddLight<'_>>,
-    hdr: bool,
-    shadow_rays: bool,
-    overlay: OverlayFn,
-) -> Result<FrameGraph> {
-    build_modules(
-        s,
-        |g, t| {
-            g.products.request_ray_proxies |= shadow_rays;
-            g.products.instance_visits += surfaces.len();
-            draw_surfaces(g, t, s, surfaces)
-        },
-        layers,
-        hdr,
-        |_, _| Ok(()),
-        |g, view| overlay(g, s, view.ids, view.color),
-    )
-}
-pub fn build_modules(
-    s: &Snapshot,
-    geometry: impl FnOnce(&mut FrameGraph, &mut crate::render::Targets) -> Result<()>,
-    layers: Vec<AddLight<'_>>,
-    hdr: bool,
-    scene: impl FnOnce(&mut FrameGraph, crate::render::SceneLayers) -> Result<()>,
-    display: impl FnOnce(&mut FrameGraph, crate::render::DisplayLayers) -> Result<()>,
-) -> Result<FrameGraph> {
-    let layers = stages::order(layers, &s.materials)?;
-    let sky = Cell::new(None);
-    build_frame_with_lighting(
-        s,
-        Atlas::cached(&s.scene)?,
-        geometry,
-        |g, inputs| {
-            let mut materials = Vec::new();
-            let mut signals = stages::Products::default();
-            for layer in layers {
-                signals.run(layer, g, inputs)?;
-            }
-            if let Some((resources, Some(draw))) = signals.environment {
-                sky.set(Some((draw, resources)));
-            }
-            let mut neutral = std::collections::HashMap::new();
-            for (bin, name, inputs, optional) in s.materials.lighting() {
-                let mut bindings = Vec::with_capacity(inputs.len());
-                for &input in inputs {
-                    let resource = signals.material_input(input);
-                    let resource = match resource {
-                        Some(resource) => resource,
-                        // Mixed kernels detect disabled controls or an empty irradiance buffer.
-                        None if optional => *neutral.entry(input).or_insert_with(|| {
-                            g.input(&format!("Disabled {input:?}"), vec![0; 144])
-                        }),
-                        None => anyhow::bail!("{name} requires a producer for {input:?}"),
-                    };
-                    bindings.push((resource, Access::ComputeRead));
-                }
-                materials.push(MaterialInputs { bin, bindings });
-            }
-            Ok(FrameLighting {
-                materials,
-                linear_hdr: hdr,
-            })
-        },
-        |g, mut inputs| {
-            if let Some((draw, resources)) = sky.get() {
-                draw(g, inputs.ids, inputs.color.resource, resources, hdr);
-                inputs.has_backdrop = true;
-            }
-            scene(g, inputs)
-        },
-        display,
-    )
-}
+pub(super) type Environment = ((Resource, Resource), Option<Backdrop>);
 
+pub(in crate::render) fn evaluate(
+    g: &mut FrameGraph,
+    inputs: ResolveInputs,
+    s: &Snapshot,
+    layers: Vec<AddLight<'_>>,
+    hdr: bool,
+) -> Result<(FrameLighting, Option<Environment>)> {
+    let mut materials = Vec::new();
+    let mut signals = stages::Products::default();
+    for layer in layers {
+        signals.run(layer, g, inputs)?;
+    }
+    let mut neutral = std::collections::HashMap::new();
+    for (bin, name, inputs, optional) in s.materials.lighting() {
+        let mut bindings = Vec::with_capacity(inputs.len());
+        for &input in inputs {
+            let resource = signals.material_input(input);
+            let resource = match resource {
+                Some(resource) => resource,
+                // Mixed kernels detect disabled controls or an empty irradiance buffer.
+                None if optional => *neutral
+                    .entry(input)
+                    .or_insert_with(|| g.input(&format!("Disabled {input:?}"), vec![0; 144])),
+                None => anyhow::bail!("{name} requires a producer for {input:?}"),
+            };
+            bindings.push((resource, Access::ComputeRead));
+        }
+        materials.push(MaterialInputs { bin, bindings });
+    }
+    Ok((
+        FrameLighting {
+            materials,
+            linear_hdr: hdr,
+        },
+        signals.environment,
+    ))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::pipeline::build_modules;
 
     #[test]
     fn rejects_a_display_only_material_in_a_linear_composition() -> Result<()> {
@@ -414,4 +365,15 @@ mod tests {
         );
         Ok(())
     }
+}
+
+pub(crate) struct MaterialInputs {
+    pub bin: u32,
+    pub bindings: Vec<(Resource, Access)>,
+}
+
+#[derive(Default)]
+pub(crate) struct FrameLighting {
+    pub materials: Vec<MaterialInputs>,
+    pub linear_hdr: bool,
 }

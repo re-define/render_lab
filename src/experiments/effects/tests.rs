@@ -155,8 +155,7 @@ fn translated_water_reaches_both_ray_backends_at_each_simulation_time() -> Resul
             )?;
             let graph = engine.technique.build(&view)?;
             let surface = graph
-                .products
-                .ray_surfaces
+                .ray_surfaces()
                 .iter()
                 .find(|s| s.dynamic)
                 .context("missing water")?

@@ -2,7 +2,7 @@
 
 ## 代码
 
-- **所有权和入口。** 跨模块改动先核对[模块职责与依赖方向](docs/architecture/README.md#模块职责与依赖方向)。 世界与序列化类型放在 `scene`，模拟规则归属 `animation`、`movement`、`physics`，帧产品归属 `render`，资源依赖归属 `rdg`，设备对象归属 `rhi`。新场景在 `experiments` 装配。共享算法通过输入参数或模块接口取得场景数据。新增 CLI 预设时同步更新 [预设注册表](src/presets.rs) 和 [实验目录](docs/experiment-catalog.md)。
+- **所有权和入口。** 跨模块改动先核对[模块职责与依赖方向](docs/architecture/README.md#模块职责与依赖方向)。世界与序列化类型放在 `scene`，模拟规则归属 `animation`、`movement`、`physics`，帧产品归属 `render`，资源依赖归属 `rdg`，设备对象归属 `rhi`。渲染子模块的状态和接入位置按[九个渲染模块](docs/architecture/README.md#渲染模块的功能)核对。新场景在 `experiments` 装配。共享算法通过输入参数或模块接口取得场景数据。新增 CLI 预设时同步更新 [预设注册表](src/presets.rs) 和 [实验目录](docs/experiment-catalog.md)。
 - **参数与单位。** 可由场景作者或运行者调整的默认值随所属模块放在 `config/*.json`。配置字段用蛇形命名，距离、角度、时间和屏幕尺度要在字段名或对应文档标明单位。用强类型结构在初始化时解析并校验范围、有限性与字段间约束。每个默认值有一个数据来源；已保存的组件值和显式调用参数有清晰的优先级。每帧、每实体、每像素的路径只接收解析后的值。[读取规则](docs/configuration.md)
 - **固定约定。** 着色器绑定、缓冲布局、持久化格式版本与页大小由读写双方共享。修改这些值时一起更新生产者、消费者、兼容策略和回归。几何公式、数学恒等量和由资源布局推导的值就近命名，注释解释用途或推导。
 - **增量与失败处理。** 实体编辑走世界 API 或 `SystemContext`，让变更日志、回滚和提取都能看见。组件注册时声明读写集与时钟。场景替换先验证和装配候选世界，再切换运行状态。资源错误通过 `Result` 携带模块、文件或 pass 名称。[调度器](src/engine/schedule.rs) · [基础模拟装配](src/engine/assembly.rs) · [实验模块注册](src/experiments/assembly.rs)

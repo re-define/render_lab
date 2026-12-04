@@ -198,11 +198,11 @@ impl SnapshotRegistry {
     pub fn with_extensions(
         extensions: impl IntoIterator<Item = SnapshotComponent>,
     ) -> Result<Self> {
-        use crate::render::{SkinnedLodSettings, clusters, ibl, rays};
+        use crate::render::{SkinnedLodSettings, accel, clusters, ibl};
         Self::new(
             [
                 SkinnedLodSettings::COMPONENT,
-                SnapshotComponent::setting(rays::VIEW),
+                SnapshotComponent::setting(accel::VIEW),
                 clusters::SNAPSHOT,
                 SnapshotComponent::setting(clusters::REGION_BINDINGS_SETTING),
                 SnapshotComponent::setting(clusters::COUNTED_REGION_TAGS),

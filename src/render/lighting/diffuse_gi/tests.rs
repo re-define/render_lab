@@ -200,7 +200,7 @@ fn check_bounces(hardware: bool, inline: bool) -> Result<()> {
                         "Plane face",
                         bytemuck::cast_slice(&[0u32, 1, 2, slot]).to_vec(),
                     );
-                    g.products.ray_surfaces.push(RaySurface::new(
+                    g.publish_ray_surface(RaySurface::new(
                         SurfaceBuffers::new(vertices, faces, 1, model),
                         [1.; 4],
                         0.,
@@ -213,7 +213,7 @@ fn check_bounces(hardware: bool, inline: bool) -> Result<()> {
             let mut atlas = vec![255u8; 4];
             atlas.extend(texels);
             atlas.extend(map_pixels);
-            g.products.material_atlas = Some(g.input("Test texels", atlas));
+            g.material.material_atlas = Some(g.input("Test texels", atlas));
             let s = [0f32, 0., 0., 1., 0., 0., 1., f32::from_bits(1)];
             let surface = g.input(
                 "Visible plane",
@@ -231,9 +231,9 @@ fn check_bounces(hardware: bool, inline: bool) -> Result<()> {
                 RayScene::build(
                     &mut g,
                     if inline {
-                        rays::Traversal::Inline
+                        accel::Traversal::Inline
                     } else {
-                        rays::Traversal::Pipeline
+                        accel::Traversal::Pipeline
                     },
                     true,
                     None,
@@ -243,7 +243,7 @@ fn check_bounces(hardware: bool, inline: bool) -> Result<()> {
                 RayScene::Software {
                     nodes: g.input("One leaf", bytemuck::cast_slice(&bounds).to_vec()),
                     triangles: g.input("Planes", bytemuck::cast_slice(&geometry).to_vec()),
-                    deformed: rays::software(&mut g, true)?,
+                    deformed: accel::software(&mut g, true)?,
                 }
             };
             let old_pixels = g.input("No reprojection", vec![255; 16]);

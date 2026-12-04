@@ -300,7 +300,7 @@ impl Effects {
     }
     pub fn draw(
         g: &mut FrameGraph,
-        t: &mut render::Targets,
+        t: &mut render::DrawContext,
         s: &Snapshot,
         i: &render::RenderInstance,
     ) -> Result<Option<river::Reflector>> {
@@ -313,7 +313,7 @@ impl Effects {
         let (rest, faces) = s.scene.mesh_cache.rigid_streams(i.mesh, mesh, g);
         let mut surface =
             SurfaceBuffers::new(rest, faces, (mesh.indices.len() / 3).try_into()?, i.model);
-        let mut mat = t.material(s, i, i.model)?;
+        let mut mat = t.materials.material(s, i, i.model)?;
         let history = s.surface_history(i)?;
         let previous = history.as_ref().and_then(|h| h.previous);
         let mut motion = previous.map_or(MotionSource::Unavailable, |prev| {
@@ -346,7 +346,7 @@ impl Effects {
                     water::simulate(g, settings.time, previous)
                 };
                 surface.vertices = vertices;
-                g.products.ray_surfaces.push(render::rays::Surface::new(
+                g.publish_ray_surface(render::accel::Surface::new(
                     surface,
                     mat.color,
                     mat.params[0],
@@ -361,7 +361,8 @@ impl Effects {
             Kind::Destruction => mat.params[3] = fracture::dissolve(settings.time),
         }
         mat.tex[3] |= SurfaceInstance::TEMPORAL_REACTIVE;
-        let item = t.register_scene(
+        let item = t.records.register_scene(
+            &mut t.materials,
             s,
             i,
             mat,
@@ -374,11 +375,11 @@ impl Effects {
             history.map(|h| (h, motion)),
         )?;
         if settings.kind != Kind::Destruction {
-            render::raster_plain(g, t, s, &surface, item);
+            render::raster_plain(g, &mut t.targets, s, &surface, item);
         } else {
             render::raster_surface(
                 g,
-                t,
+                &mut t.targets,
                 s,
                 &surface,
                 item,
@@ -405,7 +406,7 @@ impl Technique for Effects {
             |g, t| {
                 t.background = 0xff202c38;
                 Forward::default().draw_subset(g, t, s, |i| !Self::owns(s, i))?;
-                g.products.instance_visits += s.scene.instances.len();
+                g.geometry.instance_visits += s.scene.instances.len();
                 for i in s.scene.instances.iter().filter(|i| Self::owns(s, i)) {
                     if let Some(id) = Self::draw(g, t, s, i)? {
                         rivers.borrow_mut().push(id);

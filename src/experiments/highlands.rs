@@ -36,8 +36,8 @@ use crate::{
     render::{
         CameraRoute,
         clusters::{self, RegionClusterBinding, StreamBudgetConfig},
+        lighting::shadows::{REGIONAL_VSM, RegionalVsmSettings},
         post,
-        vsm::{REGIONAL_VSM, RegionalVsmSettings},
     },
     scene::{
         Entity, GiHitMaterial, GiHitModel, GiTexture, Id, Instance, Light, Material, MotionPolicy,

@@ -1,6 +1,6 @@
 # 区域实体与 GPU 页的生命周期
 
-Citadel 和 Windward 使用 CPU 区域目录选择摆放实例，再用 GPU 几何目录选择网格细节。同一原型的实例共享 GPU 页。[区域目录](../../src/scene/regions/archive.rs) · [场景页池](../../src/render/clusters/paging.rs)
+Citadel 和 Windward 使用 CPU 区域目录选择摆放实例，再用 GPU 几何目录选择网格细节。同一原型的实例共享 GPU 页。[区域目录](../../src/scene/regions/archive.rs) · [场景页池](../../src/render/geometry/clusters/paging.rs)
 
 ## CPU 从兴趣源加载区域
 
@@ -58,13 +58,13 @@ cargo test --release --locked --lib windward_streaming_acceptance -- --ignored -
 
 ## 配置、存档与无缝大地图切换
 
-几何资产集合变化时，后台读盘使用每次打开包时分配的身份。GPU 反馈使用当前目录的紧凑编号。切换目录或地图后，共同资产保留同一 64 KiB 物理页租约与已校验的 `.clod` 归档，已发出的读取仍可提交到正确的新编号，退役帧的反馈只进入旧目录。短时间离开的包可保留到 `cache_frames`，压力下优先回收冷页。物理池容量或在途上限变化时原地扩缩容，不重建流送器或丢弃驻留页。[簇页池](../../src/render/clusters/paging.rs) · [归档缓存](../../src/render/clusters/archive.rs) · [异步文件源](../../src/streaming/disk.rs)
+几何资产集合变化时，后台读盘使用每次打开包时分配的身份。GPU 反馈使用当前目录的紧凑编号。切换目录或地图后，共同资产保留同一 64 KiB 物理页租约与已校验的 `.clod` 归档，已发出的读取仍可提交到正确的新编号，退役帧的反馈只进入旧目录。短时间离开的包可保留到 `cache_frames`，压力下优先回收冷页。物理池容量或在途上限变化时原地扩缩容，不重建流送器或丢弃驻留页。[簇页池](../../src/render/geometry/clusters/paging.rs) · [归档缓存](../../src/render/geometry/clusters/archive.rs) · [异步文件源](../../src/streaming/disk.rs)
 
 运行时地图切换通过后台工作线程 `lab-map-load` 完成新世界的加载、模拟装配、着色器预热以及出生点周围区域可视/接触页的预取，当前地图在此期间继续全速更新与渲染；就绪后在帧边界原子交换世界、提取器与调度器（递增 `world_epoch`）。场景内也可放置 `MapPortal` 空间传感器，在外圈 `preload_distance` 自动启动后台预热，进入内圈触发体时无缝完成切换并继承行进速度与视角朝向。同一地图内远离局部原点超过 `auto_rebase_cells`（默认 32 格，即 1,024 米）时，引擎自动触发浮动原点平移，同步平移时域历史（TAA/DLSS、ReSTIR、GI-1.2 世界体素原点、GPU 发丝）、双阶段 Hi-Z 投影、锚定 VSM Clipmap、风动相位以及碰撞 BVH 与区域驻留代理，避免画面或物理跳变。[地图切换与传送门](../../src/engine/transition.rs) · [控制台命令 `open` / `regions` / `rebase`](../../src/console.rs) · [大世界边界与演进路线](seamless-large-world.md)
 
-区域簇实例按不可变代理页驻留。每个视图保存按原型分组的模型表。相机移动时提交连续的候选范围，只有与距离边界相交的混合组需要逐行检查。GPU 从模型、材质与范围生成剔除、着色和运动记录。页重排沿用原行的历史标识，换页、原点平移和刚体代理与活动实例交接时按摆放身份查前身。两个视图可独立选择不同范围，区域专用材质沿用场景材质表。[驻留与选取](../../src/render/clusters/gpu/regions.rs) · [GPU 表生成](../../shaders/cluster_tables.comp) · [跨帧身份](../../src/render/post.rs)
+区域簇实例按不可变代理页驻留。每个视图保存按原型分组的模型表。相机移动时提交连续的候选范围，只有与距离边界相交的混合组需要逐行检查。GPU 从模型、材质与范围生成剔除、着色和运动记录。页重排沿用原行的历史标识，换页、原点平移和刚体代理与活动实例交接时按摆放身份查前身。两个视图可独立选择不同范围，区域专用材质沿用场景材质表。[驻留与选取](../../src/render/geometry/clusters/gpu/regions.rs) · [GPU 表生成](../../shaders/cluster_tables.comp) · [跨帧身份](../../src/render/post.rs)
 
-`streaming.json` 的 `shared` 给同一渲染图内的几何、虚拟纹理和立面文件流送设定合计上限，默认每帧 192 个读请求、160 个 64 KiB 页复制。各模块同时执行各自的更小上限，扣除实际发出的工作。阴影页由 GPU 根据脏页重绘，多个 VSM 在同一视图合计最多预留 128 次更新。RHI 的流送内存准入默认 256 MiB，`RENDER_LAB_STREAM_BUDGET_MIB` 可覆盖；常驻根及阴影深度图有各自的分配语义。[预算配置](../../config/streaming.json) · [VSM 分配](../../src/render/vsm.rs)
+`streaming.json` 的 `shared` 给同一渲染图内的几何、虚拟纹理和立面文件流送设定合计上限，默认每帧 192 个读请求、160 个 64 KiB 页复制。各模块同时执行各自的更小上限，扣除实际发出的工作。阴影页由 GPU 根据脏页重绘，多个 VSM 在同一视图合计最多预留 128 次更新。RHI 的流送内存准入默认 256 MiB，`RENDER_LAB_STREAM_BUDGET_MIB` 可覆盖；常驻根及阴影深度图有各自的分配语义。[预算配置](../../config/streaming.json) · [VSM 分配](../../src/render/lighting/shadows.rs)
 
 通用 CPU 策略在 `streaming.json` 的 `regions` 下。内置参数为 48 米可视半径、零预取外圈、7 米激活和 10 米保留。每次更新分别最多处理 64 次提升和 64 次降级，行操作的时间目标为 2 毫秒，摆放页最多挂起 24 页；读错后等待 250 毫秒重试。已注册格代理的默认细节距离为可视半径的 60%，角色按最近移动方向预取 0.25 秒，最远 24 米。下一步位置参与接触检查。相机附近即将激活的 NPC 也能在进入模拟范围前预取支撑页。时间检查位于行操作之间，单次操作可以超过目标。普通文件页预算、共享簇页预算和森林专题预算分别由 `pages`、`cluster_pages` 和 `woodland` 提供。[流送配置](../../config/streaming.json)
 

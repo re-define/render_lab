@@ -26,7 +26,7 @@ fn render(
     view.ray_caps = gpu.ray_capabilities();
     let mut g = engine.technique.build(&view)?;
     if probe {
-        let cluster = g.products.cluster_shadow.unwrap();
+        let cluster = g.accel.cluster_shadow.unwrap();
         let by_name =
             |name: &str| Resource(g.resources.iter().position(|(n, _)| n == name).unwrap());
         let ids = by_name("Visibility IDs");
@@ -40,8 +40,11 @@ fn render(
             .program()
             .unwrap()
             .clone();
-        let surfaces =
-            crate::render::rays::buffer(&mut g, "Probe positions and barycentrics", 320 * 200 * 32);
+        let surfaces = crate::render::accel::buffer(
+            &mut g,
+            "Probe positions and barycentrics",
+            320 * 200 * 32,
+        );
         reconstruct.shader = Shader::Compute(include_bytes!(concat!(
             env!("OUT_DIR"),
             "/mega_barycentric.comp.spv"
@@ -54,7 +57,7 @@ fn render(
                 groups: [40, 25, 1],
             },
         );
-        let raw = crate::render::rays::buffer(&mut g, "Raster triangle IDs", 320 * 200 * 8);
+        let raw = crate::render::accel::buffer(&mut g, "Raster triangle IDs", 320 * 200 * 8);
         g.pass(
             "Read raster triangle IDs",
             Op::ReadPixels {
@@ -63,7 +66,7 @@ fn render(
             },
         );
         let output = g.input("Primary visibility check", vec![0; 16]);
-        use crate::render::rays::{RayHits, native_scene};
+        use crate::render::accel::{RayHits, native_scene};
         let (tlas, blases, _) =
             native_scene(&mut g, &[], Some(cluster.blas), RayHits::InstanceGeometry)?;
         use Access::{RayRead as R, RayReadWrite as RW};
@@ -105,7 +108,7 @@ fn render(
             },
         );
     }
-    let uses_clas = g.products.cluster_shadow.is_some();
+    let uses_clas = g.accel.cluster_shadow.is_some();
     let frame = gpu.execute(g.compile()?, &engine.tasks)?;
     if !uses_clas {
         assert!(!frame.counters.contains_key("Requested CLAS jobs"));

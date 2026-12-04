@@ -237,7 +237,10 @@ pub(crate) fn prepare(g: &mut FrameGraph, s: &Snapshot) -> Result<()> {
         };
         for part in std::iter::once(mount.display).chain(mount.followers) {
             ensure!(
-                g.gpu_poses.insert(part, [Some(current), prior]).is_none(),
+                g.geometry
+                    .gpu_poses
+                    .insert(part, [Some(current), prior])
+                    .is_none(),
                 "display mesh has two groom owners"
             );
         }

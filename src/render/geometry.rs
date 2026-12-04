@@ -1,3 +1,5 @@
+pub mod clusters;
+pub(crate) mod draw_list;
 use super::*;
 use crate::rdg::PassPhase;
 use std::sync::{Mutex, Weak};
@@ -123,7 +125,7 @@ impl MeshCache {
         (streams.vertices, streams.faces)
     }
 
-    fn import(&self, id: (MeshId, u8), mesh: &Arc<Mesh>, g: &mut FrameGraph) -> MeshInputs {
+    fn import(&self, id: (MeshId, u8), mesh: &Arc<Mesh>, g: &mut Graph) -> MeshInputs {
         let mut cache = self.0.lock().unwrap();
         let current = Arc::downgrade(mesh);
         if !cache
@@ -158,7 +160,7 @@ impl<'a> PosedSurface<'a> {
     pub(crate) fn draw(
         self,
         g: &mut FrameGraph,
-        t: &mut Targets,
+        t: &mut DrawContext,
         s: &'a Snapshot,
         material: SurfaceInstance,
         draws: &mut OrdinaryDrawList,
@@ -268,17 +270,12 @@ impl VisibilityRenderer {
     pub(crate) fn draw_subset(
         &self,
         g: &mut FrameGraph,
-        t: &mut Targets,
+        t: &mut DrawContext,
         s: &Snapshot,
         include: impl Fn(&RenderInstance) -> bool + Sync,
     ) -> Result<()> {
-        g.products.instance_visits += s.scene.instances.len();
-        let mut draws = OrdinaryDrawList::default();
-        for surface in self.posed_surfaces(s, include)? {
-            let material = t.material(s, surface.instance, Mat4::IDENTITY)?;
-            surface.draw(g, t, s, material, &mut draws)?;
-        }
-        draws.emit(g, t, s)
+        g.geometry.instance_visits += s.scene.instances.len();
+        draw_surfaces(g, t, s, self.posed_surfaces(s, include)?)
     }
 }
 
@@ -332,7 +329,7 @@ impl<'a> SurfaceGeometry<'a> {
     fn draw(
         mut self,
         g: &mut FrameGraph,
-        t: &mut Targets,
+        t: &mut DrawContext,
         s: &'a Snapshot,
         instance: &RenderInstance,
         mut material: SurfaceInstance,
@@ -341,7 +338,7 @@ impl<'a> SurfaceGeometry<'a> {
         let asset = &s.scene.meshes[&self.mesh_id];
         let lods = (self.palette.is_some()
             && self.selected.is_none()
-            && !g.gpu_poses.contains_key(&instance.id))
+            && !g.geometry.gpu_poses.contains_key(&instance.id))
         .then(|| {
             asset
                 .skinned_lods
@@ -380,18 +377,18 @@ impl<'a> SurfaceGeometry<'a> {
                 eye.clamp(lo, hi)
             });
         let within_ray_range = self.palette.is_none()
-            || rays::view(s).is_some()
-            || (g.products.request_ray_proxies
+            || accel::view(s).is_some()
+            || (g.accel.request_ray_proxies
                 && nearest.distance_squared(eye) <= settings.ray_distance * settings.ray_distance);
         if !view.visible
             && !within_ray_range
             && let Some((lo, hi)) = view.world_bounds
-            && let Some(shadows) = &g.products.skinned_shadow_views
+            && let Some(shadows) = &g.geometry.skinned_shadow_views
             && shadows
                 .iter()
                 .all(|v| !v.intersects_caster(s.camera.eye(), lo, hi))
         {
-            g.products.culled_skinned.insert(instance.id);
+            g.geometry.culled_skinned.insert(instance.id);
             return Ok(None);
         }
         let mut tier = 0;
@@ -400,11 +397,15 @@ impl<'a> SurfaceGeometry<'a> {
         {
             (tier, self.mesh) = lods.mesh(&asset.mesh, view.level);
         }
-        let inputs = *t.meshes.entry((self.mesh_id, tier)).or_insert_with(|| {
-            s.scene
-                .mesh_cache
-                .import((self.mesh_id, tier), self.mesh, g)
-        });
+        let inputs = *g
+            .geometry
+            .meshes
+            .entry((self.mesh_id, tier))
+            .or_insert_with(|| {
+                s.scene
+                    .mesh_cache
+                    .import((self.mesh_id, tier), self.mesh, &mut g.graph)
+            });
         let count = self.count().try_into()?;
         let (vertices, model) = self.current(g, inputs)?;
         let faces = if let Some(edges) = self.edges {
@@ -428,6 +429,7 @@ impl<'a> SurfaceGeometry<'a> {
             let source = match (history.previous, self.palette) {
                 _ if !view.visible => MotionSource::Unavailable,
                 _ if g
+                    .geometry
                     .gpu_poses
                     .get(&instance.id)
                     .is_some_and(|poses| poses[1].is_none()) =>
@@ -478,7 +480,8 @@ impl<'a> SurfaceGeometry<'a> {
             None
         };
         material.model = model.to_cols_array();
-        let item = t.register_scene(
+        let item = t.records.register_scene(
+            &mut t.materials,
             s,
             instance,
             material,
@@ -499,7 +502,7 @@ impl<'a> SurfaceGeometry<'a> {
             model,
         };
         if self.palette.is_some() && self.selected.is_none() {
-            g.products.skinned_surfaces.insert(
+            g.geometry.skinned_surfaces.insert(
                 instance.id,
                 SurfaceBuffers {
                     faces: inputs.faces,
@@ -510,7 +513,7 @@ impl<'a> SurfaceGeometry<'a> {
         let source_material = instance.material.map(|id| &s.scene.materials[&id]);
         if !instance.emitter && within_ray_range && source_material.is_none_or(|m| m.solid_caster())
         {
-            let mut ray = rays::Surface::new(
+            let mut ray = accel::Surface::new(
                 SurfaceBuffers {
                     faces: if self.selected.is_none() {
                         inputs.faces
@@ -540,10 +543,11 @@ impl<'a> SurfaceGeometry<'a> {
             {
                 let id = MeshId(proxy);
                 let mesh = &s.scene.meshes[&id].mesh;
-                let source = *t
+                let source = *g
+                    .geometry
                     .meshes
                     .entry((id, 0))
-                    .or_insert_with(|| s.scene.mesh_cache.import((id, 0), mesh, g));
+                    .or_insert_with(|| s.scene.mesh_cache.import((id, 0), mesh, &mut g.graph));
                 ray.shadow_proxy = Some(SurfaceBuffers::new(
                     source.vertices,
                     source.faces,
@@ -551,7 +555,7 @@ impl<'a> SurfaceGeometry<'a> {
                     instance.model,
                 ));
             }
-            g.products.ray_surfaces.push(ray);
+            g.publish_ray_surface(ray);
         }
         // Offscreen casters still supply the current pose to VSM, reflections and shadows.
         if !view.visible {
@@ -604,14 +608,14 @@ impl<'a> SurfaceGeometry<'a> {
                 radius.to_bits(),
             ];
             let (shader, holes) = if radius >= 0. && !holes.is_empty() {
-                let buffer = if let Some(resource) = g.products.district_holes {
+                let buffer = if let Some(resource) = g.geometry.district_holes {
                     resource
                 } else {
                     let resource = g.input(
                         "Incomplete regional cells",
                         bytemuck::cast_slice(holes).to_vec(),
                     );
-                    g.products.district_holes = Some(resource);
+                    g.geometry.district_holes = Some(resource);
                     resource
                 };
                 params.extend([
@@ -625,7 +629,7 @@ impl<'a> SurfaceGeometry<'a> {
             };
             super::raster_surface(
                 g,
-                t,
+                &mut t.targets,
                 s,
                 &surface,
                 item,
@@ -658,15 +662,22 @@ impl<'a> SurfaceGeometry<'a> {
     ) -> Result<skin::SkinSlice> {
         let count = self.mesh.positions.len().try_into()?;
         if let Some(pose) = g
+            .geometry
             .gpu_poses
             .get(&self.instance_id)
             .and_then(|poses| poses[usize::from(previous)])
         {
-            return g
-                .skins
-                .add_gpu(&mut g.graph, input, count, transforms, pose, previous);
+            return g.geometry.skins.add_gpu(
+                &mut g.graph,
+                input,
+                count,
+                transforms,
+                pose,
+                previous,
+            );
         }
-        g.skins
+        g.geometry
+            .skins
             .add(&mut g.graph, input, count, transforms, palette, previous)
     }
 
@@ -805,4 +816,142 @@ mod district_tests {
         }
         Ok(())
     }
+}
+
+pub(super) fn vertex_matrix(
+    mesh: &Mesh,
+    k: usize,
+    model: Mat4,
+    palette: Option<&[Mat4]>,
+) -> Result<Mat4> {
+    if let Some(p) = palette
+        && let Some(weights) = mesh.weights.get(k)
+    {
+        let mut sum = 0.;
+        let mut m = Mat4::ZERO;
+        for (&j, &v) in mesh.joints[k].iter().zip(weights) {
+            if v != 0. {
+                ensure!((j as usize) < p.len(), "joint index out of range");
+                m += p[j as usize] * v;
+                sum += v;
+            }
+        }
+        if sum > 0. {
+            return Ok(m * (1. / sum));
+        }
+    }
+    Ok(model)
+}
+/// Returns triangle IDs in the mesh's index stream. Plugins can select a cluster cut per instance.
+pub trait GeometrySelection: Send + Sync {
+    /// A contiguous full-mesh selection uses the shared index buffer.
+    fn triangles(&self, mesh: &MeshAsset, model: Mat4, view: &Snapshot) -> Result<Vec<u32>>;
+
+    fn selected_triangles(
+        &self,
+        mesh: &MeshAsset,
+        model: Mat4,
+        view: &Snapshot,
+    ) -> Result<Option<Vec<u32>>> {
+        self.triangles(mesh, model, view).map(Some)
+    }
+}
+pub struct AllTriangles;
+impl GeometrySelection for AllTriangles {
+    fn triangles(&self, e: &MeshAsset, _: Mat4, _: &Snapshot) -> Result<Vec<u32>> {
+        if let Some(clusters) = &e.meshlets {
+            return Ok(clusters
+                .iter()
+                .filter(|c| c.refined_group.is_none())
+                .flat_map(|c| c.triangles.iter().copied())
+                .collect());
+        }
+        Ok((0..(e.mesh.indices.len() / 3).try_into()?).collect())
+    }
+
+    fn selected_triangles(
+        &self,
+        mesh: &MeshAsset,
+        model: Mat4,
+        view: &Snapshot,
+    ) -> Result<Option<Vec<u32>>> {
+        if mesh.meshlets.is_some() {
+            self.triangles(mesh, model, view).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+}
+#[derive(Clone, Copy)]
+pub(crate) struct Geometry {
+    pub vertices: AddressEntry,
+    pub indices: Resource,
+    pub clusters: Option<Resource>,
+    pub pages: Option<Resource>,
+}
+
+#[derive(Default)]
+pub(crate) struct GeometryFrame {
+    pub(crate) district_holes: Option<Resource>,
+    pub(crate) counted_region_surfaces:
+        Option<crate::render::geometry::clusters::count_visible::CountedSurfaces>,
+    pub(crate) region_model_rows: usize,
+    pub(crate) instance_visits: usize,
+
+    pub(in crate::render) meshes: BTreeMap<(MeshId, u8), MeshInputs>,
+    pub(in crate::render) skins: SkinBatches,
+    pub(crate) gpu_poses: BTreeMap<Id, [Option<Resource>; 2]>,
+    /// Already-posed GPU-skinned `SurfaceBuffers` keyed by `RenderInstance::id` for GPU VSM shadow casters.
+    pub(crate) skinned_surfaces: std::collections::BTreeMap<crate::scene::Id, SurfaceBuffers>,
+    /// None preserves current poses for callers that have not declared shadow coverage.
+    pub(crate) skinned_shadow_views: Option<Vec<CasterCoverage>>,
+    pub(crate) culled_skinned: std::collections::BTreeSet<crate::scene::Id>,
+}
+
+pub(crate) fn draw_surfaces(
+    g: &mut FrameGraph,
+    t: &mut crate::render::DrawContext,
+    s: &Snapshot,
+    surfaces: Vec<PosedSurface<'_>>,
+) -> Result<()> {
+    let mut draws = crate::render::OrdinaryDrawList::default();
+    for surface in surfaces {
+        let item = t.materials.material(s, surface.instance, Mat4::IDENTITY)?;
+        surface.draw(g, t, s, item, &mut draws)?;
+    }
+    draws.emit(g, &mut t.targets, s)
+}
+
+/// A camera-relative region in which offscreen geometry can still cast a visible shadow.
+#[derive(Clone, Copy)]
+pub(crate) struct CasterCoverage {
+    pub(crate) basis: Mat4,
+    pub(crate) half_width: f32,
+}
+impl CasterCoverage {
+    pub(crate) fn intersects_caster(self, eye: Vec3, lo: Vec3, hi: Vec3) -> bool {
+        let basis = self.basis;
+        let center = basis.transform_point3((hi + lo) * 0.5 - eye).truncate();
+        let half = (hi - lo) * 0.5;
+        let radius = (basis.x_axis.abs() * half.x
+            + basis.y_axis.abs() * half.y
+            + basis.z_axis.abs() * half.z)
+            .truncate()
+            .truncate();
+        (center.abs() - radius).max_element() <= self.half_width
+    }
+}
+
+pub(in crate::render) fn prewarm(shaders: &mut Vec<crate::rdg::Shader>) {
+    use crate::{rdg::Shader, render::spirv};
+    shaders.extend([
+        Shader::Compute(spirv!("skin.comp")),
+        Shader::Compute(spirv!("skin_previous.comp")),
+        Shader::Compute(spirv!("ordinary_cull.comp")),
+        Shader::Compute(spirv!("ordinary_work.comp")),
+        Shader::Mesh(spirv!("ordinary.mesh"), spirv!("visibility.frag")),
+        Shader::Compute(spirv!("count_region_visibility.comp")),
+        Shader::Mesh(spirv!("district.mesh"), spirv!("visibility.frag")),
+        Shader::Mesh(spirv!("district_partial.mesh"), spirv!("visibility.frag")),
+    ]);
 }

@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     rdg::*,
     render::{
-        Atlas, Forward, FrameGraph, MaterialId, MeshId, Snapshot, SurfaceBuffers, Targets,
+        Atlas, DrawContext, Forward, FrameGraph, MaterialId, MeshId, Snapshot, SurfaceBuffers,
         Technique, build_frame_with_post, material_code, spirv,
     },
 };
@@ -49,7 +49,7 @@ impl Cartoon {
     fn draw_outline(
         &self,
         g: &mut FrameGraph,
-        t: &Targets,
+        t: &crate::render::visibility::VisibilityTargets,
         view: Resource,
         s: &Snapshot,
         (mesh, surface): (MeshId, SurfaceBuffers),
@@ -120,7 +120,7 @@ impl Cartoon {
                     bindings,
                     push: bytemuck::bytes_of(&[count, surface.vertex_offset]).to_vec(),
                 },
-                color: t.visibility,
+                color: t.ids,
                 depth: t.depth,
                 clear: false,
                 count: DrawCount::Mesh([groups.min(32768), groups.div_ceil(32768), 1]),
@@ -134,7 +134,7 @@ impl Cartoon {
     pub(in crate::experiments) fn draw(
         &self,
         g: &mut FrameGraph,
-        t: &mut Targets,
+        t: &mut DrawContext,
         s: &Snapshot,
         surfaces: Vec<crate::render::PosedSurface<'_>>,
     ) -> Result<()> {
@@ -153,6 +153,7 @@ impl Cartoon {
         let local = head.inverse().transform_vector3(light);
         let signed_angle = local.x.atan2(local.z) / std::f32::consts::PI;
         let sdf = t
+            .materials
             .texture_region(cfg.sdf)
             .context("missing face SDF texture")?;
         ensure!(
@@ -163,7 +164,7 @@ impl Cartoon {
         let mut draws = crate::render::OrdinaryDrawList::default();
         for mut surface in surfaces {
             let i = surface.instance;
-            let mut obj = t.material(s, i, Mat4::IDENTITY)?;
+            let mut obj = t.materials.material(s, i, Mat4::IDENTITY)?;
             let cartoon = obj.routing[0] == bin;
             if cartoon && cfg.style.outline == Outline::Quad {
                 surface.keep_source_topology();
@@ -181,7 +182,7 @@ impl Cartoon {
                 outlines.push((i.mesh, surface));
             }
         }
-        draws.emit(g, t, s)?;
+        draws.emit(g, &mut t.targets, s)?;
         if !outlines.is_empty() {
             let mut camera = s.view_projection().to_cols_array().to_vec();
             camera.extend(s.camera.eye().extend(1.).to_array());
@@ -193,7 +194,7 @@ impl Cartoon {
             ]);
             let view = g.input("Outline view", bytemuck::cast_slice(&camera).to_vec());
             for surface in outlines {
-                self.draw_outline(g, t, view, s, surface, cfg.style.outline)?;
+                self.draw_outline(g, &t.targets, view, s, surface, cfg.style.outline)?;
             }
         }
         Ok(())
@@ -253,7 +254,7 @@ impl Technique for Cartoon {
             s,
             Atlas::cached(&s.scene)?,
             |g, t| {
-                g.products.instance_visits += s.scene.instances.len();
+                g.geometry.instance_visits += s.scene.instances.len();
                 t.background = 0xffe4e5eb;
                 self.draw(g, t, s, Forward::default().posed_surfaces(s, |_| true)?)
             },

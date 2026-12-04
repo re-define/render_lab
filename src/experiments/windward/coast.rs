@@ -449,8 +449,11 @@ pub(super) fn horizon(
                 false,
             ),
         ] {
-            let mut components: crate::scene::ComponentSet =
-                [(crate::render::vsm::RECEIVER_ONLY.into(), true.into())].into();
+            let mut components: crate::scene::ComponentSet = [(
+                crate::render::lighting::shadows::RECEIVER_ONLY.into(),
+                true.into(),
+            )]
+            .into();
             if is_hlod {
                 components.insert(
                     crate::scene::regions::REGIONAL_HLOD.into(),

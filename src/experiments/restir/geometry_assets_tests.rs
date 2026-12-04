@@ -76,8 +76,7 @@ fn rigid_derived_assets_change_shadows_but_preserve_visual_and_gi_geometry() -> 
                 },
             )?;
             let bound: Vec<_> = g
-                .products
-                .ray_surfaces
+                .ray_surfaces()
                 .iter()
                 .filter(|s| s.shadow_proxy.is_some())
                 .collect();
@@ -207,8 +206,7 @@ fn replacing_proxy_mesh_contents_invalidates_only_the_shadow_payload() -> Result
         let shadow = named("Shadow caster triangles").unwrap();
         let visual = named("GI visual triangles").unwrap_or_else(|| shadow.clone());
         let proxy_vertices = graph
-            .products
-            .ray_surfaces
+            .ray_surfaces()
             .iter()
             .find_map(|s| s.shadow_proxy)
             .map(|surface| payload(&graph.resources[surface.vertices.0].1));

@@ -1,11 +1,12 @@
 //! Diffuse screen probes and the two-bounce world radiance cache from GI-1.2.
 //! Separate RDG passes make cache publication and one-frame feedback explicit.
+mod trace;
 use crate::render::FrameGraph;
 use crate::render::Snapshot;
-use crate::render::rays::RayScene;
+use crate::render::accel::RayScene;
 use crate::{
     rdg::{Access, Dispatch, Op, PassPhase, Resource, Shader},
-    render::{Atlas, rays},
+    render::{Atlas, accel},
 };
 use Access::{ComputeRead as R, ComputeReadWrite as RW, ComputeWrite as W};
 use anyhow::Result;
@@ -114,11 +115,11 @@ fn build(
     let probes = tiles[0] * tiles[1];
     let (materials, signature) = Atlas::gi_hit_table(&s.scene, g)?;
     let atlas = g
-        .products
+        .material
         .material_atlas
         .expect("scene atlas registered before lighting");
-    let paths = rays::buffer(g, "GI-1.2 diffuse paths", probes as usize * 8 * 96);
-    let current = rays::buffer(g, "GI-1.2 current probes", probes as usize * 48);
+    let paths = accel::buffer(g, "GI-1.2 diffuse paths", probes as usize * 8 * 96);
+    let current = accel::buffer(g, "GI-1.2 current probes", probes as usize * 48);
     let probe_groups = [probes.div_ceil(64), 1, 1];
     if mode == DiffuseGi::Uncached {
         // The common ray-pipeline ABI has two cache slots. This mode never reads
@@ -144,7 +145,7 @@ fn build(
     };
     let cache = history("GI-1.2 world radiance cells", CELLS as usize * 112);
     let old = history("GI-1.2 reprojected probes", probes as usize * 48);
-    let scratch = rays::buffer(g, "GI-1.2 world samples", CELLS as usize * 48);
+    let scratch = accel::buffer(g, "GI-1.2 world samples", CELLS as usize * 48);
     let cells = [CELLS.div_ceil(64), 1, 1];
     dispatch(
         g,
@@ -200,7 +201,11 @@ fn trace(
         (i.history, R),
         (materials, R),
     ];
-    trace_inputs.extend(i.scene.probe_inputs(atlas)?.into_iter().map(|r| (r, R)));
+    trace_inputs.extend(
+        trace::probe_inputs(i.scene, atlas)?
+            .into_iter()
+            .map(|r| (r, R)),
+    );
     trace_inputs.extend([(cache, RW), (scratch, RW), (paths, W)]);
     if let RayScene::Hardware(native) = i.scene {
         if native.inline_queries {
@@ -225,7 +230,8 @@ fn trace(
                     )
                 })
                 .collect();
-            native.probes(
+            trace::trace_probes(
+                native,
                 g,
                 [tiles[0] * 8, tiles[1]],
                 bindings,
@@ -248,7 +254,7 @@ fn trace(
 
 fn resolve(g: &mut FrameGraph, i: &Inputs, current: Resource, tiles: [u32; 3]) -> Resource {
     let [w, h] = g.extent;
-    let result = rays::buffer(g, "GI-1.2 indirect diffuse", w as usize * h as usize * 16);
+    let result = accel::buffer(g, "GI-1.2 indirect diffuse", w as usize * h as usize * 16);
     dispatch(
         g,
         "GI-1.2 interpolate indirect diffuse",

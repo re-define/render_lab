@@ -1,12 +1,12 @@
 # 方向光虚拟阴影图
 
-虚拟阴影图将光源空间划成跟随相机移动的多级平面网格。每级页宽是前一级的两倍。相机以整页为单位移动网格原点，仍在覆盖范围内的静态阴影页可跨帧复用。Citadel 使用该路径补充蒙皮角色的太阳投影，森林专题用同一页分配器画树木代理。[光空间与历史资源](../../src/render/vsm.rs) · [场景装配](../../src/experiments/composition.rs)
+虚拟阴影图将光源空间划成跟随相机移动的多级平面网格。每级页宽是前一级的两倍。相机以整页为单位移动网格原点，仍在覆盖范围内的静态阴影页可跨帧复用。Citadel 使用该路径补充蒙皮角色的太阳投影，森林专题用同一页分配器画树木代理。[光空间与历史资源](../../src/render/lighting/shadows.rs) · [场景装配](../../src/experiments/composition.rs)
 
 ## 一页怎样变成阴影
 
 1. **请求。** 接收面标记 pass 由主视图深度反投影得到世界位置，标记其滤波足迹需要的页。每页同时有潜在投影体的分箱信息与版本。[接收面标记](../../shaders/vsm_mark.comp)
 2. **分配。** 分配器优先覆盖粗层。没有投影体的页直接标为全亮；已有相同光空间坐标、层与投影体版本的物理页复用。其余请求受物理槽和更新预算限制，得到槽位的脏页进入间接工作列表。[页分配](../../shaders/vsm_allocate.comp)
-3. **绘制。** 清理脏页，再写入投影体深度。森林使用代理包络；三角形路径处理刚体或读取已经变形的 GPU 蒙皮顶点。蒙皮路径计算光空间边界和页版本，生成以 64 面为一项的工作，再将三角形并行光栅到脏页。相机视锥外的物体仍可能向屏内投影。[蒙皮投影体](../../src/render/vsm/triangles.rs) · [作业生成](../../shaders/vsm_skin_jobs.comp) · [光栅化](../../shaders/vsm_raster_skinned.comp)
+3. **绘制。** 清理脏页，再写入投影体深度。森林使用代理包络；三角形路径处理刚体或读取已经变形的 GPU 蒙皮顶点。蒙皮路径计算光空间边界和页版本，生成以 64 面为一项的工作，再将三角形并行光栅到脏页。相机视锥外的物体仍可能向屏内投影。[蒙皮投影体](../../src/render/lighting/shadows/triangles.rs) · [作业生成](../../shaders/vsm_skin_jobs.comp) · [光栅化](../../shaders/vsm_raster_skinned.comp)
 4. **采样。** 每级检查覆盖像素的四个深度样本，通过四次比较与双线性权重得出可见性。足迹缺页时尝试更粗一级，全都无覆盖时返回全亮。Citadel 仅选蒙皮实例为这张图的投影体，在世界高度 −3 至 18 米的可见接收面上，将阴影因子乘入已经着色的场景颜色。ReSTIR 的灯光遮挡另有射线查询。[跨页采样](../../shaders/vsm_sample.glsl) · [角色阴影合成](../../shaders/city_vsm_resolve.comp)
 
 ## 覆盖、预算和布局
@@ -18,14 +18,14 @@
 | 层、逻辑网格、物理槽 | 5 层，每层 8×8 页，128 槽 | 着色器共享数组与 CPU 分配尺寸共同约束，合计 320 个逻辑页。 |
 | 页分辨率 | 64×64，32 位深度 | 与深度池尺寸和寻址对应；128 表示槽位数。 |
 
-预设和运行预算分别见 [Citadel 配置](../../config/citadel.json) 与 [流送配置](../../config/streaming.json)。改变层和网格容量须同步修改帧布局及分配器，重新编译着色器。[Rust 常量](../../src/render/vsm.rs) · [GPU 帧布局](../../shaders/vsm_frame.glsl)
+预设和运行预算分别见 [Citadel 配置](../../config/citadel.json) 与 [流送配置](../../config/streaming.json)。改变层和网格容量须同步修改帧布局及分配器，重新编译着色器。[Rust 常量](../../src/render/lighting/shadows.rs) · [GPU 帧布局](../../shaders/vsm_frame.glsl)
 
-可用 `cargo test --release --locked --lib render::vsm::tests` 检查分箱与版本。加入 `-- --include-ignored --test-threads=1` 会运行需要兼容 Vulkan 设备的实际深度与缓存验证。
+可用 `cargo test --release --locked --lib render::lighting::shadows::tests` 检查分箱与版本。加入 `-- --include-ignored --test-threads=1` 会运行需要兼容 Vulkan 设备的实际深度与缓存验证。
 
 ## 大世界中的连续太阳投影
 
-声明 `engine.vsm.regional` 的区域场景从方向光取得光源坐标系，为区域建筑、船、树、居民和活动角色自动装配一张太阳 VSM。每种投射网格在初始化时生成简化投影轮廓（断连植物叶卡回退至 `6×5×6` 体素八面体树冠包络）并共享其顶点。区域外观细页的到达不会替换这份轮廓。页版本由锚定世界系下的投影几何与变换决定，区域代理 ID、摆放行次序改变或浮动原点平移时仍可零脏页复用相同的深度。普通人群使用相应姿势的网格，带骨骼的活动角色按当前已解算的调色板计算轮廓。树冠的投影使用固定轮廓，叶片的逐叶风摆没有进入阴影图。[区域投影与分箱](../../src/render/vsm/regional.rs) · [自动装配](../../src/experiments/assembly.rs)
+声明 `engine.vsm.regional` 的区域场景从方向光取得光源坐标系，为区域建筑、船、树、居民和活动角色自动装配一张太阳 VSM。每种投射网格在初始化时生成简化投影轮廓（断连植物叶卡回退至 `6×5×6` 体素八面体树冠包络）并共享其顶点。区域外观细页的到达不会替换这份轮廓。页版本由锚定世界系下的投影几何与变换决定，区域代理 ID、摆放行次序改变或浮动原点平移时仍可零脏页复用相同的深度。普通人群使用相应姿势的网格，带骨骼的活动角色按当前已解算的调色板计算轮廓。树冠的投影使用固定轮廓，叶片的逐叶风摆没有进入阴影图。[区域投影与分箱](../../src/render/lighting/shadows/regional.rs) · [自动装配](../../src/experiments/assembly.rs)
 
-每个视图缓存每个不可变代理页的光空间轮廓、包围范围和各级页成员。代理页更换、同身份活动实例接管或相关级别的网格原点移动时，CPU 更新受影响的分箱。坐标系重定基时，CPU 重新投影。每帧将缓存的成员与活动实例的投影合并，再由 GPU 决定重画哪些物理阴影页。巡游日志的 `shadow_proxy_pages` 统计 CPU 重新分箱的源代理页数，物理阴影页的重画量由 GPU 计数器单独记录。[代理页缓存](../../src/render/vsm/regional/cache.rs) · [身份交接与浮动原点回归](../../src/render/vsm/tests.rs)
+每个视图缓存每个不可变代理页的光空间轮廓、包围范围和各级页成员。代理页更换、同身份活动实例接管或相关级别的网格原点移动时，CPU 更新受影响的分箱。坐标系重定基时，CPU 重新投影。每帧将缓存的成员与活动实例的投影合并，再由 GPU 决定重画哪些物理阴影页。巡游日志的 `shadow_proxy_pages` 统计 CPU 重新分箱的源代理页数，物理阴影页的重画量由 GPU 计数器单独记录。[代理页缓存](../../src/render/lighting/shadows/regional/cache.rs) · [身份交接与浮动原点回归](../../src/render/lighting/shadows/tests.rs)
 
 物理页网格按整页移动，接收面使用未取整的视点计算跨级混合和最外圈淡出。默认最细页宽 6 米，最粗页宽 96 米。在光平面上按两个坐标偏移的最大值计，最外圈从 192 米到 288 米逐渐过渡到全亮。预算不足的细页可以采样父级。录像的 `Sun shadow deferred pages` 统计缺失的逻辑页请求，`Sun shadow uncovered interior pixels` 则统计进入阴影范围、所有级别都无法提供深度的实际接收像素。[分辨率配置](../../config/windward-shadows.json) · [连续滤波](../../shaders/vsm_sample.glsl) · [接收面计数](../../shaders/regional_vsm_resolve.comp)

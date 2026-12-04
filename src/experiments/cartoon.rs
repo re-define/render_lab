@@ -421,13 +421,13 @@ mod tests {
             let view = extractor.snapshot(&world, camera, [384, 256], programs.clone())?;
             let graph = renderer.build(&view)?;
             let vertices: u32 = graph
-                .products
+                .geometry
                 .skinned_surfaces
                 .values()
                 .map(|s| s.vertex_count)
                 .sum();
             let triangles: u32 = graph
-                .products
+                .geometry
                 .skinned_surfaces
                 .values()
                 .map(|s| s.count)

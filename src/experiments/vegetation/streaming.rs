@@ -86,7 +86,7 @@ struct OakView {
 }
 struct Active {
     atlas: atlas::TilePool,
-    shadows: crate::render::vsm::ProxyCasters,
+    shadows: crate::render::lighting::shadows::ProxyCasters,
     stream: Streamer,
     brick_units: Vec<usize>,
     groups: Arc<[u8]>,
@@ -141,10 +141,12 @@ impl Forest {
             seeds,
             dependencies: bytemuck::cast_slice(&dependencies).into(),
             atlas: atlas::TilePool::default(),
-            shadows: crate::render::vsm::ProxyCasters::new(crate::render::vsm::VsmConfig {
-                max_updates: self.policy.vsm_updates,
-                ..Default::default()
-            }),
+            shadows: crate::render::lighting::shadows::ProxyCasters::new(
+                crate::render::lighting::shadows::VsmConfig {
+                    max_updates: self.policy.vsm_updates,
+                    ..Default::default()
+                },
+            ),
             stream,
             groups: bytemuck::cast_slice(&groups).into(),
             chunks: bytemuck::cast_slice(&d.chunks).into(),

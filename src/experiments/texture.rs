@@ -252,7 +252,7 @@ mod tests {
             let mut graph = TextureCompression::new(&w)?.build(&snapshot)?;
             if !prefer_local {
                 // Exercise the RHI's original placement policy for the same buffer at the same slot.
-                graph.products.material_atlas = None;
+                graph.material.material_atlas = None;
             }
             let size = if neural {
                 assert!(

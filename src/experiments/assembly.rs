@@ -136,7 +136,7 @@ impl SceneConfiguration {
                 check(world, caps)?;
             }
         }
-        if let Some((_, view)) = world.first_raw_component(crate::render::rays::VIEW) {
+        if let Some((_, view)) = world.first_raw_component(crate::render::accel::VIEW) {
             ensure!(
                 view.as_str() != Some("hardware") || caps.pipeline,
                 "hardware inspection requires VK_KHR_ray_tracing_pipeline"
@@ -161,10 +161,13 @@ impl SceneConfiguration {
         if has_clusters && composition::enabled(world, "forest") {
             a.visibility.clustered()?;
         }
-        if let Some((_, raw)) = world.first_raw_component(crate::render::vsm::REGIONAL_VSM) {
-            let settings: crate::render::vsm::RegionalVsmSettings =
+        if let Some((_, raw)) =
+            world.first_raw_component(crate::render::lighting::shadows::REGIONAL_VSM)
+        {
+            let settings: crate::render::lighting::shadows::RegionalVsmSettings =
                 serde_json::from_value(raw.clone())?;
-            let casters = crate::render::vsm::RegionalCasters::from_world(world, settings)?;
+            let casters =
+                crate::render::lighting::shadows::RegionalCasters::from_world(world, settings)?;
             a.visibility.layers.scene.push((
                 composition::SceneStage::Shadows,
                 Box::new(move |g, s, layers, _| casters.draw(g, s, layers)),

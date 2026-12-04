@@ -1,10 +1,10 @@
 use crate::render::FrameGraph;
+use crate::render::accel::Traversal;
 use crate::render::lighting::{
     AddLight, Contribution, Producer, Registration, Signal,
     denoise::{self, Denoise},
     diffuse_gi::{self, DiffuseGi},
 };
-use crate::render::rays::Traversal;
 pub(super) mod geometry;
 pub(super) mod graph;
 mod ray_scene;
@@ -329,7 +329,7 @@ pub fn command(engine: &mut Engine, args: &str) -> Result<String> {
 }
 
 pub(super) struct Restir {
-    lights: Arc<[u8]>,
+    lights: crate::render::lights::LightTable,
     generation: u64,
     pub(super) shadow: graph::ShadowCache,
 }

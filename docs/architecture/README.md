@@ -34,24 +34,33 @@
 | `recording` | 捕获默认值、帧采样、编码器和导出 | 消费帧输出或回读像素，离线路线的推进由启动入口负责。[录制](../../src/recording.rs) · [离线入口](../../src/main.rs) |
 | `config` | 模块配置文件的读取与覆盖规则 | 各模块定义字段、默认值和校验约束。[配置索引](../configuration.md) |
 
-三类虚拟资源的选择粒度不同。几何和森林纹理通过 Streamer 申请文件细页，几何消费者选择可绘制的簇，森林纹理消费者分配瓦片位置。虚拟阴影由 `render::vsm` 依据接收器与脏页决定当帧重绘，用同一视图的更新预算约束多个阴影生产者。RDG 统一表达其执行依赖。[几何分页](../../src/render/clusters/paging.rs) · [纹理图集](../../src/experiments/vegetation/streaming/atlas.rs) · [虚拟阴影](../../src/render/vsm.rs)
+三类虚拟资源的选择粒度不同。几何和森林纹理通过 Streamer 申请文件细页，几何消费者选择可绘制的簇，森林纹理消费者分配瓦片位置。虚拟阴影由 `render::lighting::shadows` 依据接收器与脏页决定当帧重绘，用同一视图的更新预算约束多个阴影生产者。RDG 统一表达其执行依赖。[几何分页](../../src/render/geometry/clusters/paging.rs) · [纹理图集](../../src/experiments/vegetation/streaming/atlas.rs) · [虚拟阴影](../../src/render/lighting/shadows.rs)
 
 扩展时先确定谁有权改变状态。一个新的实验变形器随快照贡献登记，图形算法读该快照；一个新的页消费者提交需求，由设备时间线证明完成。把实验名加入通用提取器、让选页器构造 pass、或让图编译器根据驱动回报发布驻留，都会绕过上述所有权。改动这些接口时同时验证跨帧引用、失败重试与切换世界的行为。
 
 ## 渲染模块的功能
 
-主线程上的 `SceneExtractor` 从世界提取 `Snapshot`。构建线程调用当前技术的 `Technique::build(&Snapshot)`，得到 `FrameGraph`。下面按常规可见性渲染路径的顺序列出各步。具体启用哪些几何、光照和后处理算法取决于场景装配、视图设置与设备能力。[快照提取](extraction.md) · [技术与主流程](../../src/render.rs) · [场景装配](../../src/experiments/composition.rs)
+主线程的提取器将世界变更整理成不可变快照。构建线程按宿主选定的技术准备几何和可见性，从可见表面取得光照输入、按材质着色，再合成场景效果、透明表面和显示结果。每个视图建立自己的帧图，同一帧的多个视图可以共享提取后的场景。[提取入口](../../src/render/scene.rs) · [相机与快照](../../src/render/scene/view.rs) · [帧编排](../../src/render/pipeline.rs)
 
-| 阶段 | 渲染模块的工作与产物 |
+| `render` 子模块 | 它管理的状态和交接 |
 | --- | --- |
-| 1. 场景提取 | 按世界变更日志更新实例变换、材质、灯光和蒙皮调色板，执行已注册的提取函数。快照包含相机、分辨率和只读场景数据，第二个视图可以用自己的相机共享同一份场景。[提取器](../../src/render/scene.rs) · [快照与视图](../../src/render.rs) |
-| 2. 几何与可见性 | 准备变形数据，把普通网格、蒙皮网格及启用的 Cluster LOD 几何路由到绘制路径。不透明表面写入同一组可见性 ID 和深度，供后续阶段识别每个像素看见的表面。烘焙过的蒙皮簇也能读取当前骨骼姿态。[几何组合](../../src/render/composition.rs) · [蒙皮簇烘焙](../../src/render/clusters/archive.rs) · [簇绘制](../../src/render/clusters/gpu.rs) |
-| 3. 材质与光照 | 从可见性结果准备表面数据，按需生成运动矢量并取得光照输入。GPU 按材质程序对可见像素分组，各组间接派发着色计算，得到场景颜色。光照组合可提供直接光、间接漫反射和环境光。[可见性解析](../../src/render/visibility.rs) · [光照输入](../../src/render/lighting/stages.rs) |
-| 4. 场景合成与显示 | 在渲染分辨率执行已装配的阴影、反射、大气等场景阶段，再合成透明表面。启用时序后处理时，用颜色、深度和运动矢量做重建。线性 HDR 结果再做色调映射。最后执行显示空间叠加，将最终颜色登记为帧输出。[合成主流程](../../src/render.rs) · [透明](../../src/render/transparency.rs) · [时序处理](../../src/render/post.rs) |
+| `scene` | 消费世界变更、动画姿态和注册的扩展，更新实例、模型槽、姿态和资源引用，向各视图发布 `Snapshot`。模拟实体的创建与休眠归世界分区。[提取与蒙皮](extraction.md) |
+| `geometry` | 选择网格与簇的 LOD，准备蒙皮、变形顶点、本帧可复用的网格输入和绘制批次。向可见性目标提交表面，向阴影和光追提供变形表面或代理。簇 BVH 的叶子对应簇组，随几何分页处理。[几何](../../src/render/geometry.rs) · [簇 BVH](../../src/render/geometry/clusters/bvh.rs) |
+| `material` | `MaterialPrograms` 注册着色程序及其光照输入，快照持有分配 bin 的注册表。材质绑定管理槽位、贴图图集与 GPU 记录。着色阶段对可见像素分类、散布，再按 bin 间接派发。场景文件保存材质标识。[注册](../../src/render/material.rs) · [绑定](../../src/render/material/bindings.rs) · [着色](../../src/render/material/shading.rs) |
+| `visibility` | 持有可见性 ID、深度和表面登记表，将普通绘制与簇绘制的实例、几何地址和前帧引用整理为 `ResolveInputs`。需要时生成表面运动矢量。只写轮廓或不透明批次的绘制函数可以单独取得可见性附件。[可见性](../../src/render/visibility.rs) · [表面记录](../../src/render/visibility/tables.rs) |
+| `lights` | 按世界实体 ID 提取活动点光源和方向光，发布只读灯表、辐射值与直接光算法需要的签名。普通着色、透明合成和 ReSTIR 通过同一入口绑定灯表。同一张表在一个帧图中只登记一次。[光源与绑定](../../src/render/lights.rs) |
+| `accel` | 收集当前几何和遮挡代理，准备软件光追 BVH 或硬件 BLAS/TLAS，并在同一帧复用索引与 BLAS。向 GI、阴影等查询方提供遍历资源。设备端分配、实际构建命令与退役归 RHI。[光追几何](../../src/render/accel.rs) · [查询场景](../../src/render/accel/scene.rs) · [设备执行](../../src/rhi/ray.rs) |
+| `lighting` | 按声明的依赖运行直接光、间接漫反射及环境光贡献，输出材质需要的光照资源。`lighting::shadows` 管虚拟阴影页、预算与缓存，并向几何发布需要保留投影体的空间范围。算法历史由各自的生产者维护。[光照信号](../../src/render/lighting/stages.rs) · [虚拟阴影](../../src/render/lighting/shadows.rs) |
+| `post` | 管理视图的时序状态，消费场景颜色、深度和运动矢量，按配置完成 TAA、DLSS 或 DLAA，线性 HDR 路径另做色调映射。[时序重建](../../src/render/post.rs) · [色调映射](../../src/render/post/tone_map.rs) |
+| `pipeline` | 装配几何、光照和后处理阶段，安排透明与显示空间叠加，指定最终颜色和呈现或读回。`FrameProducts` 只发布最终颜色、可见性、深度和运动句柄。驻留绑定随帧计划传给 RHI。[组合](../../src/render/pipeline/composition.rs) · [帧产品](../../src/render/pipeline/frame_graph.rs) · [驻留绑定](../../src/render/pipeline/stream_resources.rs) |
+
+`render::clusters` 和 `render::ibl` 保留为公开导出路径，分别指向几何和光照内部的同一个实现。外部技术仍可通过 `Technique` 构建帧图；内置组合器及其写入接口由引擎内部使用。[公开入口](../../src/render.rs) · [技术接口](../../src/render/pipeline.rs)
+
+**光源跨分区。** 同一世界内，`RenderScene::light_changes_since` 可比较任意两个已发布快照。它按稳定实体 ID 报告新增、移除、空间参数变化和辐射参数变化。移动或改色的灯可以保留身份，增删其他灯造成的 GPU 槽位变化不会被当成这盏灯的变化。当前 VSM 的太阳方向来自投影配置，ReSTIR 以灯表签名维护算法历史。新增逐灯缓存时，按稳定 ID 关联灯，以空间变化判断需要更新的投影。[光源变化与回归](../../src/render/lights.rs) · [ReSTIR](../../src/experiments/restir/graph.rs) · [阴影配置](../../src/render/lighting/shadows.rs)
 
 **角色描边**说明了同一效果如何接入两个阶段。卡通模块的 `Hull` 和 `Quad` 在角色表面绘制后追加轮廓几何，写入共享可见性 ID 和深度，轮廓随可见表面进入着色。`Image` 在显示阶段读取原渲染分辨率的 ID 和深度，将轮廓写入输出颜色。三种实现和模式选择都归卡通模块，共享管线提供它们需要的输入与接入位置。[描边实现](../../src/experiments/cartoon/renderer.rs) · [组合次序测试](../../src/experiments/composition.rs)
 
-**与流送和设备的交接。** 渲染端根据视图提出几何细节需求，将 Streamer 返回的选择绑定到帧图，也为 VSM 安排本帧要更新的阴影页。文件细页预算、父级回退与租约归 Streamer。`FrameGraph` 保存本帧资源与租约的对应关系，RDG 编译资源访问和复制依赖，RHI 提交 Vulkan 工作并按完成时间线回收物理资源。[帧绑定](../../src/render/stream_resources.rs) · [阴影页](../../src/render/vsm.rs) · [RDG 与 RHI](render-graph.md)
+**与流送和设备的交接。** 渲染端根据视图提出几何细节需求，将 Streamer 返回的选择绑定到帧图，也为 VSM 安排本帧要更新的阴影页。文件细页预算、父级回退与租约归 Streamer。`FrameGraph` 保存本帧资源与租约的对应关系，RDG 编译资源访问和复制依赖，RHI 提交 Vulkan 工作并按完成时间线回收物理资源。[帧绑定](../../src/render/pipeline/stream_resources.rs) · [阴影页](../../src/render/lighting/shadows.rs) · [RDG 与 RHI](render-graph.md)
 
 ## 扩展的接入位置
 
@@ -59,7 +68,7 @@
 | --- | --- |
 | 可随分区激活的实体或附件 | 用持久放置键标识实例，定义预制体和存档覆盖。实体身份、模拟驻留和渲染代理分别维护。[实体生命周期](entity-resource-streaming.md) |
 | 通用角色、动画或物理系统 | 声明时钟、读写数据和变换目标，在内建模拟装配注册。实验模块在自己的注册项中安装专有系统。[基础装配](../../src/engine/assembly.rs) · [实验注册](../../src/experiments/assembly.rs) · [调度](world-runtime.md) |
-| 新几何路由或光照贡献 | 从快照读取数据，向共享可见性目标写入。组合器负责路由冲突、阶段顺序及预热，场景提供相机与算法策略。[渲染组合器](../../src/render/composition.rs) · [场景策略](../../src/experiments/composition.rs) · [快照提取](extraction.md) |
+| 新几何路由或光照贡献 | 几何贡献向共享可见性目标写入。光照贡献声明输入信号和输出，消费可见表面。组合器负责路由冲突、阶段顺序及预热，场景提供相机与算法策略。[渲染组合器](../../src/render/pipeline/composition.rs) · [场景策略](../../src/experiments/composition.rs) · [快照提取](extraction.md) |
 | 新的实验控制台命令 | 在实验命令表登记用法及处理函数。帮助文本和查询、修改命令的分发读取同一项。[命令登记](../../src/experiments/commands.rs) |
 | 新的 GPU 资源路径 | 在图中声明资源、使用范围及访问模式。后端准备帧槽并按当前绑定信息更新描述符。[RDG 与 RHI](render-graph.md) |
 

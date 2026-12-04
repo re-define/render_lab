@@ -6,8 +6,10 @@ use anyhow::Result;
 use std::sync::Arc;
 mod ngx;
 mod taa;
+mod tone_map;
 use ngx::Nvidia;
 use taa::Taa;
+pub(super) use tone_map::tone_map;
 
 pub const POST_MODE: &str = "engine.post_mode";
 
@@ -452,7 +454,7 @@ impl Sequence {
         if (settings.mode == Mode::Off
             && settings.view == DebugView::Off
             && !technique.needs_surface_motion(view))
-            || super::rays::view(view).is_some()
+            || super::accel::view(view).is_some()
             || !technique.accepts_temporal_inputs(view)
         {
             self.previous = None;
@@ -606,6 +608,20 @@ impl Sequence {
             def.scene = def.scene.rebased(shift);
         }
     }
+}
+
+pub(in crate::render) fn prewarm(shaders: &mut Vec<crate::rdg::Shader>) {
+    use crate::{rdg::Shader, render::spirv};
+    shaders.extend([
+        Shader::Compute(spirv!("tone_map.comp")),
+        Shader::Compute(spirv!("taa.comp")),
+        Shader::Compute(spirv!("taa_hdr.comp")),
+        Shader::Compute(spirv!("taa_store.comp")),
+        Shader::Compute(spirv!("taa_store_hdr.comp")),
+        Shader::Compute(spirv!("dlss_input.comp")),
+        Shader::Compute(spirv!("dlss_input_hdr.comp")),
+        Shader::Compute(spirv!("dlss_output.comp")),
+    ]);
 }
 
 #[cfg(test)]

@@ -1,5 +1,5 @@
 use super::*;
-use crate::render::{clusters, rays};
+use crate::render::{accel, clusters};
 use crate::scene::{ClusterNode, Entity, Instance, Material, Mesh, Meshlet};
 
 // First four faces tile the last face without overlap. Each fine meshlet owns one
@@ -150,11 +150,11 @@ fn add_rays(
     count_hits: bool,
 ) -> Result<()> {
     let cut = g
-        .products
+        .accel
         .cluster_shadow
         .expect("fixture uses native cluster rays");
     let (tlas, blases, _) =
-        rays::native_scene(g, &[], Some(cut.blas), rays::RayHits::InstanceGeometry)?;
+        accel::native_scene(g, &[], Some(cut.blas), accel::RayHits::InstanceGeometry)?;
     let origins = g.input(
         "Source triangle probe rays",
         bytemuck::cast_slice(queries).to_vec(),

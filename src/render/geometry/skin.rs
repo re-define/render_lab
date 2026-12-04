@@ -299,7 +299,7 @@ mod tests {
             for previous in [false, true] {
                 let dx = root_shift + actor + if previous { 10. } else { 20. };
                 let translate = |x| Mat4::from_translation(Vec3::new(x, 0., 0.));
-                let slice = g.skins.add(
+                let slice = g.geometry.skins.add(
                     &mut g.graph,
                     mesh,
                     2,

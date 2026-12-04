@@ -15,7 +15,11 @@ pub(super) fn part(
         asset,
         material,
         local,
-        components: [(crate::render::vsm::RECEIVER_ONLY.into(), true.into())].into(),
+        components: [(
+            crate::render::lighting::shadows::RECEIVER_ONLY.into(),
+            true.into(),
+        )]
+        .into(),
     }
 }
 /// Store sub-cell translations relative to the integer sector anchor.

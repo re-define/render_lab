@@ -7,8 +7,8 @@ use crate::{
     render::FrameGraph,
     render::{
         Camera, MaterialPrograms, Snapshot, Technique,
-        composition::RenderHooks,
         lighting::{self as light_stack, LightStack},
+        pipeline::composition::RenderHooks,
     },
     scene::*,
 };
@@ -51,8 +51,9 @@ pub(super) fn light_revision(scene: &crate::render::RenderScene, layer: &str) ->
 }
 
 pub(super) type Configured = (Arc<dyn Technique>, Camera);
-pub(super) use crate::render::composition::{SceneStage, SurfaceRoute};
-pub(super) type GeometryModules = crate::render::composition::GeometryModules<GeometryOutputs>;
+pub(super) use crate::render::pipeline::composition::{SceneStage, SurfaceRoute};
+pub(super) type GeometryModules =
+    crate::render::pipeline::composition::GeometryModules<GeometryOutputs>;
 /// Visibility produces these optional records before scene-color contributors run.
 #[derive(Default)]
 pub(super) struct GeometryOutputs {
@@ -106,10 +107,10 @@ fn prepare_rays(g: &mut FrameGraph, s: &Snapshot) -> Result<()> {
     {
         let traversal =
             cfg.selected_rays(s.ray_caps, s.scene.setting(super::vegetation::SETTING))?;
-        g.products.ray_shadow_hints = Some(crate::render::RayShadowHints {
+        g.accel.ray_shadow_hints = Some(crate::render::RayShadowHints {
             indirect: cfg.indirect(),
             scene_lights: cfg.scene_lights(s),
-            pipeline_rays: traversal == crate::render::rays::Traversal::Pipeline,
+            pipeline_rays: traversal == crate::render::accel::Traversal::Pipeline,
         });
     }
     Ok(())

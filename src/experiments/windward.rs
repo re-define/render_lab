@@ -15,7 +15,7 @@ use crate::{
     render::{
         Camera, CameraRoute,
         clusters::{self, RegionClusterBinding},
-        vsm::{REGIONAL_VSM, RegionalVsmSettings},
+        lighting::shadows::{REGIONAL_VSM, RegionalVsmSettings},
     },
     scene::{
         Entity, Id, Instance, Interpolation, Light, Material, Mesh, MotionPolicy, Track,

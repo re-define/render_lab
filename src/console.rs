@@ -503,7 +503,7 @@ impl Console {
                     arg != "hardware" || engine.ray_caps.pipeline,
                     "hardware inspection requires VK_KHR_ray_tracing_pipeline"
                 );
-                let key = crate::render::rays::VIEW;
+                let key = crate::render::accel::VIEW;
                 let id = world
                     .first_raw_component(key)
                     .map(|p| p.0)

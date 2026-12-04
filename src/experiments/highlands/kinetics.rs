@@ -602,7 +602,11 @@ fn spawn_kinetic_plaza(
             Vec3::new(30., 1.0, 30.),
         ),
         instance: Some(Instance::new(unit_box, Some(plaza_stone))),
-        components: [(crate::render::vsm::RECEIVER_ONLY.into(), true.into())].into(),
+        components: [(
+            crate::render::lighting::shadows::RECEIVER_ONLY.into(),
+            true.into(),
+        )]
+        .into(),
         ..Default::default()
     });
     w.set_motion_policy(deck, MotionPolicy::FIXED_COLLIDER)?;

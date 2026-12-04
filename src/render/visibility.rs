@@ -1,6 +1,17 @@
-use super::*;
+pub(in crate::render) mod motion;
+mod tables;
 use crate::rdg::PassPhase;
-use Access::{ComputeRead as R, ComputeReadWrite as RW, ComputeSample as S, ComputeWrite as W};
+use crate::{
+    rdg::{Access, AddressEntry, Dispatch, DrawCount, Op, Resource, Shader},
+    render::{
+        FrameGraph, Snapshot,
+        geometry::{Geometry, SurfaceBuffers},
+        material::MaterialBindings,
+        spirv,
+    },
+};
+use Access::{ComputeRead as R, ComputeReadWrite as RW};
+use anyhow::Result;
 #[derive(Clone, Copy)]
 pub(crate) struct ResolveInputs {
     pub ids: Resource,
@@ -9,17 +20,6 @@ pub(crate) struct ResolveInputs {
     pub camera: Resource,
     pub depth: Resource,
     pub motion: Option<Resource>,
-}
-
-pub(crate) struct MaterialInputs {
-    pub bin: u32,
-    pub bindings: Vec<(Resource, Access)>,
-}
-
-#[derive(Default)]
-pub(crate) struct FrameLighting {
-    pub materials: Vec<MaterialInputs>,
-    pub linear_hdr: bool,
 }
 
 pub(super) fn surface_table<T: bytemuck::Pod>(
@@ -51,19 +51,16 @@ pub(super) fn surface_table<T: bytemuck::Pod>(
     }
     buffer
 }
-pub(crate) fn resolve(
+pub(in crate::render) fn resolve(
     g: &mut FrameGraph,
-    mut t: Targets,
+    mut records: SurfaceRecords,
+    targets: &VisibilityTargets,
+    materials: &mut MaterialBindings,
     s: &Snapshot,
-    lighting: impl FnOnce(&mut FrameGraph, ResolveInputs) -> Result<FrameLighting>,
-) -> Result<(ResolveInputs, Resource, FrameLighting)> {
-    let [w, h] = s.extent;
-    let count = w
-        .checked_mul(h)
-        .ok_or_else(|| anyhow::anyhow!("viewport overflow"))? as usize;
-    let ids = t.visibility;
-    let objects = t.shading_table(g, s)?;
-    let addresses = g.address_slice_table(t.addresses);
+) -> Result<ResolveInputs> {
+    let ids = targets.ids;
+    let objects = records.shading_table(g, materials, s)?;
+    let addresses = g.address_slice_table(records.addresses);
     let mut camera = s.view_projection().to_cols_array().to_vec();
     camera.extend(s.camera.eye().extend(1.).to_array());
     let mut view = bytemuck::cast_slice(&camera).to_vec();
@@ -74,150 +71,156 @@ pub(crate) fn resolve(
         objects,
         addresses,
         camera: view,
-        depth: t.depth,
+        depth: targets.depth,
         motion: None,
     };
-    if let Some((table, frame)) = t.motion.take().zip(s.temporal.as_ref()) {
+    if let Some((table, frame)) = records.motion.take().zip(s.temporal.as_ref()) {
         inputs.motion = Some(
             table.resolve(
                 g,
                 s,
                 frame,
                 inputs,
-                t.prefix
+                records
+                    .prefix
                     .as_ref()
                     .and_then(|p| p.motion.map(|r| (r, p.count))),
             ),
         );
     }
-    let lighting = lighting(g, inputs)?;
-    let output = g.resource(
-        if lighting.linear_hdr {
-            "Linear HDR scene color"
-        } else {
-            "Shaded BGRA pixels"
-        },
-        Storage::Buffer {
-            bytes: count * if lighting.linear_hdr { 16 } else { 4 },
-            initial: None,
-        },
-    );
-    if lighting.linear_hdr {
-        g.prefer_local_buffer(output);
-    }
-    let models = &s.materials.kernels;
-    let bins = g.input("Material shading bins", vec![0; 16 * models.len()]);
-    // Classification and scattering contend on these counters for every
-    // visible pixel. Keep atomics and the scattered pixel list on the GPU heap.
-    g.prefer_local_buffer(bins);
-    let args = g.local_buffer("Shading dispatches", 16 * models.len());
-    let list = g.local_buffer("Visible pixel list", 4 * count);
-    let classify = |shader, destination| Op::Compute {
-        program: Dispatch {
-            shader: Shader::Compute(shader),
-            bindings: vec![(ids, S), (objects, R), (bins, RW), (destination, W)],
-            push: bytemuck::bytes_of(&[w, h, t.background]).to_vec(),
-        },
-        groups: [w.div_ceil(8), h.div_ceil(8), 1],
-    };
-    g.pass_in(
-        PassPhase::Bins,
-        "Classify visible pixels",
-        classify(
-            if lighting.linear_hdr {
-                spirv!("classify_hdr.comp")
-            } else {
-                spirv!("classify.comp")
-            },
-            output,
-        ),
-    );
-    g.pass_in(
-        PassPhase::Bins,
-        "Allocate material bins",
-        Op::Compute {
-            program: Dispatch {
-                shader: Shader::Compute(spirv!("allocate.comp")),
-                bindings: vec![(bins, RW), (args, W)],
-                push: (models.len() as u32).to_ne_bytes().to_vec(),
-            },
-            groups: [1; 3],
-        },
-    );
-    g.pass_in(
-        PassPhase::Bins,
-        "Scatter visible pixels",
-        classify(spirv!("scatter.comp"), list),
-    );
-    let scene_lights = (s.scene.lights.present && models.iter().any(|k| k.scene_lit.is_some()))
-        .then(|| g.resident_input("Scene light instances", s.scene.lights.bytes.clone()));
-    for (index, model) in models.iter().enumerate() {
-        let name = model.label;
-        let mut shader = model.shader;
-        let bin = u32::try_from(index)?;
-        let mut bindings = vec![
-            (ids, S),
-            (objects, R),
-            (list, R),
-            (addresses, R),
-            (view, R),
-            (t.texture, R),
-            (output, RW),
-            (bins, R),
-        ];
-        if let Some(inputs) = lighting.materials.iter().find(|inputs| inputs.bin == bin) {
-            bindings.extend_from_slice(&inputs.bindings);
-        } else if let (Some(table), Some(scene_lit)) = (scene_lights, model.scene_lit) {
-            shader = scene_lit;
-            bindings.push((table, R));
-        }
-        g.pass_in(
-            PassPhase::Shade,
-            &format!("Shade {name}"),
-            Op::ComputeIndirect {
-                program: Dispatch {
-                    shader: Shader::Compute(shader.select(lighting.linear_hdr, name)?),
-                    bindings,
-                    push: bin.to_ne_bytes().to_vec(),
-                },
-                args,
-                offset: u64::from(bin) * 16,
-            },
-        );
-        g.pass(
-            &format!("Count {name}"),
-            Op::Counters {
-                buffer: bins,
-                first: bin as usize * 4,
-                labels: vec![name],
-            },
-        );
-    }
-    Ok((inputs, output, lighting))
+    Ok(inputs)
 }
 
-pub(super) fn tone_map(g: &mut FrameGraph, output: Resource) -> Resource {
-    let [w, h] = g.output_extent();
-    let ldr = g.resource(
-        "Tone-mapped BGRA pixels",
-        Storage::Buffer {
-            bytes: w as usize * h as usize * 4,
-            initial: None,
+pub(crate) struct SurfacePrefix {
+    pub count: u32,
+    pub shade: Resource,
+    pub motion: Option<Resource>,
+}
+/// Shared surface registration and visibility attachments for geometry submissions.
+pub(crate) struct VisibilityTargets {
+    pub ids: Resource,
+    pub depth: Resource,
+    pub clear: bool,
+}
+pub(crate) struct SurfaceRecords {
+    ordinary: tables::OrdinarySlots,
+    pub(in crate::render) prefix: Option<SurfacePrefix>,
+    pub(in crate::render) motion: Option<motion::Table>,
+    addresses: Vec<AddressEntry>,
+}
+impl SurfaceRecords {
+    pub(in crate::render) fn new(s: &Snapshot) -> Self {
+        Self {
+            ordinary: Default::default(),
+            prefix: None,
+            motion: s.temporal.as_ref().map(|_| motion::Table::default()),
+            addresses: Vec::new(),
+        }
+    }
+    pub(in crate::render) fn geometry_addresses(&mut self, geometry: Geometry) -> Result<[u32; 4]> {
+        let cluster_word = match (geometry.clusters, geometry.pages) {
+            (None, _) => 0,
+            (Some(_), None) => 1,
+            (Some(_), Some(pages)) => 2u32
+                .checked_add(self.address(pages)?)
+                .ok_or_else(|| anyhow::anyhow!("page table address slot overflow"))?,
+        };
+        Ok([
+            self.address(geometry.vertices)?,
+            self.address(geometry.indices)?,
+            geometry
+                .clusters
+                .map(|r| self.address(r))
+                .transpose()?
+                .unwrap_or(0),
+            cluster_word,
+        ])
+    }
+    pub(crate) fn motion_address(&mut self, r: impl Into<AddressEntry>) -> Result<u32> {
+        self.motion.as_mut().expect("temporal geometry").address(r)
+    }
+    pub(crate) fn address(&mut self, r: impl Into<AddressEntry>) -> Result<u32> {
+        let entry = r.into();
+        if let Some(i) = self.addresses.iter().position(|&v| v == entry) {
+            return Ok(i.try_into()?);
+        }
+        let i = self.addresses.len().try_into()?;
+        self.addresses.push(entry);
+        Ok(i)
+    }
+}
+pub(crate) fn raster_plain(
+    g: &mut FrameGraph,
+    t: &mut VisibilityTargets,
+    s: &Snapshot,
+    surface: &SurfaceBuffers,
+    item: u32,
+) {
+    raster_surface(
+        g,
+        t,
+        s,
+        surface,
+        item,
+        (
+            Shader::Mesh(
+                include_bytes!(concat!(env!("OUT_DIR"), "/plain.mesh.spv")),
+                include_bytes!(concat!(env!("OUT_DIR"), "/visibility.frag.spv")),
+            ),
+            &[],
+            None,
+        ),
+    );
+}
+
+pub(crate) fn raster_surface(
+    g: &mut FrameGraph,
+    t: &mut VisibilityTargets,
+    s: &Snapshot,
+    surface: &SurfaceBuffers,
+    item: u32,
+    (shader, parameters, extra): (Shader, &[u8], Option<Resource>),
+) {
+    let mut bindings = vec![
+        (surface.vertices, Access::Mesh),
+        (surface.faces, Access::Mesh),
+    ];
+    bindings.extend(extra.map(|r| (r, Access::Mesh)));
+    let mut push = vec![0; 16 - bindings.len() * 4];
+    push.extend(bytemuck::bytes_of(
+        &(s.view_projection() * surface.model).to_cols_array(),
+    ));
+    push.extend(item.to_ne_bytes());
+    push.extend(surface.count.to_ne_bytes());
+    push.extend(surface.vertex_offset.to_ne_bytes());
+    push.extend_from_slice(parameters);
+    let groups = surface.count.div_ceil(32);
+    let program = Dispatch {
+        shader,
+        bindings,
+        push,
+    };
+    g.pass(
+        "Ordinary mesh visibility",
+        Op::Draw {
+            program,
+            color: t.ids,
+            depth: t.depth,
+            clear: t.clear,
+            count: DrawCount::Mesh([groups.min(32768), groups.div_ceil(32768), 1]),
         },
     );
-    g.prefer_local_buffer(output);
-    g.prefer_local_buffer(ldr);
-    g.pass_in(
-        PassPhase::Post,
-        "Tone map linear scene color",
-        Op::Compute {
-            program: Dispatch {
-                shader: Shader::Compute(spirv!("tone_map.comp")),
-                bindings: vec![(output, R), (ldr, W)],
-                push: bytemuck::bytes_of(&[w, h]).to_vec(),
-            },
-            groups: [w.div_ceil(8), h.div_ceil(8), 1],
-        },
-    );
-    ldr
+    t.clear = false;
+}
+
+pub(in crate::render) fn prewarm(shaders: &mut Vec<crate::rdg::Shader>) {
+    use crate::{rdg::Shader, render::spirv};
+    shaders.extend([
+        Shader::Mesh(spirv!("plain.mesh"), spirv!("visibility.frag")),
+        Shader::Compute(spirv!("ordinary_slots.comp")),
+        Shader::Compute(spirv!("ordinary_placed.comp")),
+        Shader::Compute(spirv!("surface_tail.comp")),
+        Shader::Compute(spirv!("surface_motion.comp")),
+        Shader::Compute(spirv!("motion_view.comp")),
+    ]);
 }

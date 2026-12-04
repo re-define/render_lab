@@ -6,8 +6,8 @@ use super::{
 use crate::{
     rdg::{Access, Dispatch, Op, Shader},
     render::{
-        FrameGraph, Geometry, MeshTemplate, MotionSource, OrdinaryDrawList, Snapshot,
-        SurfaceBuffers, Targets, spirv,
+        DrawContext, FrameGraph, Geometry, MeshTemplate, MotionSource, OrdinaryDrawList, Snapshot,
+        SurfaceBuffers, spirv,
     },
     scene::{Id, World},
     streaming::{PAGE_BYTES, Package, Streamer},
@@ -112,7 +112,7 @@ impl FacadePages {
             stream: Mutex::new(Streamer::with_policy(vec![pkg], policy.pages, policy)?),
         })
     }
-    pub fn draw(&self, g: &mut FrameGraph, t: &mut Targets, s: &Snapshot) -> Result<()> {
+    pub fn draw(&self, g: &mut FrameGraph, t: &mut DrawContext, s: &Snapshot) -> Result<()> {
         let mut stream = self.stream.lock().unwrap();
         let view = g.bind_stream(&mut stream, s);
         let feedback = g.stream_request_buffer(&stream);
@@ -184,7 +184,7 @@ impl FacadePages {
                 }
                 let model = relief_matrix(raw_model, eye, focal);
                 let meta = &self.templates[bay.style];
-                let mat = t.material(s, owner, model)?;
+                let mat = t.materials.material(s, owner, model)?;
                 let history = s.surface_history(owner)?.map(|h| {
                     let src = h.previous.map_or(MotionSource::Unavailable, |i| {
                         let old_base = i.model * bay.model;
@@ -193,7 +193,8 @@ impl FacadePages {
                     });
                     (h, src)
                 });
-                let item = t.register_scene(
+                let item = t.records.register_scene(
+                    &mut t.materials,
                     s,
                     owner,
                     mat,
@@ -261,6 +262,6 @@ impl FacadePages {
                 ],
             },
         );
-        draws.emit(g, t, s)
+        draws.emit(g, &mut t.targets, s)
     }
 }

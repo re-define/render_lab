@@ -225,7 +225,7 @@ fn presents_and_resizes_with_optional_frame_capture() -> Result<()> {
     if gpu.ray_capabilities().pipeline {
         let mut rt_world = synthetic_world();
         rt_world.spawn(Entity {
-            components: [(crate::render::rays::VIEW.into(), "hardware".into())].into(),
+            components: [(crate::render::accel::VIEW.into(), "hardware".into())].into(),
             ..Default::default()
         });
         let mut view = Snapshot::new(
@@ -441,7 +441,7 @@ fn texture_asset_versions_isolate_in_flight_texels_and_reuse_retired_allocations
     let enqueue = |gpu: &mut Backend, rows: &Rows| -> Result<(Option<Frame>, u64)> {
         let mut g = FrameGraph::new(extent);
         let atlas = g.asset_table("Editable texels", rows, true);
-        g.products.material_atlas = Some(atlas);
+        g.material.material_atlas = Some(atlas);
         let output = g.input(
             "Sampled texels",
             vec![0; (extent[0] * extent[1] * 4) as usize],

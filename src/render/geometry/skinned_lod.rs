@@ -420,7 +420,7 @@ mod tests {
             sequence.assign(post, &technique, &mut s);
             let graph = technique.build(&s)?;
             assert_eq!(
-                graph.products.skinned_surfaces[&object].vertex_count < 289,
+                graph.geometry.skinned_surfaces[&object].vertex_count < 289,
                 enabled
             );
             assert_eq!(
@@ -469,7 +469,7 @@ mod tests {
             near_floor: 0.,
         };
         let extent = [256, 256];
-        let shadow = crate::render::vsm::VsmConfig::default();
+        let shadow = crate::render::lighting::shadows::VsmConfig::default();
         let mut extractor = SceneExtractor::default();
         for (distance, visible, casts) in
             [(0., true, true), (12., false, true), (300., false, false)]
@@ -488,19 +488,24 @@ mod tests {
             let (lo, hi) = view.world_bounds.unwrap();
             assert_eq!(view.visible, visible);
             assert!((lo.x - (distance - 1.)).abs() < 1e-4 && (hi.x - (distance + 1.)).abs() < 1e-4);
-            assert_eq!(shadow.intersects_caster(camera.eye(), lo, hi), casts);
+            assert_eq!(
+                shadow
+                    .caster_coverage()
+                    .intersects_caster(camera.eye(), lo, hi),
+                casts
+            );
             let graph = build_frame_with_post(
                 &s,
                 Atlas::cached(&s.scene)?,
                 |g, targets| {
-                    g.products.skinned_shadow_views = Some(vec![shadow]);
+                    g.geometry.skinned_shadow_views = Some(vec![shadow.caster_coverage()]);
                     Forward::default().draw_subset(g, targets, &s, |_| true)
                 },
                 |_, _| Ok(()),
                 |_, _| Ok(()),
             )?;
-            assert_eq!(graph.products.skinned_surfaces.contains_key(&i.id), casts);
-            assert_eq!(graph.products.culled_skinned.contains(&i.id), !casts);
+            assert_eq!(graph.geometry.skinned_surfaces.contains_key(&i.id), casts);
+            assert_eq!(graph.geometry.culled_skinned.contains(&i.id), !casts);
             let full = lods.view(
                 i,
                 camera.view_projection(extent),

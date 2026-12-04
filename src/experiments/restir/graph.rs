@@ -3,7 +3,7 @@ use super::*;
 use crate::render::lighting::{Samples, SurfaceLighting, pass, pixel_buffer};
 use crate::{
     rdg::{Access, Op, PassPhase},
-    render::{ResolveInputs, rays::RayScene},
+    render::{ResolveInputs, accel::RayScene},
 };
 use Access::{ComputeRead as R, ComputeReadWrite as RW, ComputeWrite as W};
 use bytemuck::{Pod, Zeroable};
@@ -32,7 +32,7 @@ struct Uniform {
 pub(super) fn build(s: &Snapshot, technique: &Restir, cfg: Settings) -> Result<FrameGraph> {
     let surfaces = crate::render::Forward::default().posed_surfaces(s, |_| true)?;
     let layer = technique.prepare_with(s, &surfaces, cfg)?;
-    crate::render::lighting::build(
+    crate::render::pipeline::build_lit_surfaces(
         s,
         surfaces,
         layer,
@@ -116,7 +116,7 @@ pub(super) fn receivers(
     let [w, h] = s.extent;
     let authored = cfg.scene_lights(s);
     let amount = if authored {
-        u32::try_from(s.scene.lights.entries.len())?
+        u32::try_from(s.scene.lights().len())?
     } else {
         cfg.lights
     };
@@ -130,8 +130,7 @@ pub(super) fn receivers(
     let packed =
         |p: Option<Arc<geometry::Packed>>| p.map(|p| [p.acceleration.clone(), p.triangles.clone()]);
     let separate = g
-        .products
-        .ray_surfaces
+        .ray_surfaces()
         .iter()
         .any(|surface| surface.shadow_proxy.is_some());
     let scene = if separate {
@@ -177,9 +176,9 @@ pub(super) fn receivers(
     };
     let config = g.input("ReSTIR controls", bytemuck::bytes_of(&config).to_vec());
     let lights = if authored {
-        g.resident_input("ReSTIR scene light instances", s.scene.lights.bytes.clone())
+        s.scene.lights.bind(g)
     } else {
-        g.resident_input("Point light table", technique.lights.clone())
+        technique.lights.bind(g)
     };
     let current = pixel_buffer(g, "World normal, position and instance ID", 32);
     let surface_hits = pixel_buffer(g, "Visible surface UV and GI material", 8);
@@ -207,7 +206,7 @@ pub(super) fn receivers(
         ),
         motion.and(s.temporal.as_ref()).map(|f| f.generation_key()),
         cfg.sampling as u32,
-        g.products.cluster_shadow.is_some(),
+        g.accel.cluster_shadow.is_some(),
         backend,
         cfg.denoise as u32,
         amount,
@@ -286,7 +285,7 @@ pub(super) fn receivers(
         motion.and(s.temporal.as_ref()).map(|f| f.generation_key()),
         cfg.gi_revision,
         backend,
-        g.products.cluster_shadow.is_some(),
+        g.accel.cluster_shadow.is_some(),
         amount,
         cfg.candidates,
         authored.then_some(s.scene.lights.signature),
@@ -396,7 +395,8 @@ pub(super) fn sample_direct(
                 );
                 g.pass_in(PassPhase::Lighting, "Trace inline proxy shadow rays", op);
             } else {
-                n.shadows(
+                super::ray_scene::shadows(
+                    n,
                     g,
                     vec![
                         (current, read),

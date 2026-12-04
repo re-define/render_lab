@@ -3,7 +3,7 @@ use crate::{
     render::{
         clusters::{StreamBudgetConfig, plant::PlantSettings},
         ibl,
-        vsm::VsmConfig,
+        lighting::shadows::VsmConfig,
     },
     scene::{Light, LightKind, World},
 };

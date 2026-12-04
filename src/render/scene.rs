@@ -1,3 +1,7 @@
+mod view;
+pub use view::{
+    Camera, CameraControl, CameraInput, CameraMode, CameraRoute, Snapshot, perspective_reverse_rh,
+};
 mod components;
 use components::{ComponentOutputs, ComponentOwner};
 pub use components::{SnapshotComponent, SnapshotContext, SnapshotRegistry, SnapshotValue};
@@ -10,7 +14,7 @@ use transforms::TransformCache;
 mod pages;
 mod routes;
 use super::lights::{RenderLight, SceneLights};
-use super::{AtlasCache, Camera, MaterialPrograms, MeshCache, Snapshot};
+use super::{AtlasCache, MaterialPrograms, MeshCache};
 use crate::scene::*;
 use anyhow::{Context, Result, ensure};
 use glam::Mat4;
@@ -258,6 +262,15 @@ impl RenderScene {
 
     pub fn materials(&self) -> &BTreeMap<MaterialId, Arc<Material>> {
         &self.materials
+    }
+
+    /// Visit changes to active lights between snapshots of the same world.
+    pub fn light_changes_since(
+        &self,
+        previous: &Self,
+        visit: impl FnMut(Id, super::lights::LightChange),
+    ) {
+        self.lights.changes_since(&previous.lights, visit);
     }
 
     pub fn lights(&self) -> &[RenderLight] {

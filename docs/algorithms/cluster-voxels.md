@@ -2,49 +2,49 @@
 
 ## 蒙皮三角形接入虚拟几何
 
-`cargo run --release --example cook_skinned_scene -- INPUT.gltf OUTPUT_DIRECTORY` 导入角色，给使用骨骼的不可变网格分别生成 `.clod`、可选的 `.pages/.index` 和保留原有实例、骨架、材质及动作绑定的 `scene.json`。多名角色可以引用同一几何资产。程序内可直接调用 `archive::cook_skinned_world`。[预处理入口](../../src/render/clusters/archive.rs) · [命令行示例](../../examples/cook_skinned_scene.rs)
+`cargo run --release --example cook_skinned_scene -- INPUT.gltf OUTPUT_DIRECTORY` 导入角色，给使用骨骼的不可变网格分别生成 `.clod`、可选的 `.pages/.index` 和保留原有实例、骨架、材质及动作绑定的 `scene.json`。多名角色可以引用同一几何资产。程序内可直接调用 `archive::cook_skinned_world`。[预处理入口](../../src/render/geometry/clusters/archive.rs) · [命令行示例](../../examples/cook_skinned_scene.rs)
 
 1. 离线阶段在绑定姿势上生成簇 DAG。简化器比较归一化权重，锁定跨骨骼影响集合的边界顶点及各关节的轴向极值。常驻层和细节页都携带位置、法线、UV 和四组关节索引及权重。
 2. 帧内按角色更新骨骼矩阵，合并逐关节变换后的包围盒。GPU 用这个保守范围剔除角色，再按屏幕误差及共享页池驻留情况选择完整的簇集合。细页尚未就绪时，常驻层也能跟随角色动作。
-3. Mesh Shader 对选中簇的顶点做线性混合蒙皮。可见性缓冲保存实例、簇和三角形 ID。着色从同一页恢复表面，运动向量使用同一三角形和上一帧骨骼姿态重建前一位置。[GPU 姿态](../../src/render/clusters/gpu/skeleton.rs) · [着色](../../shaders/surface.glsl) · [运动向量](../../shaders/surface_motion.comp)
+3. Mesh Shader 对选中簇的顶点做线性混合蒙皮。可见性缓冲保存实例、簇和三角形 ID。着色从同一页恢复表面，运动向量使用同一三角形和上一帧骨骼姿态重建前一位置。[GPU 姿态](../../src/render/geometry/clusters/gpu/skeleton.rs) · [着色](../../shaders/surface.glsl) · [运动向量](../../shaders/surface_motion.comp)
 
 共享页池按预算上传 GPU 三角形细页。读取归档时 CPU 仍保留完整源网格，供回退绘制、阴影及源拓扑查询使用。骨骼矩阵按角色准备，簇剔除使用整个角色的姿态包围球，局部肢体遮挡仍有优化空间。glTF 导入读取 `JOINTS_0/WEIGHTS_0`。动态 morph 网格沿用动画模块的可写表面，透明覆盖和需要原始拓扑的描边沿用现有绘制路径。
 
-簇层级允许同一个资产在不同实例和视图中选择不同细节。植物还可在适合的内部区域用稀疏体素表示。节点保存边界、误差、替换关系及绘制载荷引用；骨骼风变形和保守边界影响实际可见性。[层级准备](../../src/render/clusters.rs) · [混合层级](../../src/render/clusters/bvh/voxels.rs)
+簇层级允许同一个资产在不同实例和视图中选择不同细节。植物还可在适合的内部区域用稀疏体素表示。节点保存边界、误差、替换关系及绘制载荷引用；骨骼风变形和保守边界影响实际可见性。[层级准备](../../src/render/geometry/clusters.rs) · [混合层级](../../src/render/geometry/clusters/bvh/voxels.rs)
 
 ## 离线构建
 
-构建器收集子级三角与既有体素，对候选父区域估算三角简化误差、体素尺寸和覆盖差异，使父级误差不小于子级下界。有限射线采样得到候选表面的 UV、法线、覆盖和骨骼信息，最后只保留有效体素。每个 4×4×4 砖用 64 位占用掩码表示 64 个单元，属性另存。芯片侧 DDA 使用相同的坐标和位顺序，该布局与烘焙格式必须同步。[子级收集](../../src/render/clusters/bvh/voxels/children.rs) · [采样](../../src/render/clusters/bvh/voxels/sampling.rs) · [砖编码](../../src/render/clusters/bvh/voxels/bricks.rs)
+构建器收集子级三角与既有体素，对候选父区域估算三角简化误差、体素尺寸和覆盖差异，使父级误差不小于子级下界。有限射线采样得到候选表面的 UV、法线、覆盖和骨骼信息，最后只保留有效体素。每个 4×4×4 砖用 64 位占用掩码表示 64 个单元，属性另存。芯片侧 DDA 使用相同的坐标和位顺序，该布局与烘焙格式必须同步。[子级收集](../../src/render/geometry/clusters/bvh/voxels/children.rs) · [采样](../../src/render/geometry/clusters/bvh/voxels/sampling.rs) · [砖编码](../../src/render/geometry/clusters/bvh/voxels/bricks.rs)
 
 ## 一帧的选择与绘制
 
-1. 收集场景实例和 `WorldIndex` 区域原型绑定，区域模型随不可变代理页驻留。CPU 按视图可视半径提交最长 64 行的连续范围，GPU 展开实例表并执行视锥和簇剔除。遍历簇层级时，GPU 根据模型尺度、到边界的距离、投影焦距和组误差决定是否细化。细组及必需祖先均驻留时才替换父层。缺页会发出未来帧的请求。[实例与遍历](../../src/render/clusters/gpu.rs) · [区域范围](../../src/render/clusters/gpu/regions.rs) · [页状态](../../src/render/clusters/paging.rs)
-2. 上一帧的层次深度用于首轮剔除。新的可见三角写入本帧 Reverse-Z 深度后，可重新检验并补绘被遮挡的候选。常规三角几何与簇几何都能贡献场景的可见表面。[两阶段绘制](../../src/render/clusters/gpu.rs)
-3. Compute 砖路径以已完成的不透明三角深度初始化竞争缓冲。着色器投影砖、裁剪屏幕矩形，在像素射线进入砖后按 DDA 检查占用掩码。深度和紧凑命中标识组成 64 位原子比较值，最后解析胜者。引擎另有网格着色器砖路径和对比模式。[绘制装配](../../src/render/clusters/gpu/bricks.rs) · [DDA](../../shaders/brick_trace.glsl) · [像素光栅](../../shaders/brick_raster.comp)
+1. 收集场景实例和 `WorldIndex` 区域原型绑定，区域模型随不可变代理页驻留。CPU 按视图可视半径提交最长 64 行的连续范围，GPU 展开实例表并执行视锥和簇剔除。遍历簇层级时，GPU 根据模型尺度、到边界的距离、投影焦距和组误差决定是否细化。细组及必需祖先均驻留时才替换父层。缺页会发出未来帧的请求。[实例与遍历](../../src/render/geometry/clusters/gpu.rs) · [区域范围](../../src/render/geometry/clusters/gpu/regions.rs) · [页状态](../../src/render/geometry/clusters/paging.rs)
+2. 上一帧的层次深度用于首轮剔除。新的可见三角写入本帧 Reverse-Z 深度后，可重新检验并补绘被遮挡的候选。常规三角几何与簇几何都能贡献场景的可见表面。[两阶段绘制](../../src/render/geometry/clusters/gpu.rs)
+3. Compute 砖路径以已完成的不透明三角深度初始化竞争缓冲。着色器投影砖、裁剪屏幕矩形，在像素射线进入砖后按 DDA 检查占用掩码。深度和紧凑命中标识组成 64 位原子比较值，最后解析胜者。引擎另有网格着色器砖路径和对比模式。[绘制装配](../../src/render/geometry/clusters/gpu/bricks.rs) · [DDA](../../shaders/brick_trace.glsl) · [像素光栅](../../shaders/brick_raster.comp)
 
 ## 改什么、看什么
 
-`streaming.json.cluster_pixel_error` 提供普通资产生成和缺少场景设置时的误差默认值。Citadel 的硬表面阈值由 `cluster_pixel_error` 指定，植被自动模式用 `vegetation.pixels`，同时可调风强、表现模式及砖光栅路径。屏幕误差越小，通常选择越细。区域可视半径和页预算分别影响实例数与可用细节，测量时应保持相机、风相位、分辨率及预算一致。观察候选像素、早期拒绝、DDA 次数、硬件深度差、最终覆盖和 GPU 耗时，才能区分少画了细节与同等画质下的提速。[Citadel 配置](../../config/citadel.json) · [通用配置](../../config/streaming.json) · [计数器](../../src/render/clusters/gpu/bricks.rs)
+`streaming.json.cluster_pixel_error` 提供普通资产生成和缺少场景设置时的误差默认值。Citadel 的硬表面阈值由 `cluster_pixel_error` 指定，植被自动模式用 `vegetation.pixels`，同时可调风强、表现模式及砖光栅路径。屏幕误差越小，通常选择越细。区域可视半径和页预算分别影响实例数与可用细节，测量时应保持相机、风相位、分辨率及预算一致。观察候选像素、早期拒绝、DDA 次数、硬件深度差、最终覆盖和 GPU 耗时，才能区分少画了细节与同等画质下的提速。[Citadel 配置](../../config/citadel.json) · [通用配置](../../config/streaming.json) · [计数器](../../src/render/geometry/clusters/gpu/bricks.rs)
 
 `mega_shadows` 请求硬件簇加速结构；`prefer_mega_shadows` 允许设备和光线模式支持时自动使用。其 CLAS 缓存、风相位更新和主视图的三角/体素选择分别影响阴影与可见性，验证时可分开记录。[后端选择](../../src/experiments/restir.rs) · [MegaGeometry 回归](../../src/experiments/restir/studies/mega_tests.rs)
 
 ## Citadel 的 CLAS 阴影页从哪里来
 
-主视图把常驻簇实例和可视半径内已加载的区域实例放入同一张实例表。GPU 按实例、BVH 节点和簇的包围球筛选，结合驻留状态、屏幕误差和植被过渡区间，生成一份 `(实例, 逻辑簇)` 列表。它提供光追想达到的细节。主视图光栅随后做视锥和 Hi-Z 剔除，光追另行分配 CLAS 预算。[实例收集与提交](../../src/render/clusters/gpu.rs) · [簇级选择](../../shaders/cluster_cull.comp) · [光栅可见性](../../shaders/occlusion.comp)
+主视图把常驻簇实例和可视半径内已加载的区域实例放入同一张实例表。GPU 按实例、BVH 节点和簇的包围球筛选，结合驻留状态、屏幕误差和植被过渡区间，生成一份 `(实例, 逻辑簇)` 列表。它提供光追想达到的细节。主视图光栅随后做视锥和 Hi-Z 剔除，光追另行分配 CLAS 预算。[实例收集与提交](../../src/render/geometry/clusters/gpu.rs) · [簇级选择](../../shaders/cluster_cull.comp) · [光栅可见性](../../shaders/occlusion.comp)
 
-Citadel 默认的 ReSTIR 多次反弹 GI 允许间接光线从屏外命中几何。候选筛选保留视锥内的包围球，也保留离相机最近点在 52 米以内的屏外包围球。更远的屏外几何会被截断。仅直接光照且使用场景光源时，最多两盏方向光可按方向和角半径排除屏外投影体。默认场景的太阳、天空补光、4 盏塔底点灯和 16 盏信标点灯会使直接光照也走上述半径路径。各光源共享随后构建的簇 BLAS。角色太阳 VSM 另由接收面请求虚拟阴影贴图页，使用蒙皮三角形光栅化。[方向筛选](../../src/render/clusters/gpu/mega.rs) · [屏外范围](../../shaders/cluster.glsl) · [主灯与塔底点灯](../../src/experiments/citadel/terrain.rs) · [信标](../../src/experiments/citadel/monuments.rs) · [蒙皮 VSM](../../src/experiments/composition.rs)
+Citadel 默认的 ReSTIR 多次反弹 GI 允许间接光线从屏外命中几何。候选筛选保留视锥内的包围球，也保留离相机最近点在 52 米以内的屏外包围球。更远的屏外几何会被截断。仅直接光照且使用场景光源时，最多两盏方向光可按方向和角半径排除屏外投影体。默认场景的太阳、天空补光、4 盏塔底点灯和 16 盏信标点灯会使直接光照也走上述半径路径。各光源共享随后构建的簇 BLAS。角色太阳 VSM 另由接收面请求虚拟阴影贴图页，使用蒙皮三角形光栅化。[方向筛选](../../src/render/geometry/clusters/gpu/mega.rs) · [屏外范围](../../shaders/cluster.glsl) · [主灯与塔底点灯](../../src/experiments/citadel/terrain.rs) · [信标](../../src/experiments/citadel/monuments.rs) · [蒙皮 VSM](../../src/experiments/composition.rs)
 
-一份三角簇工作提交一页。一个逻辑体素簇覆盖多块砖，离线烘焙为每个有外表面的单元记录 8 个角点，每个暴露面生成 2 个三角形。同骨骼相邻单元的内部面省略。每页最多 64 个顶点、64 个三角形，因此至多容纳 8 个表面单元，暴露面多时会更早换页。GPU 为每个选中的实例按烘焙页数展开，同一原型放置多次就有多份世界空间几何。[砖与页界限](../../src/render/clusters/bvh/voxels/bricks.rs) · [烘焙页](../../src/render/clusters/bvh/voxels.rs) · [GPU 展开](../../shaders/brick_clas.comp)
+一份三角簇工作提交一页。一个逻辑体素簇覆盖多块砖，离线烘焙为每个有外表面的单元记录 8 个角点，每个暴露面生成 2 个三角形。同骨骼相邻单元的内部面省略。每页最多 64 个顶点、64 个三角形，因此至多容纳 8 个表面单元，暴露面多时会更早换页。GPU 为每个选中的实例按烘焙页数展开，同一原型放置多次就有多份世界空间几何。[砖与页界限](../../src/render/geometry/clusters/bvh/voxels/bricks.rs) · [烘焙页](../../src/render/geometry/clusters/bvh/voxels.rs) · [GPU 展开](../../shaders/brick_clas.comp)
 
-例如，榕树冠的全部 LOD 共 24 个逻辑体素簇、708 页，单簇最多 94 页。松树冠为 41 簇、743 页，花蕨为 3 簇、116 页。榕木和松木原型只有三角簇。以上数字取自原型的烘焙簇表，每帧的实际请求还取决于实例数和各实例选中的 LOD。[榕树冠](../../assets/citadel/sacred_banyan_canopy.clod) · [松树冠](../../assets/citadel/imperial_pine_canopy.clod) · [花蕨](../../assets/citadel/blossom_fern.clod) · [归档结构](../../src/render/clusters/archive.rs)
+例如，榕树冠的全部 LOD 共 24 个逻辑体素簇、708 页，单簇最多 94 页。松树冠为 41 簇、743 页，花蕨为 3 簇、116 页。榕木和松木原型只有三角簇。以上数字取自原型的烘焙簇表，每帧的实际请求还取决于实例数和各实例选中的 LOD。[榕树冠](../../assets/citadel/sacred_banyan_canopy.clod) · [松树冠](../../assets/citadel/imperial_pine_canopy.clod) · [花蕨](../../assets/citadel/blossom_fern.clod) · [归档结构](../../src/render/geometry/clusters/archive.rs)
 
-根级的实际成本也因原型而异。Citadel 的十个 `.clod` 原型各有一个逻辑根。在光追中，七个纯三角根各需一页，松树冠、榕树冠和花蕨的体素根分别需 39、40 和 58 页。同一档案还保留了体素化前的三角层级；这三种植物的原始三角根分别有 21、19 和 17 个三角形，各占一页。它们近似原型的形状，切换后枝叶投影细节会改变。[根级成本](../../src/render/clusters/bvh.rs) · [光追选择](../../src/render/clusters/gpu/mega.rs)
+根级的实际成本也因原型而异。Citadel 的十个 `.clod` 原型各有一个逻辑根。在光追中，七个纯三角根各需一页，松树冠、榕树冠和花蕨的体素根分别需 39、40 和 58 页。同一档案还保留了体素化前的三角层级；这三种植物的原始三角根分别有 21、19 和 17 个三角形，各占一页。它们近似原型的形状，切换后枝叶投影细节会改变。[根级成本](../../src/render/geometry/clusters/bvh.rs) · [光追选择](../../src/render/geometry/clusters/gpu/mega.rs)
 
 ### 当帧如何决定加载和投影
 
 1. **细页流送按原型共享。** 常驻粗级随原型可用。GPU 反馈所需细组及优先级，流送器把优先级传给祖先，按整个流送单元所需的 64 KiB 页计费。单元可以跨帧复制；只有全部页可用且祖先已就绪，细组才能参与替换。新建 Citadel 的默认上限是每帧派发 64 个页读取、上传 48 页、同时在途 64 页、细页池 1,024 页（64 MiB）。GPU 耗时超出目标后每帧最多上传一页。[预算配置](../../config/citadel.json) · [页池与反馈](virtual-resources.md)
 2. **光追按实例预留完整表示。** 候选 cut 的页、顶点和三角形都计入预算，几何成本按冷缓存下全部需要构建来估算。能容纳所有目标时，直接采用目标。否则先保证根覆盖；三种预算中任一容不下所有原生根时，可使用更便宜的源三角根。随后按包围球投影半径分档，同档按实例表顺序，优先升级完整目标，再将剩余空间用于原生根。即使最便宜的整套根也无法放下时，省略整实例并计数。体素页从已选定的表示展开。[GPU 成本](../../shaders/shadow_cut_cost.comp) · [优先级](../../shaders/shadow_cut_priority.comp) · [预算选择](../../shaders/shadow_cut_admit.comp)
-3. **提交和缓存分别计数。** `Requested CLAS jobs` 是目标 cut 所需页数。`Shadow admitted CLAS pages` 是实际所选页数，可与 `Reused CLAS` 和 `Submitted CLAS builds excluding sentinel` 的和比较。`Shadow coarse instances` 包括两种粗根，`Shadow source triangle fallback instances` 是其中使用源三角根的实例。`Shadow full detail instances` 表示达到当前可驻留、误差允许的目标，目标本身可能已经很粗。`Shadow root instances omitted` 只统计参与本次投影筛选却连根都未能提交的实例。改变页上限会限制当帧工作和构建暂存，持久 CLAS 槽池仍为跨帧地址复用保留容量。[构建与计数](../../src/render/clusters/gpu/mega.rs) · [缓存寻址](../../shaders/mega_clusters.comp)
+3. **提交和缓存分别计数。** `Requested CLAS jobs` 是目标 cut 所需页数。`Shadow admitted CLAS pages` 是实际所选页数，可与 `Reused CLAS` 和 `Submitted CLAS builds excluding sentinel` 的和比较。`Shadow coarse instances` 包括两种粗根，`Shadow source triangle fallback instances` 是其中使用源三角根的实例。`Shadow full detail instances` 表示达到当前可驻留、误差允许的目标，目标本身可能已经很粗。`Shadow root instances omitted` 只统计参与本次投影筛选却连根都未能提交的实例。改变页上限会限制当帧工作和构建暂存，持久 CLAS 槽池仍为跨帧地址复用保留容量。[构建与计数](../../src/render/geometry/clusters/gpu/mega.rs) · [缓存寻址](../../shaders/mega_clusters.comp)
 
 ### 改造前的默认路线
 
@@ -73,7 +73,7 @@ RTX 5070、160 NPC、1280 × 720，使用容量复用策略、TAA、风动和多
 | 细页池 16 页，最多派发 2 个读取、上传 1 页/帧 | 32 | 21.48 / 24.97 | 61.13 | 0 |
 | 旧程序，末组 | 未采集 | 31.68 / 33.73 | 70.78 | 未采集 |
 
-四组新策略逐帧满足“实际准入页数 = 命中复用页数 + 实际提交构建页数”，没有缓存抢槽失败。默认组相对首尾旧程序的同机位 GPU 时间差，中位数分别为 −6.04 和 −5.37 ms。第 80 帧原始目标都是 455,779 页；新策略选定 98,980 页，其中 425 个实例达到目标、1,830 个实例使用原生粗根。32,768 档在该帧保住 2,250 个候选实例，1,657 个使用源三角根。第一版仅支持体素根时，同一紧预算试验曾有 1,199 个实例无处可放。[光追调度](../../src/render/clusters/gpu/mega.rs) · [源三角根](../../src/render/clusters/bvh/shadow_roots.rs)
+四组新策略逐帧满足“实际准入页数 = 命中复用页数 + 实际提交构建页数”，没有缓存抢槽失败。默认组相对首尾旧程序的同机位 GPU 时间差，中位数分别为 −6.04 和 −5.37 ms。第 80 帧原始目标都是 455,779 页；新策略选定 98,980 页，其中 425 个实例达到目标、1,830 个实例使用原生粗根。32,768 档在该帧保住 2,250 个候选实例，1,657 个使用源三角根。第一版仅支持体素根时，同一紧预算试验曾有 1,199 个实例无处可放。[光追调度](../../src/render/geometry/clusters/gpu/mega.rs) · [源三角根](../../src/render/geometry/clusters/bvh/shadow_roots.rs)
 
 各配置持续接收实际 GPU 耗时反馈，流入细节可随配置和时序变化。32,768 光追页组的可用细组更多，CPU RHI 准备中位数为 21.80 ms，默认组为 13.27 ms，该轮读回墙钟更长。16 页池最多每帧上传一页；0 页池在包括预热的全部 128 帧均无细页读取或上传。预算内的可用细组数按原型计，根遗漏只涵盖进入投影筛选的实例，两者都不能衡量每像素的阴影误差。[流送决策](../../src/streaming.rs) · [配置说明](../configuration.md)
 
