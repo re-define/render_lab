@@ -1,7 +1,9 @@
 mod benchmark;
 mod hud;
 mod input;
+mod tour;
 mod viewport;
+use crate::cli::WindowMode;
 use gpui::{prelude::*, *};
 use render_lab::{
     console::Console,
@@ -11,6 +13,7 @@ use render_lab::{
     rhi::{FrameProfile, PassReport},
 };
 use std::{rc::Rc, sync::Arc, time::Instant};
+use tour::Tour;
 
 struct Studio {
     engine: Engine,
@@ -19,7 +22,7 @@ struct Studio {
     focus: FocusHandle,
     previous: Instant,
     navigation: Rc<input::Navigation>,
-    route_time: Option<f32>,
+    tour: Tour,
     motion_keys: [i8; 2],
     motion_anchor: Option<(render_lab::scene::Id, glam::Vec3)>,
     benchmark: Option<benchmark::Benchmark>,
@@ -251,14 +254,14 @@ impl Studio {
                     self.command = Some(String::new());
                 }
                 "r" if !event.is_held && self.engine.camera_route.is_some() => {
-                    self.route_time = self.route_time.is_none().then_some(0.);
+                    self.tour.toggle_manual();
                 }
                 "tab" if !event.is_held && !k.modifiers.control && !k.modifiers.alt => {
                     let mode = self.engine.camera_control.toggle_mode();
                     self.message = format!("Camera mode: {mode:?}");
                 }
                 "f" => {
-                    self.route_time = None;
+                    self.tour = Tour::Idle;
                     let _ = self.console.execute(&mut self.engine, &self.passes, "fit");
                 }
                 _ => self.navigation.key(k, true),
@@ -275,7 +278,7 @@ impl Render for Studio {
         if self.engine.world_epoch != self.last_world_epoch {
             self.last_world_epoch = self.engine.world_epoch;
             self.last_region_origin = self.engine.world.region_origin;
-            self.route_time = None;
+            self.tour = Tour::Idle;
             self.motion_anchor = None;
             self.selected_pass = 0;
         } else if self.engine.world.region_origin != self.last_region_origin {
@@ -297,23 +300,37 @@ impl Render for Studio {
             self.navigation
                 .advance(&mut self.engine.camera_control, &mut self.engine.camera, dt);
         let keyboard_motion = self.control_motion(dt);
-        if manual || self.engine.camera_route.is_none() {
-            self.route_time = None;
-        } else if let (Some(time), Some(route)) = (self.route_time, self.engine.camera_route) {
-            let progress = (time / route.seconds).min(1.);
-            self.engine.camera = self.engine.route_camera(route, progress);
-            let step = if self.console.paused || !window.is_window_active() {
-                0.
-            } else {
-                dt
-            };
-            self.route_time = (progress < 1.).then_some(time + step);
+        if manual {
+            self.tour = Tour::Idle;
         }
-        if let Some(extent) = self.viewport.extent()
+        let extent = self.viewport.extent();
+        let step = if self.console.paused || !window.is_window_active() {
+            0.
+        } else {
+            dt
+        };
+        let automatic = self.tour.is_automatic();
+        let mut tour_finished = match self
+            .tour
+            .advance(&mut self.engine, window, extent, step, now)
+        {
+            Ok(finished) => finished,
+            Err(error) => {
+                eprintln!("Viewport tour failed: {error:#}");
+                cx.quit();
+                false
+            }
+        };
+        if let Some(extent) = extent
             && let Err(e) = self
                 .engine
                 .tick(if self.console.paused { 0. } else { dt }, extent)
         {
+            if automatic {
+                eprintln!("Viewport tour tick failed: {e:#}");
+                tour_finished = false;
+                cx.quit();
+            }
             self.message = format!("{e:#}");
         }
         while let Some(frame) = self.engine.take_frame() {
@@ -369,15 +386,22 @@ impl Render for Studio {
                     self.profile = f.profile;
                 }
                 Err(e) => {
-                    if self.benchmark.is_some() {
-                        eprintln!("Benchmark failed: {e}");
+                    if self.benchmark.is_some() || automatic {
+                        tour_finished = false;
+                        eprintln!("Viewport failed: {e}");
                         cx.quit();
                     }
                     self.message = e;
                 }
             }
         }
-        window.request_animation_frame();
+        if tour_finished {
+            let (tick, snapshot) = self.engine.frame_ids();
+            println!("LIVE_TOUR_END tick={tick} snapshot={snapshot}");
+            cx.quit();
+        } else {
+            window.request_animation_frame();
+        }
         let mut details = div()
             .id("experiment-details")
             .overflow_y_scroll()
@@ -608,7 +632,18 @@ impl Render for Studio {
             )
     }
 }
-pub fn run(mut engine: Engine, console: Console, benchmark: Option<usize>) {
+pub fn run(mut engine: Engine, console: Console, mode: WindowMode) {
+    let (benchmark, tour) = match mode {
+        WindowMode::Interactive => (None, Tour::Idle),
+        WindowMode::Benchmark(frames) => (Some(benchmark::Benchmark::new(frames)), Tour::Idle),
+        WindowMode::Tour { viewport } => (
+            None,
+            Tour::Waiting {
+                viewport,
+                resize_started: None,
+            },
+        ),
+    };
     engine.set_ordered_completions(benchmark.is_some());
     engine.set_substep_interpolation(benchmark.is_none());
     Application::new().run(move |cx| {
@@ -652,10 +687,10 @@ pub fn run(mut engine: Engine, console: Console, benchmark: Option<usize>) {
                             focus,
                             previous: Instant::now(),
                             navigation: Default::default(),
-                            route_time: None,
+                            tour,
                             motion_keys: [0; 2],
                             motion_anchor: None,
-                            benchmark: benchmark.map(benchmark::Benchmark::new),
+                            benchmark,
                             viewport,
                             counters: Default::default(),
                             passes: vec![],

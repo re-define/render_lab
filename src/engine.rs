@@ -305,6 +305,11 @@ impl Engine {
         Ok(())
     }
 
+    /// Latest simulation tick and admitted snapshot, for delimiting live telemetry.
+    pub fn frame_ids(&self) -> (u64, u64) {
+        (self.tick_id, self.snapshot_id)
+    }
+
     pub fn world_step_us(&self) -> WorldStepTimings {
         self.world_step_us
     }

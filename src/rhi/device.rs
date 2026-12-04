@@ -44,6 +44,7 @@ pub(super) struct Gpu {
     pub name: String,
     pub stream_adapter: Option<[u8; 8]>,
     pub checkpoints: bool,
+    pub display_timing: bool,
     pub explicit_queue_count: bool,
     pub memory: vk::PhysicalDeviceMemoryProperties,
     pub allocator: std::sync::Mutex<Allocator>,
@@ -73,6 +74,12 @@ pub(super) struct RayProperties {
     pub pipeline: vk::PhysicalDeviceRayTracingPipelinePropertiesKHR,
     pub acceleration: vk::PhysicalDeviceAccelerationStructurePropertiesKHR,
 }
+static DISPLAY_TIMING_EXTENSIONS: [vk::ExtensionName; 3] = [
+    vk::EXT_PRESENT_TIMING_EXTENSION.name,
+    vk::KHR_PRESENT_ID2_EXTENSION.name,
+    vk::KHR_CALIBRATED_TIMESTAMPS_EXTENSION.name,
+];
+
 impl Gpu {
     pub fn instance(&self) -> &vulkanalia::Instance {
         self.owner.instance()
@@ -127,7 +134,7 @@ impl Gpu {
         self.image_req_cache.lock().unwrap().insert(key, resolved);
         resolved
     }
-    pub fn open() -> Result<Arc<Self>> {
+    pub fn open(request_display_timing: bool) -> Result<Arc<Self>> {
         let direct_storage = match std::env::var("RENDER_LAB_STREAM_IO").as_deref() {
             Err(std::env::VarError::NotPresent) | Ok("portable") => false,
             Ok("directstorage") => true,
@@ -152,6 +159,14 @@ impl Gpu {
                 .api_version(version);
             let mut instance_exts =
                 vec![c"VK_KHR_surface".as_ptr(), c"VK_KHR_win32_surface".as_ptr()];
+            let surface_caps2 = request_display_timing
+                && entry
+                    .enumerate_instance_extension_properties(None)?
+                    .iter()
+                    .any(|e| e.extension_name == vk::KHR_GET_SURFACE_CAPABILITIES2_EXTENSION.name);
+            if surface_caps2 {
+                instance_exts.push(c"VK_KHR_get_surface_capabilities2".as_ptr());
+            }
             let ngx = ngx::Request::from_env().and_then(|request| {
                 let required =
                     request.extensions(vk::Instance::null(), vk::PhysicalDevice::null())?;
@@ -219,6 +234,13 @@ impl Gpu {
                     .push_next(&mut v12)
                     .push_next(&mut v13)
                     .push_next(&mut mf);
+                let timing_extensions =
+                    surface_caps2 && DISPLAY_TIMING_EXTENSIONS.iter().copied().all(supported);
+                let mut timing = vk::PhysicalDevicePresentTimingFeaturesEXT::default();
+                let mut present_id = vk::PhysicalDevicePresentId2FeaturesKHR::default();
+                if timing_extensions {
+                    query = query.push_next(&mut timing).push_next(&mut present_id);
+                }
                 let mut cluster_feature =
                     vk::PhysicalDeviceClusterAccelerationStructureFeaturesNV::default();
                 let cluster_ext = vk::NV_CLUSTER_ACCELERATION_STRUCTURE_EXTENSION.name;
@@ -292,6 +314,11 @@ impl Gpu {
                     c"VK_KHR_swapchain".as_ptr(),
                     c"VK_EXT_mesh_shader".as_ptr(),
                 ];
+                let display_timing =
+                    timing_extensions && timing.present_timing != 0 && present_id.present_id2 != 0;
+                if display_timing {
+                    exts.extend(DISPLAY_TIMING_EXTENSIONS.iter().map(|name| name.as_ptr()));
+                }
                 let checkpoints = std::env::var_os("RENDER_LAB_GPU_CHECKPOINTS").is_some()
                     && supported(vk::NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION.name);
                 if checkpoints {
@@ -436,6 +463,13 @@ impl Gpu {
                     .push_next(&mut v12)
                     .push_next(&mut v13)
                     .push_next(&mut mf);
+                let mut timing =
+                    vk::PhysicalDevicePresentTimingFeaturesEXT::builder().present_timing(true);
+                let mut present_id =
+                    vk::PhysicalDevicePresentId2FeaturesKHR::builder().present_id2(true);
+                if display_timing {
+                    create = create.push_next(&mut timing).push_next(&mut present_id);
+                }
                 if ray_caps.pipeline || ray_caps.inline {
                     create = create.push_next(&mut acceleration);
                 }
@@ -475,6 +509,7 @@ impl Gpu {
                     family: family as u32,
                     stream_adapter,
                     checkpoints,
+                    display_timing,
                     name: props.device_name.to_string(),
                     explicit_queue_count: std::env::var_os("RENDER_LAB_GPU_QUEUES").is_some(),
                     memory,

@@ -407,6 +407,11 @@ impl Backend {
         let first_profile = self.first_profile[view]
             .get_or_insert_with(|| Arc::new(profile.clone()))
             .clone();
+        if let Some(trace) = &mut self.live_trace
+            && let (Some(times), Some(mode)) = (&profile.cpu_times_us, presentation)
+        {
+            trace.frame(&profile, times, plan.graph.output_extent(), mode);
+        }
         Ok(Frame {
             first_profile,
             profile,
@@ -414,7 +419,7 @@ impl Backend {
             completed,
             counters: Arc::new(counters),
             submissions: submits,
-            presentation,
+            presentation: presentation.map(|mode| format!("{mode:?}")),
             pixels,
             extent: plan.graph.output_extent(),
             passes,

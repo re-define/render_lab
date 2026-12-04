@@ -6,6 +6,7 @@ mod device;
 mod driver_profile;
 mod frame;
 mod heap;
+mod live_trace;
 mod memory;
 mod ngx;
 mod pipeline;
@@ -118,6 +119,7 @@ pub(crate) fn device_lost(e: &anyhow::Error) -> bool {
 }
 
 pub struct Backend {
+    live_trace: Option<live_trace::Trace>,
     gpu: Arc<Gpu>,
     transient_buffer_quantum: u64,
     retired_buffers: retired_buffers::RetiredBuffers,
@@ -156,7 +158,7 @@ struct Submitted {
     profile: FrameProfile,
     managed: ManagedMemory,
     recordings: Vec<(usize, Instant, Instant)>,
-    presentation: Option<String>,
+    presentation: Option<vk::PresentModeKHR>,
 }
 
 impl Backend {
@@ -179,7 +181,8 @@ impl Backend {
     pub fn open() -> Result<Self> {
         let config = crate::config::rhi()?;
         let transient_buffer_quantum = config.transient_buffer_quantum_bytes;
-        let gpu = Gpu::open()?;
+        let live_trace = live_trace::Trace::open()?;
+        let gpu = Gpu::open(live_trace.is_some())?;
         if let Some(value) = std::env::var_os("RENDER_LAB_GPU_BUDGET_MIB") {
             let mib: u64 = value
                 .to_str()
@@ -231,6 +234,7 @@ impl Backend {
             parked_costs: Default::default(),
             secondary_active: false,
             frame_numbers: [0; 2],
+            live_trace,
             submitted_frames: 0,
             first_profile: Default::default(),
             timelines,
@@ -504,7 +508,13 @@ impl Backend {
         let submit_ms = ms(submit_start);
         let present_start = Instant::now();
         let presented = image
-            .map(|frame| self.surface.as_mut().unwrap().present(frame))
+            .map(|frame| {
+                self.surface.as_mut().unwrap().present(
+                    frame,
+                    self.submitted_frames,
+                    self.live_trace.as_mut(),
+                )
+            })
             .transpose();
         let present_ms = ms(present_start);
         presented?;
@@ -623,8 +633,7 @@ impl Backend {
             start: frame_start,
             profile,
             recordings,
-            presentation: window
-                .and_then(|_| self.surface.as_ref().map(|s| format!("{:?}", s.mode))),
+            presentation: window.and_then(|_| self.surface.as_ref().map(|s| s.mode)),
         })
     }
 }

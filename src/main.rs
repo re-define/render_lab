@@ -2,7 +2,7 @@ mod cli;
 mod record_trace;
 mod ui;
 use anyhow::Result;
-use cli::{Options, Output};
+use cli::{Options, Output, WindowMode};
 use render_lab::{
     experiments::{self, motion},
     presets,
@@ -27,15 +27,16 @@ fn main() -> Result<()> {
     let scene_ms = startup.elapsed().as_secs_f64() * 1000.;
     let init = Instant::now();
     let mut engine = experiments::open(world)?;
-    if matches!(output, Output::Window { benchmark: Some(_) }) {
+    if matches!(output, Output::Window(WindowMode::Benchmark(_))) {
         println!(
             "STARTUP scene_ms={scene_ms:.3} engine_ms={:.3}",
             init.elapsed().as_secs_f64() * 1000.
         );
     }
-    engine
-        .audio
-        .set_scene_cues(matches!(output, Output::Window { benchmark: None }));
+    engine.audio.set_scene_cues(matches!(
+        output,
+        Output::Window(WindowMode::Interactive | WindowMode::Tour { .. })
+    ));
     let mut console = render_lab::console::Console::default();
     for line in commands {
         println!("{}", console.execute(&mut engine, &[], &line)?);
@@ -167,7 +168,13 @@ fn main() -> Result<()> {
                 println!("{}   {:.3} ms   inputs {:?}", p.name, p.ms, parents);
             }
         }
-        Output::Window { benchmark } => ui::run(engine, console, benchmark),
+        Output::Window(mode) => {
+            anyhow::ensure!(
+                !matches!(mode, WindowMode::Tour { .. }) || engine.camera_route.is_some(),
+                "this scene has no camera tour"
+            );
+            ui::run(engine, console, mode);
+        }
     }
     Ok(())
 }

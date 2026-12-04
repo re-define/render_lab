@@ -529,7 +529,7 @@ mod tests {
     #[test]
     #[ignore = "requires a Vulkan device"]
     fn buffers_share_aligned_blocks_and_return_ranges_after_drop() -> Result<()> {
-        let gpu = Gpu::open()?;
+        let gpu = Gpu::open(false)?;
         let make = |name, bytes| {
             Buffer::new(
                 &gpu,

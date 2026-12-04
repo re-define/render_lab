@@ -7,6 +7,8 @@ import statistics
 import subprocess
 from pathlib import Path
 
+from trace_stats import distribution, nonnegative, read_jsonl
+
 CELL_METRES = 32
 SECTOR_CELLS = 8
 MIB = 1024 ** 2
@@ -41,39 +43,6 @@ PACING_TIMINGS = (
     "retire_ms", "rhi_ms",
     "tick_to_present_request_ms", "output_readback_ms",
 )
-
-
-def read_jsonl(path):
-    rows = []
-    with path.open(encoding="utf-8-sig") as stream:
-        for line_number, line in enumerate(stream, 1):
-            try:
-                row = json.loads(line)
-            except ValueError as error:
-                raise ValueError(f"{path}:{line_number}: invalid JSON") from error
-            if not isinstance(row, dict):
-                raise ValueError(f"{path}:{line_number}: expected an object")
-            rows.append(row)
-    return rows
-
-
-def nonnegative(value, name):
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
-        raise ValueError(f"invalid {name}: {value!r}")
-    return value
-
-
-def distribution(samples):
-    values = sorted(nonnegative(v, "timing in milliseconds") for v in samples if v is not None)
-    if not values:
-        return {}
-    return {
-        "samples": len(values),
-        "median": round(statistics.median(values), 3),
-        "p95": round(values[math.ceil(0.95 * len(values)) - 1], 3),
-        "p99": round(values[math.ceil(0.99 * len(values)) - 1], 3),
-        "max": round(values[-1], 3),
-    }
 
 
 def relative_position(local, origin, reference):

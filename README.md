@@ -11,7 +11,7 @@ Highlands 用一条 60 秒路线验证原生分区流送、角色跨格和浮动
 ```powershell
 cargo run --release --locked -- --list-experiments
 cargo run --release --locked -- --experiment citadel
-cargo run --release --locked -- --experiment highlands
+cargo run --release --locked -- --experiment highlands --tour --size 1280x720
 cargo run --release --locked -- --experiment citadel --npcs 16 --size 640x360 --warmup 8 --capture target/citadel.png
 ```
 

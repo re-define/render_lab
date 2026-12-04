@@ -1,4 +1,6 @@
 use super::*;
+mod timing;
+use timing::DisplayTiming;
 use vk::{AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as Stage};
 use vk::{
     KhrSurfaceExtensionInstanceCommands, KhrSwapchainExtensionDeviceCommands,
@@ -84,6 +86,7 @@ pub(super) struct Surface {
     extent: [u32; 2],
     pub mode: vk::PresentModeKHR,
     dirty: bool,
+    timing: Option<DisplayTiming>,
 }
 impl Surface {
     pub fn new(g: &Arc<Gpu>, window: isize) -> Result<Self> {
@@ -107,6 +110,7 @@ impl Surface {
                 extent: [0; 2],
                 mode: vk::PresentModeKHR::FIFO,
                 dirty: true,
+                timing: None,
             };
             ensure!(
                 g.instance()
@@ -178,7 +182,18 @@ impl Surface {
             if !self.chain.is_null() {
                 g.dev.queue_wait_idle(g.queues[0])?;
             }
+            let timed = DisplayTiming::supported(g, self.surface).unwrap_or_else(|e| {
+                eprintln!("Display timing surface query unavailable: {e:#}");
+                false
+            });
+            let flags = if timed {
+                vk::SwapchainCreateFlagsKHR::PRESENT_ID_2
+                    | vk::SwapchainCreateFlagsKHR::PRESENT_TIMING_EXT
+            } else {
+                Default::default()
+            };
             let info = vk::SwapchainCreateInfoKHR::builder()
+                .flags(flags)
                 .surface(self.surface)
                 .min_image_count(n)
                 .image_format(format.format)
@@ -195,6 +210,13 @@ impl Surface {
             let chain = g.dev.create_swapchain_khr(&info, None)?;
             g.dev.destroy_swapchain_khr(self.chain, None);
             self.chain = chain;
+            self.timing = if timed {
+                DisplayTiming::new(g, chain)
+                    .map_err(|e| eprintln!("Display timing unavailable: {e:#}"))
+                    .ok()
+            } else {
+                None
+            };
             for sem in self.finished.drain(..) {
                 g.dev.destroy_semaphore(sem, None);
             }
@@ -248,17 +270,42 @@ impl Surface {
             }
         }
     }
-    pub fn present(&mut self, f: Acquired) -> Result<()> {
+    pub fn present(
+        &mut self,
+        f: Acquired,
+        submission: u64,
+        trace: Option<&mut live_trace::Trace>,
+    ) -> Result<()> {
         unsafe {
             let chains = [self.chain];
             let wait = [f.finished];
             let indices = [f.index];
-            let info = vk::PresentInfoKHR::builder()
+            if let (Some(timing), Some(trace)) = (&mut self.timing, trace)
+                && let Err(e) = timing.poll(&self.gpu, self.chain, trace)
+            {
+                eprintln!("Display timing unavailable: {e:#}");
+                self.timing = None;
+            }
+            let mut info = vk::PresentInfoKHR::builder()
                 .swapchains(&chains)
                 .wait_semaphores(&wait)
                 .image_indices(&indices);
+            let request = self.timing.as_ref().and_then(DisplayTiming::request);
+            let ids = [submission];
+            let mut id_info = vk::PresentId2KHR::builder().present_ids(&ids);
+            let mut timing_info;
+            if let Some(req) = request.as_ref() {
+                timing_info =
+                    vk::PresentTimingsInfoEXT::builder().timing_infos(std::slice::from_ref(req));
+                info = info.push_next(&mut id_info).push_next(&mut timing_info);
+            }
             match self.gpu.dev.queue_present_khr(self.gpu.queues[0], &info) {
-                Ok(status) => self.dirty |= status == vk::SuccessCode::SUBOPTIMAL_KHR,
+                Ok(status) => {
+                    if request.is_some() {
+                        self.timing.as_mut().unwrap().submitted();
+                    }
+                    self.dirty |= status == vk::SuccessCode::SUBOPTIMAL_KHR;
+                }
                 Err(vk::ErrorCode::OUT_OF_DATE_KHR) => self.dirty = true,
                 Err(e) => return Err(e.into()),
             }

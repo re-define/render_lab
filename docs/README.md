@@ -6,6 +6,7 @@
 | --- | --- |
 | 一次 tick 如何变成图像？ | [线程与帧流程](architecture/README.md) → [提取](architecture/extraction.md) → [RDG 与 RHI](architecture/render-graph.md) |
 | 场景几何、碰撞区域、GPU 页如何驻留？ | [区域与流送](architecture/entity-resource-streaming.md) · [Highlands 的驻留、长帧与主线程计时](architecture/seamless-large-world.md) · [虚拟资源](algorithms/virtual-resources.md) |
+| 正常窗口的帧率和显示间隔怎么测？ | [Highlands 可见窗口巡游与采样](architecture/seamless-large-world.md#普通窗口的玩家视角采样) |
 | 快速穿越港口时有多少居民真正出现在屏幕上？阴影和跨分区角色连续吗？ | [潮汐港实录、分区与帧时间](windward-reach.md) |
 | 谁决定角色移动、碰撞和姿态？ | [世界与时钟](architecture/world-runtime.md) · [角色运动架构](architecture/character-motion.md) · [动画与物理解算](algorithms/animation-physics.md) |
 | Mover、动画与物理距离通用框架还缺哪些能力？ | [设计缺口、优先级与验收场景](architecture/motion-extensibility.md) |

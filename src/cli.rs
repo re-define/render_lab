@@ -14,10 +14,14 @@ pub struct Options {
     pub output: Output,
 }
 
+pub enum WindowMode {
+    Interactive,
+    Benchmark(usize),
+    Tour { viewport: Option<[u32; 2]> },
+}
+
 pub enum Output {
-    Window {
-        benchmark: Option<usize>,
-    },
+    Window(WindowMode),
     Capture {
         path: PathBuf,
         secondary: Option<PathBuf>,
@@ -38,7 +42,7 @@ pub enum Output {
     },
 }
 
-const USAGE: &str = "render-lab [--list-experiments] [--experiment NAME] [--npcs COUNT] [--scene FILE] [--command COMMAND] [--capture FILE.png [--size WIDTHxHEIGHT] [--warmup FRAMES] [--secondary-capture FILE.png] | --benchmark FRAMES | --record FILE.mp4|FILE.gif [--tour] [--frame-log FILE.jsonl] [--size WIDTHxHEIGHT] [--secondary-record FILE.mp4|FILE.gif] [--secondary-yaw DEGREES] [--duration SEC] [--fps N] [--at SEC COMMAND]]";
+const USAGE: &str = "render-lab [--list-experiments] [--experiment NAME] [--npcs COUNT] [--scene FILE] [--command COMMAND] [--capture FILE.png [--size WIDTHxHEIGHT] [--warmup FRAMES] [--secondary-capture FILE.png] | --tour [--size WIDTHxHEIGHT] | --benchmark FRAMES | --record FILE.mp4|FILE.gif [--tour] [--frame-log FILE.jsonl] [--size WIDTHxHEIGHT] [--secondary-record FILE.mp4|FILE.gif] [--secondary-yaw DEGREES] [--duration SEC] [--fps N] [--at SEC COMMAND]]";
 
 fn image_size(value: OsString) -> Result<[u32; 2]> {
     let text = value.to_str().context("invalid image size")?;
@@ -173,8 +177,8 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>
         "--warmup requires --capture"
     );
     ensure!(
-        size.is_none() || capture.is_some() || !recordings.is_empty(),
-        "--size applies to captured images and recordings"
+        size.is_none() || tour || capture.is_some() || !recordings.is_empty(),
+        "--size requires a capture, recording, or viewport tour"
     );
     ensure!(
         secondary_capture.is_none() || capture.is_some(),
@@ -185,8 +189,12 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>
         "a secondary recording needs a distinct primary recording"
     );
     ensure!(
-        (!tour && frame_log.is_none()) || !recordings.is_empty(),
-        "--tour and --frame-log require --record"
+        frame_log.is_none() || !recordings.is_empty(),
+        "--frame-log requires --record"
+    );
+    ensure!(
+        !tour || (capture.is_none() && benchmark.is_none()),
+        "--tour needs a window or recording"
     );
     if let (Some(log), Some(input)) = (&frame_log, &scene) {
         ensure!(
@@ -216,7 +224,13 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>
         "--at requires --record"
     );
     let output = if capture.is_none() && recordings.is_empty() {
-        Output::Window { benchmark }
+        Output::Window(if let Some(frames) = benchmark {
+            WindowMode::Benchmark(frames)
+        } else if tour {
+            WindowMode::Tour { viewport: size }
+        } else {
+            WindowMode::Interactive
+        })
     } else {
         let defaults = render_lab::recording::CaptureDefaults::load()?;
         let size = size.unwrap_or(defaults.size);
@@ -291,6 +305,20 @@ mod capture_tests {
 
     fn args<'a>(words: &'a [&'a str]) -> impl Iterator<Item = OsString> + 'a {
         words.iter().map(OsString::from)
+    }
+
+    #[test]
+    fn live_tour_uses_the_regular_window() -> Result<()> {
+        let opts = parse(args(&["--tour", "--size", "1280x720"]))?.unwrap();
+        assert!(matches!(
+            opts.output,
+            Output::Window(WindowMode::Tour {
+                viewport: Some([1280, 720])
+            })
+        ));
+        assert!(parse(args(&["--tour", "--benchmark", "60"])).is_err());
+        assert!(parse(args(&["--tour", "--frame-log", "frame.jsonl"])).is_err());
+        Ok(())
     }
 
     #[test]
