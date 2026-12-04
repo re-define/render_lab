@@ -32,7 +32,14 @@ struct Uniform {
 pub(super) fn build(s: &Snapshot, technique: &Restir, cfg: Settings) -> Result<FrameGraph> {
     let surfaces = crate::render::Forward::default().posed_surfaces(s, |_| true)?;
     let layer = technique.prepare_with(s, &surfaces, cfg)?;
-    crate::render::lighting::build(s, surfaces, layer, false)
+    crate::render::lighting::build(
+        s,
+        surfaces,
+        layer,
+        false,
+        technique.uses_shadow_rays(),
+        |_, _, _, _| Ok(()),
+    )
 }
 
 #[derive(Default)]

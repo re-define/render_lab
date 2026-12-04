@@ -215,17 +215,13 @@ impl Technique for LightStack {
     fn build(&self, s: &Snapshot) -> Result<FrameGraph> {
         let surfaces = Forward::default().posed_surfaces(s, |_| true)?;
         let layers = self.layers(s, &surfaces)?;
-        let overlay = self.overlay;
-        build_modules(
+        build(
             s,
-            |g, t| {
-                g.products.instance_visits += surfaces.len();
-                draw_surfaces(g, t, s, surfaces)
-            },
+            surfaces,
             layers,
             self.hdr,
-            |_, _| Ok(()),
-            |g, view| overlay(g, s, view.ids, view.color),
+            self.uses_shadow_rays(s),
+            self.overlay,
         )
     }
 }
@@ -258,20 +254,25 @@ pub fn draw_surfaces(
     }
     draws.emit(g, t, s)
 }
-#[cfg(test)]
-pub fn build(
+pub(crate) fn build(
     s: &Snapshot,
     surfaces: Vec<PosedSurface<'_>>,
     layers: Vec<AddLight<'_>>,
     hdr: bool,
+    shadow_rays: bool,
+    overlay: OverlayFn,
 ) -> Result<FrameGraph> {
     build_modules(
         s,
-        |g, t| draw_surfaces(g, t, s, surfaces),
+        |g, t| {
+            g.products.request_ray_proxies |= shadow_rays;
+            g.products.instance_visits += surfaces.len();
+            draw_surfaces(g, t, s, surfaces)
+        },
         layers,
         hdr,
         |_, _| Ok(()),
-        |_, _| Ok(()),
+        |g, view| overlay(g, s, view.ids, view.color),
     )
 }
 pub fn build_modules(

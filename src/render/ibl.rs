@@ -282,7 +282,15 @@ mod tests {
             let surfaces = crate::render::Forward::default().posed_surfaces(&view, |_| true)?;
             let layer = ibl.prepare(&view, &surfaces)?;
             gpu.execute(
-                crate::render::lighting::build(&view, surfaces, layer, true)?.compile()?,
+                crate::render::lighting::build(
+                    &view,
+                    surfaces,
+                    layer,
+                    true,
+                    ibl.uses_shadow_rays(),
+                    |_, _, _, _| Ok(()),
+                )?
+                .compile()?,
                 &pool,
             )
         };
