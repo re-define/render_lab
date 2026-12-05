@@ -54,7 +54,7 @@ impl World {
             next.rebase_root_components(id, shift)?;
         }
         next.substep_history = history;
-        for row in next.partition.live.values_mut() {
+        for (_, row) in next.partition.live.iter_mut() {
             row.original.local = move_model(row.original.local);
         }
         // glTF cubic triplets contain in tangent, value, out tangent; translate only the value.

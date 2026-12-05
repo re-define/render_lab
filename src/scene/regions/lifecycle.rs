@@ -141,45 +141,133 @@ impl World {
         Ok(actor)
     }
 
-    pub(super) fn hibernate_placement(&mut self, id: Id) -> Result<()> {
-        if !self.entities.contains_key(&id) {
-            return self.destroy_placement(id);
+    fn hibernate_clean_leaves(&mut self, ids: &[Id]) -> bool {
+        let Some(live) = self.partition.live.selected_slice(ids) else {
+            return false;
+        };
+        if self
+            .region_changes
+            .records
+            .range(ids[0]..=ids[ids.len() - 1])
+            .next()
+            .is_some()
+            || !self.entities.discard_plain_leaves_if(ids, |rows| {
+                rows.iter().zip(live).all(|(row, baseline)| {
+                    baseline.members.is_empty() && unchanged_static(row, &baseline.original)
+                })
+            })
+        {
+            return false;
         }
-        let live = self
-            .partition
-            .live
-            .get(&id)
-            .context("missing live placement")?;
-        // A serializer can reject a game component. Keep the live incarnation available for recovery.
-        if let Some(value) = changed(id, live, self)? {
-            Arc::make_mut(&mut self.region_changes).insert(id, value);
-        } else if self.region_changes.records.contains_key(&id) {
-            Arc::make_mut(&mut self.region_changes).remove(&id);
+        self.partition.live.discard_sorted(ids);
+        if !self.partition.actor_owners.is_empty()
+            || !self.partition.blocked.is_empty()
+            || !self.substep_history.is_empty()
+        {
+            for &id in ids {
+                self.clear_row_state(id);
+            }
         }
-        self.retire_placement(id);
-        Ok(())
+        true
     }
 
-    fn retire_placement(&mut self, id: Id) {
-        if let Some(row) = self.partition.live.remove(&id) {
-            // A gameplay edit may already have removed the entity row.
-            if !self.entities.contains_key(&id) {
-                self.entities.touch_proxy(id);
+    /// Stage one ID window at a time. A failed checkpoint leaves that window live;
+    /// windows already committed stay retired. At least one root can progress per tick.
+    pub(super) fn hibernate_placements(
+        &mut self,
+        ids: &[Id],
+        start: Instant,
+        time_budget: Duration,
+    ) -> Result<usize> {
+        debug_assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+        let mut retired = 0;
+        for window in ids.chunk_by(|a, b| {
+            crate::scene::EntityRows::window(*a) == crate::scene::EntityRows::window(*b)
+        }) {
+            if start.elapsed() <= time_budget && self.hibernate_clean_leaves(window) {
+                retired += window.len();
+                continue;
             }
-            for (child, _) in row.members.into_iter().rev() {
-                self.retire_row(child);
+            let mut pending = window;
+            while !pending.is_empty() {
+                if retired > 0 && start.elapsed() > time_budget {
+                    return Ok(retired);
+                }
+                let mut edits = Vec::new();
+                let mut count = 0;
+                for &id in pending {
+                    if count > 0 && start.elapsed() > time_budget {
+                        break;
+                    }
+                    let live = self
+                        .partition
+                        .live
+                        .get(&id)
+                        .context("missing live placement")?;
+                    match changed(id, live, self)? {
+                        // Explicit deletion also invalidates the authored cell's coarse proxy.
+                        Some(None) => break,
+                        Some(Some(saved)) => edits.push((id, Some(saved))),
+                        None if self.region_changes.records.contains_key(&id) => {
+                            edits.push((id, None))
+                        }
+                        None => {}
+                    }
+                    count += 1;
+                }
+                if count == 0 {
+                    self.destroy_placement(pending[0])?;
+                    count = 1;
+                } else {
+                    for (id, saved) in edits {
+                        let changes = Arc::make_mut(&mut self.region_changes);
+                        if let Some(saved) = saved {
+                            changes.insert(id, Some(saved));
+                        } else {
+                            changes.remove(&id);
+                        }
+                    }
+                    let roots = &pending[..count];
+                    let children: Vec<_> = roots
+                        .iter()
+                        .flat_map(|id| {
+                            self.partition.live[id]
+                                .members
+                                .iter()
+                                .rev()
+                                .map(|(child, _)| *child)
+                        })
+                        .collect();
+                    for child in children {
+                        self.retire_row(child);
+                    }
+                    for &id in roots {
+                        self.unlink_row(id);
+                    }
+                    self.partition.live.discard_sorted(roots);
+                    self.entities.discard_sorted(roots);
+                }
+                retired += count;
+                pending = &pending[count..];
             }
         }
-        self.retire_row(id);
+        Ok(retired)
     }
+
     fn retire_row(&mut self, id: Id) {
+        self.unlink_row(id);
+        self.entities.remove(&id);
+    }
+    fn unlink_row(&mut self, id: Id) {
         self.invalidate_region_bindings(id);
+        self.clear_row_state(id);
+    }
+    fn clear_row_state(&mut self, id: Id) {
         self.set_actor_cell(id, None);
         self.partition.blocked.remove(&id);
         if self.substep_history.contains_key(&id) {
             Arc::make_mut(&mut self.substep_history).remove(&id);
         }
-        self.entities.remove(&id);
     }
 
     pub fn destroy_placement(&mut self, id: Id) -> Result<()> {
@@ -201,7 +289,15 @@ impl World {
                 );
             }
         }
-        self.retire_placement(id);
+        if self.partition.live.contains_key(&id) && !self.entities.contains_key(&id) {
+            self.entities.touch_proxy(id);
+        }
+        if let Some(row) = self.partition.live.remove(&id) {
+            for (child, _) in row.members.into_iter().rev() {
+                self.retire_row(child);
+            }
+        }
+        self.retire_row(id);
         Arc::make_mut(&mut self.region_changes).insert(id, None);
         Ok(())
     }
@@ -255,14 +351,11 @@ impl Residency {
         }
         stages.activate = lap();
         let requested_departures = departing.len();
-        let mut hibernated = 0;
-        for id in departing.into_iter().take(row_limit) {
-            if hibernated > 0 && start.elapsed() > time_budget {
-                break;
-            }
-            world.hibernate_placement(id)?;
-            hibernated += 1;
-        }
+        let hibernated = world.hibernate_placements(
+            &departing[..row_limit.min(requested_departures)],
+            start,
+            time_budget,
+        )?;
         stages.hibernate = lap();
         required.retain(|(id, _)| !world.partition.live.contains_key(id));
         Ok(Transitions {

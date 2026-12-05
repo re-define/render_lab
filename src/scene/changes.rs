@@ -273,6 +273,11 @@ impl<'a> IntoIterator for &'a Entities {
 }
 pub(crate) type PriorRaw = (Option<Box<dyn RestorableTyped>>, Option<Value>);
 
+enum RowChange<'a> {
+    Written { previous: Option<&'a Entity> },
+    DiscardStored,
+}
+
 impl Entities {
     /// Raw row edits may change a name or parent. Typed value and local-pose updates preserve this revision.
     pub(crate) fn hierarchy_source(&self) -> &Arc<()> {
@@ -577,10 +582,14 @@ impl Entities {
             self.proxy_edits.touch(id);
         }
     }
-    fn structure_changed(&mut self, id: Id, old: Option<&Entity>) {
+    fn structure_changed(&mut self, id: Id, change: RowChange<'_>) {
         self.hierarchy_revision = self.hierarchy_revision.wrapping_add(1);
         self.touch_proxy(id);
-        let new = self.rows.get(&id);
+        let stored = self.rows.get(&id);
+        let (old, new) = match change {
+            RowChange::Written { previous } => (previous, stored),
+            RowChange::DiscardStored => (stored, None),
+        };
         // Removed rows can include components exported from the typed pool. Only remove
         // IDs actually present in the raw index, and rebuild mixed lists on demand.
         self.mixed_owners.take();
@@ -639,7 +648,12 @@ impl Entities {
         } else {
             self.pool.remove_entity_all(id);
         }
-        self.structure_changed(id, old.as_ref());
+        self.structure_changed(
+            id,
+            RowChange::Written {
+                previous: old.as_ref(),
+            },
+        );
         old
     }
     pub fn remove(&mut self, id: &Id) -> Option<Entity> {
@@ -652,8 +666,60 @@ impl Entities {
         if self.incarnations.contains_key(id) {
             Arc::make_mut(&mut self.incarnations).remove(id);
         }
-        self.structure_changed(*id, Some(&row));
+        self.structure_changed(
+            *id,
+            RowChange::Written {
+                previous: Some(&row),
+            },
+        );
         Some(row)
+    }
+    /// Component-free rendering leaves publish only a structure edit. Drop a page slice
+    /// after its owner verifies its durable baseline, without materializing individual rows.
+    pub(super) fn discard_plain_leaves_if(
+        &mut self,
+        ids: &[Id],
+        unchanged: impl FnOnce(&[Entity]) -> bool,
+    ) -> bool {
+        let Some(rows) = self.rows.selected_slice(ids) else {
+            return false;
+        };
+        if !rows.iter().zip(ids).all(|(row, &id)| {
+            row.components.is_empty() && Self::plain_leaf(row) && !self.pool.has_any_for_entity(id)
+        }) || !unchanged(rows)
+        {
+            return false;
+        }
+        self.remember_highest_id();
+        self.hierarchy_revision = self.hierarchy_revision.wrapping_add(ids.len() as u64);
+        let writes = &mut self.journal.current().writes;
+        for &id in ids {
+            writes.insert((id, Write::Structure));
+            if (regions::FIRST..1u64 << 63).contains(&id) {
+                self.proxy_edits.touch(id);
+            }
+            if self.incarnations.contains_key(&id) {
+                Arc::make_mut(&mut self.incarnations).remove(&id);
+            }
+        }
+        Arc::make_mut(&mut self.rows).discard_sorted(ids);
+        true
+    }
+    /// The residency owner supplies existing roots in ID order. Publish the ordinary
+    /// removal edits first so outstanding extractors observe individual departures.
+    pub(super) fn discard_sorted(&mut self, ids: &[Id]) {
+        self.remember_highest_id();
+        for &id in ids {
+            if self.pool.has_any_for_entity(id) {
+                self.remove(&id);
+            } else {
+                self.structure_changed(id, RowChange::DiscardStored);
+                if self.incarnations.contains_key(&id) {
+                    Arc::make_mut(&mut self.incarnations).remove(&id);
+                }
+            }
+        }
+        Arc::make_mut(&mut self.rows).discard_sorted(ids);
     }
     fn editable_rows(&mut self) -> &mut super::EntityRows {
         self.hierarchy_revision = self.hierarchy_revision.wrapping_add(1);

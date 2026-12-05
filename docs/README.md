@@ -4,6 +4,7 @@
 
 | 要回答的问题 | 从这里读 |
 | --- | --- |
+| 重构已经做了什么，下一步改哪里，怎样验收？ | [重构待办与实施记录](architecture/refactor-progress.md) |
 | 新功能应该由哪个模块管理？ | [模块职责与依赖方向](architecture/README.md#模块职责与依赖方向) |
 | 一次 tick 如何变成图像？ | [线程与帧流程](architecture/README.md) → [提取](architecture/extraction.md) → [RDG 与 RHI](architecture/render-graph.md) |
 | 场景几何、碰撞区域、GPU 页如何驻留？ | [区域与流送](architecture/entity-resource-streaming.md) · [Highlands 的驻留、长帧与主线程计时](architecture/seamless-large-world.md) · [虚拟资源](algorithms/virtual-resources.md) |

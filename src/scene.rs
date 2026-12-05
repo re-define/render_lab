@@ -361,7 +361,7 @@ pub(crate) struct RegionRuntime {
     rebase_hooks: Vec<regions::RebaseRoot>,
     prefab_references: Vec<regions::PrefabReferences>,
     proxy_motion: Vec<regions::ProxyMotion>,
-    live: BTreeMap<Id, regions::LiveRow>,
+    live: entity_rows::IdRows<regions::LiveRow>,
     visual_rows: std::collections::BTreeSet<Id>,
     pub(crate) waiting: bool,
 }

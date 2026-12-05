@@ -969,6 +969,96 @@ fn hibernation_keeps_a_live_incarnation_on_failure_and_drops_transient_state_on_
 }
 
 #[test]
+fn clean_roots_retire_together_and_publish_individual_structure_edits() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let entity = Entity {
+        instance: Some(crate::scene::Instance::new(1, None)),
+        ..Default::default()
+    };
+    let index = WorldIndex::cook(
+        directory.path(),
+        vec![Prototype {
+            mesh: 1,
+            interactive: true,
+            entity,
+        }],
+        (0..4).map(|id| Placement::identified(id, 0, Mat4::IDENTITY)),
+    )?;
+    let mut w = World {
+        regions: Some(Arc::new(index)),
+        ..Default::default()
+    };
+    let mut rt = Residency::open(&w)?.unwrap();
+    settle(&mut rt, &mut w, &[], &[Vec3::ZERO])?;
+    let roots = [FIRST, FIRST + 1, FIRST + 2, FIRST + 3];
+    assert_eq!(w.partition.live.len(), roots.len());
+    let weak = w.weak_placement(FIRST).unwrap();
+    w.set_actor_cell(FIRST, Some([0, 0]));
+    w.partition.blocked.insert(FIRST);
+    Arc::make_mut(&mut w.substep_history).insert(FIRST, ("resting", Mat4::IDENTITY));
+    let snapshot = w.clone();
+    let cursor = w.entities.cursor();
+    assert_eq!(
+        w.hibernate_placements(&roots, Instant::now(), Duration::MAX)?,
+        roots.len()
+    );
+    let edits: BTreeSet<_> = w.entities.changes(&cursor).unwrap().writes().collect();
+    for id in roots {
+        assert!(edits.contains(&(id, crate::scene::changes::Write::Structure)));
+        assert!(snapshot.entities.contains_key(&id));
+        assert!(!w.entities.contains_key(&id));
+    }
+    assert_eq!(weak.resolve(&snapshot), Some(FIRST));
+    assert_eq!(weak.resolve(&w), None);
+    assert_eq!(w.region_actor_cell(FIRST), None);
+    assert!(!w.partition.blocked.contains(&FIRST) && !w.substep_history.contains_key(&FIRST));
+    assert!(w.region_changes.is_empty());
+    Ok(())
+}
+
+#[test]
+fn mixed_hibernation_batch_retries_without_losing_a_neighbor_or_old_snapshot() -> Result<()> {
+    #[derive(Clone)]
+    struct Broken;
+    impl Serialize for Broken {
+        fn serialize<S: serde::Serializer>(&self, _: S) -> std::result::Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("failed batch checkpoint"))
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    let mut w = world(dir.path())?;
+    let mut rt = Residency::open(&w)?.unwrap();
+    settle(&mut rt, &mut w, &[], &[Vec3::ZERO, Vec3::X * 90.])?;
+    let ids = [FIRST, FIRST + 2];
+    let weak = w.weak_placement(FIRST).unwrap();
+    let snapshot = w.clone();
+    w.set_typed_component(FIRST, "test.saved", 9u32);
+    w.set_typed_component(FIRST + 2, "test.bad", Broken);
+    assert!(
+        w.hibernate_placements(&ids, Instant::now(), Duration::MAX)
+            .is_err()
+    );
+    assert!(w.region_changes.is_empty());
+    assert!(ids.iter().all(|id| w.entities.contains_key(id)));
+    w.set_typed_component(FIRST + 2, "test.bad", 3u32);
+    assert_eq!(
+        w.hibernate_placements(&ids, Instant::now(), Duration::MAX)?,
+        2
+    );
+    assert!(ids.iter().all(|id| !w.entities.contains_key(id)));
+    assert_eq!(weak.resolve(&w), None);
+    assert_eq!(weak.resolve(&snapshot), Some(FIRST));
+    settle(&mut rt, &mut w, &[], &[Vec3::ZERO, Vec3::X * 90.])?;
+    assert_eq!(*w.typed_component::<u32>(FIRST, "test.saved")?.unwrap(), 9);
+    assert_eq!(
+        *w.typed_component::<u32>(FIRST + 2, "test.bad")?.unwrap(),
+        3
+    );
+    assert_eq!(weak.resolve(&w), None);
+    Ok(())
+}
+
+#[test]
 fn destruction_while_request_is_in_flight_survives_reopening_the_world() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let save = tempfile::tempdir()?;
@@ -1600,6 +1690,22 @@ fn collision_only_templates_leave_shared_mesh_slots_stable_after_reopening() -> 
 #[test]
 #[ignore = "release benchmark for main-thread hibernation of a 1,000-root interactive sector"]
 fn thousand_placement_sector_hibernation() -> Result<()> {
+    measure_sector_hibernation("unchanged", 1, false, false)
+}
+
+#[test]
+#[ignore = "release benchmark for sparse placement keys and in-flight snapshots"]
+fn sparse_sector_hibernation_with_snapshot() -> Result<()> {
+    measure_sector_hibernation("sparse, snapshot", 97, false, true)?;
+    measure_sector_hibernation("sparse, snapshot, 125 modified", 97, true, true)
+}
+
+fn measure_sector_hibernation(
+    label: &str,
+    stride: u64,
+    checkpoint: bool,
+    hold_snapshot: bool,
+) -> Result<()> {
     let directory = tempfile::tempdir()?;
     let prototype = Entity {
         instance: Some(crate::scene::Instance::new(1, None)),
@@ -1612,15 +1718,16 @@ fn thousand_placement_sector_hibernation() -> Result<()> {
             interactive: true,
             entity: prototype.clone(),
         }],
-        (0..1000).map(|key| Placement::identified(key, 0, Mat4::IDENTITY)),
+        (0..1000).map(|key| Placement::identified(key * stride, 0, Mat4::IDENTITY)),
     )?);
     let mut world = World {
         regions: Some(index.clone()),
         ..Default::default()
     };
+    let roots: Vec<_> = (0..1000).map(|key| FIRST + key * stride).collect();
     let mut times = Vec::new();
     for _ in 0..8 {
-        for id in FIRST..FIRST + 1000 {
+        for &id in &roots {
             world.activate_placement(
                 lifecycle::Activation {
                     id,
@@ -1633,17 +1740,29 @@ fn thousand_placement_sector_hibernation() -> Result<()> {
                 &index,
             )?;
         }
-        let start = Instant::now();
-        for id in FIRST..FIRST + 1000 {
-            world.hibernate_placement(id)?;
+        if checkpoint {
+            for &id in roots.iter().step_by(8) {
+                world.set_typed_component(id, "test.counter", times.len() as u32);
+            }
         }
+        let snapshot = hold_snapshot.then(|| world.clone());
+        let start = Instant::now();
+        let retired = world.hibernate_placements(&roots, start, Duration::MAX)?;
+        assert_eq!(retired, roots.len());
         times.push(start.elapsed().as_secs_f64() * 1000.);
         assert!(world.partition.live.is_empty() && world.entities.is_empty());
-        assert!(world.region_changes.is_empty());
+        assert_eq!(
+            world.region_changes.records.len(),
+            if checkpoint { 125 } else { 0 }
+        );
+        if let Some(snapshot) = snapshot {
+            assert_eq!(snapshot.entities.len(), roots.len());
+            assert_eq!(snapshot.partition.live.len(), roots.len());
+        }
     }
     times.sort_by(f64::total_cmp);
     eprintln!(
-        "Hibernating 1,000 unchanged interactive roots, main thread: median {:.3} ms, max {:.3} ms",
+        "Hibernating 1,000 {label} roots, main thread: median {:.3} ms, max {:.3} ms",
         (times[3] + times[4]) * 0.5,
         times[7]
     );
