@@ -86,7 +86,6 @@ struct Studio {
     resources: Vec<ResourceReport>,
     memory: FrameMemory,
     extent: [u32; 2],
-    presentation: String,
     gpu: String,
     hud: Option<Entity<hud::Hud>>,
     hud_updated: Option<Instant>,
@@ -408,9 +407,6 @@ impl Render for Studio {
                     self.resources = f.resources;
                     self.memory = f.memory;
                     self.extent = f.extent;
-                    if let Some(mode) = f.presentation {
-                        self.presentation = mode;
-                    }
                     self.gpu = f.gpu;
                     self.profile = f.profile;
                     if self.inspector.selected_pass >= self.passes.len() && !self.passes.is_empty()
@@ -794,7 +790,6 @@ pub fn run(mut engine: Engine, console: Console, mode: WindowMode) {
                             resources: vec![],
                             memory: FrameMemory::default(),
                             extent: [0, 0],
-                            presentation: String::new(),
                             gpu: String::new(),
                             hud: None,
                             hud_updated: None,

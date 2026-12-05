@@ -35,7 +35,6 @@ fn main() {
         "regional_vsm_resolve.comp",
         "plain.mesh",
         "alpha_mask.frag",
-        "raster_color.frag",
         "retained_buffer_probe.comp",
         "blend_bins.comp",
         "blend_resolve.comp",
