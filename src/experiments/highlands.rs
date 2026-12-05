@@ -205,35 +205,35 @@ fn build(cfg: Settings, dir: &Path) -> Result<World> {
     )?;
     let meadow_mat = w.spawn(Entity {
         name: "Highland emerald meadow".into(),
-        material: Some(Material {
+        material: Some(Box::new(Material {
             shading: Shading::Custom("Meadow ground".into()),
             base_color: [0.24, 0.42, 0.15, 1.0],
             roughness: 0.93,
             metallic: 0.0,
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     });
     let cliff_mat = w.spawn(Entity {
         name: "Highland granite cliff".into(),
-        material: Some(Material {
+        material: Some(Box::new(Material {
             base_color: [0.80, 0.79, 0.76, 1.0],
             roughness: 0.84,
             metallic: 0.02,
             texture: Some(rock_tex),
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     });
     let plaza_stone = w.spawn(Entity {
         name: "Sanctuary carved limestone".into(),
-        material: Some(Material {
+        material: Some(Box::new(Material {
             base_color: [0.92, 0.89, 0.82, 1.0],
             roughness: 0.74,
             metallic: 0.0,
             texture: Some(rock_tex),
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     });
 
@@ -279,19 +279,19 @@ fn build(cfg: Settings, dir: &Path) -> Result<World> {
     );
     let wood_mat = w.spawn(Entity {
         name: "Ancient conifer bark".into(),
-        material: Some(Material {
+        material: Some(Box::new(Material {
             shading: Shading::Custom("Tree bark".into()),
             base_color: [0.30, 0.21, 0.14, 1.0],
             roughness: 0.90,
             metallic: 0.0,
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     });
     let foliage_mat = |w: &mut World, name: &str, rgb: [f32; 3]| {
         w.spawn(Entity {
             name: name.into(),
-            material: Some(Material {
+            material: Some(Box::new(Material {
                 shading: Shading::Custom("Vegetation pixels".into()),
                 base_color: [rgb[0], rgb[1], rgb[2], 1.0],
                 roughness: 0.88,
@@ -304,7 +304,7 @@ fn build(cfg: Settings, dir: &Path) -> Result<World> {
                     ..Default::default()
                 },
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
         })
     };
@@ -315,33 +315,33 @@ fn build(cfg: Settings, dir: &Path) -> Result<World> {
     let citadel_palette = heritage::spawn_surface_palette(&mut w);
     let monument_pbr = w.spawn(Entity {
         name: "Sanctuary marble & gilded bronze".into(),
-        material: Some(Material {
+        material: Some(Box::new(Material {
             shading: Shading::Pbr,
             base_color: [1.; 4],
             pbr_map: Some(PbrMap::SurfacePalette(citadel_palette)),
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     });
     let monument_toon = w.spawn(Entity {
         name: "Sanctuary imperial jade Toon".into(),
-        material: Some(Material {
+        material: Some(Box::new(Material {
             shading: Shading::Toon,
             base_color: [0.35, 0.92, 0.72, 1.0],
             pbr_map: Some(PbrMap::SurfacePalette(citadel_palette)),
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     });
 
     let harbor_palette = coast::buildings::palette(&mut w);
     let village_mat = w.spawn(Entity {
         name: "Alpine timber, slate & plaster".into(),
-        material: Some(Material {
+        material: Some(Box::new(Material {
             base_color: [1.; 4],
             pbr_map: Some(PbrMap::SurfacePalette(harbor_palette)),
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     });
 
@@ -679,7 +679,7 @@ fn build(cfg: Settings, dir: &Path) -> Result<World> {
     w.spawn(Entity {
         name: "Highland golden-hour sun".into(),
         local: Light::aiming(Vec3::new(-0.36, -0.70, 0.61))?,
-        light: Some(Light::directional([1.0, 0.92, 0.79], 2.55)),
+        light: Some(Box::new(Light::directional([1.0, 0.92, 0.79], 2.55))),
         ..Default::default()
     });
 

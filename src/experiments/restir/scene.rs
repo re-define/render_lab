@@ -177,11 +177,11 @@ pub(in crate::experiments) fn mesh(world: &mut World, name: &str, mesh: Mesh) ->
 pub(super) fn material(world: &mut World, name: &str, rgb: [f32; 3]) -> Id {
     world.spawn(Entity {
         name: name.into(),
-        material: Some(Material {
+        material: Some(Box::new(Material {
             shading: Shading::Pbr,
             base_color: Vec3::from_array(rgb).extend(1.).to_array(),
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     })
 }

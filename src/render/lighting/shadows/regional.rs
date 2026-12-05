@@ -291,7 +291,11 @@ impl ShadowCasters {
         let (&id, sun) = w
             .entities
             .iter()
-            .find(|(_, e)| e.light.is_some_and(|l| l.kind == LightKind::Directional))
+            .find(|(_, e)| {
+                e.light
+                    .as_deref()
+                    .is_some_and(|l| l.kind == LightKind::Directional)
+            })
             .context("missing regional sun")?;
         let world_xf = if sun.parent.is_some() {
             w.transforms()?[&id]

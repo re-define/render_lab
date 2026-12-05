@@ -36,7 +36,7 @@ const MAX_CACHED_HOST_SLABS: usize = 128;
 impl Drop for PooledPage {
     fn drop(&mut self) {
         if let Some(block) = self.block.take() {
-            let mut free = self.permit.owner.free.lock().unwrap();
+            let mut free = self.permit.slabs.free.lock().unwrap();
             if free.len() < MAX_CACHED_HOST_SLABS {
                 free.push(block);
             }
@@ -50,7 +50,7 @@ impl PooledPage {
             "stream range exceeds a physical page"
         );
         let block = permit
-            .owner
+            .slabs
             .free
             .lock()
             .unwrap()
@@ -119,24 +119,76 @@ struct Pending {
     batch: Arc<super::directstorage::Batch>,
     jobs: Vec<ReadJob>,
     file: Arc<Source>,
+    reply: Output,
+    cancel: Arc<AtomicBool>,
 }
 
-/// A package opening has its own identity, even when a newer revision has the same path.
+/// A package opening has its own globally unique identity, even across multiple Streamers.
 pub(super) struct Source {
+    pub id: u64,
     pub first: usize,
     pub path: PathBuf,
 }
+
+impl Source {
+    pub(super) fn new(first: usize, path: PathBuf) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            first,
+            path,
+        }
+    }
+}
+
 pub(super) type Batch = Vec<(Arc<Source>, ReadJob)>;
 
+pub(super) struct DiskBatch {
+    pub jobs: Batch,
+    pub reply: Output,
+    pub cancel: Arc<AtomicBool>,
+}
+
+/// Single shared background page-I/O worker and bounded host slab pool shared across
+/// all `Streamer` instances (Cluster-LOD geometry pages and virtual texture pages).
+pub(super) struct DiskIoService {
+    jobs: mpsc::SyncSender<DiskBatch>,
+    slabs: Arc<PageSlabPool>,
+}
+
+impl DiskIoService {
+    pub(super) fn shared() -> &'static Self {
+        static SERVICE: std::sync::OnceLock<DiskIoService> = std::sync::OnceLock::new();
+        SERVICE.get_or_init(|| {
+            let (jobs, work) = mpsc::sync_channel::<DiskBatch>(1024);
+            std::thread::Builder::new()
+                .name("lab-page-io".into())
+                .spawn(move || run(work))
+                .expect("spawn shared page I/O worker");
+            DiskIoService {
+                jobs,
+                slabs: Arc::new(PageSlabPool::default()),
+            }
+        })
+    }
+
+    pub(super) fn sender(&self) -> mpsc::SyncSender<DiskBatch> {
+        self.jobs.clone()
+    }
+
+    pub(super) fn slabs(&self) -> Arc<PageSlabPool> {
+        self.slabs.clone()
+    }
+}
+
 /// A primary frame posts one bounded group. Native batches stay in flight while more arrive.
-pub(super) fn run(work: mpsc::Receiver<Batch>, send: Output, stop: Arc<AtomicBool>) {
-    let mut readers = BTreeMap::<usize, (std::sync::Weak<Source>, Reader)>::new();
+fn run(work: mpsc::Receiver<DiskBatch>) {
+    let mut readers = BTreeMap::<u64, (std::sync::Weak<Source>, Reader)>::new();
     #[cfg(lab_directstorage)]
     let mut pending = Vec::<Pending>::new();
     #[cfg(lab_directstorage)]
     let mut trim = false;
     loop {
-        let stopping = stop.load(Ordering::Acquire);
         #[cfg(lab_directstorage)]
         {
             let mut i = 0;
@@ -148,14 +200,14 @@ pub(super) fn run(work: mpsc::Receiver<Batch>, send: Output, stop: Arc<AtomicBoo
                     }
                     Ok(true) => {
                         let p = pending.swap_remove(i);
-                        if !stopping {
+                        if !p.cancel.load(Ordering::Acquire) {
                             for (idx, (key, r, _, permit)) in p.jobs.into_iter().enumerate() {
                                 let page = super::directstorage::Page {
                                     batch: p.batch.clone(),
                                     offset: (idx * super::PAGE_BYTES) as u64,
                                     bytes: r.bytes,
                                 };
-                                let _ = send.send((
+                                let _ = p.reply.send((
                                     key,
                                     Ok(Staged {
                                         upload: Upload::Direct(Arc::new(page)),
@@ -168,23 +220,16 @@ pub(super) fn run(work: mpsc::Receiver<Batch>, send: Output, stop: Arc<AtomicBoo
                     Err(e) => {
                         let p = pending.swap_remove(i);
                         eprintln!("DirectStorage batch failed, using file staging: {e:#}");
-                        if !stopping {
+                        if !p.cancel.load(Ordering::Acquire) {
                             readers
-                                .entry(p.file.first)
+                                .entry(p.file.id)
                                 .or_insert_with(|| (Arc::downgrade(&p.file), Reader::default()))
                                 .1
-                                .read_file(&p.file.path, p.jobs, &send);
+                                .read_file(&p.file.path, p.jobs, &p.reply);
                         }
                     }
                 }
             }
-            if stopping && !pending.is_empty() {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-                continue;
-            }
-        }
-        if stopping {
-            break;
         }
         #[cfg(lab_directstorage)]
         let frame = if !pending.is_empty() || trim {
@@ -208,7 +253,7 @@ pub(super) fn run(work: mpsc::Receiver<Batch>, send: Output, stop: Arc<AtomicBoo
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     if active {
-                        stop.store(true, Ordering::Release);
+                        std::thread::sleep(std::time::Duration::from_millis(1));
                         continue;
                     }
                     None
@@ -219,26 +264,35 @@ pub(super) fn run(work: mpsc::Receiver<Batch>, send: Output, stop: Arc<AtomicBoo
         };
         #[cfg(not(lab_directstorage))]
         let frame = work.recv().ok();
-        let Some(jobs) = frame else { break };
+        let Some(disk_batch) = frame else { break };
+        if disk_batch.cancel.load(Ordering::Acquire) {
+            continue;
+        }
         readers.retain(|_, (owner, _)| owner.strong_count() > 0);
         let mut groups = BTreeMap::new();
-        for (file, job) in jobs {
+        for (file, job) in disk_batch.jobs {
             groups
-                .entry((file.first, job.2))
+                .entry((file.id, job.2))
                 .or_insert_with(|| (file, Vec::new()))
                 .1
                 .push(job);
         }
         for ((_, _adapter), (file, mut group)) in groups {
+            if disk_batch.cancel.load(Ordering::Acquire) {
+                break;
+            }
             group.sort_by_key(|job| job.1.offset);
             let mut iter = group.into_iter();
             loop {
+                if disk_batch.cancel.load(Ordering::Acquire) {
+                    break;
+                }
                 let jobs: Vec<_> = iter.by_ref().take(64).collect();
                 if jobs.is_empty() {
                     break;
                 }
                 let reader = &mut readers
-                    .entry(file.first)
+                    .entry(file.id)
                     .or_insert_with(|| (Arc::downgrade(&file), Reader::default()))
                     .1;
                 #[cfg(lab_directstorage)]
@@ -258,6 +312,8 @@ pub(super) fn run(work: mpsc::Receiver<Batch>, send: Output, stop: Arc<AtomicBoo
                                     batch,
                                     jobs,
                                     file: file.clone(),
+                                    reply: disk_batch.reply.clone(),
+                                    cancel: disk_batch.cancel.clone(),
                                 });
                                 trim = true;
                                 continue;
@@ -268,7 +324,7 @@ pub(super) fn run(work: mpsc::Receiver<Batch>, send: Output, stop: Arc<AtomicBoo
                         }
                     }
                 }
-                reader.read_file(&file.path, jobs, &send);
+                reader.read_file(&file.path, jobs, &disk_batch.reply);
             }
         }
     }
@@ -282,7 +338,8 @@ mod tests {
     fn host_page_slab_pool_caps_cached_idle_slabs() {
         let pool = Arc::new(PageSlabPool::default());
         let permit = Arc::new(crate::streaming::Permit {
-            owner: pool.clone(),
+            _owner: Arc::new(()),
+            slabs: pool.clone(),
         });
         let mut live = Vec::with_capacity(MAX_CACHED_HOST_SLABS + 32);
         for _ in 0..(MAX_CACHED_HOST_SLABS + 32) {

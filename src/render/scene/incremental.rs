@@ -173,8 +173,11 @@ impl SceneExtractor {
                     .last_interpolated
                     .iter()
                     .any(|id| !world.substep_history.contains_key(id)));
+        let assets_changed = !Arc::ptr_eq(&self.last_asset_meshes, &world.assets.meshes)
+            || !Arc::ptr_eq(&self.last_asset_clusters, &world.assets.clusters);
         if !self.pending_visual
             && !interp_dirty
+            && !assets_changed
             && edits.is_empty()
             && poses.peek().is_none()
             && previous.stats == ExtractionStats::default()
@@ -183,6 +186,38 @@ impl SceneExtractor {
         }
         let mut scene = previous.as_ref().clone();
         scene.stats = ExtractionStats::default();
+        let next_pooled = if assets_changed {
+            use crate::assets::registry::{ASSET_CLUSTER_BASE, ASSET_MESH_BASE};
+            let meshes = Arc::make_mut(&mut scene.meshes);
+            let mut pooled = BTreeMap::new();
+            for (h, mesh) in world.assets.meshes.iter() {
+                let key = MeshId(ASSET_MESH_BASE | h.bits());
+                let reused = meshes
+                    .get(&key)
+                    .filter(|asset| Arc::ptr_eq(&asset.mesh, mesh))
+                    .cloned()
+                    .unwrap_or_else(|| Arc::new(MeshAsset::from_mesh(mesh.clone())));
+                pooled.insert(key, reused);
+            }
+            for (h, cluster) in world.assets.clusters.iter() {
+                let key = MeshId(ASSET_CLUSTER_BASE | h.bits());
+                let reused = meshes
+                    .get(&key)
+                    .filter(|asset| Arc::ptr_eq(&asset.mesh, &cluster.mesh))
+                    .cloned()
+                    .unwrap_or_else(|| Arc::new(MeshAsset::from_cluster(cluster)));
+                pooled.insert(key, reused);
+            }
+            // Insert newly added pooled meshes before leaf_edits checks new rows, while
+            // keeping removed pooled meshes present until leaf_edits finishes inspecting
+            // evicted instances.
+            for (key, asset) in &pooled {
+                meshes.insert(*key, asset.clone());
+            }
+            Some(pooled)
+        } else {
+            None
+        };
         let mut visited = Visits::default();
         let structural: BTreeSet<_> = edits
             .iter()
@@ -201,6 +236,20 @@ impl SceneExtractor {
             if rebind || !self.apply_leaf_edits(world, &structural, &mut scene)? {
                 return Ok(None);
             }
+        }
+        if let Some(pooled) = next_pooled {
+            use crate::assets::registry::{
+                ASSET_CLUSTER_BASE, ASSET_MESH_BASE, ASSET_NAMESPACE_MASK,
+            };
+            let meshes = Arc::make_mut(&mut scene.meshes);
+            meshes.retain(|id, _| {
+                !matches!(
+                    id.0 & ASSET_NAMESPACE_MASK,
+                    ASSET_MESH_BASE | ASSET_CLUSTER_BASE
+                ) || pooled.contains_key(id)
+            });
+            self.last_asset_meshes = world.assets.meshes.clone();
+            self.last_asset_clusters = world.assets.clusters.clone();
         }
         visited.extend(&structural);
         let mut updates = TransformEdits::default();
@@ -565,7 +614,10 @@ impl SceneExtractor {
                 visited.insert(id);
                 let value = self.light(
                     id,
-                    world.entities[&id].light.context("missing indexed light")?,
+                    *world.entities[&id]
+                        .light
+                        .as_deref()
+                        .context("missing indexed light")?,
                 )?;
                 if scene.lights.entry(id) != value.as_ref() {
                     edits.push((id, value));
@@ -609,10 +661,10 @@ mod pose_tests {
             })
             .collect();
         let skin = world.spawn(Entity {
-            skin: Some(Skin {
+            skin: Some(Box::new(Skin {
                 joints: joints.clone(),
                 inverse_bind: vec![Mat4::IDENTITY; joints.len()],
-            }),
+            })),
             ..Default::default()
         });
         for _ in 0..2 {

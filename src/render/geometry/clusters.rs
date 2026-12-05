@@ -13,7 +13,6 @@ use std::{
 pub mod archive;
 mod bvh;
 pub(crate) mod count_visible;
-pub(crate) use bvh::MixedHierarchy;
 mod foliage;
 mod gpu;
 pub mod paging;

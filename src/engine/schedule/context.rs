@@ -26,7 +26,10 @@ pub(super) trait StagedBatch: Send + Sync {
 }
 
 pub(super) trait UndoBatch: Send + Sync {
-    fn restore(self: Box<Self>, world: &mut World);
+    fn restore(&mut self, world: &mut World);
+    fn clear_entries(&mut self);
+    fn value_type_id(&self) -> TypeId;
+    fn into_any(self: Box<Self>) -> Box<dyn Any + Send + Sync>;
 }
 
 struct TypedBatch<T> {
@@ -36,7 +39,7 @@ struct TypedBatch<T> {
 
 enum PreviousTyped<T> {
     Absent,
-    Typed(Arc<T>),
+    Typed(T),
     Raw(Value),
 }
 
@@ -46,14 +49,14 @@ struct UndoTypedBatch<T> {
 }
 
 impl<T: Clone + Serialize + Send + Sync + 'static> UndoBatch for UndoTypedBatch<T> {
-    fn restore(self: Box<Self>, world: &mut World) {
-        for (id, prev) in self.entries.into_iter().rev() {
+    fn restore(&mut self, world: &mut World) {
+        for (id, prev) in self.entries.drain(..).rev() {
             match prev {
                 PreviousTyped::Absent => world.remove_typed_component(id, self.key),
                 PreviousTyped::Raw(val) => {
                     world.set_setting_if_present(id, self.key, val);
                 }
-                PreviousTyped::Typed(arc) => {
+                PreviousTyped::Typed(value) => {
                     if !world.entities.rows.contains_key(&id) {
                         continue;
                     }
@@ -73,7 +76,7 @@ impl<T: Clone + Serialize + Send + Sync + 'static> UndoBatch for UndoTypedBatch<
                     let rows = Arc::make_mut(&mut world.entities.rows);
                     let col = world.entities.pool.column_mut::<T>(self.key, rows);
                     let existed = col.contains(id);
-                    col.restore_arc(id, arc);
+                    col.restore_value(id, value);
                     if !existed {
                         world.entities.clear_mixed_owners();
                         world.entities.sync_signature(id);
@@ -91,6 +94,15 @@ impl<T: Clone + Serialize + Send + Sync + 'static> UndoBatch for UndoTypedBatch<
                 }
             }
         }
+    }
+    fn clear_entries(&mut self) {
+        self.entries.clear();
+    }
+    fn value_type_id(&self) -> TypeId {
+        TypeId::of::<T>()
+    }
+    fn into_any(self: Box<Self>) -> Box<dyn Any + Send + Sync> {
+        self
     }
 }
 
@@ -127,27 +139,9 @@ impl<T: Clone + Serialize + Send + Sync + 'static> StagedBatch for TypedBatch<T>
             c.components += len;
         }
         let Some(undo_out) = undo else {
-            let mut binding_dirty = false;
-            let mut slow_entries: Vec<(Id, T, bool)> = Vec::new();
-            let mut updated_ids: Vec<Id> = Vec::with_capacity(len);
-            if let Some(col) = world.entities.pool.column_mut_existing::<T>(self.key) {
-                for (id, value, binding) in self.entries {
-                    match col.upsert_existing_in_place(id, value) {
-                        Ok(()) => {
-                            if binding {
-                                binding_dirty = true;
-                            }
-                            updated_ids.push(id);
-                        }
-                        Err(value) => slow_entries.push((id, value, binding)),
-                    }
-                }
-                world
-                    .entities
-                    .record_typed_value_batch(self.key, updated_ids.into_iter());
-            } else {
-                slow_entries = self.entries;
-            }
+            let (mut binding_dirty, slow_entries) = world
+                .entities
+                .apply_typed_existing_in_place(self.key, self.entries);
             for (id, value, binding) in slow_entries {
                 if world.set_typed_if_present(id, self.key, value, false) && binding {
                     binding_dirty = true;
@@ -160,24 +154,24 @@ impl<T: Clone + Serialize + Send + Sync + 'static> StagedBatch for TypedBatch<T>
         };
 
         let started = capture.as_ref().map(|_| Instant::now());
-        let mut revert_entries = Vec::with_capacity(len);
+        let mut batch = undo_out.take_typed_batch::<T>(self.key, len);
         let mut binding_dirty = false;
         let mut slow_entries: Vec<(Id, T, bool)> = Vec::new();
         if let Some(col) = world.entities.pool.column_mut_existing::<T>(self.key) {
             for (id, value, binding) in self.entries {
                 match col.upsert_existing_capturing(id, value) {
-                    Ok(prior_arc) => {
+                    Ok(prior) => {
                         if binding {
                             binding_dirty = true;
                         }
-                        revert_entries.push((id, PreviousTyped::Typed(prior_arc)));
+                        batch.entries.push((id, PreviousTyped::Typed(prior)));
                     }
                     Err(value) => slow_entries.push((id, value, binding)),
                 }
             }
             world
                 .entities
-                .record_typed_value_batch(self.key, revert_entries.iter().map(|&(id, _)| id));
+                .record_typed_value_batch(self.key, batch.entries.iter().map(|&(id, _)| id));
         } else {
             slow_entries = self.entries;
         }
@@ -199,15 +193,15 @@ impl<T: Clone + Serialize + Send + Sync + 'static> StagedBatch for TypedBatch<T>
                 world.entities.clear_raw_owners();
             }
             let rows = Arc::make_mut(&mut world.entities.rows);
-            let prior_arc = world
+            let prior = world
                 .entities
                 .pool
                 .column_mut::<T>(self.key, rows)
                 .upsert_capturing(id, value);
-            if prior_arc.is_none() {
+            if prior.is_none() {
                 world.entities.clear_mixed_owners();
             }
-            let existed = prior_arc.is_some() || prior_raw.is_some();
+            let existed = prior.is_some() || prior_raw.is_some();
             if !existed {
                 world.entities.sync_signature(id);
             }
@@ -223,30 +217,29 @@ impl<T: Clone + Serialize + Send + Sync + 'static> StagedBatch for TypedBatch<T>
             if binding {
                 binding_dirty = true;
             }
-            let prev = if let Some(arc) = prior_arc {
-                PreviousTyped::Typed(arc)
+            let prev = if let Some(val) = prior {
+                PreviousTyped::Typed(val)
             } else if let Some(raw) = prior_raw {
                 PreviousTyped::Raw(raw)
             } else {
                 PreviousTyped::Absent
             };
-            revert_entries.push((id, prev));
+            batch.entries.push((id, prev));
         }
         if binding_dirty {
             world.binding_changed(self.key);
         }
-        let recorded = revert_entries.len();
+        let recorded = batch.entries.len();
         if recorded > 0 {
-            undo_out.push(Undo::TypedBatch(Box::new(UndoTypedBatch {
-                key: self.key,
-                entries: revert_entries,
-            })));
+            undo_out.push(Undo::TypedBatch(batch));
             if let (Some(total), Some(started)) = (capture, started) {
                 *total += started.elapsed();
             }
             if let Some(c) = counts {
                 c.undo_records += recorded;
             }
+        } else {
+            undo_out.recycle_typed_batch(batch);
         }
     }
 }
@@ -270,10 +263,45 @@ pub(super) struct UndoArena {
     prior_history: Vec<(Id, (&'static str, Mat4))>,
     prior_history_map: Option<Arc<crate::scene::SubstepHistory>>,
     spare_history: Option<Arc<crate::scene::SubstepHistory>>,
+    spare_typed: std::collections::HashMap<TypeId, Vec<Box<dyn Any + Send + Sync>>>,
 }
 impl UndoArena {
+    fn take_typed_batch<T: Send + Sync + 'static>(
+        &mut self,
+        key: &'static str,
+        capacity: usize,
+    ) -> Box<UndoTypedBatch<T>> {
+        if let Some(bucket) = self.spare_typed.get_mut(&TypeId::of::<T>())
+            && let Some(raw) = bucket.pop()
+        {
+            let mut batch = raw.downcast::<UndoTypedBatch<T>>().unwrap();
+            batch.key = key;
+            batch.entries.clear();
+            if batch.entries.capacity() < capacity {
+                batch.entries.reserve(capacity - batch.entries.len());
+            }
+            return batch;
+        }
+        Box::new(UndoTypedBatch {
+            key,
+            entries: Vec::with_capacity(capacity),
+        })
+    }
+    fn recycle_typed_batch(&mut self, mut batch: Box<dyn UndoBatch>) {
+        batch.clear_entries();
+        let bucket = self.spare_typed.entry(batch.value_type_id()).or_default();
+        if bucket.len() < 4 {
+            bucket.push(batch.into_any());
+        }
+    }
     pub fn clear(&mut self) {
-        self.records.clear();
+        let mut records = std::mem::take(&mut self.records);
+        for record in records.drain(..) {
+            if let Undo::TypedBatch(batch) = record {
+                self.recycle_typed_batch(batch);
+            }
+        }
+        self.records = records;
         self.poses.clear();
         self.prior_history.clear();
         if let Some(mut old) = self.prior_history_map.take()
@@ -346,9 +374,17 @@ impl UndoArena {
         }
     }
     pub fn rollback(&mut self, world: &mut World) {
-        for record in self.records.drain(..).rev() {
-            record.restore(world, &self.poses);
+        let mut records = std::mem::take(&mut self.records);
+        for record in records.drain(..).rev() {
+            match record {
+                Undo::TypedBatch(mut batch) => {
+                    batch.restore(world);
+                    self.recycle_typed_batch(batch);
+                }
+                other => other.restore(world, &self.poses),
+            }
         }
+        self.records = records;
         self.poses.clear();
     }
     fn capture(&mut self, world: &World, ids: impl Iterator<Item = Id>) -> std::ops::Range<usize> {
@@ -407,7 +443,7 @@ impl Undo {
                     world.remove_typed_component(id, key);
                 }
             }
-            Self::TypedBatch(batch) => batch.restore(world),
+            Self::TypedBatch(mut batch) => batch.restore(world),
             Self::Other(revert) => revert(world),
         }
     }

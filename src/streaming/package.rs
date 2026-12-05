@@ -27,6 +27,7 @@ impl Part {
     }
 }
 const INDEX_BYTES: u64 = 64 * 1024 * 1024;
+#[derive(Clone)]
 pub struct Package {
     pub path: PathBuf,
     pub parts: Vec<Part>,

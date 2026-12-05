@@ -39,8 +39,8 @@ impl World {
         id: Id,
         key: &'static str,
     ) -> Result<Option<Cow<'_, T>>> {
-        if let Some(arc) = self.entities.pool.get_arc::<T>(key, id)? {
-            return Ok(Some(Cow::Borrowed(arc.as_ref())));
+        if let Some(value) = self.entities.pool.get::<T>(key, id)? {
+            return Ok(Some(Cow::Borrowed(value)));
         }
         match self.entities.get(&id) {
             Some(row) => row.components.read_raw(key),

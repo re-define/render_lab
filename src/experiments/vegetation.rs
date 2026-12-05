@@ -33,10 +33,8 @@ pub(super) const WIND_SYSTEM: SceneModule = SceneModule {
     },
 };
 pub(super) use crate::assets::foliage as generate;
-mod karst;
 mod landscape;
 pub(in crate::experiments) mod library;
-pub mod streaming;
 pub(crate) use crate::render::clusters::plant::{
     AtmospherePreset as Preset, BrickRaster, DEFAULT_SUN_DIRECTION as SUN_DIRECTION,
     FoliageMode as Mode, PLANT_SETTING as SETTING, PlantSettings as Settings, WindSystem as Wind,
@@ -184,7 +182,7 @@ fn material(
 ) -> Id {
     world.spawn(Entity {
         name: name.into(),
-        material: Some(Material {
+        material: Some(Box::new(Material {
             ink: false,
             surface: Default::default(),
             alpha_mode: Default::default(),
@@ -203,7 +201,7 @@ fn material(
                 },
                 ..Default::default()
             },
-        }),
+        })),
         ..Default::default()
     })
 }
@@ -253,19 +251,19 @@ fn environment(world: &mut World, preset: Preset) -> Result<()> {
     world.spawn(Entity {
         name: "Late afternoon sun".into(),
         local: Light::aiming(SUN_DIRECTION)?,
-        light: Some(Light {
+        light: Some(Box::new(Light {
             angular_radius_degrees: 0.27,
             ..Light::directional([1., 0.84, 0.63], 1.85)
-        }),
+        })),
         ..Default::default()
     });
     world.spawn(Entity {
         name: "Cool sky fill".into(),
         local: Light::aiming(Vec3::new(-0.4, -0.8, 0.3))?,
-        light: Some(Light {
+        light: Some(Box::new(Light {
             sky_fraction: 0.78,
             ..Light::directional([0.53, 0.70, 1.], 0.42)
-        }),
+        })),
         ..Default::default()
     });
     world.spawn(Entity {

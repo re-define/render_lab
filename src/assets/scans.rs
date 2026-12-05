@@ -17,7 +17,7 @@ pub(crate) fn spawn(w: &mut World, id: &str) -> Result<(Id, Id)> {
     let arm = tex(w, "arm")?;
     let material = w.spawn(Entity {
         name: format!("{id} scanned surface"),
-        material: Some(Material {
+        material: Some(Box::new(Material {
             shading: Shading::Pbr,
             base_color: [1.; 4],
             texture: Some(color),
@@ -29,7 +29,7 @@ pub(crate) fn spawn(w: &mut World, id: &str) -> Result<(Id, Id)> {
                 ..Default::default()
             },
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     });
     Ok((mesh, material))

@@ -35,11 +35,16 @@ pub(super) enum Context {}
 impl Context {
     pub fn evaluate(
         &self,
-        _: &vulkanalia::Device,
         _: vk::CommandBuffer,
         _: [(&Image, ImageDesc); 4],
         _: crate::rdg::Dlss,
     ) -> Result<()> {
+        match *self {}
+    }
+    pub fn mark_submitted(&self, _: &[u64]) {
+        match *self {}
+    }
+    pub fn collect_retired(&self, _: &Gpu, _: &queues::Timelines) -> Result<()> {
         match *self {}
     }
 }
@@ -98,13 +103,14 @@ mod native {
         ) -> u32;
         fn lab_ngx_evaluate(
             context: *mut c_void,
+            feature_inout: *mut *mut c_void,
             cmd: vk::CommandBuffer,
             images: *const NgxImage,
             hdr: u32,
             reset: u32,
             jitter: *const f32,
         ) -> u32;
-        fn lab_ngx_release_feature(context: *mut c_void);
+        fn lab_ngx_release_handle(handle: *mut c_void);
         fn lab_ngx_close(context: *mut c_void);
     }
 
@@ -216,10 +222,13 @@ mod native {
                 state: Mutex::new(State {
                     session: Some(Session {
                         pointer,
+                        handles: Vec::new(),
                         _request: self,
                         _device: owner,
                     }),
-                    config: None,
+                    active: None,
+                    retired: Vec::new(),
+                    last_retire: Vec::new(),
                 }),
                 descriptors,
                 retirement,
@@ -236,9 +245,15 @@ mod native {
         hdr: bool,
     }
 
+    struct FeatureHandle(NonNull<c_void>);
+    // Access to SDK handles is serialized by ApiCall; retirement releases them on the RHI thread.
+    unsafe impl Send for FeatureHandle {}
+
     struct State {
         session: Option<Session>,
-        config: Option<Config>,
+        active: Option<(Config, FeatureHandle)>,
+        retired: Vec<(Vec<u64>, FeatureHandle)>,
+        last_retire: Vec<u64>,
     }
 
     pub(crate) struct Context {
@@ -249,6 +264,7 @@ mod native {
 
     struct Session {
         pointer: NonNull<c_void>,
+        handles: Vec<FeatureHandle>,
         _request: Request,
         _device: Arc<device::DeviceOwner>,
     }
@@ -257,6 +273,9 @@ mod native {
     impl super::lifecycle::Close for Session {
         fn close(self) {
             unsafe {
+                for handle in self.handles {
+                    lab_ngx_release_handle(handle.0.as_ptr());
+                }
                 lab_ngx_close(self.pointer.as_ptr());
             }
         }
@@ -265,7 +284,6 @@ mod native {
     impl Context {
         pub fn evaluate(
             &self,
-            device: &vulkanalia::Device,
             cmd: vk::CommandBuffer,
             images: [(&Image, ImageDesc); 4],
             pass: crate::rdg::Dlss,
@@ -283,13 +301,20 @@ mod native {
                 output: images[3].1.extent,
                 hdr: pass.hdr,
             };
-            let changed = state.config != Some(config);
-            unsafe {
-                if changed && state.config.is_some() {
-                    device.device_wait_idle()?;
-                    lab_ngx_release_feature(pointer);
-                    state.config = None;
+            let changed = state.active.as_ref().map(|(c, _)| *c) != Some(config);
+            let mut feature_ptr = if changed {
+                if let Some((_, old)) = state.active.take() {
+                    let target = state.last_retire.clone();
+                    state.retired.push((target, old));
                 }
+                null_mut()
+            } else {
+                state
+                    .active
+                    .as_ref()
+                    .map_or(null_mut(), |(_, h)| h.0.as_ptr())
+            };
+            unsafe {
                 let images = images.map(|(image, desc)| NgxImage {
                     image: image.raw,
                     view: image.view,
@@ -301,6 +326,7 @@ mod native {
                 self.descriptors.bind(cmd);
                 let code = lab_ngx_evaluate(
                     pointer,
+                    &mut feature_ptr,
                     cmd,
                     images.as_ptr(),
                     u32::from(pass.hdr),
@@ -308,12 +334,54 @@ mod native {
                     pass.jitter.as_ptr(),
                 );
                 if code != 1 {
-                    state.config = None;
-                    device.device_wait_idle()?;
-                    lab_ngx_release_feature(pointer);
+                    if let Some(old) = state.active.take().map(|(_, h)| h) {
+                        let target = state.last_retire.clone();
+                        state.retired.push((target, old));
+                    } else if let Some(ptr) = NonNull::new(feature_ptr) {
+                        let target = state.last_retire.clone();
+                        state.retired.push((target, FeatureHandle(ptr)));
+                    }
                     status(code, "DLSS evaluation")?;
                 }
-                state.config = Some(config);
+                if changed {
+                    let handle = NonNull::new(feature_ptr)
+                        .context("NGX did not return a DLSS feature handle")?;
+                    state.active = Some((config, FeatureHandle(handle)));
+                }
+            }
+            Ok(())
+        }
+
+        pub fn mark_submitted(&self, retire: &[u64]) {
+            let mut state = self.state.lock().unwrap();
+            state.last_retire.clear();
+            state.last_retire.extend_from_slice(retire);
+        }
+
+        pub fn collect_retired(&self, gpu: &Gpu, timelines: &queues::Timelines) -> Result<()> {
+            let mut state = self.state.lock().unwrap();
+            if state.retired.is_empty() {
+                return Ok(());
+            }
+            let mut ready = Vec::new();
+            let mut keep = Vec::new();
+            for (target, handle) in state.retired.drain(..) {
+                let done = target.is_empty() || timelines.ready(gpu, &target)?;
+                if done {
+                    ready.push(handle);
+                } else {
+                    keep.push((target, handle));
+                }
+            }
+            state.retired = keep;
+            drop(state);
+            if !ready.is_empty() {
+                let _guard = ApiCall::enter()?;
+                for handle in ready {
+                    unsafe {
+                        lab_ngx_release_handle(handle.0.as_ptr());
+                    }
+                }
             }
             Ok(())
         }
@@ -321,7 +389,14 @@ mod native {
 
     impl Drop for Context {
         fn drop(&mut self) {
-            if let Some(session) = self.state.get_mut().unwrap().session.take() {
+            let state = self.state.get_mut().unwrap();
+            if let Some(mut session) = state.session.take() {
+                if let Some((_, active)) = state.active.take() {
+                    session.handles.push(active);
+                }
+                for (_, retired) in state.retired.drain(..) {
+                    session.handles.push(retired);
+                }
                 self.retirement.close(session);
             }
         }

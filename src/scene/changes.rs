@@ -318,6 +318,36 @@ impl Entities {
             }
         }
     }
+    /// Update already-present typed values inline and record journal/dirty marks with zero
+    /// intermediate ID buffer allocation; returns `(binding_dirty, slow_entries)`.
+    pub(crate) fn apply_typed_existing_in_place<T: Clone + Serialize + Send + Sync + 'static>(
+        &mut self,
+        key: &'static str,
+        entries: Vec<(Id, T, bool)>,
+    ) -> (bool, Vec<(Id, T, bool)>) {
+        let Some(col) = self.pool.column_mut_existing::<T>(key) else {
+            return (false, entries);
+        };
+        let mut binding_dirty = false;
+        let mut slow = Vec::new();
+        let writes = &mut self.journal.current().writes;
+        let kind = Write::TypedValue(key);
+        for (id, value, binding) in entries {
+            match col.upsert_existing_in_place(id, value) {
+                Ok(()) => {
+                    if binding {
+                        binding_dirty = true;
+                    }
+                    writes.insert((id, kind));
+                    if !self.rows.is_dirty(id) {
+                        Arc::make_mut(&mut self.rows).mark_dirty(id);
+                    }
+                }
+                Err(value) => slow.push((id, value, binding)),
+            }
+        }
+        (binding_dirty, slow)
+    }
     pub fn has_component(&self, id: Id, key: &str) -> bool {
         self.pool.contains(key, id)
             || self
@@ -636,11 +666,14 @@ impl Entities {
             self.journal.write(id, Write::Component(key));
         }
     }
-    const LEAF_SIMULATION_KEYS: [&'static str; 4] = [
+    const LEAF_ALLOWED_KEYS: [&'static str; 7] = [
         super::MOTION_POLICY,
         crate::movement::linear::LINEAR_BODY,
         crate::physics::ANGULAR_BODY,
         crate::physics::COLLIDER,
+        crate::render::lighting::shadows::RECEIVER_ONLY,
+        crate::scene::regions::REGIONAL_HLOD,
+        super::HIDDEN,
     ];
     pub(crate) fn plain_leaf(e: &Entity) -> bool {
         let Entity {
@@ -668,7 +701,7 @@ impl Entities {
         (instance.is_some() || light.is_some() || components.contains_key(crate::physics::COLLIDER))
             && components
                 .keys()
-                .all(|k| Self::LEAF_SIMULATION_KEYS.contains(&k.as_str()))
+                .all(|k| Self::LEAF_ALLOWED_KEYS.contains(&k.as_str()))
             && mesh.is_none()
             && surface_vertices.is_none()
             && geometry_assets.is_none()
@@ -725,7 +758,7 @@ impl Entities {
         }
         let writes = &mut self.journal.current().writes;
         writes.insert((id, Write::Structure));
-        for key in Self::LEAF_SIMULATION_KEYS {
+        for key in Self::LEAF_ALLOWED_KEYS {
             let before = old.is_some_and(|e| e.components.contains_key(key));
             let after = new.is_some_and(|e| e.components.contains_key(key));
             if before || after {
@@ -923,13 +956,13 @@ impl World {
     /// Update an existing light, validating its new world-space direction before either edit commits.
     pub fn set_light_instance(&mut self, id: Id, light: Light, local: Mat4) -> Result<()> {
         let entity = self.entities.get(&id).context("missing light entity")?;
-        let old = entity.light.context("entity has no light")?;
+        let old = *entity.light.as_deref().context("entity has no light")?;
         let parent_model = entity
             .parent
             .map_or(Ok(Mat4::IDENTITY), |p| self.world_transform(p))?;
         light.validate(parent_model * local)?;
         if old != light {
-            self.entities.edit(id, Write::Light).unwrap().light = Some(light);
+            self.entities.edit(id, Write::Light).unwrap().light = Some(Box::new(light));
         }
         self.set_local(id, local)
     }
@@ -1003,7 +1036,7 @@ impl World {
             self.entities
                 .edit(id, Write::Material)
                 .unwrap()
-                .material_instance = Some(next);
+                .material_instance = Some(Box::new(next));
         }
         Ok(())
     }
@@ -1011,11 +1044,11 @@ impl World {
         let old = self
             .entities
             .get(&id)
-            .and_then(|e| e.material.as_ref())
+            .and_then(|e| e.material.as_deref())
             .context("missing material entity")?;
         if old != &material {
             material.validate(self)?;
-            self.entities.edit(id, Write::Material).unwrap().material = Some(material);
+            self.entities.edit(id, Write::Material).unwrap().material = Some(Box::new(material));
         }
         Ok(())
     }

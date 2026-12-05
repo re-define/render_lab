@@ -3,7 +3,7 @@ use crate::{
     render::{MaterialPrograms, geometry::vertex_matrix, post},
     scene::{Entity, Id, World},
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use glam::{Mat4, Vec3};
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -115,7 +115,9 @@ impl Camera {
         let mut hi = -lo;
         for (id, e) in &world.entities {
             if let Some(i) = &e.instance {
-                let mesh = world.entities[&i.mesh].mesh.as_ref().unwrap();
+                let mesh = world
+                    .resolve_mesh(i.mesh)
+                    .context("missing instance mesh")?;
                 let palette = joint_palette(world, e, &transforms);
                 for (k, &v) in mesh.positions.iter().enumerate() {
                     let p = vertex_matrix(mesh, k, transforms[id], palette.as_deref())?

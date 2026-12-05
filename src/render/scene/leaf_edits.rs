@@ -66,21 +66,24 @@ impl SceneExtractor {
             let new = if let Some(e) = entity {
                 let slot = self.transforms.insert_leaf(id, e)?;
                 scene.stats.transforms_updated += 1;
-                e.instance.as_ref().map(|_| {
-                    Arc::new(RenderInstance::from_entity(
-                        &world.entities,
-                        e,
-                        &self.transforms.rows[slot],
-                        world.entities.incarnation(id),
-                        None,
-                        Mat4::IDENTITY,
-                    ))
-                })
+                e.instance
+                    .as_ref()
+                    .filter(|_| !world.entities.has_component(id, crate::scene::HIDDEN))
+                    .map(|_| {
+                        Arc::new(RenderInstance::from_entity(
+                            &world.entities,
+                            e,
+                            &self.transforms.rows[slot],
+                            world.entities.incarnation(id),
+                            None,
+                            Mat4::IDENTITY,
+                        ))
+                    })
             } else {
                 None
             };
             let old_light = old.is_some_and(|(_, light, _)| light);
-            let light = entity.and_then(|e| e.light);
+            let light = entity.and_then(|e| e.light.as_deref().copied());
             if old_light || light.is_some() {
                 self.dependencies.light_count -= usize::from(old_light);
                 self.dependencies.light_count += usize::from(light.is_some());
@@ -311,7 +314,7 @@ mod tests {
 
         // The observed collider key does not make an unrelated light structural for this reader.
         w.spawn(Entity {
-            light: Some(Light::point([1.; 3], 1., 5.)),
+            light: Some(Box::new(Light::point([1.; 3], 1., 5.))),
             ..Default::default()
         });
         assert!(!snap(&mut observer, &w)?.stats.full_rebuild);
@@ -337,7 +340,7 @@ mod tests {
         let mut light = Light::point([1.; 3], 2., 12.);
         light.enabled = false;
         let lamp = w.spawn(Entity {
-            light: Some(light),
+            light: Some(Box::new(light)),
             ..Default::default()
         });
         let disabled = snap(&mut x, &w)?;
@@ -347,7 +350,7 @@ mod tests {
         let light = Light::point([1.; 3], 4., 10.);
         let child = w.spawn(Entity {
             parent: Some(lamp),
-            light: Some(light),
+            light: Some(Box::new(light)),
             ..Default::default()
         });
         let active = snap(&mut x, &w)?;

@@ -30,12 +30,12 @@ pub(crate) fn spawn_material(
 ) -> Id {
     w.spawn(Entity {
         name: name.into(),
-        material: Some(Material {
+        material: Some(Box::new(Material {
             base_color: [color[0], color[1], color[2], 1.],
             metallic: metal,
             roughness: rough,
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     })
 }
@@ -50,7 +50,7 @@ pub(crate) fn spawn_solid_material(
 ) -> Id {
     w.spawn(Entity {
         name: name.into(),
-        material: Some(Material {
+        material: Some(Box::new(Material {
             shading,
             base_color: [rgb[0], rgb[1], rgb[2], 1.],
             metallic,
@@ -61,7 +61,7 @@ pub(crate) fn spawn_solid_material(
                 ..Default::default()
             },
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     })
 }

@@ -142,21 +142,14 @@ impl DisplayLayers {
             InkFilter::Explicit => (2, 0),
             InkFilter::Authored => (3, 0),
         };
-        let mut bindings = vec![
+        let bindings = vec![
             (self.ids, Access::ComputeSample),
             (self.depth, Access::ComputeSample),
             (self.color, Access::ComputeReadWrite),
             (self.objects, Access::ComputeRead),
         ];
-        let mut params = Vec::<u32>::with_capacity(8);
-        let shader: &'static [u8] = if let Some(depth) = g.products.occluding_depth {
-            bindings.push((depth, Access::ComputeSample));
-            params.push(0); // Align the uvec2 extent after five descriptor indices.
-            crate::render::spirv!("outline_occluded.comp")
-        } else {
-            crate::render::spirv!("outline_image.comp")
-        };
-        params.extend([
+        let shader: &'static [u8] = crate::render::spirv!("outline_image.comp");
+        let params = [
             w,
             h,
             width.to_bits(),
@@ -164,7 +157,7 @@ impl DisplayLayers {
             id as u32,
             (id >> 32) as u32,
             mode,
-        ]);
+        ];
         g.pass_in(
             PassPhase::Overlay,
             if mode == 1 {

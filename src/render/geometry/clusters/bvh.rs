@@ -11,7 +11,6 @@ pub(super) const NONE: u32 = u32::MAX;
 pub(super) const GROUP_RESIDENT: u32 = 256;
 mod shadow_roots;
 mod voxels;
-pub(crate) use voxels::Hierarchy as MixedHierarchy;
 
 #[derive(Copy, Clone, Pod, Zeroable)]
 #[repr(C)]

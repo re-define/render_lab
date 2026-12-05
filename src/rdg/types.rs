@@ -233,6 +233,13 @@ pub struct TileCopy {
     pub extent: [u32; 2],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ImportedBufferCopy {
+    pub src: Resource,
+    pub dst: Resource,
+    pub bytes: usize,
+}
+
 #[derive(Clone, Debug)]
 pub enum Op {
     Draw {
@@ -257,10 +264,8 @@ pub enum Op {
         image: Resource,
         spans: Arc<[TileCopy]>,
     },
-    CopyImportedBuffer {
-        src: Resource,
-        dst: Resource,
-        bytes: usize,
+    CopyImportedBuffers {
+        copies: Vec<ImportedBufferCopy>,
     },
     ReadPixels {
         image: Resource,
@@ -377,8 +382,11 @@ impl Op {
                 let sources: BTreeSet<_> = spans.iter().map(|s| s.source).collect();
                 out.extend(sources.into_iter().map(|r| (r, Access::CopySrc)));
             }
-            Self::CopyImportedBuffer { src, dst, .. } => {
-                out.extend([(src, Access::CopySrc), (dst, Access::CopyDst)])
+            Self::CopyImportedBuffers { ref copies } => {
+                for c in copies {
+                    out.push((c.src, Access::CopySrc));
+                    out.push((c.dst, Access::CopyDst));
+                }
             }
             Self::ReadPixels { image, buffer } => {
                 out.extend([(image, Access::CopySrc), (buffer, Access::CopyDst)])

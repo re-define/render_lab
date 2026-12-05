@@ -42,10 +42,10 @@ fn terrain() -> Result<World> {
         ..Default::default()
     });
     let material = world.spawn(Entity {
-        material: Some(Material {
+        material: Some(Box::new(Material {
             base_color: [0.2, 0.62, 0.51, 1.],
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     });
     world.spawn(Entity {
@@ -141,10 +141,10 @@ fn different_assets_share_one_frontier_and_cluster_list() -> Result<()> {
         ..Default::default()
     });
     let paint = world.spawn(Entity {
-        material: Some(Material {
+        material: Some(Box::new(Material {
             shading: Shading::Toon,
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     });
     for i in 0..70 {
@@ -225,11 +225,11 @@ fn occlusion_history_recovers_after_camera_move() -> Result<()> {
         ..Default::default()
     });
     let paint = world.spawn(Entity {
-        material: Some(Material {
+        material: Some(Box::new(Material {
             shading: Shading::Toon,
             base_color: [1., 0.25, 0.05, 1.],
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     });
     world.spawn(Entity {
@@ -326,12 +326,12 @@ fn dragon_farm_scene() -> Result<World> {
     });
     let jade = w.spawn(Entity {
         name: "Jade PBR".into(),
-        material: Some(Material {
+        material: Some(Box::new(Material {
             base_color: [0.12, 0.49, 0.35, 1.],
             metallic: 0.17,
             shading: Shading::Pbr,
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     });
     for z in 0..6 {
@@ -375,11 +375,11 @@ fn dragon_farm_scene() -> Result<World> {
     });
     let clay = w.spawn(Entity {
         name: "Orange toon".into(),
-        material: Some(Material {
+        material: Some(Box::new(Material {
             base_color: [0.97, 0.24, 0.035, 1.],
             shading: Shading::Toon,
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     });
     w.spawn(Entity {
@@ -502,14 +502,14 @@ fn cooked_skin_preserves_blended_and_unweighted_vertices_and_bindings() -> Resul
         ..Default::default()
     });
     let skin = w.spawn(Entity {
-        skin: Some(Skin {
+        skin: Some(Box::new(Skin {
             joints: vec![a, b],
             inverse_bind: vec![Mat4::IDENTITY; 2],
-        }),
+        })),
         ..Default::default()
     });
     let material = w.spawn(Entity {
-        material: Some(Material::default()),
+        material: Some(Box::new(Material::default())),
         ..Default::default()
     });
     let actor = w.spawn(Entity {

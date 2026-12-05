@@ -271,6 +271,7 @@ impl Gpu {
                     mf.mesh_shader,
                     v12.buffer_device_address,
                     v12.timeline_semaphore,
+                    v12.host_query_reset,
                     v13.dynamic_rendering,
                     v13.synchronization2,
                 ]
@@ -447,7 +448,8 @@ impl Gpu {
                 let mut v12 = vk::PhysicalDeviceVulkan12Features::builder()
                     .shader_buffer_int64_atomics(buffer_atomic64)
                     .buffer_device_address(true)
-                    .timeline_semaphore(true);
+                    .timeline_semaphore(true)
+                    .host_query_reset(true);
                 let mut v13 = vk::PhysicalDeviceVulkan13Features::builder()
                     .dynamic_rendering(true)
                     .synchronization2(true);

@@ -6,7 +6,9 @@ mod feedback;
 mod policy;
 pub(crate) mod settings;
 pub(crate) use feedback::FeedbackSink;
-use feedback::{PRIORITY_MASK, Reports};
+#[cfg(test)]
+use feedback::PRIORITY_MASK;
+use feedback::Reports;
 pub use policy::StreamStats;
 use policy::{Admission, Metrics, RefinementDependencies};
 mod package;
@@ -22,7 +24,6 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
-    thread,
     time::Instant,
 };
 
@@ -173,7 +174,8 @@ impl Drop for Page {
 }
 /// One owner reference per admitted page, including evicted uploads still held by a GPU frame.
 struct Permit {
-    owner: Arc<disk::PageSlabPool>,
+    _owner: Arc<()>,
+    slabs: Arc<disk::PageSlabPool>,
 }
 struct Staged {
     upload: Upload,
@@ -216,6 +218,7 @@ pub(crate) enum PageBinding {
 /// Immutable selection. Dropping a selection or unsubmitted frame releases its copy permits.
 pub(crate) struct Selection {
     pub issued_reads: usize,
+    #[cfg(test)]
     pub generation: u64,
     pub parts: Vec<Option<Binding>>,
     pub bindings: Vec<PageBinding>,
@@ -243,8 +246,10 @@ pub struct Streamer {
     waiting: BTreeMap<usize, (usize, u64, Instant)>,
     last_visible: Vec<usize>,
     minimum: BTreeMap<usize, u32>,
-    permits: Arc<disk::PageSlabPool>,
-    jobs: mpsc::SyncSender<disk::Batch>,
+    permits: Arc<()>,
+    slabs: Arc<disk::PageSlabPool>,
+    jobs: mpsc::SyncSender<disk::DiskBatch>,
+    reply: mpsc::Sender<(Key, Result<Staged, String>)>,
     results: mpsc::Receiver<(Key, Result<Staged, String>)>,
     host_only: bool,
     retry_after: BTreeMap<Key, u64>,
@@ -312,10 +317,7 @@ impl Streamer {
                     roots.insert(part.root.clone());
                 }
             }
-            let file = Arc::new(disk::Source {
-                first: parts.len(),
-                path: package.path,
-            });
+            let file = Arc::new(disk::Source::new(parts.len(), package.path));
             sources.extend((0..package.parts.len()).map(|i| (file.clone(), file.first + i)));
             parts.extend(package.parts.into_iter().map(Some));
         }
@@ -323,19 +325,16 @@ impl Streamer {
             (1..=feedback::MAX_UNITS).contains(&parts.len()),
             "invalid stream part count"
         );
-        let (jobs, work) = mpsc::sync_channel::<disk::Batch>(budget.in_flight.max(256));
-        let (send, results) = mpsc::channel();
+        let io = disk::DiskIoService::shared();
+        let (reply, results) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
-        let stop = cancelled.clone();
-        thread::Builder::new()
-            .name("lab-page-io".into())
-            .spawn(move || disk::run(work, send, stop))?;
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Ok(Self {
             io_rows: (0..parts.len()).map(|i| (i, i)).collect(),
             next_io: parts.len(),
             sources,
-            permits: Default::default(),
+            permits: Arc::new(()),
+            slabs: io.slabs(),
             host_only: false,
             retry_after: Default::default(),
             frame: 0,
@@ -356,7 +355,8 @@ impl Streamer {
             metrics: Default::default(),
             waiting: Default::default(),
             minimum: Default::default(),
-            jobs,
+            jobs: io.sender(),
+            reply,
             results,
             feedback: Default::default(),
             last_error: None,
@@ -369,12 +369,23 @@ impl Streamer {
         packages: &[(&Package, Option<usize>)],
         parents: Vec<Vec<usize>>,
     ) -> Result<()> {
+        self.replace_packages(packages, Some(parents))
+    }
+
+    pub(crate) fn replace_packages(
+        &mut self,
+        packages: &[(&Package, Option<usize>)],
+        parents: Option<Vec<Vec<usize>>>,
+    ) -> Result<()> {
         let count = packages.iter().map(|(p, _)| p.parts.len()).sum::<usize>();
-        ensure!(
-            count <= feedback::MAX_UNITS && parents.len() == count,
-            "invalid refinement directory"
-        );
-        let deps = RefinementDependencies::new(parents)?;
+        ensure!(count <= feedback::MAX_UNITS, "invalid stream directory");
+        let deps = match parents {
+            Some(parents) => {
+                ensure!(parents.len() == count, "invalid refinement directory");
+                Some(RefinementDependencies::new(parents)?)
+            }
+            None => None,
+        };
         let mut parts = Vec::with_capacity(count);
         let mut sources = Vec::with_capacity(count);
         let mut rows = BTreeMap::new();
@@ -390,10 +401,7 @@ impl Streamer {
                     sources.push(self.sources[old].clone());
                 }
             } else {
-                let file = Arc::new(disk::Source {
-                    first: next_io,
-                    path: package.path.clone(),
-                });
+                let file = Arc::new(disk::Source::new(next_io, package.path.clone()));
                 next_io = next_io
                     .checked_add(package.parts.len())
                     .context("stream source identifier overflow")?;
@@ -445,9 +453,17 @@ impl Streamer {
         self.sources = sources;
         self.next_io = next_io;
         self.parts = parts;
-        self.dependencies = Some(deps);
+        self.dependencies = deps;
         self.admission = None;
         Ok(())
+    }
+    pub(crate) fn staged_copy_count(&self) -> usize {
+        self.pages
+            .values()
+            .filter(|p| {
+                p.page.stage.is_some() && p.ticket.as_ref().and_then(Weak::upgrade).is_none()
+            })
+            .count()
     }
     pub(crate) fn select(
         &mut self,
@@ -702,7 +718,8 @@ impl Streamer {
                 range,
                 adapter,
                 Arc::new(Permit {
-                    owner: self.permits.clone(),
+                    _owner: self.permits.clone(),
+                    slabs: self.slabs.clone(),
                 }),
             ));
         }
@@ -715,7 +732,15 @@ impl Streamer {
                     (file.clone(), ((*io, key.1, key.2), range, adapter, permit))
                 })
                 .collect();
-            if self.jobs.try_send(batch).is_ok() {
+            if self
+                .jobs
+                .try_send(disk::DiskBatch {
+                    jobs: batch,
+                    reply: self.reply.clone(),
+                    cancel: self.cancelled.clone(),
+                })
+                .is_ok()
+            {
                 for (k, n) in submitted {
                     self.pending.insert(k);
                     self.metrics.read(k, n);
@@ -797,6 +822,7 @@ impl Streamer {
         self.metrics.finish();
         Selection {
             issued_reads: (self.metrics.stats.reads - prior_reads) as usize,
+            #[cfg(test)]
             generation: self.pool,
             bindings,
             parts,
@@ -831,15 +857,6 @@ impl Streamer {
         }
     }
 
-    /// Most recent merged primary and secondary feedback for physical-cache admission.
-    pub(crate) fn priority(&self, unit: usize) -> u32 {
-        self.admission
-            .as_ref()
-            .and_then(|(d, _)| d.get(&unit))
-            .copied()
-            .unwrap_or(0)
-            & PRIORITY_MASK
-    }
     pub fn set_cache_frames(&mut self, frames: u64) {
         self.cache_frames = frames;
     }
@@ -1064,8 +1081,10 @@ mod tests {
                     .graph()
                     .passes
                     .iter()
-                    .find_map(|pass| match pass.op {
-                        Op::CopyImportedBuffer { src, dst, .. } => Some((src, dst)),
+                    .find_map(|pass| match &pass.op {
+                        Op::CopyImportedBuffers { copies } => {
+                            copies.first().map(|c| (c.src, c.dst))
+                        }
                         _ => None,
                     })
                     .context("missing upload after culling")?;
@@ -1380,6 +1399,77 @@ mod tests {
                 break;
             }
             ensure!(start.elapsed().as_secs() < 4, "no I/O error");
+            std::thread::yield_now();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn replace_packages_preserves_resident_leases_across_incremental_add() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let a = make(&dir.path().join("vt_a.pages"), 11)?;
+        let b = make(&dir.path().join("vt_b.pages"), 22)?;
+        let mut s = Streamer::new(a.clone(), Budget::default())?;
+        s.set_minimum(0, 1)?;
+        let pool = select(&mut s).generation;
+        let start = Instant::now();
+        let lease = loop {
+            let v = select(&mut s);
+            if let Some((_, ticket)) = v.copies.first() {
+                ticket.lease.complete.store(true, Ordering::Release);
+                break ticket.lease.clone();
+            }
+            ensure!(start.elapsed().as_secs() < 5, "initial page did not arrive");
+            std::thread::yield_now();
+        };
+        // Incrementally append package b while preserving package a at index 0.
+        s.replace_packages(&[(&a, Some(0)), (&b, None)], None)?;
+        let v = select(&mut s);
+        assert_eq!(v.generation, pool);
+        assert_eq!(v.parts.len(), 2);
+        assert_eq!(v.parts[0].unwrap().level, 1);
+        assert_eq!(v.copies.len(), 0);
+        assert!(Arc::ptr_eq(&lease, &s.pages[&(0, 1, 0)].page.lease));
+        Ok(())
+    }
+
+    #[test]
+    fn fair_budget_arbitration_prevents_vt_starvation_under_unit_budget() -> Result<()> {
+        use crate::render::{Camera, FrameGraph, Snapshot};
+        let dir = tempfile::tempdir()?;
+        let mut cluster = Streamer::new(
+            make(&dir.path().join("cluster.pages"), 1)?,
+            Budget::default(),
+        )?;
+        let mut vt = Streamer::new(make(&dir.path().join("vt.pages"), 2)?, Budget::default())?;
+        cluster.set_minimum(0, 1)?;
+        vt.set_minimum(0, 1)?;
+        let mut s = Snapshot::new(
+            &crate::scene::World::demo(),
+            Camera::default(),
+            [1, 1],
+            Default::default(),
+        )?;
+        s.stream_limits.read_pages = 1;
+        s.stream_limits.copy_pages = 1;
+        // Simulate pending VT demand so select_stream reserves a fair turn for the second streamer.
+        let mut cluster_got = false;
+        let mut vt_got = false;
+        let start = Instant::now();
+        loop {
+            let mut g = FrameGraph::new([1, 1]);
+            let c_view = g.bind_stream(&mut cluster, &s);
+            let v_view = g.bind_stream(&mut vt, &s);
+            assert!(g.residency.stream_reads <= 1 && c_view.uploads + v_view.uploads <= 1);
+            for (_, ticket) in g.residency.upload_sources.values() {
+                ticket.lease.complete.store(true, Ordering::Release);
+            }
+            cluster_got |= c_view.parts[0].unwrap().level == 1;
+            vt_got |= v_view.parts[0].unwrap().level == 1;
+            if cluster_got && vt_got {
+                break;
+            }
+            ensure!(start.elapsed().as_secs() < 5, "starved under unit budget");
             std::thread::yield_now();
         }
         Ok(())

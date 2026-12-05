@@ -6,12 +6,12 @@
 
 | 优先级 | 核心主题 | 涉及模块 |
 | --- | --- | --- |
-| **P0** | 完成（或清理）半迁移的 `WorldAssets` 与 RLRP v3 依赖管理，消除 `VisualStream` 注入网格实体导致的每扇区日志失效，瘦身 `Entity` 巨型结构体 | `scene` · `scene::regions` · `assets` · `import` |
-| **P0** | 治理大世界 RSS 泄漏与主线程尖峰：~~`EntityRows` 空组不回收与 `incarnations` 锁存~~（✅）、~~`regions::changed()` JSON 序列化脏检查~~（✅）、~~`rebase_regions()` 全量克隆 `World`~~（✅）；剩余 `Schedule` 子步 `UndoArena` 逐实体 `Arc::new` | `scene` · `scene::regions` · `engine` |
-| **P0** | RDG 开放 Storage Image 写入，消除 DLSS 3× 与 Compute 体素 2× 全屏缓冲↔图像拷贝 | `rdg` · `render::post` · `render::geometry` · `rhi` |
-| **P0** | 将核心引擎能力从 `experiments/` 内化至核心层（场景装配 `composition`、ReSTIR、UAF 运行时宿主、卡通/水面/植被基础模块），并废弃 `forest_stream` 平行管线 | `experiments` · `render::lighting` · `animation` |
-| **P0** | 统一四套割裂流送池；~~修复 `Streamer::select` $O(N)$ 扫描、`disk.rs` 错退 panic 与 `retire.rs` 每帧仅退役 8 页的显存滞留~~（✅） | `streaming` · `rhi` · `render::pipeline` |
-| **P1** | 消除渲染/RHI 热点串行与卡顿：~~`SurfaceRecords`/`motion::Table` $O(S^2)$ 地址去重~~（✅）、~~`SkinBatches`/`accel::gather` 缺 `buffer_ranges`~~（✅）、~~`outline.rs` 每帧重传静态边~~（✅）、~~`prepare.rs` 精确字节震荡~~（✅）、~~`heap.rs` 逐描述符写入~~（✅）；剩余 `ngx.rs` `device_wait_idle`、`slot.rs` 尾部描述符失效 | `render` · `rhi` |
+| **P0** | ~~完成 `WorldAssets` 与 RLRP v3 依赖管理生产接入，消除 `VisualStream` 每扇区日志失效，瘦身 `Entity` 结构体~~（✅ 已完成） | `scene` · `scene::regions` · `assets` · `import` |
+| **P0** | ~~治理大世界 RSS 泄漏与主线程尖峰：`EntityRows` 空组回收与 `incarnations` 分轨、`regions::changed()` 零 JSON 脏检查、`rebase_regions()` 就地平移、`Schedule` 子步 `UndoArena` 零 `Arc::new` 热路径~~（✅ 已完成） | `scene` · `scene::regions` · `engine` |
+| **P0** | RDG 开放 Storage Image 写入，消除 DLSS 3× 与 Compute 体素 2× 全屏缓冲↔图像拷贝（下轮推进） | `rdg` · `render::post` · `render::geometry` · `rhi` |
+| **P0** | 将核心引擎能力从 `experiments/` 内化至核心层（场景装配 `composition`、ReSTIR、UAF 运行时宿主、卡通/水面/植被基础模块，下轮推进）；~~废弃 `forest_stream` 平行管线~~（✅） | `experiments` · `render::lighting` · `animation` |
+| **P0** | ~~统一流送磁盘服务与预算仲裁、增量 VT 注册、批量拷页，修复 `Streamer::select` $O(N)$ 扫描、`disk.rs` 错退 panic 与 `retire.rs` 慢速退役~~（✅ 已完成） | `streaming` · `rhi` · `render::pipeline` |
+| **P1** | 消除渲染/RHI 热点串行与卡顿：~~`SurfaceRecords`/`motion::Table` $O(S^2)$ 地址去重、`SkinBatches`/`accel::gather` `buffer_ranges`、`outline.rs` 常驻边、`prepare.rs` 容量迟滞、`heap.rs` 批量写入、`ngx.rs` `device_wait_idle`、`present.rs` 同步停顿、合并查询池读回~~（✅）；剩余 `slot.rs` 尾部描述符失效 | `render` · `rhi` |
 | **P1** | 拆分 `movement` 与 `physics` 循环职责，升级刚体接触求解器（摆脱盒体退化为胶囊及单轮单点求解），将 VSM 纳入 `FrameLighting` 修复着色后乘暗与固定太阳方向 | `movement` · `physics` · `render::lighting` |
 | **P1** | 增量提取支持簇/蒙皮增删并停止因未注册组件触发全量重建；~~修复 `console.rs` `lod`/`lodview` 全世界降级~~（✅）；剩余 `ui.rs` 在 `Render::render` 内推进模拟 | `render::scene` · `console` · `ui` |
 | **P2** | 强化 RDG 调度缓存（先裁剪再缓存、零拷贝共享模板、避免 `expanded_uses` 展开页表）、去除多处双视图硬编码、修复 FreeFly TAA 误重置、清理 `config`/`cli`/`audio`/`recording`/`build.rs` 工程债 | `rdg` · `rhi` · `render` · `config` · `build.rs` |
@@ -20,15 +20,15 @@
 
 ## 1. `scene`（ECS 存储、`Entity`、`TypedPool`、变更日志）
 
-- **P0 · `WorldAssets` 尚未接入生产链路**：[src/scene.rs](../../src/scene.rs) 与 [src/assets/registry.rs](../../src/assets/registry.rs) 定义了 5 类带代数资产池 `WorldAssets`，但 `World::assets` 带有 `#[serde(skip)]`，目前仅在单元测试中被读写；`Entity`、`import.rs`、`VisualStream` 与渲染提取仍把网格、纹理、材质、蒙皮和动画存作普通实体行。**方向**：补齐序列化/内容摘要回填并将资产实体逐步迁移至 `AssetHandle<T>`，避免长期维护两套并行的资产模型。
-- **P0 · `Entity` 巨型结构体拉低 16 KiB 块密度并在 `LiveRow` 中双倍占内存**：[src/scene.rs](../../src/scene.rs) 的 `Entity` 内联 19 个字段（含未装箱的 `MaterialDefinition`、`MaterialInstance`、`Skin`、`Light`、`Instance` 与 10 个 `Option<Arc<...>>`），单行约 650–800 字节，导致 16 KiB `Chunk<Entity>` 仅能容纳约 20–25 个实体（而非设计的 64）；同时 `RegionRuntime::live`（[src/scene/regions.rs](../../src/scene/regions.rs)）为每个活动放置克隆完整 `Entity` 作为 `original` 基线，产生 2× 内存开销。**方向**：将冷资产/材质载荷移入 `WorldAssets` 或稀疏 `TypedPool` 列，让 `Entity` 回归紧凑的变换/层级/实例头。
+- **P0 · ~~`WorldAssets` 接入生产链路~~（✅ 视觉扇区与簇网格已接入）**：[src/assets/registry.rs](../../src/assets/registry.rs) 已扩展 `ClusterMesh` 池并分配独立高位命名空间（`ASSET_MESH_BASE = 0xb000...`、`ASSET_CLUSTER_BASE = 0xe000...`）；[src/scene/regions/visual.rs](../../src/scene/regions/visual.rs) 与 [src/render/scene/incremental.rs](../../src/render/scene/incremental.rs) 已全面接入 `WorldAssets` 增量同步（保留旧资源实体反序列化兼容）。
+- **P0 · ~~`Entity` 巨型结构体瘦身~~（✅ 已完成：736 B → ≤ 288 B）**：[src/scene.rs](../../src/scene.rs) 已将 4 个冷重字段（`material`、`material_instance`、`light`、`skin`）装箱为 `Option<Box<T>>`，`Chunk<Entity>::CAPACITY` 由 21 提升至 54 且完全兼容旧 JSON 存档往返。
 - **P0 · ~~`EntityRows` 元数据与 `incarnations` 单调增长（大世界 RSS 爬升根因之一）~~（✅ 已修复）**：[src/scene/entity_rows.rs](../../src/scene/entity_rows.rs) 已实现 `free_groups` 空组回收复用与 `maybe_shrink_index()` 分片负载缩容，[src/scene/changes.rs](../../src/scene/changes.rs) 已拆分 `highest_global_id` 与 `highest_regional_id` 避免区域摆放 ID 锁存全局 `incarnations`。
 - **P1 · `TypedPool` + `ComponentSet` 双轨存储与日志失效陷阱**：`Entities::clone()` 重置 `journal` 身份，任何克隆后替换 `World` 的操作（`import`、`rebase_regions`、`reconfigure_world`）都迫使下游提取全量重建；`get_mut()` / `values_mut()`（`editable_rows()`）会将类型化组件降级回 JSON `ComponentSet` 并作废 `journal` 与 `proxy_edits`；`TypedPool::has_any_for_entity` / `entity_keys`（[src/scene/pool.rs](../../src/scene/pool.rs)）每次签名或序列化都线性扫描全部列槽位。**方向**：为每实体维护活跃列位图，逐步淘汰核心引擎组件的 JSON 双轨存根，以就地事务编辑替代克隆替换。
 
 ## 2. `scene::regions`（大世界分区驻留、包格式、浮动原点）
 
-- **P0 · RLRP v3 依赖表与 `PackageDependencyManager` 尚未接入实际流送**：[src/scene/regions/pack.rs](../../src/scene/regions/pack.rs) 实现了带内容依赖表的 RLRP v3 与加载/取消/提交事务管理器，但 [src/scene/regions/archive.rs](../../src/scene/regions/archive.rs) 仍固定调用 v1/v2 的 `pack::encode()` / `pack::decode()`，且 `Residency` 与 `VisualStream` 均未实例化 `PackageDependencyManager`。**方向**：将其接入 `WorldIndex` 与 `WorldAssets`，取代 `VisualStream` 私有的实体注入逻辑。
-- **P0 · `VisualStream` 绕过 `WorldAssets` 且每次扇区进出都作废 ECS 日志**：[src/scene/regions/visual.rs](../../src/scene/regions/visual.rs) 在主线程与 I/O 线程各维护一套私有资产缓存，加载扇区时向 `world.entities` 写入 `ASSET_BASE | handle` 的带 `mesh: Some(...)` 实体。因为 `Entities::plain_leaf()` 判定其为非纯叶行，`structure_changed()` 会在**每一个远景视觉扇区加载与卸载时调用 `journal.invalidate()`**，强迫 `SceneExtractor` 全量重建；卸载时还逐行调用 `remove()` 而非整块丢弃。**方向**：视觉扇区网格通过 `WorldAssets` 或渲染侧句柄发布，不再写入 `World::entities`。
+- **P0 · ~~RLRP v3 依赖表与 `PackageDependencyManager` 接入实际流送~~（✅ 已完成）**：[src/scene/regions/archive.rs](../../src/scene/regions/archive.rs) 已切换为 `pack::decode_with_deps`，[src/scene/regions.rs](../../src/scene/regions.rs) 的 `Residency::service_pages` 已接入 `PackageDependencyManager`（`begin_load`/`commit_load`/`cancel_load`/`unload`）。
+- **P0 · ~~`VisualStream` 绕过 `WorldAssets` 与每扇区作废 ECS 日志~~（✅ 已修复）**：[src/scene/regions/visual.rs](../../src/scene/regions/visual.rs) 移除私有缓存与假网格实体，直接向 `WorldAssets` 发布网格并通过 `discard_batch` 卸载；[src/scene/changes.rs](../../src/scene/changes.rs) 将 `RECEIVER_ONLY`/`REGIONAL_HLOD`/`HIDDEN` 纳入 `plain_leaf`，视觉扇区装卸全程保持 `Entities::journal` 有效与增量提取。
 - **P0 · ~~休眠与存档脏检查依赖完整 JSON 序列化比对~~（✅ 已修复）**：[src/scene/regions.rs](../../src/scene/regions.rs) 与 [src/scene/regions/prefab.rs](../../src/scene/regions/prefab.rs) 已改为 `unchanged_fields` + `unchanged_with_pool` 结构化与 `TypedPool::raw_json` 零序列化快路径，未修改预制体成员跳过 `export_entity()`。
 - **P0 · ~~`rebase_regions()` 整世界深克隆造成 RSS 翻倍~~（✅ 已修复）**：[src/scene/regions/origin.rs](../../src/scene/regions/origin.rs) 在无自定义可失败 `rebase_hooks` 时执行就地平移，并通过 `Entities::shift_animation_tracks()` 避开 `get_mut()` 降级与日志重置（保留自定义 hook 的原子回滚护栏）。
 - **P1 · ~~全局双线程 I/O 队列不可取消，滞留暂存预算~~（✅ 已修复）**：[src/scene/regions/io.rs](../../src/scene/regions/io.rs) 与 [src/scene/regions/staging.rs](../../src/scene/regions/staging.rs) 已接入原子取消令牌并在 `visual.rs` / `coarse.rs` 中取消越界任务，短路读盘、LZ4 与 SHA-256 并即刻返还预算。
@@ -42,7 +42,7 @@
 
 ## 4. `engine`（主循环、调度器、渲染管线交接、地图切换）
 
-- **P0 · `Schedule` 子步回滚在热路径逐实体 `Arc::new`（✅ 已移除冗余 `Mutex` 与零步长 CoW 写回）**：[src/engine/schedule.rs](../../src/engine/schedule.rs) 已移除 `Schedule::undo` 冗余 `Mutex` 并在 `dt == 0` 且时钟无变化时跳过 `Arc::make_mut(world)`；但 `run_substep()` 对除最后一批外的所有批次仍开启撤销捕获，使 `TypedBatch` 落入 `upsert_existing_capturing()`（[src/engine/schedule/context.rs](../../src/engine/schedule/context.rs) · [src/scene/pool.rs](../../src/scene/pool.rs)），每子步每实体每组件分配新的 `Arc<T>`，不透明 `System` 甚至触发 `world.clone()`。**方向**：将细粒度子步回滚改为按需启用或基于轻量差异缓冲。
+- **P0 · ~~`Schedule` 子步回滚在热路径逐实体 `Arc::new`~~（✅ 已修复）**：[src/scene/pool.rs](../../src/scene/pool.rs) 将 `TypedColumn<T>::dense_values` 改为内联 `Vec<T>`（列级 `Arc` 负责快照 CoW），[src/scene/changes.rs](../../src/scene/changes.rs) 增加 `apply_typed_existing_in_place` 消除无回滚批的 `Vec<Id>` 分配，[src/engine/schedule/context.rs](../../src/engine/schedule/context.rs) 将 `PreviousTyped` 内联并按 `TypeId` 复用 `UndoTypedBatch<T>` 缓冲，子步高频更新实现零 `Arc::new` 分配。
 - **P1 · `pipeline.rs` 准入释放过早与轮询等待**：[src/engine/pipeline.rs](../../src/engine/pipeline.rs) 的单 `AtomicBool` 准入槽在构图线程取出快照瞬间即释放（早于构图和 GPU 提交），叠加两段 `sync_channel(1)` 与 GPU 队列可堆积 3–4 帧延迟；交互模式下 `Completions::full()` 恒返回 `false` 并静默覆盖未消费帧；`run_rhi()` 依赖超时轮询推进 GPU 退休，[src/engine.rs](../../src/engine.rs) 的 `refine_view()` 以 1 ms `sleep` 忙等，且所有异步退休帧硬编码标记为主视图 `false`。**方向**：将准入信号量与实际 GPU 退休绑定以封顶端到端延迟，用条件变量/事件替代 1 ms 轮询，按真实视图标签报告退休。
 - **P1 · `transition.rs` 分离后台线程且切换世界未清理 `cluster_pager`**：[src/engine/transition.rs](../../src/engine/transition.rs) 的 `begin_preload()` 派生游离 OS 线程 `"lab-map-load"` 且不保存 `JoinHandle`，取消或销毁 `Engine` 后线程仍继续运行并持有管线库和页池引用；`prepare_background()` 内部以 1 ms 循环轮询驻留；`commit_prepared()` 切换世界时不清空 `engine.cluster_pager` 中的旧世界页；`reconfigure_world()` 替换 `self.world` 后未同步更新 `residency`/`extraction`/`world_epoch`；`step_portals()` 每 tick 重新分配并求逆全部传送门矩阵。**方向**：托管预加载线程并支持析构等待/取消，切世界时重置旧世界流送页，按 `hierarchy_revision` 缓存静态传送门逆矩阵。
 - **P2 · `engine/assembly.rs` 依赖隐式注册分支顺序**：[src/engine/assembly.rs](../../src/engine/assembly.rs) 通过 `eager_linear` / `external_turntables` / `planar` 等条件分支维持系统执行次序，而非用 `SystemOrder::after` 显式声明。**方向**：改为声明式依赖边，消除顺序脆弱性。
@@ -82,11 +82,11 @@
 
 ## 8. `render::geometry` 与 `render::visibility`
 
-- **P0 · 五套几何路径冗余（特别是 `forest_stream`）**：详见[多几何统一管线 §5](unified-geometry.md#5-当前尚未统一的-10-处关键接缝)。`experiments/vegetation/streaming.rs` 独立维护约 20 个着色器、私有可见性缓冲与另一套体素编码并破坏 TAA/DLSS。**方向**：将其资产能力合入 `ClusterLod` + `material::streamed` 后废弃。
+- **P0 · ~~`forest_stream` 平行几何路径冗余~~（✅ 已退役）**：原 `experiments/vegetation/streaming.rs`、`config/woodland.json`、`examples/world_residency.rs` 与 19 个专用着色器已整体移除，森林与远景树冠统一归口 `ClusterLod` + `material::streamed`。
 - **P1 · ~~可见性与运动地址表的 $O(S^2)$ 线性去重~~（✅ 已修复）**：[src/render/visibility.rs](../../src/render/visibility.rs) 的 `SurfaceRecords` 与 [src/render/visibility/motion.rs](../../src/render/visibility/motion.rs) 的 `motion::Table` 已配对 `HashMap<AddressEntry, u32>` 实现 $O(1)$ 去重。
 - **P1 · ~~`SkinBatches` 缺 `buffer_ranges` 导致 RDG 假串行~~（✅ 已修复）**：[src/render/geometry/skin.rs](../../src/render/geometry/skin.rs) 的 `SkinBatches::finish` 已按合并后的连续字节区间调用 `g.buffer_ranges()`，多蒙皮网格现并行执行。
 - **P1 · 最坏上界工作列表与双视图硬编码**：[src/render/geometry/clusters/gpu.rs](../../src/render/geometry/clusters/gpu.rs) 对 BVH 节点、簇队列与砖任务按常驻最坏上界静态预分配，且逐 BVH 层级发射独立 `ComputeIndirect` 产生多层屏障；[src/render/geometry/clusters.rs](../../src/render/geometry/clusters.rs) 的 `region_tables` 与 `hiz_origin` 硬编码长度 2 的数组，仅支持主/副两视图。**方向**：改用有界自适配工作池与按 `ViewId` 索引的视图状态。
-- **P1 · 体素 64 位原子限制与 2× 全屏拷贝（✅ `brick_resolve_job.comp` 已补入预热列表）**：[src/render/geometry/clusters/gpu/bricks.rs](../../src/render/geometry/clusters/gpu/bricks.rs) 受限于 RDG 禁写 Storage Image，Compute 体素额外占 20 B/px 中间缓冲并做两次全屏 `Op::WritePixels`；总命中槽超 32 位时退化为 `brick_resolve_job.comp` 二次 DDA；[shaders/surface.glsl](../../shaders/surface.glsl) 逐像素/逐顶点求 `transpose(inverse(mat3(...)))`。**方向**：开放 Storage Image 写入，预存法线矩阵或四元数。
+- **P1 · 体素 64 位原子限制与 2× 全屏拷贝（✅ `brick_resolve_job.comp` 已补入预热列表）**：[src/render/geometry/clusters/gpu/bricks.rs](../../src/render/geometry/clusters/gpu/bricks.rs) 受限于 RDG 禁写 Storage Image，Compute 体素额外占 20 B/px 中间缓冲并做两次全屏 `Op::WritePixels`；总命中槽超 32 位时退化为 `brick_resolve_job.comp` 二次 DDA；此外 `brick_seed.comp` 仅在 Main 阶段执行而未在 Post 三角后合并深度，使 Post 体素无法对 Post 三角执行 DDA 早期深度剔除；[shaders/surface.glsl](../../shaders/surface.glsl) 逐像素/逐顶点求 `transpose(inverse(mat3(...)))`。**方向**：开放 Storage Image 写入，在 Post 三角后合并 `winners` 深度，预存法线矩阵或四元数。
 
 ## 9. `render::material`、`lighting`、`accel`、`post`、`pipeline`、`outline`
 
@@ -99,11 +99,15 @@
 
 ## 10. `streaming`（虚拟页流送与 DirectStorage）
 
-- **P0 · 四套割裂流送体系与贪心预算饿死**：`ClusterLod::pager`、`material::streamed::Library`、`experiments::vegetation::streaming::Forest` 与 `scene::regions::Residency` 各自拥有独立 I/O 线程、独立页池与预算；[src/render/pipeline/stream_resources.rs](../../src/render/pipeline/stream_resources.rs) 按构图顺序简单扣减配额，导致先构图的簇流送饿死虚拟纹理；[src/render/material/streamed.rs](../../src/render/material/streamed.rs) 一旦场景纹理集合发生任何变化即销毁重建整个 `Streamer` 与 GPU 页池，并每帧全量重建上传页表。**方向**：收敛为单一共享 `PagePool` / `ResidencyManager`，统一 I/O 线程、GPU slab 与跨类型优先级仲裁，支持增量纹理注册。
-- **P0 · ~~`Streamer::select` $O(N)$ 扫描与 `disk.rs` 错退 panic~~（✅ 关键热点与 panic 已修复，剩余压缩与批处理拷页）**：
-  - ✅ [src/streaming.rs](../../src/streaming.rs) 已改为单次预扫 + $O(1)$ 空槽弹出，消除读回循环内的 $O(N \cdot P)$ 扫描；
-  - ✅ [src/streaming/disk.rs](../../src/streaming/disk.rs) 已修复 DirectStorage 错退路径 `readers.get_mut(...).unwrap()` panic，并将 `PageSlabPool` 空闲宿主块封顶为 `MAX_CACHED_HOST_SLABS = 128`（8 MiB）；
-  - 剩余：[src/streaming/feedback.rs](../../src/streaming/feedback.rs) 硬上限 `MAX_UNITS = 16384` 与双视图硬编码；DirectStorage 轮询仍用 1 ms 睡眠（可换 Win32 事件）；[src/streaming/texture.rs](../../src/streaming/texture.rs) 未压缩 RGBA8 虚拟纹理瓦片（可引入 BC7/BC5）；`stream_resources.rs` 每页独立 `CopyImportedBuffer` pass（可合并批处理）。
+- **P0 · ~~四套割裂流送体系与贪心预算饿死~~（✅ 已完成统一与治理）**：
+  - ✅ 退役 `forest_stream` 独立流送与图集；
+  - ✅ [src/streaming/disk.rs](../../src/streaming/disk.rs) 将全部 `Streamer` 收敛至全局唯一 `DiskIoService::shared()` 后台线程与共享 8 MiB `PageSlabPool`；
+  - ✅ [src/render/material/streamed.rs](../../src/render/material/streamed.rs) 与 [src/streaming.rs](../../src/streaming.rs) 通过 `Streamer::replace_packages` 与 `Library::reuse` 实现增量纹理注册，保留存活物理页租约；
+  - ✅ [src/render/pipeline/stream_resources.rs](../../src/render/pipeline/stream_resources.rs) 实现 Cluster-LOD 与虚拟纹理间的公平 work-conserving 预算仲裁，并将每帧多页上传合并为单个 `Op::CopyImportedBuffers` RDG 传输 pass。
+- **P0 · ~~`Streamer::select` $O(N)$ 扫描与 `disk.rs` 错退 panic~~（✅ 已修复；剩余非核心优化）**：
+  - ✅ [src/streaming.rs](../../src/streaming.rs) 已改为单次预扫 + $O(1)$ 空槽弹出；
+  - ✅ [src/streaming/disk.rs](../../src/streaming/disk.rs) 已修复 DirectStorage 错退 panic 并封顶宿主块缓存；
+  - 剩余：[src/streaming/feedback.rs](../../src/streaming/feedback.rs) 硬上限 `MAX_UNITS = 16384` 与双视图硬编码；DirectStorage 轮询仍用 1 ms 睡眠（可换 Win32 事件）；[src/streaming/texture.rs](../../src/streaming/texture.rs) 未压缩 RGBA8 虚拟纹理瓦片（可引入 BC7/BC5）。
 
 ## 11. `rdg`（渲染依赖图编译、裁剪与缓存）
 
@@ -117,12 +121,11 @@
 
 ## 12. `rhi`（Vulkan 执行、描述符堆、内存池、队列与呈现）
 
-- **P0 · 帧路径中的同步停顿**：
-  - [src/rhi/ngx.rs](../../src/rhi/ngx.rs) 在命令录制期间遇分辨率/HDR 变化或错误直接调用 `device_wait_idle()`；
-  - [src/rhi/present.rs](../../src/rhi/present.rs) 在 `prepare` 完成后以 `u64::MAX` 阻塞调用 `acquire_next_image_khr`，且窗口缩放时 `queue_wait_idle`；
-  - [src/rhi/mod.rs](../../src/rhi/mod.rs) 遇未预热变体在 RHI 线程同步编译管线；
-  - [src/rhi/retire.rs](../../src/rhi/retire.rs) 按每个录制分片顺序阻塞调用 `get_query_pool_results(..., WAIT)`。
-  - **方向**：NGX 句柄改走时间线延迟退役；提前或异步获取交换链图像；每帧槽合并单一查询池读回。
+- **P0 · ~~帧路径中的同步停顿~~（✅ 核心停顿已消除；剩余未预热变体同步编译）**：
+  - ✅ [src/rhi/ngx.rs](../../src/rhi/ngx.rs) 与 [src/rhi/ngx_bridge.cpp](../../src/rhi/ngx_bridge.cpp) 拆分 NGX 句柄所有权并按队列时间线延迟退役，彻底移除 `evaluate()` 中的两处 `device_wait_idle()`；
+  - ✅ [src/rhi/present.rs](../../src/rhi/present.rs)、[src/rhi/queues.rs](../../src/rhi/queues.rs) 与 [src/rhi/mod.rs](../../src/rhi/mod.rs) 移除 `Surface::recreate()` 的 `queue_wait_idle`，旧交换链延迟 4 帧退役；并将全部并行场景命令缓冲录制前移至 `acquire_next_image_khr` 之前与 WSI 获取重叠；
+  - ✅ [src/rhi/device.rs](../../src/rhi/device.rs)、[src/rhi/slot.rs](../../src/rhi/slot.rs) 与 [src/rhi/retire.rs](../../src/rhi/retire.rs) 启用 Vulkan 1.2 `host_query_reset`，每帧槽合并单一查询池并在退役时通过单次 `WITH_AVAILABILITY` 批量读回（仅在未就绪时回退 `WAIT`）；
+  - 剩余：[src/rhi/mod.rs](../../src/rhi/mod.rs) 遇未预热变体仍在 RHI 线程同步编译管线。
 - **P1 · ~~精确字节复用震荡与慢速流送页退役~~（✅ 已修复；剩余独占 AS Scratch）**：
   - ✅ [src/rhi/prepare.rs](../../src/rhi/prepare.rs) 已对非精确缓冲与 `reuse.groups` 启用容量迟滞（`bytes <= cap <= max(2 * bytes, 256)`）并在 `Rows::upload` 使用 `mapped_prefix`；
   - ✅ [src/rhi/retire.rs](../../src/rhi/retire.rs) 已将每帧退役流送页上限由 8 提升至 256；

@@ -264,10 +264,10 @@ pub fn cook_and_save(
             ..Default::default()
         });
         Some(temp.spawn(Entity {
-            material: Some(crate::scene::Material {
+            material: Some(Box::new(crate::scene::Material {
                 pbr_map: Some(crate::scene::PbrMap::SurfacePalette(pal)),
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
         }))
     } else {

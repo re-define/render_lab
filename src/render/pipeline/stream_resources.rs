@@ -1,7 +1,7 @@
 //! Bind immutable residency selections to stable RDG resource handles for a single frame.
 use crate::render::{FrameGraph, Snapshot};
 use crate::{
-    rdg::{Graph, Op, Resource, Storage, TileCopy},
+    rdg::{Graph, ImportedBufferCopy, Op, Resource, Storage, TileCopy},
     streaming::{
         Binding, CopyTicket, FeedbackSink, Lease, PAGE_BYTES, PageBinding, Selection, StreamStats,
         Streamer, Upload,
@@ -22,6 +22,7 @@ pub struct AtlasMapping {
     pub tiles: Vec<Option<u32>>,
 }
 
+#[cfg(test)]
 pub struct StreamView {
     pub generation: u64,
     pub table: Resource,
@@ -79,6 +80,7 @@ impl SelectedStream {
         }
     }
 
+    #[cfg(test)]
     fn bind_all(mut self, g: &mut FrameGraph) -> StreamView {
         let bindings = (0..self.selection.bindings.len())
             .map(|i| self.page(g, i))
@@ -101,6 +103,7 @@ struct AtlasUpload {
 
 #[derive(Default)]
 pub(crate) struct FrameResidency {
+    pub(crate) stream_calls: usize,
     pub(crate) stream_reads: usize,
     pub(crate) stream_copies: usize,
 
@@ -144,22 +147,56 @@ impl FrameResidency {
 }
 
 impl FrameGraph {
+    #[cfg(test)]
     pub(crate) fn bind_stream(&mut self, stream: &mut Streamer, s: &Snapshot) -> StreamView {
         self.select_stream(stream, s).bind_all(self)
     }
 
     pub(crate) fn select_stream(&mut self, stream: &mut Streamer, s: &Snapshot) -> SelectedStream {
         let start = Self::profile_start();
+        let remaining_reads = s
+            .stream_limits
+            .read_pages
+            .saturating_sub(self.residency.stream_reads);
+        let remaining_copies = s
+            .stream_limits
+            .copy_pages
+            .saturating_sub(self.residency.stream_copies);
+        // Work-conserving fair share: when the first streamer (Cluster-LOD) runs before
+        // virtual textures and VT has pending demand, reserve a fair floor so clusters
+        // cannot starve VT; any unused budget rolls over automatically to the next streamer.
+        let (reserve_reads, reserve_copies) = if self.residency.stream_calls == 0 {
+            let (vt_reads, vt_copies) = s.scene.texture_pages.pending_demand();
+            if vt_reads > 0 || vt_copies > 0 {
+                static TURN: std::sync::atomic::AtomicUsize =
+                    std::sync::atomic::AtomicUsize::new(0);
+                let turn = TURN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let fair = |total: usize, demand: usize| -> usize {
+                    if demand == 0 || total == 0 {
+                        0
+                    } else if total == 1 {
+                        turn & 1
+                    } else {
+                        (total / 2).min(demand)
+                    }
+                };
+                (
+                    fair(remaining_reads, vt_reads),
+                    fair(remaining_copies, vt_copies),
+                )
+            } else {
+                (0, 0)
+            }
+        } else {
+            (0, 0)
+        };
         let selection = stream.select(
             s.stream_adapter,
             !s.secondary_view,
-            s.stream_limits
-                .read_pages
-                .saturating_sub(self.residency.stream_reads),
-            s.stream_limits
-                .copy_pages
-                .saturating_sub(self.residency.stream_copies),
+            remaining_reads.saturating_sub(reserve_reads),
+            remaining_copies.saturating_sub(reserve_copies),
         );
+        self.residency.stream_calls += 1;
         self.residency.stream_reads += selection.issued_reads;
         self.residency.stream_copies += selection.copies.len();
         self.profile_end("stream_selection", start);
@@ -189,15 +226,16 @@ impl FrameGraph {
 
     fn import_selection(&mut self, mut selection: Selection) -> SelectedStream {
         let uploads = selection.copies.len();
-        for (upload, ticket) in selection.copies.drain(..) {
-            let dst = self.physical_page(ticket.lease.clone());
-            let bytes = upload.bytes();
-            let src = self.graph.upload_source(dst, bytes);
-            self.residency.upload_sources.insert(src, (upload, ticket));
-            self.pass(
-                "Upload streamed page",
-                Op::CopyImportedBuffer { src, dst, bytes },
-            );
+        if uploads > 0 {
+            let mut copies = Vec::with_capacity(uploads);
+            for (upload, ticket) in selection.copies.drain(..) {
+                let dst = self.physical_page(ticket.lease.clone());
+                let bytes = upload.bytes();
+                let src = self.graph.upload_source(dst, bytes);
+                self.residency.upload_sources.insert(src, (upload, ticket));
+                copies.push(ImportedBufferCopy { src, dst, bytes });
+            }
+            self.pass("Upload streamed pages", Op::CopyImportedBuffers { copies });
         }
         SelectedStream {
             selection,

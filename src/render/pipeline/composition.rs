@@ -26,7 +26,6 @@ pub(crate) struct GeometryModules<O> {
     providers: Vec<Arc<dyn Technique>>,
     pub layers: Contributors<O>,
     pub scene_shaders: Vec<crate::rdg::Shader>,
-    pub lacks_temporal_inputs: bool,
 }
 impl<O: Default> GeometryModules<O> {
     pub(crate) fn with_pager(shared_pager: Option<clusters::SharedPagePool>) -> Self {
@@ -66,7 +65,6 @@ impl<O: Default> GeometryModules<O> {
 }
 #[derive(Clone, Copy, PartialOrd, Ord, PartialEq, Eq)]
 pub(crate) enum SceneStage {
-    Backdrop,
     Shadows,
     Reflections,
     Atmosphere,
@@ -104,7 +102,6 @@ impl<O: Default + 'static> GeometryModules<O> {
             mut layers,
             mut providers,
             scene_shaders,
-            lacks_temporal_inputs,
             shared_pager: _,
         } = self;
         layers.scene.sort_by_key(|(stage, _)| *stage);
@@ -125,7 +122,6 @@ impl<O: Default + 'static> GeometryModules<O> {
                 }
                 Arc::new(SceneRenderer {
                     hooks,
-                    lacks_temporal_inputs,
                     cluster,
                     routes,
                     ordinary,
@@ -138,7 +134,6 @@ impl<O: Default + 'static> GeometryModules<O> {
     }
 }
 struct SceneRenderer<O> {
-    lacks_temporal_inputs: bool,
     hooks: RenderHooks,
     shaders: Vec<crate::rdg::Shader>,
     cluster: Option<Arc<clusters::ClusterLod>>,
@@ -166,7 +161,7 @@ impl<O: Default + 'static> Technique for SceneRenderer<O> {
         Ok(())
     }
     fn accepts_temporal_inputs(&self, _: &Snapshot) -> bool {
-        !self.lacks_temporal_inputs
+        true
     }
     fn needs_surface_motion(&self, s: &Snapshot) -> bool {
         self.lights

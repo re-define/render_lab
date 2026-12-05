@@ -77,6 +77,13 @@ impl Acquired {
         );
     }
 }
+struct RetiredSwapchain {
+    chain: vk::SwapchainKHR,
+    finished: Vec<vk::Semaphore>,
+    _timing: Option<DisplayTiming>,
+    retire_after_frames: u8,
+}
+
 pub(super) struct Surface {
     gpu: Arc<Gpu>,
     pub window: isize,
@@ -85,6 +92,7 @@ pub(super) struct Surface {
     images: Vec<vk::Image>,
     finished: Vec<vk::Semaphore>,
     available: [vk::Semaphore; 2],
+    retired: std::collections::VecDeque<RetiredSwapchain>,
     extent: [u32; 2],
     pub mode: vk::PresentModeKHR,
     dirty: bool,
@@ -109,6 +117,7 @@ impl Surface {
                 images: vec![],
                 finished: vec![],
                 available: [vk::Semaphore::null(); 2],
+                retired: Default::default(),
                 extent: [0; 2],
                 mode: vk::PresentModeKHR::FIFO,
                 dirty: true,
@@ -181,9 +190,6 @@ impl Surface {
             .into_iter()
             .find(|&a| caps.supported_composite_alpha.contains(a))
             .context("unsupported composite alpha")?;
-            if !self.chain.is_null() {
-                g.dev.queue_wait_idle(g.queues[0])?;
-            }
             let timed = DisplayTiming::supported(g, self.surface).unwrap_or_else(|e| {
                 eprintln!("Display timing surface query unavailable: {e:#}");
                 false
@@ -210,8 +216,19 @@ impl Surface {
                 .clipped(true)
                 .old_swapchain(self.chain);
             let chain = g.dev.create_swapchain_khr(&info, None)?;
-            g.dev.destroy_swapchain_khr(self.chain, None);
-            self.chain = chain;
+            let old_chain = std::mem::replace(&mut self.chain, chain);
+            let old_finished = std::mem::take(&mut self.finished);
+            let old_timing = self.timing.take();
+            if !old_chain.is_null() {
+                // Defer old swapchain and its present-finished semaphores across several
+                // timeline-retired frames instead of stalling the queue with queue_wait_idle.
+                self.retired.push_back(RetiredSwapchain {
+                    chain: old_chain,
+                    finished: old_finished,
+                    _timing: old_timing,
+                    retire_after_frames: 4,
+                });
+            }
             self.timing = if timed {
                 DisplayTiming::new(g, chain)
                     .map_err(|e| eprintln!("Display timing unavailable: {e:#}"))
@@ -219,9 +236,6 @@ impl Surface {
             } else {
                 None
             };
-            for sem in self.finished.drain(..) {
-                g.dev.destroy_semaphore(sem, None);
-            }
             self.images = g.dev.get_swapchain_images_khr(chain)?;
             for _ in &self.images {
                 self.finished.push(
@@ -314,12 +328,37 @@ impl Surface {
             Ok(())
         }
     }
+
+    pub fn collect_retired(&mut self) {
+        for item in &mut self.retired {
+            item.retire_after_frames = item.retire_after_frames.saturating_sub(1);
+        }
+        while self
+            .retired
+            .front()
+            .is_some_and(|item| item.retire_after_frames == 0)
+        {
+            let old = self.retired.pop_front().unwrap();
+            unsafe {
+                for sem in old.finished {
+                    self.gpu.dev.destroy_semaphore(sem, None);
+                }
+                self.gpu.dev.destroy_swapchain_khr(old.chain, None);
+            }
+        }
+    }
 }
 impl Drop for Surface {
     fn drop(&mut self) {
         unsafe {
             let g = &self.gpu;
             let _ = g.dev.device_wait_idle();
+            for old in self.retired.drain(..) {
+                for s in old.finished {
+                    g.dev.destroy_semaphore(s, None);
+                }
+                g.dev.destroy_swapchain_khr(old.chain, None);
+            }
             for s in self.finished.drain(..) {
                 g.dev.destroy_semaphore(s, None);
             }

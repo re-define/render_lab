@@ -36,7 +36,7 @@
 | `recording` | 捕获默认值、帧采样、编码器和导出 | 消费帧输出或回读像素，离线路线的推进由启动入口负责。[录制](../../src/recording.rs) · [离线入口](../../src/main.rs) |
 | `config` | 模块配置文件的读取与覆盖规则 | 各模块定义字段、默认值和校验约束。[配置索引](../configuration.md) |
 
-三类虚拟资源的选择粒度不同。几何和森林纹理通过 Streamer 申请文件细页，几何消费者选择可绘制的簇，森林纹理消费者分配瓦片位置。虚拟阴影由 `render::lighting::shadows` 依据接收器与脏页决定当帧重绘，用同一视图的更新预算约束多个阴影生产者。RDG 统一表达其执行依赖。[几何分页](../../src/render/geometry/clusters/paging.rs) · [纹理图集](../../src/experiments/vegetation/streaming/atlas.rs) · [虚拟阴影](../../src/render/lighting/shadows.rs)
+三类虚拟资源的选择粒度不同。几何与虚拟纹理通过统一的共享磁盘 I/O 服务与 `Streamer` 申请文件细页，在同一帧内通过公平防饿死预算仲裁共享传输配额；几何消费者选择可绘制的簇，虚拟纹理消费者增量注册瓦片包并维护页表。虚拟阴影由 `render::lighting::shadows` 依据接收器与脏页决定当帧重绘，用同一视图的更新预算约束多个阴影生产者。RDG 统一表达其执行依赖。[几何分页](../../src/render/geometry/clusters/paging.rs) · [虚拟纹理流送](../../src/render/material/streamed.rs) · [虚拟阴影](../../src/render/lighting/shadows.rs)
 
 扩展时先确定谁有权改变状态。一个新的实验变形器随快照贡献登记，图形算法读该快照；一个新的页消费者提交需求，由设备时间线证明完成。把实验名加入通用提取器、让选页器构造 pass、或让图编译器根据驱动回报发布驻留，都会绕过上述所有权。改动这些接口时同时验证跨帧引用、失败重试与切换世界的行为。
 

@@ -7,8 +7,6 @@ use std::ops::{Deref, DerefMut};
 #[derive(Default)]
 pub struct FrameProducts {
     pub final_color: Option<Resource>,
-    /// Foreground composited separately from the primary visibility buffer.
-    pub(crate) occluding_depth: Option<Resource>,
     pub visibility: Option<Resource>,
     pub depth: Option<Resource>,
     pub motion: Option<Resource>,

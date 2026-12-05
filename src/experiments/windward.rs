@@ -439,11 +439,11 @@ fn build(cfg: Settings, dir: &Path) -> Result<World> {
     let palette = heritage::spawn_surface_palette(&mut w);
     let carved = w.spawn(Entity {
         name: "Carved coastal stone and oxidized bronze".into(),
-        material: Some(Material {
+        material: Some(Box::new(Material {
             pbr_map: Some(crate::scene::PbrMap::SurfacePalette(palette)),
             base_color: [1.; 4],
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     });
     let mut bindings = vec![
@@ -680,7 +680,7 @@ fn build(cfg: Settings, dir: &Path) -> Result<World> {
     w.spawn(Entity {
         name: "Late afternoon sun".into(),
         local: Light::aiming(Vec3::new(-0.28, -0.72, 0.66))?,
-        light: Some(Light::directional([1., 0.91, 0.78], 2.45)),
+        light: Some(Box::new(Light::directional([1., 0.91, 0.78], 2.45))),
         ..Default::default()
     });
     clusters::prepare_selected(&mut w, |id, _| {

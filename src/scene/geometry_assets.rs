@@ -106,12 +106,12 @@ impl World {
             instance.mesh == products.source_mesh,
             "geometry assets refer to a different source mesh"
         );
-        let source = self
-            .entities
-            .get(&instance.mesh)
-            .context("missing source mesh")?;
         ensure!(
-            entity.skin_binding.is_none() && source.plant.is_none() && source.hierarchy.is_none(),
+            self.resolve_mesh(instance.mesh).is_some(),
+            "missing source mesh"
+        );
+        ensure!(
+            entity.skin_binding.is_none() && !self.has_cluster_or_plant_mesh(instance.mesh),
             "rigid geometry assets require an ordinary rigid instance"
         );
         Ok(())

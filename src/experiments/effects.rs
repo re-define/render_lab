@@ -98,11 +98,11 @@ fn mesh(world: &mut World, name: &str, data: Mesh) -> Id {
 fn material(world: &mut World, name: &str, program: &str, rgb: [f32; 3]) -> Id {
     world.spawn(Entity {
         name: name.into(),
-        material: Some(Material {
+        material: Some(Box::new(Material {
             shading: Shading::Custom(program.into()),
             base_color: [rgb[0], rgb[1], rgb[2], 1.],
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     })
 }

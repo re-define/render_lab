@@ -53,12 +53,12 @@ pub(crate) fn skeleton(world: &mut World) -> Id {
         });
         joints.push(id);
     }
-    world.entities.get_mut(&skin).unwrap().skin = Some(Skin {
+    world.entities.get_mut(&skin).unwrap().skin = Some(Box::new(Skin {
         joints: joints.clone(),
         inverse_bind: (0..BONES.len())
             .map(|i| Mat4::from_translation(-rest(i)))
             .collect(),
-    });
+    }));
     world.set_typed_component(skin, RIG, joints);
     skin
 }
@@ -118,13 +118,13 @@ pub(crate) fn uniform(world: &mut World, name: &str, swatches: [[u8; 3]; 8]) -> 
     });
     world.spawn(Entity {
         name: name.into(),
-        material: Some(Material {
+        material: Some(Box::new(Material {
             base_color: [1.; 4],
             texture: Some(tex),
             metallic: 0.04,
             roughness: 0.76,
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     })
 }

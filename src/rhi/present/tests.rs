@@ -64,14 +64,14 @@ fn synthetic_world() -> World {
         ..Default::default()
     });
     let mat = world.spawn(Entity {
-        material: Some(Material {
+        material: Some(Box::new(Material {
             base_color: [1., 1., 1., 1.],
             roughness: 0.4,
             metallic: 0.1,
             shading: Shading::Pbr,
             texture: Some(tex),
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     });
     world.spawn(Entity {
@@ -80,7 +80,7 @@ fn synthetic_world() -> World {
     });
     world.spawn(Entity {
         local: glam::Mat4::from_rotation_x(-0.6),
-        light: Some(Light::directional([1., 1., 1.], 3.0)),
+        light: Some(Box::new(Light::directional([1., 1., 1.], 3.0))),
         ..Default::default()
     });
     world
@@ -650,7 +650,7 @@ fn compare_resident_updates(hwnd: isize, pool: &rayon::ThreadPool) -> Result<()>
                 )?;
                 let _skipped =
                     extraction.snapshot(&world, camera, [193, 121], Arc::clone(&programs))?;
-                let mut m = world.entities[&material].material.clone().unwrap();
+                let mut m = (**world.entities[&material].material.as_ref().unwrap()).clone();
                 m.shading = Shading::Toon;
                 m.base_color = [0.13, 0.95, 0.14, 1.];
                 world.set_material(material, m)?;

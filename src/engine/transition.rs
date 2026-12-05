@@ -917,7 +917,7 @@ mod tests {
         });
         let mat = w.spawn(Entity {
             name: "Stone".into(),
-            material: Some(Material::default()),
+            material: Some(Box::new(Material::default())),
             ..Default::default()
         });
         crate::render::clusters::prepare(&mut w)?;

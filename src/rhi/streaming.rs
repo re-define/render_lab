@@ -344,7 +344,7 @@ mod tests {
                         program: Dispatch {
                             shader: Shader::Compute(include_bytes!(concat!(
                                 env!("OUT_DIR"),
-                                "/forest_stream_depth.comp.spv"
+                                "/atlas_sample_probe.comp.spv"
                             ))),
                             bindings: vec![
                                 (image, Access::ComputeSample),

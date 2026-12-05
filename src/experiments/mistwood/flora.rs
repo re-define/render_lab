@@ -199,14 +199,14 @@ pub(super) fn load(
         assets::spawn_image_texture(w, "Forest floor ARM", &format!("{folder}/floor-arm.jpg"))?;
     let soil = w.spawn(Entity {
         name: "Forest floor PBR".into(),
-        material: Some(Material {
+        material: Some(Box::new(Material {
             texture: Some(color),
             pbr_map: Some(PbrMap::MetallicRoughness(arm)),
             base_color: [0.72, 0.76, 0.60, 1.],
             roughness: 1.,
             metallic: 0.,
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     });
     let water = spawn_material(w, "Creek water", [0.045, 0.16, 0.15], 0.22, 0.14);
@@ -247,13 +247,13 @@ fn horizon_material(w: &mut World) -> Id {
     );
     w.spawn(Entity {
         name: "Distant foliage and wood".into(),
-        material: Some(Material {
+        material: Some(Box::new(Material {
             base_color: [1.; 4],
             roughness: 1.,
             metallic: 0.,
             pbr_map: Some(PbrMap::SurfacePalette(foliage_palette)),
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     })
 }

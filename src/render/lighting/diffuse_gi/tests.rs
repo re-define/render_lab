@@ -75,11 +75,11 @@ fn check_bounces(hardware: bool, inline: bool) -> Result<()> {
     let mut material = |name: &str, gi_hit| {
         let mat = world.spawn(Entity {
             name: name.into(),
-            material: Some(Material {
+            material: Some(Box::new(Material {
                 base_color: [1.; 4],
                 gi_hit,
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
         });
         object(&mut world, geometry, mat, name, [0.; 3], [1.; 3]);

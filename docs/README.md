@@ -8,6 +8,7 @@
 | 新功能应该由哪个模块管理？ | [模块职责与依赖方向](architecture/README.md#模块职责与依赖方向) |
 | 一次 tick 如何变成图像？ | [线程与帧流程](architecture/README.md) → [提取](architecture/extraction.md) → [RDG 与 RHI](architecture/render-graph.md) |
 | 普通网格、蒙皮、三角簇与稀疏体素砖怎么统一渲染？ | [多几何统一管线](architecture/unified-geometry.md) |
+| `World`、`Entity`、资产池和流式推送整体怎么配合？（通俗图解版） | [一文看懂 World、Entity、资源管理与流式推送](architecture/world-entity-assets-streaming-guide.md) |
 | 场景几何、碰撞区域、GPU 页如何驻留？ | [区域与流送](architecture/entity-resource-streaming.md) · [Highlands 的驻留、长帧与主线程计时](architecture/seamless-large-world.md) · [虚拟资源](algorithms/virtual-resources.md) |
 | 正常窗口的帧率和显示间隔怎么测？ | [Highlands 可见窗口巡游与采样](architecture/seamless-large-world.md#普通窗口的玩家视角采样) |
 | 如何测量不经过交换链的吞吐？ | [Highlands 离屏吞吐](architecture/seamless-large-world.md#测量不经过呈现的引擎吞吐) |
@@ -16,6 +17,6 @@
 | Mover、动画与物理距离通用框架还缺哪些能力？ | [设计缺口、优先级与验收场景](architecture/motion-extensibility.md) |
 | 如何核对光照、阴影和特效？ | [算法索引](algorithms/README.md) |
 | 如何巡游完整森林，观察近处叶簇、远景树冠和流式地形？ | [雾溪森林](mistwood.md) |
-| 怎么运行实验并复现测量？ | [预设与命令](experiment-catalog.md) · [Citadel 基准](citadel-benchmark.md) · [Citadel 与公开引擎对照](citadel-rendering-comparison.md) · [Forest Library](forest-library.md) |
+| 怎么运行实验并复现测量？ | [预设与命令](experiment-catalog.md) · [Citadel 基准](citadel-benchmark.md) · [Citadel 与公开引擎对照](citadel-rendering-comparison.md) |
 | 如何区分森林急转卡顿与巡游吞吐量？ | [当前 Mistwood 的运行与性能](mistwood.md) · [历次植被对照](mistwood-benchmarks.md) |
 | 其余运行时接口在哪里？ | [音频](architecture/audio.md) · [与 Unreal 术语的对应](unreal/README.md) · [资产署名](../assets/README.md) |

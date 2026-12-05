@@ -37,7 +37,7 @@ fn sparse_edits_coalesce_preserve_in_flight_snapshots_and_reconcile_lagging_read
     assert_eq!(first.scene.stats.entities_visited, world.entities.len());
     assert_eq!(extract(&mut fast, &world)?.scene.stats.entities_visited, 0);
 
-    let mut edited = world.entities[&material].material.clone().unwrap();
+    let mut edited = (**world.entities[&material].material.as_ref().unwrap()).clone();
     edited.roughness = 0.123;
     world.set_material(material, edited.clone())?;
     let mat_snap = extract(&mut fast, &world)?;
@@ -135,7 +135,7 @@ fn hierarchy_light_and_structural_edits_round_trip_and_match_cold_extractor() ->
     world.entities.get_mut(&instance).unwrap().local = Mat4::from_translation(Vec3::Z);
     let lamp = world.spawn(Entity {
         parent: Some(instance),
-        light: Some(Light::point([1., 0.5, 0.25], 4., 12.)),
+        light: Some(Box::new(Light::point([1., 0.5, 0.25], 4., 12.))),
         ..Default::default()
     });
     world.save(&path)?;
@@ -168,7 +168,7 @@ fn hierarchy_light_and_structural_edits_round_trip_and_match_cold_extractor() ->
     );
 
     // Toggling and moving one light preserves sibling lights and emits scene light tables.
-    let mut light = world.entities[&lamp].light.unwrap();
+    let mut light = *world.entities[&lamp].light.as_deref().unwrap();
     light.enabled = false;
     world.set_light_instance(lamp, light, Mat4::IDENTITY)?;
     let disabled = extract(&mut extractor, &world)?;
@@ -249,10 +249,10 @@ fn shared_products_and_rig_palettes_update_without_rebuilding_unrelated_instance
         ..Default::default()
     });
     let skin = world.spawn(Entity {
-        skin: Some(Skin {
+        skin: Some(Box::new(Skin {
             joints: vec![child],
             inverse_bind: vec![Mat4::IDENTITY],
-        }),
+        })),
         ..Default::default()
     });
     let mut outline = Instance::new(mesh, original.material);

@@ -1,7 +1,16 @@
 //! Content-keyed immutable assets shared by resident sectors. A recycled slot changes
 //! generation before it can represent new content. Snapshots keep their own payload Arc.
-use crate::scene::{MaterialDefinition, Mesh, Skin, Texture, Track};
+use crate::scene::{
+    ClusterNode, MaterialDefinition, Mesh, Meshlet, PlantGeometry, Skin, Texture, Track,
+};
 use std::{collections::BTreeMap, sync::Arc};
+
+/// High 4-bit ID namespace for pooled `WorldAssets::meshes` handles.
+pub const ASSET_MESH_BASE: u64 = 0xb000_0000_0000_0000;
+/// High 4-bit ID namespace for pooled `WorldAssets::clusters` handles.
+/// Distinct from `VISUAL_BASE` (`0xa...`), `ASSET_MESH_BASE` (`0xb...`), and prefab `MEMBER_BASE` (`0xc...`/`0xd...`).
+pub const ASSET_CLUSTER_BASE: u64 = 0xe000_0000_0000_0000;
+pub const ASSET_NAMESPACE_MASK: u64 = 0xf000_0000_0000_0000;
 
 pub struct AssetHandle<T> {
     slot: u32,
@@ -31,6 +40,13 @@ impl<T> Eq for AssetHandle<T> {}
 impl<T> AssetHandle<T> {
     pub fn bits(self) -> u64 {
         u64::from(self.generation) << 32 | u64::from(self.slot)
+    }
+    pub fn from_bits(bits: u64) -> Self {
+        Self {
+            slot: bits as u32,
+            generation: ((bits >> 32) & 0x0fff_ffff) as u32,
+            asset_type: std::marker::PhantomData,
+        }
     }
     pub fn slot(self) -> u32 {
         self.slot
@@ -133,6 +149,19 @@ impl<K: Ord + Clone, T> AssetRegistry<K, T> {
         }
         Some(&slot.live.as_ref()?.value)
     }
+    pub fn iter(&self) -> impl Iterator<Item = (AssetHandle<T>, &Arc<T>)> + '_ {
+        self.slots.iter().enumerate().filter_map(|(i, slot)| {
+            let live = slot.live.as_ref()?;
+            Some((
+                AssetHandle {
+                    slot: i as u32,
+                    generation: slot.generation,
+                    asset_type: std::marker::PhantomData,
+                },
+                &live.value,
+            ))
+        })
+    }
     pub fn leases(&self, h: AssetHandle<T>) -> usize {
         let Some(slot) = self.slots.get(h.slot as usize) else {
             return 0;
@@ -222,12 +251,23 @@ impl TypedAssetPayload {
     }
 }
 
-/// Generational, content-keyed asset pools separating shared geometry, textures, materials,
-/// skins, and animation clips from scene entities. Each pool is independently `Arc`-wrapped
-/// so copy-on-write mutations only clone the modified pool while snapshots share the rest.
+/// Immutable cooked Cluster-LOD geometry payload stored in `WorldAssets::clusters`.
+#[derive(Clone)]
+pub struct ClusterMesh {
+    pub mesh: Arc<Mesh>,
+    pub meshlets: Arc<Vec<Meshlet>>,
+    pub hierarchy: Arc<Vec<ClusterNode>>,
+    pub plant: Option<Arc<PlantGeometry>>,
+    pub weighted: bool,
+}
+
+/// Generational, content-keyed asset pools separating shared geometry, cluster LOD assets,
+/// textures, materials, skins, and animation clips from scene entities. Each pool is
+/// independently `Arc`-wrapped so copy-on-write mutations only clone the modified pool.
 #[derive(Clone, Default)]
 pub struct WorldAssets {
     pub meshes: Arc<AssetRegistry<AssetDigest, Mesh>>,
+    pub clusters: Arc<AssetRegistry<AssetDigest, ClusterMesh>>,
     pub textures: Arc<AssetRegistry<AssetDigest, Texture>>,
     pub materials: Arc<AssetRegistry<AssetDigest, MaterialDefinition>>,
     pub skins: Arc<AssetRegistry<AssetDigest, Skin>>,
@@ -237,6 +277,10 @@ pub struct WorldAssets {
 impl WorldAssets {
     pub fn meshes_mut(&mut self) -> &mut AssetRegistry<AssetDigest, Mesh> {
         Arc::make_mut(&mut self.meshes)
+    }
+
+    pub fn clusters_mut(&mut self) -> &mut AssetRegistry<AssetDigest, ClusterMesh> {
+        Arc::make_mut(&mut self.clusters)
     }
 
     pub fn textures_mut(&mut self) -> &mut AssetRegistry<AssetDigest, Texture> {
@@ -296,6 +340,7 @@ impl WorldAssets {
 
     pub fn total_live(&self) -> usize {
         self.meshes.len()
+            + self.clusters.len()
             + self.textures.len()
             + self.materials.len()
             + self.skins.len()
@@ -448,7 +493,7 @@ mod tests {
             ..Default::default()
         });
         let mat_id = world.spawn(Entity {
-            material: Some((*mat).clone()),
+            material: Some(Box::new((*mat).clone())),
             ..Default::default()
         });
         let mut inst = Instance::new(mesh_id, Some(mat_id));

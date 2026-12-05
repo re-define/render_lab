@@ -15,7 +15,7 @@ impl Graph {
             let i = step.index;
             live[i] |= matches!(
                 graph.passes[i].op,
-                Op::CopyImportedBuffer { .. }
+                Op::CopyImportedBuffers { .. }
                     | Op::HostRead(_)
                     | Op::ExportBuffer(_)
                     | Op::Counters { .. }
@@ -139,10 +139,12 @@ mod tests {
             for _ in 0..count {
                 g.pass(
                     "external copy",
-                    Op::CopyImportedBuffer {
-                        src,
-                        dst,
-                        bytes: 16,
+                    Op::CopyImportedBuffers {
+                        copies: vec![ImportedBufferCopy {
+                            src,
+                            dst,
+                            bytes: 16,
+                        }],
                     },
                 );
             }
@@ -159,10 +161,12 @@ mod tests {
             let src = g.upload_source(dst, 16);
             g.pass(
                 "duplicate initialization",
-                Op::CopyImportedBuffer {
-                    src,
-                    dst,
-                    bytes: 16,
+                Op::CopyImportedBuffers {
+                    copies: vec![ImportedBufferCopy {
+                        src,
+                        dst,
+                        bytes: 16,
+                    }],
                 },
             );
         }

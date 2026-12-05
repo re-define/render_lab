@@ -175,7 +175,7 @@ mod tests {
             ..Default::default()
         });
         let material = world.spawn(Entity {
-            material: Some(legacy.clone()),
+            material: Some(Box::new(legacy.clone())),
             ..Default::default()
         });
         world.spawn(Entity {
@@ -232,7 +232,7 @@ mod tests {
         let build = |layers: &[(f32, f32, Material)], temporal: bool| -> Result<FrameGraph> {
             let mut world = World::default();
             world.spawn(Entity {
-                light: Some(Light::directional([1.; 3], 0.)),
+                light: Some(Box::new(Light::directional([1.; 3], 0.))),
                 ..Default::default()
             });
             for (z, slope, material) in layers {
@@ -253,7 +253,7 @@ mod tests {
                     ..Default::default()
                 });
                 let mat = world.spawn(Entity {
-                    material: Some(material.clone()),
+                    material: Some(Box::new(material.clone())),
                     ..Default::default()
                 });
                 world.spawn(Entity {

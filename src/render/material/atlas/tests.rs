@@ -23,14 +23,14 @@ fn spawn_textured_material(world: &mut World, name: &str, texture: Arc<Texture>)
     });
     let mat_id = world.spawn(Entity {
         name: format!("{name} material"),
-        material: Some(Material {
+        material: Some(Box::new(Material {
             base_color: [1., 1., 1., 1.],
             roughness: 0.65,
             metallic: 0.0,
             shading: Shading::Pbr,
             texture: Some(tex_id),
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     });
     (tex_id, mat_id)
@@ -111,7 +111,7 @@ fn texture_replacement_preserves_other_texels_and_grows_within_slack_before_real
     });
     world.spawn(Entity {
         local: Mat4::from_rotation_x(-0.55),
-        light: Some(Light::directional([1., 1., 1.], 3.2)),
+        light: Some(Box::new(Light::directional([1., 1., 1.], 3.2))),
         ..Default::default()
     });
 

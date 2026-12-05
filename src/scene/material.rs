@@ -125,13 +125,13 @@ impl Entity {
         world: &World,
     ) -> Result<Option<std::borrow::Cow<'a, Material>>> {
         match (&self.material, &self.material_instance) {
-            (Some(m), None) => Ok(Some(std::borrow::Cow::Borrowed(m))),
+            (Some(m), None) => Ok(Some(std::borrow::Cow::Borrowed(m.as_ref()))),
             (None, Some(i)) => {
                 let parent = world
                     .entities
                     .get(&i.definition)
                     .filter(|e| e.material_instance.is_none())
-                    .and_then(|e| e.material.as_ref())
+                    .and_then(|e| e.material.as_deref())
                     .with_context(|| format!("missing material definition {}", i.definition))?;
                 Ok(Some(std::borrow::Cow::Owned(i.resolve(parent))))
             }

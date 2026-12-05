@@ -230,10 +230,10 @@ mod tests {
         let joints = vec![actor, hip, wrist, finger, foot];
         let inverse = vec![Mat4::from_translation(Vec3::Z * 0.25); joints.len()];
         let skin = w.spawn(Entity {
-            skin: Some(Skin {
+            skin: Some(Box::new(Skin {
                 joints: joints.clone(),
                 inverse_bind: inverse.clone(),
-            }),
+            })),
             ..Default::default()
         });
         let part_id = w.spawn(Entity {

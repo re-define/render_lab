@@ -13,7 +13,7 @@ type CachedJson = OnceLock<std::result::Result<Box<Value>, String>>;
 
 pub(crate) struct TypedColumn<T> {
     dense_ids: Vec<Id>,
-    dense_values: Vec<Arc<T>>,
+    dense_values: Vec<T>,
     sparse: super::IdMap<usize>,
     sorted_ids: OnceLock<Vec<Id>>,
     json_cache: OnceLock<Vec<CachedJson>>,
@@ -31,7 +31,7 @@ impl<T> Default for TypedColumn<T> {
     }
 }
 
-impl<T> Clone for TypedColumn<T> {
+impl<T: Clone> Clone for TypedColumn<T> {
     fn clone(&self) -> Self {
         Self {
             dense_ids: self.dense_ids.clone(),
@@ -60,13 +60,11 @@ impl<T> TypedColumn<T> {
         self.sparse.contains_key(&id)
     }
 
-    pub fn get_arc(&self, id: Id) -> Option<&Arc<T>> {
+    pub fn get(&self, id: Id) -> Option<&T> {
         self.sparse.get(&id).map(|&idx| &self.dense_values[idx])
     }
-}
 
-impl<T: Clone> TypedColumn<T> {
-    /// Update an already-present entity in place via `Arc::make_mut` without touching `EntityRows`.
+    /// Update an already-present entity inline without touching `EntityRows` or allocating.
     #[inline]
     pub(crate) fn upsert_existing_in_place(
         &mut self,
@@ -76,7 +74,7 @@ impl<T: Clone> TypedColumn<T> {
         let Some(&idx) = self.sparse.get(&id) else {
             return Err(value);
         };
-        *Arc::make_mut(&mut self.dense_values[idx]) = value;
+        self.dense_values[idx] = value;
         if let Some(slots) = self.json_cache.get_mut()
             && let Some(slot) = slots.get_mut(idx)
         {
@@ -85,11 +83,11 @@ impl<T: Clone> TypedColumn<T> {
         Ok(())
     }
 
-    /// Update in place via `Arc::make_mut` when `id` exists (zero heap alloc in steady state).
+    /// Update inline when `id` exists (zero heap alloc in steady state).
     /// Returns `true` if `id` already existed, `false` if newly inserted.
     pub(crate) fn upsert_in_place(&mut self, id: Id, value: T) -> bool {
         if let Some(&idx) = self.sparse.get(&id) {
-            *Arc::make_mut(&mut self.dense_values[idx]) = value;
+            self.dense_values[idx] = value;
             if let Some(slots) = self.json_cache.get_mut()
                 && let Some(slot) = slots.get_mut(idx)
             {
@@ -97,26 +95,24 @@ impl<T: Clone> TypedColumn<T> {
             }
             true
         } else {
-            self.insert_arc_new(id, Arc::new(value));
+            self.insert_new(id, value);
             false
         }
     }
-}
 
-impl<T> TypedColumn<T> {
-    /// Update an already-present entity's `Arc<T>` without touching `EntityRows`.
-    /// Returns `Ok(prior_arc)` when `id` was already stored in this typed column, or `Err(value)`
+    /// Swap an already-present entity's value inline and return the previous value with zero alloc.
+    /// Returns `Ok(prior)` when `id` was already stored in this typed column, or `Err(value)`
     /// when `id` is not yet present in the column.
     #[inline]
     pub(crate) fn upsert_existing_capturing(
         &mut self,
         id: Id,
         value: T,
-    ) -> std::result::Result<Arc<T>, T> {
+    ) -> std::result::Result<T, T> {
         let Some(&idx) = self.sparse.get(&id) else {
             return Err(value);
         };
-        let old = std::mem::replace(&mut self.dense_values[idx], Arc::new(value));
+        let old = std::mem::replace(&mut self.dense_values[idx], value);
         if let Some(slots) = self.json_cache.get_mut()
             && let Some(slot) = slots.get_mut(idx)
         {
@@ -125,10 +121,10 @@ impl<T> TypedColumn<T> {
         Ok(old)
     }
 
-    /// Swap `Arc<T>` and return the previous `Arc<T>` for zero-clone substep undo capture.
-    pub(crate) fn upsert_capturing(&mut self, id: Id, value: T) -> Option<Arc<T>> {
+    /// Swap value inline and return the previous value for zero-alloc substep undo capture.
+    pub(crate) fn upsert_capturing(&mut self, id: Id, value: T) -> Option<T> {
         if let Some(&idx) = self.sparse.get(&id) {
-            let old = std::mem::replace(&mut self.dense_values[idx], Arc::new(value));
+            let old = std::mem::replace(&mut self.dense_values[idx], value);
             if let Some(slots) = self.json_cache.get_mut()
                 && let Some(slot) = slots.get_mut(idx)
             {
@@ -136,28 +132,28 @@ impl<T> TypedColumn<T> {
             }
             Some(old)
         } else {
-            self.insert_arc_new(id, Arc::new(value));
+            self.insert_new(id, value);
             None
         }
     }
 
-    pub(crate) fn restore_arc(&mut self, id: Id, arc: Arc<T>) {
+    pub(crate) fn restore_value(&mut self, id: Id, value: T) {
         if let Some(&idx) = self.sparse.get(&id) {
-            self.dense_values[idx] = arc;
+            self.dense_values[idx] = value;
             if let Some(slots) = self.json_cache.get_mut()
                 && let Some(slot) = slots.get_mut(idx)
             {
                 slot.take();
             }
         } else {
-            self.insert_arc_new(id, arc);
+            self.insert_new(id, value);
         }
     }
 
-    fn insert_arc_new(&mut self, id: Id, arc: Arc<T>) {
+    fn insert_new(&mut self, id: Id, value: T) {
         let idx = self.dense_ids.len();
         self.dense_ids.push(id);
-        self.dense_values.push(arc);
+        self.dense_values.push(value);
         self.sparse.insert(id, idx);
         if let Some(slots) = self.json_cache.get_mut() {
             slots.push(OnceLock::new());
@@ -165,7 +161,7 @@ impl<T> TypedColumn<T> {
         self.sorted_ids.take();
     }
 
-    pub(crate) fn remove(&mut self, id: Id) -> Option<Arc<T>> {
+    pub(crate) fn remove(&mut self, id: Id) -> Option<T> {
         let idx = self.sparse.remove(&id)?;
         self.dense_ids.swap_remove(idx);
         let removed = self.dense_values.swap_remove(idx);
@@ -190,7 +186,7 @@ impl<T: Serialize> TypedColumn<T> {
             .get_or_init(|| (0..self.dense_ids.len()).map(|_| OnceLock::new()).collect());
         slots[idx]
             .get_or_init(|| {
-                serde_json::to_value(self.dense_values[idx].as_ref())
+                serde_json::to_value(&self.dense_values[idx])
                     .map(Box::new)
                     .map_err(|e| e.to_string())
             })
@@ -206,7 +202,7 @@ pub(crate) trait RestorableTyped: Send + Sync {
 
 struct RestorableEntry<T> {
     key: &'static str,
-    value: Arc<T>,
+    value: T,
 }
 
 impl<T: Clone + Serialize + Send + Sync + 'static> RestorableTyped for RestorableEntry<T> {
@@ -215,7 +211,7 @@ impl<T: Clone + Serialize + Send + Sync + 'static> RestorableTyped for Restorabl
             row.components.remove(self.key);
         }
         pool.column_mut::<T>(self.key, rows)
-            .restore_arc(id, self.value);
+            .restore_value(id, self.value);
     }
 }
 
@@ -284,7 +280,10 @@ impl<T: Clone + Serialize + Send + Sync + 'static> ErasedColumn for ColumnHolder
         if !self.0.contains(id) {
             return false;
         }
-        target.attach(key, Arc::make_mut(&mut self.0).remove(id).unwrap());
+        target.attach(
+            key,
+            Arc::new(Arc::make_mut(&mut self.0).remove(id).unwrap()),
+        );
         true
     }
     fn take_restorable(&mut self, key: &'static str, id: Id) -> Option<Box<dyn RestorableTyped>> {
@@ -299,9 +298,9 @@ impl<T: Clone + Serialize + Send + Sync + 'static> ErasedColumn for ColumnHolder
             return;
         }
         let col = std::mem::take(Arc::make_mut(&mut self.0));
-        for (id, arc) in col.dense_ids.into_iter().zip(col.dense_values) {
+        for (id, value) in col.dense_ids.into_iter().zip(col.dense_values) {
             if let Some(row) = rows.get_mut(&id) {
-                row.components.attach(key, arc);
+                row.components.attach(key, Arc::new(value));
             }
         }
     }
@@ -330,7 +329,7 @@ pub(crate) struct TypedPool {
 }
 
 impl TypedPool {
-    pub fn get_arc<T: 'static>(&self, key: &str, id: Id) -> Result<Option<&Arc<T>>> {
+    pub fn get<T: 'static>(&self, key: &str, id: Id) -> Result<Option<&T>> {
         let Some(&slot_idx) = self.by_key.get(key) else {
             return Ok(None);
         };
@@ -342,7 +341,7 @@ impl TypedPool {
             return Ok(None);
         }
         let holder = slot.col.as_any().downcast_ref::<ColumnHolder<T>>().unwrap();
-        Ok(holder.0.get_arc(id))
+        Ok(holder.0.get(id))
     }
 
     /// Fast path: borrow an existing typed column of matching `TypeId` without touching `EntityRows`.

@@ -184,7 +184,7 @@ mod tests {
             name: crate::experiments::citadel::settings::SUN_NAME.into(),
             parent: Some(parent),
             local: Light::aiming(-Vec3::X)?,
-            light: Some(Light::directional([1.; 3], 2.)),
+            light: Some(Box::new(Light::directional([1.; 3], 2.))),
             ..Default::default()
         });
         let old = View::for_world(&w)?;
@@ -229,7 +229,8 @@ mod tests {
         assert!(
             w.entities
                 .values()
-                .any(|ent| ent.name == "Citadel golden sun" && ent.light == Some(cfg.lighting.sun))
+                .any(|ent| ent.name == "Citadel golden sun"
+                    && ent.light == Some(Box::new(cfg.lighting.sun)))
         );
         Ok(())
     }

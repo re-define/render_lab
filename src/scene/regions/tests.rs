@@ -1231,10 +1231,10 @@ fn leased_prefab_keeps_links_through_migration_and_checkpoints_all_members() -> 
     let equipment = Entity {
         parent: Some(member_ref(1)),
         local,
-        skin: Some(Skin {
+        skin: Some(Box::new(Skin {
             joints: vec![member_ref(1)],
             inverse_bind: vec![Mat4::IDENTITY],
-        }),
+        })),
         components: [("game.socket".into(), member_ref(1).into())].into(),
         animation: Some(Arc::new(vec![
             Track {
@@ -1342,7 +1342,7 @@ fn sector_fixture(dir: &Path, side: i64) -> Result<World> {
     use crate::scene::{Material, Mesh};
     let mut w = World::default();
     let material = w.spawn(Entity {
-        material: Some(Material::default()),
+        material: Some(Box::new(Material::default())),
         ..Default::default()
     });
     let mesh = Mesh {
@@ -1427,10 +1427,8 @@ fn square_world_extent_does_not_increase_the_set_of_loaded_sectors_at_a_fixed_vi
             settle(&mut rt, &mut w, &[at], &[])?;
             let c = rt.counts();
             assert_eq!((c.failed_pages, c.missing_visual_sectors), (0, 0));
-            assert_eq!(
-                w.partition.visual_rows.len(),
-                c.visual_sectors + usize::from(c.visual_sectors != 0)
-            );
+            assert_eq!(w.partition.visual_rows.len(), c.visual_sectors);
+            assert_eq!(w.assets().meshes.len(), usize::from(c.visual_sectors != 0));
             states.push((
                 c.visual_sectors,
                 c.visual_sector_bytes,
@@ -1488,13 +1486,22 @@ fn failed_visual_package_preserves_other_views_and_retries_after_repair() -> Res
         first.is_subset(&w.partition.visual_rows) && w.partition.visual_rows.len() > first.len()
     );
     settle(&mut rt, &mut w, &[far], &[])?;
-    // Both districts use the same immutable mesh. Only that row survives the move.
-    let shared: Vec<_> = first
-        .intersection(&w.partition.visual_rows)
-        .copied()
-        .collect();
-    assert_eq!(shared.len(), 1);
-    assert!(w.entities[&shared[0]].mesh.is_some());
+    // Both districts share the same immutable mesh inside WorldAssets; visual_rows holds only
+    // instance part rows (zero intersection across districts) while the shared mesh stays live.
+    assert!(
+        first
+            .intersection(&w.partition.visual_rows)
+            .next()
+            .is_none()
+    );
+    assert_eq!(w.assets().meshes.len(), 1);
+    let sample_mesh = w
+        .partition
+        .visual_rows
+        .iter()
+        .find_map(|id| w.entities[id].instance.as_ref().map(|i| i.mesh))
+        .unwrap();
+    assert!(w.resolve_mesh(sample_mesh).is_some());
     Ok(())
 }
 
@@ -1558,8 +1565,57 @@ fn last_visual_part_missing_a_shared_dependency_cannot_publish_a_partial_sector(
         &[],
         now + Duration::from_secs(2),
     )?;
-    assert_eq!(w.partition.visual_rows.len(), 3);
+    assert_eq!(w.partition.visual_rows.len(), 2);
+    assert_eq!(w.assets().meshes.len(), 1);
     assert_eq!(rt.counts().failed_pages, 0);
+    Ok(())
+}
+
+#[test]
+fn visual_sector_stream_in_and_eviction_keeps_incremental_extraction() -> Result<()> {
+    use crate::render::{Camera, MaterialPrograms, SceneExtractor};
+
+    let dir = tempfile::tempdir()?;
+    let mut w = sector_fixture(dir.path(), 4)?;
+    let mut rt = Residency::open(&w)?.unwrap();
+    let mut extractor = SceneExtractor::default();
+    let materials = Arc::new(MaterialPrograms::default());
+    let cam = Camera::default();
+
+    // Baseline snapshot before any visual sector is resident.
+    let initial = extractor.snapshot(&w, cam, [16, 16], materials.clone())?;
+    assert!(initial.scene.stats.full_rebuild);
+    let cursor = w.entities.cursor();
+
+    // Stream in the visual sector around origin; meshes publish into WorldAssets and
+    // part rows are plain leaves so Entities::journal must remain valid.
+    settle(&mut rt, &mut w, &[Vec3::ZERO], &[])?;
+    assert!(!w.partition.visual_rows.is_empty());
+    assert!(!w.assets().meshes.is_empty());
+    assert!(
+        w.entities.changes(&cursor).is_some(),
+        "visual sector load must not invalidate Entities::journal"
+    );
+    let after_load = extractor.snapshot(&w, cam, [16, 16], materials.clone())?;
+    assert!(
+        !after_load.scene.stats.full_rebuild,
+        "visual sector load should stay on the incremental extraction path"
+    );
+
+    // Move far away so the visual sector evicts cleanly without invalidating the journal.
+    let cursor = w.entities.cursor();
+    settle(&mut rt, &mut w, &[Vec3::new(10_000., 0., 0.)], &[])?;
+    assert!(w.partition.visual_rows.is_empty());
+    assert!(w.assets().meshes.is_empty());
+    assert!(
+        w.entities.changes(&cursor).is_some(),
+        "visual sector eviction must not invalidate Entities::journal"
+    );
+    let after_evict = extractor.snapshot(&w, cam, [16, 16], materials)?;
+    assert!(
+        !after_evict.scene.stats.full_rebuild,
+        "visual sector eviction should stay on the incremental extraction path"
+    );
     Ok(())
 }
 

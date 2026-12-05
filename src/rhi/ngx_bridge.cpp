@@ -27,7 +27,6 @@ struct Ngx {
     VkDevice device;
     Discovery discovery;
     NVSDK_NGX_Parameter* params = nullptr;
-    NVSDK_NGX_Handle* feature = nullptr;
 };
 
 struct Image {
@@ -81,26 +80,24 @@ extern "C" uint32_t lab_ngx_open(
     return result;
 }
 
-extern "C" void lab_ngx_release_feature(Ngx* context) {
-    if (context->feature) {
-        NVSDK_NGX_VULKAN_ReleaseFeature(context->feature);
-        context->feature = nullptr;
+extern "C" void lab_ngx_release_handle(NVSDK_NGX_Handle* handle) {
+    if (handle) {
+        NVSDK_NGX_VULKAN_ReleaseFeature(handle);
     }
 }
 
 extern "C" void lab_ngx_close(Ngx* context) {
-    lab_ngx_release_feature(context);
     if (context->params) NVSDK_NGX_VULKAN_DestroyParameters(context->params);
     NVSDK_NGX_VULKAN_Shutdown1(context->device);
     delete context;
 }
 
 extern "C" uint32_t lab_ngx_evaluate(
-    Ngx* context, VkCommandBuffer cmd, const Image* images, uint32_t hdr, uint32_t reset,
-    const float* jitter)
+    Ngx* context, NVSDK_NGX_Handle** feature_inout, VkCommandBuffer cmd, const Image* images,
+    uint32_t hdr, uint32_t reset, const float* jitter)
 {
     const auto& [input, depth, motion, output] = *reinterpret_cast<const Image(*)[4]>(images);
-    if (!context->feature) {
+    if (!*feature_inout) {
         const auto mode = input.width == output.width && input.height == output.height
             ? NVSDK_NGX_PerfQuality_Value_DLAA : NVSDK_NGX_PerfQuality_Value_MaxQuality;
         NVSDK_NGX_DLSS_Create_Params create{};
@@ -110,7 +107,7 @@ extern "C" uint32_t lab_ngx_evaluate(
         if (hdr) {
             create.InFeatureCreateFlags |= NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
         }
-        auto result = NGX_VULKAN_CREATE_DLSS_EXT1(context->device, cmd, 1, 1, &context->feature, context->params, &create);
+        auto result = NGX_VULKAN_CREATE_DLSS_EXT1(context->device, cmd, 1, 1, feature_inout, context->params, &create);
         if (NVSDK_NGX_FAILED(result)) return result;
     }
     auto color_resource = input.resource(false);
@@ -130,5 +127,5 @@ extern "C" uint32_t lab_ngx_evaluate(
     eval.InPreExposure = 1.f;
     eval.InExposureScale = 1.f;
     eval.InReset = reset ? 1 : 0;
-    return NGX_VULKAN_EVALUATE_DLSS_EXT(cmd, context->feature, context->params, &eval);
+    return NGX_VULKAN_EVALUATE_DLSS_EXT(cmd, *feature_inout, context->params, &eval);
 }

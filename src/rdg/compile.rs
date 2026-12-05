@@ -114,11 +114,14 @@ impl Graph {
         if !self.upload_targets.is_empty() {
             let mut destinations = BTreeSet::new();
             for pass in &self.passes {
-                if let Op::CopyImportedBuffer { src, dst, .. } = pass.op {
-                    ensure!(
-                        self.upload_targets.get(&src) == Some(&dst) && destinations.insert(dst),
-                        "imported buffer requires its unique declared copy"
-                    );
+                if let Op::CopyImportedBuffers { copies } = &pass.op {
+                    for copy in copies {
+                        ensure!(
+                            self.upload_targets.get(&copy.src) == Some(&copy.dst)
+                                && destinations.insert(copy.dst),
+                            "imported buffer requires its unique declared copy"
+                        );
+                    }
                 }
             }
             ensure!(

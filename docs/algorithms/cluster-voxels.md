@@ -1,6 +1,6 @@
 # 三角簇、体素砖与屏幕误差
 
-三角簇、加权蒙皮簇、`4×4×4` 稀疏体素砖如何与普通网格、区域 HLOD、水面共享同一份 64 位可见性缓冲、`ShadeItem[]` 表面表及 `surfaceTriangle(...)` 重建链路（以及与 `forest_stream`/VSM/半透明的接缝），详见[多几何统一管线](../architecture/unified-geometry.md)。
+三角簇、加权蒙皮簇、`4×4×4` 稀疏体素砖如何与普通网格、区域 HLOD、水面共享同一份 64 位可见性缓冲、`ShadeItem[]` 表面表及 `surfaceTriangle(...)` 重建链路（以及与 VSM/半透明的接缝），详见[多几何统一管线](../architecture/unified-geometry.md)。
 
 ## 蒙皮三角形接入虚拟几何
 

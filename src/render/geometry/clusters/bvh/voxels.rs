@@ -30,33 +30,6 @@ pub(crate) struct Replacement {
     parts: Vec<Vec<usize>>,
 }
 
-impl Replacement {
-    /// Emit independent brick packets in occupancy-bit order. Offsets are relative to this group.
-    pub(crate) fn write_packets(&self, dst: &mut Vec<u32>, mut chunk: impl FnMut(u32, u32, u32)) {
-        for batch in self.layout.bricks.chunks(8) {
-            let first = dst.len();
-            dst.resize(first + batch.len(), 0);
-            for (i, brick) in batch.iter().enumerate() {
-                dst[first + i] = (dst.len() - first) as u32;
-                let cells = &self.layout.cells[brick.cells.clone()];
-                let mask = cells
-                    .iter()
-                    .fold(0u64, |m, c| m | 1u64 << bricks::bit(c.grid, brick.origin));
-                dst.extend(brick.origin.map(|v| (v as f32 * self.size).to_bits()));
-                dst.extend([self.size.to_bits(), mask as u32, (mask >> 32) as u32]);
-                for (c, &faces) in cells.iter().zip(&self.layout.faces[brick.cells.clone()]) {
-                    let normal = *c.normals.iter().max_by_key(|v| *v >> 24).unwrap();
-                    let uv =
-                        c.uv.to_array()
-                            .map(|v| u32::from(half::f16::from_f32(v).to_bits()));
-                    dst.extend([normal, uv[0] | uv[1] << 16, u32::from(faces) << 13]);
-                }
-            }
-            chunk(first as u32, batch.len() as u32, (dst.len() - first) as u32);
-        }
-    }
-}
-
 fn is_volume(mesh: &Mesh, faces: &[u32], tolerance: f32) -> bool {
     let largest = faces
         .iter()

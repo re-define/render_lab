@@ -731,7 +731,7 @@ impl WorldIndex {
                             .get(offset..offset + r.file_bytes())
                             .context("truncated world page")
                             .and_then(|bytes| self.decode(r, bytes))
-                            .and_then(|rows| DecodedPage::load(self, rows, r)),
+                            .and_then(|(rows, deps)| DecodedPage::load(self, rows, deps, r)),
                     };
                     let result = result.with_context(|| {
                         format!(
@@ -789,18 +789,26 @@ impl WorldIndex {
         self.directory = dir.join("regions");
         Ok(())
     }
-    fn decode(&self, region: &Region, data: &[u8]) -> Result<Arc<[Placement]>> {
+    fn decode(
+        &self,
+        region: &Region,
+        data: &[u8],
+    ) -> Result<(Arc<[Placement]>, Vec<super::pack::PackDependency>)> {
         ensure!(digest(data) == region.digest, "corrupt world region");
         ensure!(
             data.len() == region.file_bytes(),
             "invalid placement payload length"
         );
-        let rows = if region.stored_bytes == 0 {
-            data.chunks_exact(size_of::<Placement>())
-                .map(bytemuck::pod_read_unaligned)
-                .collect()
+        let (rows, dependencies) = if region.stored_bytes == 0 {
+            (
+                data.chunks_exact(size_of::<Placement>())
+                    .map(bytemuck::pod_read_unaligned)
+                    .collect(),
+                Vec::new(),
+            )
         } else {
-            super::pack::decode(data, region.tile, region.count)?
+            let decoded = super::pack::decode_with_deps(data, region.tile, region.count)?;
+            (decoded.rows, decoded.dependencies)
         };
         for row in &rows {
             ensure!(
@@ -820,6 +828,6 @@ impl WorldIndex {
                 "invalid world page row"
             );
         }
-        Ok(rows.into())
+        Ok((rows.into(), dependencies))
     }
 }

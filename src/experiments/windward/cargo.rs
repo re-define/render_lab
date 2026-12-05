@@ -82,13 +82,13 @@ pub(crate) fn build(world: &mut World) -> (Id, Id) {
     });
     let material = world.spawn(Entity {
         name: "Oiled harbour timber and banding".into(),
-        material: Some(Material {
+        material: Some(Box::new(Material {
             texture: Some(texture),
             base_color: [1.; 4],
             metallic: 0.06,
             roughness: 0.75,
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     });
     (mesh, material)

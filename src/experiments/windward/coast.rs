@@ -255,11 +255,11 @@ pub(super) fn assets(w: &mut World, ground_material: Id) -> Vec<(Id, Id)> {
     let palette = buildings::palette(w);
     let mat = w.spawn(Entity {
         name: "Harbor carpentry, canvas and masonry".into(),
-        material: Some(Material {
+        material: Some(Box::new(Material {
             pbr_map: Some(crate::scene::PbrMap::SurfacePalette(palette)),
             base_color: [1.; 4],
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     });
     [

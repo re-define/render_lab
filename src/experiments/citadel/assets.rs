@@ -183,15 +183,15 @@ mod tests {
         let palette = spawn_surface_palette(&mut world);
         let monument_mat = world.spawn(Entity {
             name: "Monument material".into(),
-            material: Some(Material {
+            material: Some(Box::new(Material {
                 pbr_map: Some(PbrMap::SurfacePalette(palette)),
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
         });
         let leaf_mat = world.spawn(Entity {
             name: "Leaf material".into(),
-            material: Some(Material::default()),
+            material: Some(Box::new(Material::default())),
             ..Default::default()
         });
 

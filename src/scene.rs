@@ -307,12 +307,14 @@ entity_fields! {
     texture: Option<Arc<Texture>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     texture_pages: Option<Arc<TexturePages>>,
-    material: Option<MaterialDefinition>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    material_instance: Option<MaterialInstance>,
+    material: Option<Box<MaterialDefinition>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    light: Option<Light>,
-    skin: Option<Skin>,
+    material_instance: Option<Box<MaterialInstance>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    light: Option<Box<Light>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skin: Option<Box<Skin>>,
     skin_binding: Option<Id>,
     animation: Option<Arc<Vec<Track>>>,
     meshlets: Option<Arc<Vec<Meshlet>>>,
@@ -433,6 +435,31 @@ impl World {
     pub fn assets_mut(&mut self) -> &mut crate::assets::registry::WorldAssets {
         Arc::make_mut(&mut self.assets)
     }
+    /// Resolve a mesh reference from either `WorldAssets` (streamed visual meshes/clusters)
+    /// or a traditional mesh entity row.
+    pub fn resolve_mesh(&self, id: Id) -> Option<&Arc<Mesh>> {
+        use crate::assets::registry::{
+            ASSET_CLUSTER_BASE, ASSET_MESH_BASE, ASSET_NAMESPACE_MASK, AssetHandle,
+        };
+        match id & ASSET_NAMESPACE_MASK {
+            ASSET_MESH_BASE => self.assets.meshes.get_arc(AssetHandle::from_bits(id)),
+            ASSET_CLUSTER_BASE => self
+                .assets
+                .clusters
+                .get_arc(AssetHandle::from_bits(id))
+                .map(|c| &c.mesh),
+            _ => self.entities.get(&id).and_then(|e| e.mesh.as_ref()),
+        }
+    }
+    pub(crate) fn has_cluster_or_plant_mesh(&self, id: Id) -> bool {
+        use crate::assets::registry::{ASSET_CLUSTER_BASE, ASSET_NAMESPACE_MASK};
+        if (id & ASSET_NAMESPACE_MASK) == ASSET_CLUSTER_BASE {
+            return true;
+        }
+        self.entities
+            .get(&id)
+            .is_some_and(|e| e.plant.is_some() || e.hierarchy.is_some())
+    }
 
     pub(crate) fn interpolated_local(&self, id: Id, enabled: bool) -> Mat4 {
         let curr = self.entities[&id].local;
@@ -522,7 +549,7 @@ impl World {
                     "invalid surface vertices on mesh {id}"
                 );
             }
-            if let Some(light) = e.light {
+            if let Some(light) = e.light.as_deref() {
                 light
                     .validate(transforms[&id])
                     .with_context(|| format!("light entity {id}"))?;
@@ -535,7 +562,7 @@ impl World {
             if let Some(i) = &e.instance {
                 self.validate_geometry_binding(e, i.geometry_assets)?;
                 ensure!(
-                    self.entities.get(&i.mesh).is_some_and(|e| e.mesh.is_some()),
+                    self.resolve_mesh(i.mesh).is_some(),
                     "entity {id}: missing mesh"
                 );
                 if let Some(m) = i.material {
@@ -796,11 +823,11 @@ impl World {
             (1.1, Shading::Toon, [0.95, 0.42, 0.15, 1.]),
         ] {
             let material = w.spawn(Entity {
-                material: Some(Material {
+                material: Some(Box::new(Material {
                     shading: shading.clone(),
                     base_color: color,
                     ..Default::default()
-                }),
+                })),
                 ..Default::default()
             });
             w.spawn(Entity {
@@ -814,5 +841,28 @@ impl World {
             });
         }
         w
+    }
+}
+
+#[cfg(test)]
+mod entity_layout_tests {
+    use super::*;
+
+    #[test]
+    fn entity_is_compact_and_preserves_legacy_null_archive_round_trip() -> Result<()> {
+        assert!(
+            std::mem::size_of::<Entity>() <= 288,
+            "Entity grew to {} bytes; keep cold payloads boxed",
+            std::mem::size_of::<Entity>()
+        );
+        // Legacy archives emitted `"material": null` and `"skin": null`.
+        let legacy = r#"{"name":"legacy","parent":null,"local":[1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],"instance":null,"mesh":null,"texture":null,"material":null,"skin":null,"skin_binding":null,"animation":null,"meshlets":null,"hierarchy":null,"topology":null,"components":{}}"#;
+        let parsed: Entity = serde_json::from_str(legacy)?;
+        assert_eq!(parsed.name, "legacy");
+        assert!(parsed.material.is_none() && parsed.skin.is_none() && parsed.light.is_none());
+        let reencoded = serde_json::to_string(&parsed)?;
+        assert!(!reencoded.contains("\"material\""));
+        assert!(!reencoded.contains("\"skin\""));
+        Ok(())
     }
 }

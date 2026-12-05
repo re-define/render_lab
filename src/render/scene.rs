@@ -150,6 +150,42 @@ impl MeshAsset {
             && same_arc(&self.plant, &previous.plant)
     }
 
+    pub fn from_mesh(mesh: Arc<Mesh>) -> Self {
+        Self {
+            surface_vertices: None,
+            surface_bytes: Default::default(),
+            ink_edges: Default::default(),
+            generated_edges: Default::default(),
+            ordinary: false,
+            weighted_clusters: false,
+            skinned_lods: Default::default(),
+            draw_template: Default::default(),
+            mesh,
+            meshlets: None,
+            hierarchy: None,
+            topology: None,
+            plant: None,
+        }
+    }
+
+    pub fn from_cluster(cluster: &crate::assets::registry::ClusterMesh) -> Self {
+        Self {
+            surface_vertices: None,
+            surface_bytes: Default::default(),
+            ink_edges: Default::default(),
+            generated_edges: Default::default(),
+            ordinary: false,
+            weighted_clusters: cluster.weighted,
+            skinned_lods: Default::default(),
+            draw_template: Default::default(),
+            mesh: cluster.mesh.clone(),
+            meshlets: Some(cluster.meshlets.clone()),
+            hierarchy: Some(cluster.hierarchy.clone()),
+            topology: None,
+            plant: cluster.plant.clone(),
+        }
+    }
+
     pub fn from_entity(entity: &Entity) -> Option<Self> {
         let mesh = entity.mesh.clone()?;
         Some(Self {
@@ -388,6 +424,14 @@ pub struct SceneExtractor {
     last_clock_alpha: BTreeMap<&'static str, f32>,
     previous: Option<Arc<RenderScene>>,
     cursor: Option<ChangeCursor>,
+    last_asset_meshes:
+        Arc<crate::assets::registry::AssetRegistry<crate::assets::registry::AssetDigest, Mesh>>,
+    last_asset_clusters: Arc<
+        crate::assets::registry::AssetRegistry<
+            crate::assets::registry::AssetDigest,
+            crate::assets::registry::ClusterMesh,
+        >,
+    >,
     dependencies: Dependencies,
 }
 
@@ -430,6 +474,8 @@ impl SceneExtractor {
         self.last_clock_alpha.clear();
         self.previous = None;
         self.cursor = None;
+        self.last_asset_meshes = Default::default();
+        self.last_asset_clusters = Default::default();
         self.dependencies = Dependencies::default();
     }
     pub fn snapshot(
@@ -503,6 +549,36 @@ impl SceneExtractor {
             self.last_clock_alpha.clear();
         }
         let mut meshes = BTreeMap::new();
+        for (h, mesh) in world.assets.meshes.iter() {
+            let key = MeshId(crate::assets::registry::ASSET_MESH_BASE | h.bits());
+            let existing = self
+                .previous
+                .as_deref()
+                .and_then(|scene| scene.meshes.get(&key))
+                .filter(|asset| Arc::ptr_eq(&asset.mesh, mesh));
+            meshes.insert(
+                key,
+                existing
+                    .cloned()
+                    .unwrap_or_else(|| Arc::new(MeshAsset::from_mesh(mesh.clone()))),
+            );
+        }
+        for (h, cluster) in world.assets.clusters.iter() {
+            let key = MeshId(crate::assets::registry::ASSET_CLUSTER_BASE | h.bits());
+            let existing = self
+                .previous
+                .as_deref()
+                .and_then(|scene| scene.meshes.get(&key))
+                .filter(|asset| Arc::ptr_eq(&asset.mesh, &cluster.mesh));
+            meshes.insert(
+                key,
+                existing
+                    .cloned()
+                    .unwrap_or_else(|| Arc::new(MeshAsset::from_cluster(cluster))),
+            );
+        }
+        self.last_asset_meshes = world.assets.meshes.clone();
+        self.last_asset_clusters = world.assets.clusters.clone();
         let mut geometry_assets = BTreeMap::new();
         let mut render_materials = BTreeMap::new();
         let mut texture_pages = BTreeMap::new();
@@ -522,10 +598,10 @@ impl SceneExtractor {
         for id in ordered_ids {
             let entity = &world.entities[&id];
             stats.entities_visited += 1;
-            if let Some(light) = entity.light {
+            if let Some(light) = entity.light.as_deref() {
                 light_count += 1;
                 self.transforms.row_mut(id).light = true;
-                if let Some(render_light) = self.light(id, light)? {
+                if let Some(render_light) = self.light(id, *light)? {
                     lights.push(render_light);
                 }
             }
@@ -579,9 +655,7 @@ impl SceneExtractor {
                 continue;
             };
             let mesh = world
-                .entities
-                .get(&instance.mesh)
-                .and_then(|entity| entity.mesh.as_ref())
+                .resolve_mesh(instance.mesh)
                 .context("missing render instance mesh")?;
             if let Some(id) = instance.material {
                 ensure!(

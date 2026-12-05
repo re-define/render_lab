@@ -42,10 +42,10 @@ pub(super) fn build(w: &mut World) -> (Id, Id, Id, Fixtures) {
     .map(|(name, rgb)| {
         w.spawn(Entity {
             name: format!("{name} finish"),
-            material: Some(Material {
+            material: Some(Box::new(Material {
                 base_color: Vec3::from_array(rgb).extend(1.).to_array(),
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
         })
     });

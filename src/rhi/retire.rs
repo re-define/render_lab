@@ -23,6 +23,9 @@ impl Backend {
             });
         }
         self.prune_stream_pages();
+        if let Some(ngx) = &self.gpu.ngx {
+            let _ = ngx.collect_retired(&self.gpu, &self.timelines);
+        }
 
         let front = self.pending.front()?;
         match self.timelines.ready(&self.gpu, &front.retire) {
@@ -62,6 +65,9 @@ impl Backend {
         self.pending.pop_front().map(|frame| {
             let result = self.finish_frame(frame);
             self.prune_stream_pages();
+            if let Some(ngx) = &self.gpu.ngx {
+                let _ = ngx.collect_retired(&self.gpu, &self.timelines);
+            }
             if result.as_ref().is_err_and(|e| !device_lost(e))
                 && let Err(error) = self.recover()
             {
@@ -116,6 +122,12 @@ impl Backend {
             return Err(error);
         }
         profile.retire_ms = retire_start.elapsed().as_secs_f64() * 1000.;
+        if let Some(surface) = &mut self.surface {
+            surface.collect_retired();
+        }
+        if let Some(ngx) = &self.gpu.ngx {
+            ngx.collect_retired(&self.gpu, &self.timelines)?;
+        }
         let slot = &mut self.slots[slot];
         let recorders = &slot.recorders[..layout.chunks.len()];
         let d = &self.gpu.dev;
@@ -130,53 +142,65 @@ impl Backend {
         let mut span = [0i64; 2];
         let period_ms = f64::from(self.gpu.limits.timestamp_period) * 1e-6;
         let aligned = self.gpu.common_clock || profile.physical_queues == 1;
-        let mut timestamps = [[0_u64; 2]; queues::MAX_STEPS_PER_COMMAND];
-        for (r, range) in recorders.iter().zip(&layout.chunks) {
-            let times = &mut timestamps[..range.len()];
+        let query_count = 2 * plan.steps.len();
+        let mut raw_queries = vec![[0_u64; 2]; query_count];
+        if query_count > 0 {
             unsafe {
                 d.get_query_pool_results(
-                    r.query,
+                    slot.query_pool,
                     0,
-                    (2 * times.len()) as u32,
-                    bytemuck::cast_slice_mut(times),
-                    8,
-                    vk::QueryResultFlags::_64 | vk::QueryResultFlags::WAIT,
+                    query_count as u32,
+                    bytemuck::cast_slice_mut(&mut raw_queries),
+                    16,
+                    vk::QueryResultFlags::_64 | vk::QueryResultFlags::WITH_AVAILABILITY,
                 )?;
+                if raw_queries.iter().any(|entry| entry[1] == 0) {
+                    d.get_query_pool_results(
+                        slot.query_pool,
+                        0,
+                        query_count as u32,
+                        bytemuck::cast_slice_mut(&mut raw_queries),
+                        16,
+                        vk::QueryResultFlags::_64
+                            | vk::QueryResultFlags::WITH_AVAILABILITY
+                            | vk::QueryResultFlags::WAIT,
+                    )?;
+                }
             }
-            for (offset, rank) in range.clone().enumerate() {
-                let pair = times[offset];
-                let step = &plan.steps[rank];
-                let batch = &batches[rank];
-                let interval = if aligned {
-                    let origin = *clock_origin.get_or_insert(pair[0]);
-                    let shift = 64 - self.gpu.timestamp_bits;
-                    let relative = |v: u64| ((v.wrapping_sub(origin) << shift) as i64) >> shift;
-                    span[0] = span[0].min(relative(pair[0]));
-                    span[1] = span[1].max(relative(pair[1]));
-                    Some([
-                        relative(pair[0]) as f64 * period_ms,
-                        relative(pair[1]) as f64 * period_ms,
-                    ])
-                } else {
-                    None
-                };
-                let ticks =
-                    pair[1].wrapping_sub(pair[0]) & (u64::MAX >> (64 - self.gpu.timestamp_bits));
-                passes.push(PassReport {
-                    batch: batch.clone(),
-                    interval,
-                    phase: plan.graph.passes[step.index].phase,
-                    queue: plan.graph.passes[step.index].queue,
-                    name: plan.graph.passes[step.index].name.clone(),
-                    parents: step.parents.iter().map(|&i| rows[i]).collect(),
-                    barriers: step
-                        .barriers
-                        .iter()
-                        .map(|b| format!("{} → {:?}", plan.graph.resources[b.resource.0].0, b.to))
-                        .collect(),
-                    ms: ticks as f64 * self.gpu.limits.timestamp_period as f64 * 1e-6,
-                });
-            }
+        }
+        for rank in 0..plan.steps.len() {
+            let pair = [raw_queries[2 * rank][0], raw_queries[2 * rank + 1][0]];
+            let step = &plan.steps[rank];
+            let batch = &batches[rank];
+            let interval = if aligned {
+                let origin = *clock_origin.get_or_insert(pair[0]);
+                let shift = 64 - self.gpu.timestamp_bits;
+                let relative = |v: u64| ((v.wrapping_sub(origin) << shift) as i64) >> shift;
+                span[0] = span[0].min(relative(pair[0]));
+                span[1] = span[1].max(relative(pair[1]));
+                Some([
+                    relative(pair[0]) as f64 * period_ms,
+                    relative(pair[1]) as f64 * period_ms,
+                ])
+            } else {
+                None
+            };
+            let ticks =
+                pair[1].wrapping_sub(pair[0]) & (u64::MAX >> (64 - self.gpu.timestamp_bits));
+            passes.push(PassReport {
+                batch: batch.clone(),
+                interval,
+                phase: plan.graph.passes[step.index].phase,
+                queue: plan.graph.passes[step.index].queue,
+                name: plan.graph.passes[step.index].name.clone(),
+                parents: step.parents.iter().map(|&i| rows[i]).collect(),
+                barriers: step
+                    .barriers
+                    .iter()
+                    .map(|b| format!("{} → {:?}", plan.graph.resources[b.resource.0].0, b.to))
+                    .collect(),
+                ms: ticks as f64 * self.gpu.limits.timestamp_period as f64 * 1e-6,
+            });
         }
         let mut counters = BTreeMap::new();
         if !plan.residency.upload_sources.is_empty() {

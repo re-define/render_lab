@@ -108,7 +108,7 @@ pub fn import(target: &mut World, path: &Path) -> Result<Vec<Id>> {
             let p = m.pbr_metallic_roughness();
             w.spawn(Entity {
                 name: m.name().unwrap_or("Material").into(),
-                material: Some(Material {
+                material: Some(Box::new(Material {
                     ink: false,
                     surface: SurfaceMaps {
                         normal: m
@@ -151,7 +151,7 @@ pub fn import(target: &mut World, path: &Path) -> Result<Vec<Id>> {
                     texture: p
                         .base_color_texture()
                         .map(|t| textures[t.texture().source().index()]),
-                }),
+                })),
                 ..Default::default()
             })
         })
@@ -322,10 +322,10 @@ pub fn import(target: &mut World, path: &Path) -> Result<Vec<Id>> {
                 .map(|m| m.map(|x| Mat4::from_cols_array_2d(&x)).collect())
                 .unwrap_or_else(|| vec![Mat4::IDENTITY; joints.len()]);
             w.spawn(Entity {
-                skin: Some(Skin {
+                skin: Some(Box::new(Skin {
                     joints,
                     inverse_bind,
-                }),
+                })),
                 ..Default::default()
             })
         })

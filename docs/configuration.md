@@ -10,7 +10,6 @@
 | --- | --- |
 | [engine.json](../config/engine.json) | 自动选择 worker 数的上下限、RHI 等待帧与空闲流送轮询时间（毫秒）。显式的 `RENDER_LAB_WORKERS` 可覆盖自动选择。 |
 | [rhi.json](../config/rhi.json) | 持久缓冲和最优布局图像使用独立 TLSF 池，标准块 `persistent_heap_mib` 默认 128 MiB，小资源可以使用较小的块。跨帧槽缓冲堆每块默认 128 MiB，图像堆每块默认 16 MiB，由 `transient_heap_mib` 和 `transient_image_heap_mib` 指定。空块保留 `standby_submissions` 次提交，默认 120；达到内存压力水位时提前回收。 |
-| [woodland.json](../config/woodland.json) | Woodland 专题的树木、分块与细节页流送配置。 |
 | [silver-motion.json](../config/silver-motion.json) | Silver 角色实验的运动参数。 |
 | [citadel.json](../config/citadel.json) | 新建 Citadel 的人口、巡游时长、层开关、灯光、GI、植被、VSM 基础尺度、区域视距与簇页预算。`--npcs` 可单次覆盖人口。 |
 | [outline.json](../config/outline.json) | 普通物体描边与视图选择的宽度、相对深度阈值及几何偏置。角色场景还可提供自己的风格设置。 |

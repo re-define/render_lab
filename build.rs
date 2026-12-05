@@ -22,8 +22,7 @@ fn main() {
     let mut shader_sources = HashMap::new();
     collect_shader_files(Path::new("shaders"), &mut shader_sources);
     let shaders = [
-        "forest_stream_sky.comp",
-        "region_grass.mesh",
+        "atlas_sample_probe.comp",
         "vsm_mark.comp",
         "vsm_allocate.comp",
         "vsm_clear.comp",
@@ -34,18 +33,6 @@ fn main() {
         "vsm_raster_skinned.comp",
         "skinned_vsm_resolve.comp",
         "regional_vsm_resolve.comp",
-        "forest_stream_cut.comp",
-        "forest_stream_bvh.comp",
-        "forest_stream_requests.comp",
-        "forest_stream_draws.comp",
-        "forest_stream_ranges.comp",
-        "forest_stream_depth.comp",
-        "forest_stream_feedback.comp",
-        "forest_stream.mesh",
-        "forest_brick.mesh",
-        "forest_brick.frag",
-        "forest_stream.frag",
-        "forest_stream_resolve.comp",
         "plain.mesh",
         "alpha_mask.frag",
         "raster_color.frag",
@@ -153,17 +140,7 @@ fn main() {
             &["-DMATERIAL_INDIRECT"],
         ),
         ("ordinary_placed.comp", "ordinary_slots.comp", &["-DPLACED"]),
-        (
-            "outline_occluded.comp",
-            "outline_image.comp",
-            &["-DOCCLUDING_DEPTH"],
-        ),
         ("vsm_actor_mark.comp", "vsm_mark.comp", &["-DACTOR_DEPTH"]),
-        (
-            "forest_actor_resolve.comp",
-            "forest_stream_resolve.comp",
-            &["-DACTOR_DEPTH"],
-        ),
         (
             "skeletal_proxy.comp",
             "plant_proxy.comp",
@@ -274,11 +251,6 @@ fn main() {
         ),
         ("bvh_last.comp", "bvh.comp", &["-DLAST_LEVEL"]),
         ("occlusion_post.comp", "occlusion.comp", &["-DPOST"]),
-        (
-            "forest_actor_depth.comp",
-            "forest_stream_depth.comp",
-            &["-DACTOR_DEPTH"],
-        ),
         ("hiz_depth.comp", "hiz.comp", &["-DSOURCE_DEPTH"]),
         ("hiz_winners.comp", "hiz.comp", &["-DSOURCE_WINNERS"]),
         ("cluster_plant.mesh", "cluster.mesh", &["-DPLANTS"]),

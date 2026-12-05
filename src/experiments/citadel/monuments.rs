@@ -251,7 +251,7 @@ pub(super) fn spawn_monuments(
             w.spawn(Entity {
                 name: format!("Obelisk point light {ring}-{k}"),
                 local: Mat4::from_translation(tip + Vec3::Y * 0.35),
-                light: Some(light),
+                light: Some(Box::new(light)),
                 ..Default::default()
             });
         }

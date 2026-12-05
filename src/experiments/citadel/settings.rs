@@ -76,6 +76,7 @@ impl View {
             entity.name == SUN_NAME
                 && entity
                     .light
+                    .as_deref()
                     .is_some_and(|light| light.kind == LightKind::Directional)
         }) {
             let model = world.world_transform(id)?;

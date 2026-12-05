@@ -35,7 +35,6 @@ pub use pipeline::{FrameGraph, FramePlan, FrameProducts};
 use rayon::prelude::*;
 use std::{collections::BTreeMap, sync::Arc};
 pub use stream_resources::AtlasMapping;
-pub(crate) use stream_resources::StreamView;
 use visibility::motion;
 pub(crate) use visibility::{
     ResolveInputs, SurfacePrefix, VisibilityTargets, raster_plain, raster_surface,

@@ -1,5 +1,7 @@
 # 区域实体与 GPU 页的生命周期
 
+> 首次阅读可先看通俗图解版指南：[一文看懂 World、Entity、资源管理与流式推送](world-entity-assets-streaming-guide.md)。
+
 Citadel 和 Windward 使用 CPU 区域目录选择摆放实例，再用 GPU 几何目录选择网格细节。同一原型的实例共享 GPU 页。[区域目录](../../src/scene/regions/archive.rs) · [场景页池](../../src/render/geometry/clusters/paging.rs)
 
 ## CPU 从兴趣源加载区域
@@ -60,7 +62,7 @@ cargo test --release --locked --lib windward_streaming_acceptance -- --ignored -
 1. 烘焙器把常驻粗级放在根缓冲，将细化数据写入 64 KiB 对齐的 `.pages` 文件；配套 `.index` 保存每个细节级别的文件偏移、大小或根内偏移。打开时验证偏移、长度和文件边界。[页包](../../src/streaming/package.rs)
 2. 场景页池按文件路径合并多个资产，给每个可流送单元分配全局编号。上次退役帧的反馈按投影误差收益和等待帧数排序。细单元把请求优先级传给所有必需祖先，先给粗单元预留可容纳完整单元的空间，再排细单元的各页。上次反馈的 GPU 耗时超过目标时，本帧复制最多一页。`upload_pages` 为 0 时暂停复制。[预算分配](../../src/streaming/policy.rs) · [反馈与派发](../../src/streaming.rs)
 3. 文件工作线程在后台准备数据。只有页完整并可绑定时，视图才发布新级别，否则继续使用已就绪祖先或常驻根。RDG 表示页复制和地址表引用。租约使 GPU 在途帧引用的槽位保持有效，直到完成信号允许复用。[文件读取](../../src/streaming/disk.rs) · [页复制与退役](../../src/rhi/streaming.rs)
-4. 通过区域原型绑定，CPU 区域代理引用已有的簇网格与材质，与直接放入场景的实例共享几何页。森林专题另有纹理图集，采用相同文件页协议，并为虚拟纹理单独管理物理纹素槽。[森林虚拟资源](../algorithms/virtual-resources.md)
+4. 通过区域原型绑定，CPU 区域代理引用已有的簇网格与材质，与直接放入场景的实例共享几何页。共享虚拟纹理库（`material::streamed`）采用相同 64 KiB 文件页协议与全局 `DiskIoService::shared()`，并在增量新增纹理时原地重映射保留驻留租约。[虚拟几何与虚拟纹理](../algorithms/virtual-resources.md)
 
 ## 配置、存档与无缝大地图切换
 
@@ -72,7 +74,7 @@ cargo test --release --locked --lib windward_streaming_acceptance -- --ignored -
 
 `streaming.json` 的 `shared` 给同一渲染图内的几何、虚拟纹理和立面文件流送设定合计上限，默认每帧 192 个读请求、160 个 64 KiB 页复制。各模块同时执行各自的更小上限，扣除实际发出的工作。阴影页由 GPU 根据脏页重绘，多个 VSM 在同一视图合计最多预留 128 次更新。RHI 的流送内存准入默认 256 MiB，`RENDER_LAB_STREAM_BUDGET_MIB` 可覆盖；常驻根及阴影深度图有各自的分配语义。[预算配置](../../config/streaming.json) · [VSM 分配](../../src/render/lighting/shadows.rs)
 
-通用 CPU 策略在 `streaming.json` 的 `regions` 下。内置参数为 48 米可视半径、零预取外圈、7 米激活和 10 米保留。每次更新分别最多处理 64 次提升和 64 次降级，行操作的时间目标为 2 毫秒，摆放页最多挂起 24 页；读错后等待 250 毫秒重试。已注册格代理的默认细节距离为可视半径的 60%，角色按最近移动方向预取 0.25 秒，最远 24 米。下一步位置参与接触检查。相机附近即将激活的 NPC 也能在进入模拟范围前预取支撑页。时间检查位于行操作之间，单次操作可以超过目标。普通文件页预算、共享簇页预算和森林专题预算分别由 streaming.json 的 pages、cluster_pages 和 [woodland.json](../../config/woodland.json) 提供。[流送配置](../../config/streaming.json)
+通用 CPU 策略在 `streaming.json` 的 `regions` 下。内置参数为 48 米可视半径、零预取外圈、7 米激活和 10 米保留。每次更新分别最多处理 64 次提升和 64 次降级，行操作的时间目标为 2 毫秒，摆放页最多挂起 24 页；读错后等待 250 毫秒重试。已注册格代理的默认细节距离为可视半径的 60%，角色按最近移动方向预取 0.25 秒，最远 24 米。下一步位置参与接触检查。相机附近即将激活的 NPC 也能在进入模拟范围前预取支撑页。时间检查位于行操作之间，单次操作可以超过目标。普通文件页预算、共享簇页预算与虚拟纹理预算分别由 `streaming.json` 的 `pages`、`cluster_pages` 和 `texture_pages` 提供，并在 `shared` 限额下通过公平防饿死仲裁共享配额。[流送配置](../../config/streaming.json)
 
 Citadel 新场景用自身预设的 280 米可视半径、48 米预取外圈，以及 1024 页的几何池。世界保存自己的可视范围和显式几何页预算。旧目录缺少兴趣距离时采用当前通用默认值。运行部署可用 `RENDER_LAB_CONFIG_DIR` 指定模块文件目录，修改配置后重新装配场景。磁盘页大小、区域格和行记录属于现有文件格式，改变这些参数需要对应版本与迁移。[Citadel 预设](../../config/citadel.json) · [配置读取](../../src/config.rs)
 
@@ -99,4 +101,4 @@ Citadel 新场景用自身预设的 280 米可视半径、48 米预取外圈，�
 | 读盘待上传 | 可移植文件后端从 CPU 的 64 KiB 页池借块。页载荷持有准入凭据，最后一个读者释放后归还。后台区域工作池与 GPU 文件页队列各自记账。[CPU 页池](../../src/streaming/disk.rs) · [区域 I/O](../../src/scene/regions/io.rs) |
 | 跨队列 GPU 上传 | 可映射环保存 CPU 写入，帧槽引用覆盖提交和回收。环无法容纳一次请求时可用独立缓冲。流式设备页、跨槽瞬态区间和持久缓冲分别跟踪。[上传环](../../src/rhi/ring_staging.rs) · [瞬态堆](../../src/rhi/transient_heap.rs) |
 | 长寿命 GPU 资源 | TLSF 按 Vulkan 内存类型分配，缓冲与最优布局图像分池。大分配和驱动强制要求的独占分配走独立路径。驱动压力从 85% 水位进入，在 70% 水位附近退出。[分配器](../../src/rhi/allocator.rs) · [驱动预算](../../src/rhi/streaming.rs) |
-| 常驻 CPU 资产 | `World::assets()` 提供按内容键（SHA-256）索引的 5 类带代数资产池（网格、纹理、材质、骨架、动画片段），视觉扇区与区域包释放最后一份租约后槽位递增代数并复用。历史兼容资源实体与存档仍保留序列化往返。[资源注册表](../../src/assets/registry.rs) · [视觉扇区](../../src/scene/regions/visual.rs) · [组件表示](../../src/scene/component_set.rs) |
+| 常驻 CPU 资产 | `World::assets()` 提供按内容键（SHA-256）索引的 6 类独立 `Arc` 带代数资产池（普通网格、簇网格、纹理、材质、骨架、动画片段），视觉扇区与 RLRP v3 区域包直接发布至 `WorldAssets` 而不写入非叶资源实体，保持 `Entities::journal` 有效并在最后一份租约释放后递增槽位代数复用。历史兼容资源实体与存档仍保留序列化往返。[资源注册表](../../src/assets/registry.rs) · [视觉扇区](../../src/scene/regions/visual.rs) · [组件表示](../../src/scene/component_set.rs) |

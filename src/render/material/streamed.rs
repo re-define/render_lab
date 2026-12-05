@@ -7,20 +7,28 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex},
+    collections::{BTreeMap, HashMap},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 #[derive(Default)]
 pub(in crate::render) struct Library {
     sources: BTreeMap<Id, Arc<TexturePages>>,
     handles: BTreeMap<Id, u32>,
-    active: Mutex<Option<Active>>,
+    active: Arc<Mutex<Option<Active>>>,
+    pending_demand: Arc<[AtomicUsize; 2]>,
 }
 struct Active {
     stream: Streamer,
     headers: Vec<[u32; 4]>,
     units: usize,
+    bound_sources: BTreeMap<Id, Arc<TexturePages>>,
+    packages: HashMap<PathBuf, Arc<Package>>,
+    unit_bases: HashMap<PathBuf, usize>,
 }
 impl Library {
     pub(in crate::render) fn reuse(
@@ -35,11 +43,31 @@ impl Library {
             .enumerate()
             .map(|(i, &id)| (id, i as u32 + 1))
             .collect();
+        let (active, pending_demand) = match old.filter(|_| !sources.is_empty()) {
+            Some(old) => (old.active.clone(), old.pending_demand.clone()),
+            None => (
+                Default::default(),
+                Arc::new([
+                    AtomicUsize::new(usize::from(!sources.is_empty())),
+                    AtomicUsize::new(usize::from(!sources.is_empty())),
+                ]),
+            ),
+        };
         Arc::new(Self {
             sources,
             handles,
-            active: Default::default(),
+            active,
+            pending_demand,
         })
+    }
+    pub(in crate::render) fn pending_demand(&self) -> (usize, usize) {
+        if self.sources.is_empty() {
+            return (0, 0);
+        }
+        (
+            self.pending_demand[0].load(Ordering::Relaxed),
+            self.pending_demand[1].load(Ordering::Relaxed),
+        )
     }
     pub(in crate::render) fn handle(&self, id: Option<Id>) -> u32 {
         id.and_then(|id| self.handles.get(&id).copied())
@@ -50,6 +78,8 @@ impl Library {
     }
     fn open(&self) -> Result<Active> {
         let mut packages = Vec::new();
+        let mut cached = HashMap::new();
+        let mut unit_bases = HashMap::new();
         let mut headers = Vec::new();
         let mut units = 0;
         ensure!(
@@ -57,7 +87,7 @@ impl Library {
             "virtual texture handle overflow"
         );
         for spec in self.sources.values() {
-            let package = Package::open(&spec.package)?;
+            let package = Arc::new(Package::open(&spec.package)?);
             spec.validate_package(&package)?;
             headers.push([
                 (self.sources.len() + units) as u32,
@@ -65,15 +95,67 @@ impl Library {
                 spec.extent[1],
                 spec.levels().count() as u32,
             ]);
+            unit_bases.insert(spec.package.clone(), units);
             units += package.parts.len();
-            packages.push(package);
+            cached.insert(spec.package.clone(), package.clone());
+            packages.push((*package).clone());
         }
         let policy = crate::streaming::settings::Settings::load()?;
         Ok(Active {
             stream: Streamer::with_policy(packages, policy.texture_pages, policy)?,
             headers,
             units,
+            bound_sources: self.sources.clone(),
+            packages: cached,
+            unit_bases,
         })
+    }
+    /// Incrementally remap the resident VT streamer when scene textures are added or removed
+    /// without dropping resident GPU pages or restarting the I/O pipeline.
+    fn sync_active(&self, active: &mut Active) -> Result<()> {
+        if active.bound_sources == self.sources {
+            return Ok(());
+        }
+        ensure!(
+            self.sources.len() < 32768,
+            "virtual texture handle overflow"
+        );
+        let mut next_packages = HashMap::with_capacity(self.sources.len());
+        let mut ordered = Vec::with_capacity(self.sources.len());
+        let mut next_bases = HashMap::with_capacity(self.sources.len());
+        let mut headers = Vec::with_capacity(self.sources.len());
+        let mut units = 0;
+        for spec in self.sources.values() {
+            let package = if let Some(existing) = active.packages.get(&spec.package) {
+                existing.clone()
+            } else {
+                let opened = Arc::new(Package::open(&spec.package)?);
+                spec.validate_package(&opened)?;
+                opened
+            };
+            let old_base = active.unit_bases.get(&spec.package).copied();
+            headers.push([
+                (self.sources.len() + units) as u32,
+                spec.extent[0],
+                spec.extent[1],
+                spec.levels().count() as u32,
+            ]);
+            next_bases.insert(spec.package.clone(), units);
+            units += package.parts.len();
+            next_packages.insert(spec.package.clone(), package.clone());
+            ordered.push((package, old_base));
+        }
+        let entries: Vec<(&Package, Option<usize>)> = ordered
+            .iter()
+            .map(|(pkg, base)| (pkg.as_ref(), *base))
+            .collect();
+        active.stream.replace_packages(&entries, None)?;
+        active.headers = headers;
+        active.units = units;
+        active.bound_sources = self.sources.clone();
+        active.packages = next_packages;
+        active.unit_bases = next_bases;
+        Ok(())
     }
     pub(in crate::render) fn bind(
         &self,
@@ -85,11 +167,16 @@ impl Library {
             return Ok(None);
         }
         let mut active = self.active.lock().unwrap();
-        if active.is_none() {
+        if let Some(a) = active.as_mut() {
+            self.sync_active(a)?;
+        } else {
             *active = Some(self.open()?);
         }
         let a = active.as_mut().unwrap();
         let mut selection = g.select_stream(&mut a.stream, s);
+        let (stats, _) = selection.stats();
+        self.pending_demand[0].store(stats.deferred_units, Ordering::Relaxed);
+        self.pending_demand[1].store(a.stream.staged_copy_count(), Ordering::Relaxed);
         let mut rows = Vec::with_capacity(a.headers.len() + a.units);
         rows.extend_from_slice(&a.headers);
         for unit in 0..a.units {

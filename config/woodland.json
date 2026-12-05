@@ -1,9 +1,0 @@
-{
-  "visual_radius": 192.0,
-  "prefetch_margin": 32.0,
-  "tree_distance": 160.0,
-  "pixel_error": 1.25,
-  "default_npcs": 8,
-  "cache_frames": 75,
-  "pool_pages": 128
-}

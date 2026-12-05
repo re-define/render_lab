@@ -391,10 +391,10 @@ mod tests {
         });
         let joint = world.spawn(Entity::default());
         let skin = world.spawn(Entity {
-            skin: Some(Skin {
+            skin: Some(Box::new(Skin {
                 joints: vec![joint],
                 inverse_bind: vec![Mat4::IDENTITY],
-            }),
+            })),
             ..Default::default()
         });
         let object = world.spawn(Entity {
@@ -450,10 +450,10 @@ mod tests {
         });
         let joint = world.spawn(Entity::default());
         let skeleton = world.spawn(Entity {
-            skin: Some(Skin {
+            skin: Some(Box::new(Skin {
                 joints: vec![joint],
                 inverse_bind: vec![Mat4::IDENTITY],
-            }),
+            })),
             ..Default::default()
         });
         world.spawn(Entity {

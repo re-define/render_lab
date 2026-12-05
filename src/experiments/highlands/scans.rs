@@ -45,10 +45,10 @@ mod tests {
         let mut world = World::default();
         let mesh = asset.spawn_into(&mut world, "Shared skin");
         let material = world.spawn(Entity {
-            material: Some(Material {
+            material: Some(Box::new(Material {
                 base_color: [0.15, 0.9, 0.28, 1.],
                 ..Default::default()
-            }),
+            })),
             ..Default::default()
         });
         let mut moving = 0;
@@ -64,10 +64,10 @@ mod tests {
                 .collect();
             moving = bones[1];
             let skin = world.spawn(Entity {
-                skin: Some(crate::scene::Skin {
+                skin: Some(Box::new(crate::scene::Skin {
                     joints: bones,
                     inverse_bind: vec![Mat4::IDENTITY; 11],
-                }),
+                })),
                 ..Default::default()
             });
             world.spawn(Entity {

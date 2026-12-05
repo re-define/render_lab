@@ -61,13 +61,13 @@ pub(super) fn spawn_lighting(
     w.spawn(Entity {
         name: crate::experiments::citadel::settings::SUN_NAME.into(),
         local: Light::aiming(-cfg.sun_toward_sky.normalize())?,
-        light: Some(cfg.sun),
+        light: Some(Box::new(cfg.sun)),
         ..Default::default()
     });
     w.spawn(Entity {
         name: "Citadel zenith sky fill".into(),
         local: Light::aiming(cfg.sky_direction)?,
-        light: Some(cfg.sky),
+        light: Some(Box::new(cfg.sky)),
         ..Default::default()
     });
     for k in 0..4 {
@@ -75,7 +75,7 @@ pub(super) fn spawn_lighting(
         w.spawn(Entity {
             name: format!("Central spire uplight {k}"),
             local: Mat4::from_translation(Vec3::new(a.cos() * 4.8, 3.8, a.sin() * 4.8)),
-            light: Some(cfg.uplight),
+            light: Some(Box::new(cfg.uplight)),
             ..Default::default()
         });
     }
@@ -189,11 +189,11 @@ fn spawn_cascade_waterfalls(w: &mut World, stone_mat: Id) -> Result<()> {
     });
     let water_mat = w.spawn(Entity {
         name: "Citadel aerated cascade water".into(),
-        material: Some(Material {
+        material: Some(Box::new(Material {
             shading: Shading::Custom("Cascade water".into()),
             base_color: [0.025, 0.26, 0.30, 1.0],
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     });
     let cube = w.spawn(Entity {

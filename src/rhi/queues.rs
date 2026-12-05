@@ -166,7 +166,10 @@ impl PassCostHistory {
 fn analytical_pass_ms(graph: &Graph, pass: &Pass) -> f64 {
     match &pass.op {
         Op::HostRead(_) | Op::ExportBuffer(_) | Op::Counters { .. } => 0.0,
-        Op::CopyImportedBuffer { bytes, .. } => 0.02 + (*bytes as f64) / 16e6,
+        Op::CopyImportedBuffers { copies } => {
+            let bytes: usize = copies.iter().map(|c| c.bytes).sum();
+            0.02 + (bytes as f64) / 16e6
+        }
         Op::UploadAtlas { spans, .. } => {
             let bytes: u64 = spans
                 .iter()
@@ -434,7 +437,12 @@ impl Timelines {
             submission_ranges(&p.steps, queue, device_work, self.release_ready),
             p.steps.len(),
             workers,
-            |rank| matches!(p.graph.passes[p.steps[rank].index].op, Op::Dlss(_)),
+            |rank| {
+                matches!(
+                    p.graph.passes[p.steps[rank].index].op,
+                    Op::Dlss(_) | Op::Present(_)
+                )
+            },
         )
     }
     pub fn submit(
@@ -568,11 +576,13 @@ impl Timelines {
             {
                 let mut external = HashMap::<_, u64>::new();
                 for step in &p.steps[start..end] {
-                    if let Op::CopyImportedBuffer { src, .. } = p.graph.passes[step.index].op
-                        && let Physical::External(import) = &resources[src.0]
-                    {
-                        let wait = external.entry(import.semaphore).or_default();
-                        *wait = (*wait).max(import.point);
+                    if let Op::CopyImportedBuffers { copies } = &p.graph.passes[step.index].op {
+                        for copy in copies {
+                            if let Physical::External(import) = &resources[copy.src.0] {
+                                let wait = external.entry(import.semaphore).or_default();
+                                *wait = (*wait).max(import.point);
+                            }
+                        }
                     }
                 }
                 waits.extend(
@@ -630,10 +640,12 @@ impl Timelines {
         }
         if !p.residency.upload_sources.is_empty() {
             for step in &p.steps {
-                if let Op::CopyImportedBuffer { src, .. } = p.graph.passes[step.index].op {
-                    let (_, ticket) = &p.residency.upload_sources[&src];
+                if let Op::CopyImportedBuffers { copies } = &p.graph.passes[step.index].op {
                     let (queue, point) = signals[step.index];
-                    ticket.submitted(self.generation, queue, point);
+                    for copy in copies {
+                        let (_, ticket) = &p.residency.upload_sources[&copy.src];
+                        ticket.submitted(self.generation, queue, point);
+                    }
                 }
             }
         }

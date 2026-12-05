@@ -83,6 +83,7 @@ impl Prototype {
 
 pub(super) struct DecodedPage {
     rows: Arc<[Placement]>,
+    pub(super) dependencies: Vec<super::pack::PackDependency>,
     pub(super) fields: BTreeMap<u32, HeightField>,
 }
 impl std::ops::Deref for DecodedPage {
@@ -94,6 +95,7 @@ impl std::ops::Deref for DecodedPage {
 impl DecodedPage {
     pub(super) fn bytes(&self) -> usize {
         std::mem::size_of_val(&self.rows[..])
+            + std::mem::size_of_val(&self.dependencies[..])
             + self
                 .fields
                 .values()
@@ -103,6 +105,7 @@ impl DecodedPage {
     pub(super) fn load(
         index: &WorldIndex,
         rows: Arc<[Placement]>,
+        dependencies: Vec<super::pack::PackDependency>,
         region: &archive::Region,
     ) -> Result<Self> {
         let mut fields = BTreeMap::new();
@@ -149,6 +152,10 @@ impl DecodedPage {
                 fields.insert(row.prototype, field);
             }
         }
-        Ok(Self { rows, fields })
+        Ok(Self {
+            rows,
+            dependencies,
+            fields,
+        })
     }
 }

@@ -1,10 +1,64 @@
 //! Immutable visual sectors have their own camera interest, independent of simulation activation.
 use super::*;
-use crate::assets::registry::{AssetHandle, AssetRegistry};
+use crate::assets::registry::{
+    ASSET_CLUSTER_BASE, ASSET_MESH_BASE, AssetDigest, AssetHandle, ClusterMesh,
+};
 use crate::scene::{Instance, Mesh};
-const ASSET_BASE: Id = 0xb000_0000_0000_0000;
 use crate::streaming::settings::Regions;
 const VISUAL_BASE: Id = 0xa000_0000_0000_0000;
+
+fn parse_digest(hex: &str) -> Result<AssetDigest> {
+    ensure!(hex.len() == 64, "invalid visual asset digest length");
+    let mut out = [0u8; 32];
+    for (slot, pair) in out.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
+        let hi = (pair[0] as char)
+            .to_digit(16)
+            .context("invalid hex in asset digest")?;
+        let lo = (pair[1] as char)
+            .to_digit(16)
+            .context("invalid hex in asset digest")?;
+        *slot = ((hi << 4) | lo) as u8;
+    }
+    Ok(out)
+}
+
+#[derive(Clone)]
+enum VisualPayload {
+    Mesh(Arc<Mesh>),
+    Cluster(Arc<ClusterMesh>),
+}
+
+impl VisualPayload {
+    fn bytes(&self) -> usize {
+        let mesh = match self {
+            Self::Mesh(m) => m,
+            Self::Cluster(c) => &c.mesh,
+        };
+        mesh.positions.len() * 32 + mesh.indices.len() * 4
+    }
+}
+
+#[derive(Clone, Copy)]
+enum VisualHandle {
+    Mesh(AssetHandle<Mesh>, usize),
+    Cluster(AssetHandle<ClusterMesh>, usize),
+}
+
+impl VisualHandle {
+    fn mesh_id(self) -> Id {
+        match self {
+            Self::Mesh(h, _) => ASSET_MESH_BASE | h.bits(),
+            Self::Cluster(h, _) => ASSET_CLUSTER_BASE | h.bits(),
+        }
+    }
+    fn release(self, world: &mut World) -> usize {
+        let assets = world.assets_mut();
+        match self {
+            Self::Mesh(h, bytes) => usize::from(assets.meshes_mut().release(h)) * bytes,
+            Self::Cluster(h, bytes) => usize::from(assets.clusters_mut().release(h)) * bytes,
+        }
+    }
+}
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum VisualAsset {
@@ -123,15 +177,20 @@ impl VisualAsset {
             }
         }
     }
-    fn load(&self, dir: &Path, name: &str) -> Result<Option<Entity>> {
+    fn load(&self, dir: &Path) -> Result<Option<VisualPayload>> {
         match self {
             Self::Shared(_) => Ok(None),
             Self::Cluster(key) => {
                 let path = dir.join(key).with_extension("clod");
-                Ok(Some(
-                    crate::render::clusters::archive::load(&path)?
-                        .into_archived_entity(name, &path),
-                ))
+                let cooked = crate::render::clusters::archive::load(&path)?;
+                let weighted = cooked.plant.is_none() && !cooked.mesh.weights.is_empty();
+                Ok(Some(VisualPayload::Cluster(Arc::new(ClusterMesh {
+                    mesh: cooked.mesh,
+                    meshlets: cooked.meshlets,
+                    hierarchy: cooked.hierarchy,
+                    plant: cooked.plant,
+                    weighted,
+                }))))
             }
             Self::Mesh(key) => {
                 let data = fs::read(dir.join(key))?;
@@ -166,11 +225,7 @@ impl VisualAsset {
                     mesh.indices.iter().all(|&i| (i as usize) < n),
                     "invalid visual mesh indices"
                 );
-                Ok(Some(Entity {
-                    name: name.into(),
-                    mesh: Some(Arc::new(mesh)),
-                    ..Default::default()
-                }))
+                Ok(Some(VisualPayload::Mesh(Arc::new(mesh))))
             }
         }
     }
@@ -302,14 +357,14 @@ impl VisualDirectory {
 }
 struct Loaded {
     parts: Vec<VisualPart>,
-    assets: BTreeMap<VisualAsset, Arc<Entity>>,
+    assets: BTreeMap<VisualAsset, Arc<VisualPayload>>,
 }
 impl Loaded {
     fn read(
         index: &WorldIndex,
         i: usize,
         allowance: usize,
-        cache: &crate::assets::SharedAssets<VisualAsset, Entity>,
+        cache: &crate::assets::SharedAssets<VisualAsset, VisualPayload>,
     ) -> Result<Self> {
         let mut assets = BTreeMap::new();
         let manifest_cost = if let Some(key) = index.scenery.manifests.get(i) {
@@ -333,7 +388,7 @@ impl Loaded {
                 .context("visual asset exceeds its cooked staging reservation")?;
             let value = cache.acquire(&p.asset, || {
                 p.asset
-                    .load(&index.directory, &p.name)?
+                    .load(&index.directory)?
                     .map(Arc::new)
                     .context("missing visual asset data")
             })?;
@@ -345,7 +400,6 @@ impl Loaded {
     fn publish(
         self,
         world: &mut World,
-        registry: &mut AssetRegistry<VisualAsset, Entity>,
         sector: usize,
         cell: [i64; 2],
     ) -> Result<(ActiveSector, usize)> {
@@ -365,42 +419,42 @@ impl Loaded {
             );
             if let VisualAsset::Shared(mesh) = p.asset {
                 ensure!(
-                    world.entities.get(&mesh).is_some_and(|e| e.mesh.is_some()),
+                    world.resolve_mesh(mesh).is_some(),
                     "missing shared visual mesh"
                 );
             }
         }
-        // Acquire each distinct content key once for this sector. Check every handle before
-        // publishing any world rows so a bad directory can never leave a partial sector.
+        // Acquire each distinct content key in `WorldAssets` without injecting fake mesh rows
+        // into `world.entities`, keeping the ECS change journal intact across sector churn.
         let mut handles = BTreeMap::new();
-        let mut added = Vec::new();
-        for (key, asset) in &self.assets {
-            let (h, fresh) = registry.acquire(key, asset);
-            handles.insert(key.clone(), h);
-            if fresh {
-                if world.entities.contains_key(&(ASSET_BASE | h.bits())) {
-                    for h in handles.into_values() {
-                        registry.release(h);
-                    }
-                    anyhow::bail!("visual asset handle collides with an existing entity");
-                }
-                added.push(h);
-            }
-        }
         let mut added_bytes = 0;
-        for h in added {
-            let id = ASSET_BASE | h.bits();
-            let asset = registry.get(h).unwrap();
-            added_bytes += mesh_bytes(asset);
-            world.entities.insert(id, asset.clone());
-            world.partition.visual_rows.insert(id);
+        for (key, payload) in &self.assets {
+            let digest = match key {
+                VisualAsset::Mesh(hex) | VisualAsset::Cluster(hex) => parse_digest(hex)?,
+                VisualAsset::Shared(_) => continue,
+            };
+            let bytes = payload.bytes();
+            let (handle, fresh) = match payload.as_ref() {
+                VisualPayload::Mesh(mesh) => {
+                    let (h, fresh) = world.assets_mut().meshes_mut().acquire(&digest, mesh);
+                    (VisualHandle::Mesh(h, bytes), fresh)
+                }
+                VisualPayload::Cluster(cluster) => {
+                    let (h, fresh) = world.assets_mut().clusters_mut().acquire(&digest, cluster);
+                    (VisualHandle::Cluster(h, bytes), fresh)
+                }
+            };
+            if fresh {
+                added_bytes += bytes;
+            }
+            handles.insert(key.clone(), handle);
         }
         let parts = self.parts.len();
         for (n, p) in self.parts.into_iter().enumerate() {
             let id = visual_id(sector, n);
             let mesh = match &p.asset {
                 VisualAsset::Shared(id) => *id,
-                key => ASSET_BASE | handles[key].bits(),
+                key => handles[key].mesh_id(),
             };
             world.entities.insert(
                 id + 1,
@@ -423,18 +477,11 @@ impl Loaded {
         ))
     }
 }
-fn mesh_bytes(asset: &Entity) -> usize {
-    asset
-        .mesh
-        .as_ref()
-        .map_or(0, |m| m.positions.len() * 32 + m.indices.len() * 4)
-}
 struct ActiveSector {
     parts: usize,
-    handles: Vec<AssetHandle<Entity>>,
+    handles: Vec<VisualHandle>,
 }
 pub(super) struct VisualStream {
-    registry: AssetRegistry<VisualAsset, Entity>,
     resident_bytes: usize,
     index: Arc<WorldIndex>,
     bins: BTreeMap<[i64; 2], Vec<usize>>,
@@ -481,7 +528,6 @@ impl VisualStream {
             jobs,
             requests: Default::default(),
             active: Default::default(),
-            registry: Default::default(),
             resident_bytes: 0,
         })
     }
@@ -547,6 +593,7 @@ impl VisualStream {
         }
         self.requests.failures.retain(|i, _| wanted.contains_key(i));
         self.requests.cancel_unwanted(|i| wanted.contains_key(&i));
+        let mut evicted_rows = Vec::new();
         self.active.retain(|&i, active| {
             if wanted.contains_key(&i) {
                 return true;
@@ -554,32 +601,25 @@ impl VisualStream {
             for n in 0..active.parts {
                 let id = visual_id(i, n) + 1;
                 world.partition.visual_rows.remove(&id);
-                world.entities.remove(&id);
+                evicted_rows.push(id);
             }
             for &h in &active.handles {
-                if self.registry.release(h) {
-                    let id = ASSET_BASE | h.bits();
-                    world.partition.visual_rows.remove(&id);
-                    self.resident_bytes -= mesh_bytes(&world.entities[&id]);
-                    world.entities.remove(&id);
-                }
+                self.resident_bytes = self.resident_bytes.saturating_sub(h.release(world));
             }
             false
         });
+        if !evicted_rows.is_empty() {
+            world.entities.discard_batch(&evicted_rows);
+        }
         let start = Instant::now();
         while let Ok((i, result)) = jobs.replies.try_recv() {
             self.requests.complete(budget, i);
             if !wanted.contains_key(&i) {
                 continue;
             }
-            match result.and_then(|loaded| {
-                loaded.publish(
-                    world,
-                    &mut self.registry,
-                    i,
-                    self.index.scenery.sectors[i].cell,
-                )
-            }) {
+            match result
+                .and_then(|loaded| loaded.publish(world, i, self.index.scenery.sectors[i].cell))
+            {
                 Ok((active, added_bytes)) => {
                     self.resident_bytes += added_bytes;
                     self.active.insert(i, active);

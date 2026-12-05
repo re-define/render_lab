@@ -432,6 +432,50 @@ impl Backend {
             "viewport target does not match compiled graph"
         );
         let prepare_ms = ms(frame_start);
+        let query_pool = slot.prepare_queries(plan.steps.len())?;
+        let recording_start = Instant::now();
+        let dirs = &slot.resources;
+        let heap = slot.heap.bind;
+        let pipelines = &self.pipes;
+        let recorders = &mut slot.recorders[..layout.chunks.len()];
+        let serial = |range: &std::ops::Range<usize>| {
+            matches!(
+                plan.graph.passes[plan.steps[range.start].index].op,
+                Op::Dlss(_) | Op::Present(_)
+            )
+        };
+        let record = |rec: &mut Recorder,
+                      range: &std::ops::Range<usize>,
+                      worker,
+                      acquired: Option<present::Acquired>|
+         -> Result<_> {
+            let start = Instant::now();
+            unsafe {
+                rec.record(record::RecordInput {
+                    plan: &plan,
+                    steps: &plan.steps[range.clone()],
+                    base_rank: range.start,
+                    query_pool,
+                    res: dirs,
+                    heap: &heap,
+                    pipes: pipelines,
+                    image: acquired,
+                })?;
+            }
+            Ok((worker, start, Instant::now()))
+        };
+        // Record all scene command buffers in parallel before calling acquire_next_image_khr
+        // so CPU recording overlaps with swapchain image availability.
+        let mut recordings = tasks.install(|| {
+            recorders
+                .par_iter_mut()
+                .zip(&layout.chunks)
+                .filter(|(_, range)| !serial(range))
+                .map(|(rec, range)| {
+                    record(rec, range, rayon::current_thread_index().unwrap(), None)
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
         let acquire_start = Instant::now();
         let mut swapchain_recreate_ms = 0.;
         let image = if window.is_some() {
@@ -444,52 +488,32 @@ impl Backend {
             None
         };
         let acquire_ms = ms(acquire_start);
-        let recording_start = Instant::now();
-        let dirs = &slot.resources;
-        let heap = slot.heap.bind;
-        let pipelines = &self.pipes;
-        let recorders = &mut slot.recorders[..layout.chunks.len()];
-        let vendor = |range: &std::ops::Range<usize>| {
-            matches!(
-                plan.graph.passes[plan.steps[range.start].index].op,
-                Op::Dlss(_)
-            )
-        };
-        let record = |rec: &mut Recorder, range: &std::ops::Range<usize>, worker| -> Result<_> {
-            let start = Instant::now();
-            unsafe {
-                rec.record(
-                    &plan,
-                    &plan.steps[range.clone()],
-                    dirs,
-                    &heap,
-                    pipelines,
-                    image,
-                )?;
-            }
-            Ok((worker, start, Instant::now()))
-        };
-        let mut recordings = tasks.install(|| {
-            recorders
-                .par_iter_mut()
-                .zip(&layout.chunks)
-                .filter(|(_, range)| !vendor(range))
-                .map(|(rec, range)| record(rec, range, rayon::current_thread_index().unwrap()))
-                .collect::<Result<Vec<_>>>()
-        })?;
-        // SDK command recording is serialized on the device-owning RHI thread.
+        let serial_start = Instant::now();
+        // SDK (DLSS) and Present chunks are recorded on the device-owning RHI thread.
+        let mut ran_dlss = false;
         for (rec, range) in recorders
             .iter_mut()
             .zip(&layout.chunks)
-            .filter(|(_, range)| vendor(range))
+            .filter(|(_, range)| serial(range))
         {
-            recordings.push(record(rec, range, tasks.current_num_threads())?);
+            if matches!(
+                plan.graph.passes[plan.steps[range.start].index].op,
+                Op::Dlss(_)
+            ) {
+                ran_dlss = true;
+            }
+            recordings.push(record(rec, range, tasks.current_num_threads(), image)?);
         }
-        let record_ms = ms(recording_start);
+        let record_ms =
+            acquire_start.duration_since(recording_start).as_secs_f64() * 1000. + ms(serial_start);
         let submit_start = Instant::now();
         let batches =
             self.timelines
                 .submit(&self.gpu, &plan, recorders, &layout, &slot.resources, image)?;
+        let retire = self.timelines.targets();
+        if ran_dlss && let Some(ngx) = &self.gpu.ngx {
+            ngx.mark_submitted(&retire);
+        }
         for (r, version) in atlas_versions {
             if let Physical::Image(i, ..) = &mut slot.resources[r.0] {
                 i.atlas_version = Some(version);
@@ -646,7 +670,7 @@ impl Backend {
             slot: index,
             output,
             managed: self.gpu.allocator.lock().unwrap().snapshot(),
-            retire: self.timelines.targets(),
+            retire,
             batches,
             layout,
             start: frame_start,

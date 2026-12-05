@@ -9,9 +9,12 @@ struct BindingKey {
 }
 
 pub(super) struct FrameSlot {
+    gpu: Arc<Gpu>,
     // Drop command buffers before releasing the descriptor heap address.
     pub recorders: Vec<Recorder>,
     pub heap: Heap,
+    pub query_pool: vk::QueryPool,
+    query_capacity: u32,
     pub resources: Vec<Physical>,
     pub image_arenas: Vec<Arc<device::ImageArena>>,
     pub address_scratch: Vec<u64>,
@@ -21,13 +24,43 @@ pub(super) struct FrameSlot {
 impl FrameSlot {
     pub fn new(g: &Arc<Gpu>, index: usize) -> Result<Self> {
         Ok(Self {
+            gpu: g.clone(),
             heap: Heap::new(g, 16, index)?,
+            query_pool: vk::QueryPool::null(),
+            query_capacity: 0,
             resources: Vec::new(),
             image_arenas: Vec::new(),
             recorders: Vec::new(),
             address_scratch: Vec::new(),
             layout: Vec::new(),
         })
+    }
+
+    pub fn prepare_queries(&mut self, steps: usize) -> Result<vk::QueryPool> {
+        let needed = u32::try_from(steps.saturating_mul(2))?;
+        if needed > self.query_capacity {
+            let capacity = needed.max(64).next_power_of_two();
+            unsafe {
+                if !self.query_pool.is_null() {
+                    self.gpu.dev.destroy_query_pool(self.query_pool, None);
+                    self.query_pool = vk::QueryPool::null();
+                    self.query_capacity = 0;
+                }
+                self.query_pool = self.gpu.dev.create_query_pool(
+                    &vk::QueryPoolCreateInfo::builder()
+                        .query_type(vk::QueryType::TIMESTAMP)
+                        .query_count(capacity),
+                    None,
+                )?;
+            }
+            self.query_capacity = capacity;
+        }
+        if needed > 0 {
+            unsafe {
+                self.gpu.dev.reset_query_pool(self.query_pool, 0, needed);
+            }
+        }
+        Ok(self.query_pool)
     }
 
     pub fn clear(&mut self) {
@@ -106,6 +139,16 @@ impl FrameSlot {
             self.layout.push(key);
         }
         self.heap.slots[prefix..].fill(None);
+    }
+}
+
+impl Drop for FrameSlot {
+    fn drop(&mut self) {
+        if !self.query_pool.is_null() {
+            unsafe {
+                self.gpu.dev.destroy_query_pool(self.query_pool, None);
+            }
+        }
     }
 }
 

@@ -39,7 +39,7 @@ Citadel 的 GPU 开销集中在选中三角簇的 CLAS 构建、阴影簇蒙皮�
 
 Highlands 在第 849、1,412、2,587 个 tick 平移原点。3,481 个稳态 tick 全部有几何覆盖，区域太阳阴影有效范围内的未覆盖接收像素数始终为零。其中 190 个 tick 有角色等待接触页，最多同时 10 人。RSS 来自 62 个定期和原点变化采样点。[区域生命周期](architecture/entity-resource-streaming.md)
 
-Woodland 的 320 × 180 功能回放包含两名 NPC，180 帧均同时观测到虚拟材质、几何、VSM 和流入的体素砖，最大角色根位置误差按米计到六位小数为零。[Woodland 回放](../examples/world_residency.rs)
+Woodland 的 320 × 180 历史功能回放包含两名 NPC，180 帧均同时观测到虚拟材质、几何、VSM 和流入的体素砖，最大角色根位置误差按米计到六位小数为零（`forest_stream` 与 `world_residency` 示例已在后续重构中退役，森林体素与区域流送现统一由 Mistwood / Highlands 承载）。
 
 ```powershell
 cargo run --release --locked --example citadel_showcase -- target/bench-citadel --profile-only --npcs 160

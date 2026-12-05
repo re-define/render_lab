@@ -207,7 +207,7 @@ fn build(cfg: Settings, cache: &Path) -> Result<World> {
     w.spawn(Entity {
         name: "Mistwood afternoon sun".into(),
         local: Light::aiming(Vec3::new(-0.42, -0.68, 0.49))?,
-        light: Some(Light::directional([1., 0.91, 0.76], 2.15)),
+        light: Some(Box::new(Light::directional([1., 0.91, 0.76], 2.15))),
         components: [
             (KEY.into(), serde_json::to_value(&cfg)?),
             (

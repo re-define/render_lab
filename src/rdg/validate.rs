@@ -64,13 +64,13 @@ impl Graph {
                 ensure!(
                     !a.writes()
                         || !self.imported_buffers.contains(&r)
-                        || matches!(p.op, Op::CopyImportedBuffer {dst,..} if dst==r),
+                        || matches!(&p.op, Op::CopyImportedBuffers { copies } if copies.iter().any(|c| c.dst == r)),
                     "stream pages are immutable after upload"
                 );
                 ensure!(
                     self.upload_targets.is_empty()
                         || !self.upload_targets.contains_key(&r)
-                        || matches!(p.op,Op::CopyImportedBuffer{src,..} if src==r),
+                        || matches!(&p.op, Op::CopyImportedBuffers { copies } if copies.iter().any(|c| c.src == r)),
                     "page staging is transfer-only"
                 );
             }
@@ -107,16 +107,22 @@ impl Graph {
                     );
                 }
             }
-            Op::CopyImportedBuffer { src, dst, bytes } => {
-                ensure!(
-                    bytes > 0
-                        && bytes.is_multiple_of(4)
-                        && self.upload_targets.get(&src) == Some(&dst)
-                        && self.imported_buffers.contains(&dst)
-                        && matches!(self.resources.get(src.0), Some((_, Storage::Buffer { bytes: size, .. })) if *size == bytes)
-                        && fits(dst, bytes as u64),
-                    "invalid streaming page copy"
-                );
+            Op::CopyImportedBuffers { ref copies } => {
+                ensure!(!copies.is_empty(), "empty streaming page copy batch");
+                for copy in copies {
+                    ensure!(
+                        copy.bytes > 0
+                            && copy.bytes.is_multiple_of(4)
+                            && self.upload_targets.get(&copy.src) == Some(&copy.dst)
+                            && self.imported_buffers.contains(&copy.dst)
+                            && matches!(
+                                self.resources.get(copy.src.0),
+                                Some((_, Storage::Buffer { bytes: size, .. })) if *size == copy.bytes
+                            )
+                            && fits(copy.dst, copy.bytes as u64),
+                        "invalid streaming page copy"
+                    );
+                }
             }
             Op::HostRead(r) | Op::Counters { buffer: r, .. } => {
                 ensure!(

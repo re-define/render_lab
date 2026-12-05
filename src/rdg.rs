@@ -365,7 +365,7 @@ impl Graph {
             Op::Present(_) => PassPhase::Present,
             Op::Dlss(_) => PassPhase::Post,
             Op::UploadAtlas { .. }
-            | Op::CopyImportedBuffer { .. }
+            | Op::CopyImportedBuffers { .. }
             | Op::HostRead(_)
             | Op::ExportBuffer(_)
             | Op::WritePixels { .. }

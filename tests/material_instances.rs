@@ -12,20 +12,20 @@ use std::sync::Arc;
 fn actors() -> (World, Id, Id, [Id; 2], [Id; 2]) {
     let mut w = World::default();
     let definition = w.spawn(Entity {
-        material: Some(Material {
+        material: Some(Box::new(Material {
             base_color: [1.; 4],
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     });
     let uniform = w.spawn(Entity {
-        material_instance: Some(MaterialInstance {
+        material_instance: Some(Box::new(MaterialInstance {
             definition,
             parameters: MaterialParameters {
                 roughness: Some(0.3),
                 ..Default::default()
             },
-        }),
+        })),
         ..Default::default()
     });
     let mesh = w.spawn(Entity {
@@ -48,10 +48,10 @@ fn actors() -> (World, Id, Id, [Id; 2], [Id; 2]) {
         });
         joints[n] = joint;
         let skin = w.spawn(Entity {
-            skin: Some(Skin {
+            skin: Some(Box::new(Skin {
                 joints: vec![joint],
                 inverse_bind: vec![Mat4::IDENTITY],
-            }),
+            })),
             ..Default::default()
         });
         let mut i = Instance::new(mesh, Some(uniform));
@@ -79,7 +79,7 @@ fn material_dependencies_and_actor_edits_preserve_frozen_snapshots() -> Result<(
     let mut x = SceneExtractor::default();
     let mut extract = |w: &World| x.snapshot(w, Camera::default(), [128, 80], Default::default());
     let before = extract(&w)?;
-    let mut defaults = w.entities[&def].material.clone().unwrap();
+    let mut defaults = (**w.entities[&def].material.as_ref().unwrap()).clone();
     assert_eq!(defaults.surface.diffuse_transmission, 0.);
     defaults.metallic = 0.8;
     defaults.surface.diffuse_transmission = 0.15;
@@ -217,7 +217,7 @@ fn emissive_map_uses_the_authored_uv_for_solid_masked_and_blended_surfaces() -> 
         secondary_uv: vec![[0.75, 0.5]; 3],
         tangents: vec![],
     }));
-    let mut mat = world.entities[&definition].material.clone().unwrap();
+    let mut mat = (**world.entities[&definition].material.as_ref().unwrap()).clone();
     mat.base_color = [0., 0., 0., 1.];
     mat.surface.emissive = Some(tex);
     mat.surface.emission = [1.; 3];

@@ -25,7 +25,7 @@ pub(super) fn spawn_materials(w: &mut World) -> Result<CitadelMaterials> {
     let palette = spawn_surface_palette(w);
     let monument_pbr = w.spawn(Entity {
         name: "Citadel monument PBR palette".into(),
-        material: Some(Material {
+        material: Some(Box::new(Material {
             shading: Shading::Pbr,
             base_color: [1.0; 4],
             metallic: 1.0,
@@ -37,12 +37,12 @@ pub(super) fn spawn_materials(w: &mut World) -> Result<CitadelMaterials> {
                 ..Default::default()
             },
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     });
     let monument_toon = w.spawn(Entity {
         name: "Citadel imperial jade Toon palette".into(),
-        material: Some(Material {
+        material: Some(Box::new(Material {
             shading: Shading::Toon,
             base_color: [1.0; 4],
             metallic: 1.0,
@@ -54,12 +54,12 @@ pub(super) fn spawn_materials(w: &mut World) -> Result<CitadelMaterials> {
                 ..Default::default()
             },
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     });
     let dragon_bronze = w.spawn(Entity {
         name: "Guardian gilded bronze PBR".into(),
-        material: Some(Material {
+        material: Some(Box::new(Material {
             shading: Shading::Pbr,
             base_color: [0.88, 0.66, 0.28, 1.0],
             metallic: 0.90,
@@ -70,12 +70,12 @@ pub(super) fn spawn_materials(w: &mut World) -> Result<CitadelMaterials> {
                 ..Default::default()
             },
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     });
     let dragon_jade = w.spawn(Entity {
         name: "Guardian imperial jade Toon".into(),
-        material: Some(Material {
+        material: Some(Box::new(Material {
             shading: Shading::Toon,
             base_color: [0.14, 0.68, 0.48, 1.0],
             metallic: 0.08,
@@ -86,7 +86,7 @@ pub(super) fn spawn_materials(w: &mut World) -> Result<CitadelMaterials> {
                 ..Default::default()
             },
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     });
 
@@ -108,7 +108,7 @@ pub(super) fn spawn_materials(w: &mut World) -> Result<CitadelMaterials> {
     )?;
     let terrain_soil = w.spawn(Entity {
         name: "Citadel outer woodland terrain".into(),
-        material: Some(Material {
+        material: Some(Box::new(Material {
             shading: Shading::Custom("GI woodland soil".into()),
             base_color: [1.0; 4],
             roughness: 0.94,
@@ -120,12 +120,12 @@ pub(super) fn spawn_materials(w: &mut World) -> Result<CitadelMaterials> {
                 ..Default::default()
             },
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     });
     let plaza_stone = w.spawn(Entity {
         name: "Citadel carved limestone terrace".into(),
-        material: Some(Material {
+        material: Some(Box::new(Material {
             shading: Shading::Custom("GI limestone".into()),
             base_color: [0.94, 0.91, 0.85, 1.0],
             roughness: 0.76,
@@ -137,7 +137,7 @@ pub(super) fn spawn_materials(w: &mut World) -> Result<CitadelMaterials> {
                 ..Default::default()
             },
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     });
     let emitter_amber = emitter_material(w, "Amber astral beacon", [1.0, 0.66, 0.22]);
@@ -164,7 +164,7 @@ pub(super) fn gi_plant_material(w: &mut World, name: &str, tint: [f32; 3], is_fo
     let shader = if is_foliage { "GI foliage" } else { "GI bark" };
     w.spawn(Entity {
         name: name.into(),
-        material: Some(Material {
+        material: Some(Box::new(Material {
             shading: Shading::Custom(shader.into()),
             base_color: [tint[0], tint[1], tint[2], 1.0],
             roughness: 0.92,
@@ -185,7 +185,7 @@ pub(super) fn gi_plant_material(w: &mut World, name: &str, tint: [f32; 3], is_fo
                 ..Default::default()
             },
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     })
 }
@@ -193,7 +193,7 @@ pub(super) fn gi_plant_material(w: &mut World, name: &str, tint: [f32; 3], is_fo
 fn emitter_material(w: &mut World, name: &str, rgb: [f32; 3]) -> Id {
     w.spawn(Entity {
         name: name.into(),
-        material: Some(Material {
+        material: Some(Box::new(Material {
             shading: Shading::Pbr,
             base_color: [rgb[0], rgb[1], rgb[2], 1.0],
             metallic: 0.0,
@@ -206,7 +206,7 @@ fn emitter_material(w: &mut World, name: &str, rgb: [f32; 3]) -> Id {
                 ..Default::default()
             },
             ..Default::default()
-        }),
+        })),
         ..Default::default()
     })
 }

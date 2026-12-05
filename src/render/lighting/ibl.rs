@@ -237,13 +237,13 @@ mod tests {
         });
         for (y, metallic, roughness) in [(1.69, 0.0, 0.25), (-1.69, 1.0, 0.08)] {
             let mat = world.spawn(Entity {
-                material: Some(Material {
+                material: Some(Box::new(Material {
                     shading: Shading::Pbr,
                     base_color: [0.83, 0.38, 0.16, 1.],
                     metallic,
                     roughness,
                     ..Default::default()
-                }),
+                })),
                 ..Default::default()
             });
             world.spawn(Entity {

@@ -4,12 +4,22 @@ use vulkanalia::vk::{
     ExtDescriptorHeapExtensionDeviceCommands, ExtMeshShaderExtensionDeviceCommands,
 };
 
+pub(super) struct RecordInput<'a> {
+    pub(super) plan: &'a Plan,
+    pub(super) steps: &'a [Step],
+    pub(super) base_rank: usize,
+    pub(super) query_pool: vk::QueryPool,
+    pub(super) res: &'a [Physical],
+    pub(super) heap: &'a vk::BindHeapInfoEXT,
+    pub(super) pipes: &'a HashMap<(Shader, usize), Arc<Pipeline>>,
+    pub(super) image: Option<present::Acquired>,
+}
+
 pub(super) struct Recorder {
     pub(super) barriers_count: [usize; 3],
     pub(super) gpu: Arc<Gpu>,
     pub(super) pool: vk::CommandPool,
     pub(super) cmd: vk::CommandBuffer,
-    pub(super) query: vk::QueryPool,
 }
 
 impl Recorder {
@@ -24,7 +34,6 @@ impl Recorder {
                 gpu: g.clone(),
                 pool,
                 cmd: vk::CommandBuffer::null(),
-                query: vk::QueryPool::null(),
             };
             r.cmd = g.dev.allocate_command_buffers(
                 &vk::CommandBufferAllocateInfo::builder()
@@ -32,12 +41,6 @@ impl Recorder {
                     .level(vk::CommandBufferLevel::PRIMARY)
                     .command_buffer_count(1),
             )?[0];
-            r.query = g.dev.create_query_pool(
-                &vk::QueryPoolCreateInfo::builder()
-                    .query_type(vk::QueryType::TIMESTAMP)
-                    .query_count((2 * queues::MAX_STEPS_PER_COMMAND) as u32),
-                None,
-            )?;
             Ok(r)
         }
     }
@@ -45,10 +48,7 @@ impl Recorder {
 
 impl Drop for Recorder {
     fn drop(&mut self) {
-        unsafe {
-            self.gpu.dev.destroy_query_pool(self.query, None);
-            self.gpu.dev.destroy_command_pool(self.pool, None)
-        }
+        unsafe { self.gpu.dev.destroy_command_pool(self.pool, None) }
     }
 }
 pub(super) fn scope(a: Access) -> (S, A, L) {
@@ -244,15 +244,17 @@ impl Recorder {
             );
         }
     }
-    pub(super) unsafe fn record(
-        &mut self,
-        plan: &Plan,
-        steps: &[Step],
-        res: &[Physical],
-        heap: &vk::BindHeapInfoEXT,
-        pipes: &HashMap<(Shader, usize), Arc<Pipeline>>,
-        image: Option<present::Acquired>,
-    ) -> Result<()> {
+    pub(super) unsafe fn record(&mut self, input: RecordInput<'_>) -> Result<()> {
+        let RecordInput {
+            plan,
+            steps,
+            base_rank,
+            query_pool,
+            res,
+            heap,
+            pipes,
+            image,
+        } = input;
         let cmd = self.cmd;
         let gpu = self.gpu.clone();
         let d = &gpu.dev;
@@ -263,8 +265,6 @@ impl Recorder {
                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
         )?;
         self.barriers_count = [0; 3];
-        let queries = (steps.len() * 2) as u32;
-        d.cmd_reset_query_pool(cmd, self.query, 0, queries);
         let cx = RecordContext {
             plan,
             res,
@@ -273,7 +273,7 @@ impl Recorder {
             image,
         };
         for (offset, step) in steps.iter().enumerate() {
-            self.record_step(&cx, step, offset)?;
+            self.record_step(&cx, step, query_pool, base_rank + offset)?;
         }
         d.end_command_buffer(cmd)?;
         Ok(())
@@ -283,7 +283,8 @@ impl Recorder {
         &mut self,
         cx: &RecordContext<'_>,
         step: &Step,
-        offset: usize,
+        query_pool: vk::QueryPool,
+        rank: usize,
     ) -> Result<()> {
         let RecordContext {
             plan,
@@ -295,7 +296,7 @@ impl Recorder {
         let gpu = self.gpu.clone();
         let d = &gpu.dev;
         let cmd = self.cmd;
-        d.cmd_write_timestamp2(cmd, S::TOP_OF_PIPE, self.query, 2 * offset as u32);
+        d.cmd_write_timestamp2(cmd, S::TOP_OF_PIPE, query_pool, 2 * rank as u32);
         if gpu.checkpoints {
             use vulkanalia::vk::NvDeviceDiagnosticCheckpointsExtensionDeviceCommands;
             d.cmd_set_checkpoint_nv(cmd, plan.graph.passes[step.index].name.as_ptr().cast());
@@ -502,50 +503,80 @@ impl Recorder {
                     .unwrap()
                     .trace(d, cmd, extent);
             }
-            Op::CopyImportedBuffer { src, dst, .. }
-                if matches!(res[src.0], Physical::Vacant)
-                    || matches!(res[dst.0], Physical::Vacant) => {}
-            Op::CopyImportedBuffer { src, dst, bytes } => {
-                let (source, offset) = match &res[src.0] {
-                    #[cfg(lab_directstorage)]
-                    Physical::External(import) => {
-                        let acquire = vk::BufferMemoryBarrier2::builder()
-                            .src_stage_mask(S::NONE)
-                            .dst_stage_mask(S::COPY)
-                            .dst_access_mask(A::TRANSFER_READ)
-                            .src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
-                            .dst_queue_family_index(self.gpu.family)
-                            .buffer(import.buffer)
-                            .offset(import.offset)
-                            .size(bytes as u64);
-                        d.cmd_pipeline_barrier2(
-                            cmd,
-                            &vk::DependencyInfo::builder().buffer_memory_barriers(&[acquire]),
-                        );
-                        (import.buffer, import.offset)
-                    }
-                    source => (source.buffer().raw, source.buffer_offset()),
-                };
-                let region = vk::BufferCopy::builder()
-                    .src_offset(offset)
-                    .dst_offset(res[dst.0].buffer_offset())
-                    .size(bytes as u64);
-                d.cmd_copy_buffer(cmd, source, res[dst.0].buffer().raw, &[region]);
+            Op::CopyImportedBuffers { ref copies } => {
                 #[cfg(lab_directstorage)]
-                if matches!(&res[src.0], Physical::External(_)) {
-                    // The storage worker may reuse this slab after the last Vulkan frame releases it.
-                    let release = vk::BufferMemoryBarrier2::builder()
-                        .src_stage_mask(S::COPY)
-                        .src_access_mask(A::TRANSFER_READ)
-                        .dst_stage_mask(S::NONE)
-                        .src_queue_family_index(self.gpu.family)
-                        .dst_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
-                        .buffer(source)
-                        .offset(offset)
-                        .size(bytes as u64);
+                let mut acquires = Vec::new();
+                #[cfg(lab_directstorage)]
+                let mut releases = Vec::new();
+                let mut grouped: Vec<(vk::Buffer, vk::Buffer, Vec<vk::BufferCopy>)> = Vec::new();
+                for copy in copies {
+                    if matches!(res[copy.src.0], Physical::Vacant)
+                        || matches!(res[copy.dst.0], Physical::Vacant)
+                    {
+                        continue;
+                    }
+                    let (source, offset) = match &res[copy.src.0] {
+                        #[cfg(lab_directstorage)]
+                        Physical::External(import) => {
+                            acquires.push(
+                                vk::BufferMemoryBarrier2::builder()
+                                    .src_stage_mask(S::NONE)
+                                    .dst_stage_mask(S::COPY)
+                                    .dst_access_mask(A::TRANSFER_READ)
+                                    .src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+                                    .dst_queue_family_index(self.gpu.family)
+                                    .buffer(import.buffer)
+                                    .offset(import.offset)
+                                    .size(copy.bytes as u64)
+                                    .build(),
+                            );
+                            releases.push(
+                                vk::BufferMemoryBarrier2::builder()
+                                    .src_stage_mask(S::COPY)
+                                    .src_access_mask(A::TRANSFER_READ)
+                                    .dst_stage_mask(S::NONE)
+                                    .src_queue_family_index(self.gpu.family)
+                                    .dst_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+                                    .buffer(import.buffer)
+                                    .offset(import.offset)
+                                    .size(copy.bytes as u64)
+                                    .build(),
+                            );
+                            (import.buffer, import.offset)
+                        }
+                        source => (source.buffer().raw, source.buffer_offset()),
+                    };
+                    let dst_buf = res[copy.dst.0].buffer().raw;
+                    let region = vk::BufferCopy::builder()
+                        .src_offset(offset)
+                        .dst_offset(res[copy.dst.0].buffer_offset())
+                        .size(copy.bytes as u64)
+                        .build();
+                    if let Some((_, _, regions)) = grouped
+                        .iter_mut()
+                        .find(|(s, dst, _)| *s == source && *dst == dst_buf)
+                    {
+                        regions.push(region);
+                    } else {
+                        grouped.push((source, dst_buf, vec![region]));
+                    }
+                }
+                #[cfg(lab_directstorage)]
+                if !acquires.is_empty() {
                     d.cmd_pipeline_barrier2(
                         cmd,
-                        &vk::DependencyInfo::builder().buffer_memory_barriers(&[release]),
+                        &vk::DependencyInfo::builder().buffer_memory_barriers(&acquires),
+                    );
+                }
+                for (source, dst_buf, regions) in &grouped {
+                    d.cmd_copy_buffer(cmd, *source, *dst_buf, regions);
+                }
+                #[cfg(lab_directstorage)]
+                if !releases.is_empty() {
+                    // The storage worker may reuse these slabs after the last Vulkan frame releases them.
+                    d.cmd_pipeline_barrier2(
+                        cmd,
+                        &vk::DependencyInfo::builder().buffer_memory_barriers(&releases),
                     );
                 }
             }
@@ -636,7 +667,7 @@ impl Recorder {
                     .ngx
                     .as_ref()
                     .context("DLSS unavailable")?
-                    .evaluate(d, cmd, images, dlss)?;
+                    .evaluate(cmd, images, dlss)?;
             }
             Op::Present(r) => {
                 if let Some(frame) = image {
@@ -651,7 +682,7 @@ impl Recorder {
             }
             Op::HostRead(_) | Op::ExportBuffer(_) | Op::Counters { .. } => (),
         }
-        d.cmd_write_timestamp2(cmd, S::BOTTOM_OF_PIPE, self.query, 2 * offset as u32 + 1);
+        d.cmd_write_timestamp2(cmd, S::BOTTOM_OF_PIPE, query_pool, 2 * rank as u32 + 1);
         Ok(())
     }
 }

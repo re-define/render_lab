@@ -1,10 +1,10 @@
 # 多几何统一管线：普通网格、蒙皮、三角簇、稀疏体素砖与流送边界
 
-Render Lab 在同一帧内并存七类几何输入：普通刚体网格、GPU 池化蒙皮网格、Cluster LOD 三角簇（静态 / 植物风动 / 加权骨骼蒙皮）、混合 `4×4×4` 稀疏体素砖、区域 HLOD 轮廓、程序化动态水面以及半透明与独立森林流送路径。本篇说明这些几何表示在**数据模型、可见性缓冲、表面重建、着色分箱、运动矢量、阴影与光追**各层如何收敛到统一契约，并明确标出当前尚未打通的接缝。
+Render Lab 在同一帧内并存六类几何输入：普通刚体网格、GPU 池化蒙皮网格、Cluster LOD 三角簇（静态 / 植物风动 / 加权骨骼蒙皮）、混合 `4×4×4` 稀疏体素砖、区域 HLOD 轮廓、程序化动态水面以及半透明路径（历史 `forest_stream` 独立平行管线已退役）。本篇说明这些几何表示在**数据模型、可见性缓冲、表面重建、着色分箱、运动矢量、阴影与光追**各层如何收敛到统一契约，并明确标出当前尚未打通的接缝。
 
 ## 1. 端到端收敛架构
 
-除 `AlphaMode::Blend` 与遗留的 `forest_stream` 外，所有不透明与遮罩几何都在**主可见性缓冲（`RG32UI`）+ Reverse-Z 深度（`D32_SFLOAT`）+ 统一 `ShadeItem[]` 表面记录表**处汇合，使下游材质着色、运动矢量、ReSTIR/GI-1.2 接收面、虚拟纹理反馈、屏幕描边与区域计数无需关心上游几何来源。
+除 `AlphaMode::Blend` 外，所有不透明与遮罩几何都在**主可见性缓冲（`RG32UI`）+ Reverse-Z 深度（`D32_SFLOAT`）+ 统一 `ShadeItem[]` 表面记录表**处汇合，使下游材质着色、运动矢量、ReSTIR/GI-1.2 接收面、虚拟纹理反馈、屏幕描边与区域计数无需关心上游几何来源。
 
 ```mermaid
 flowchart TD
@@ -16,7 +16,6 @@ flowchart TD
         VX["4x4x4 稀疏体素砖\nbrick_raster.comp 或 brick.mesh\n(合成 hit 页编码)"]
         OUT["几何描边 Hull / Quad\nvis = (0, 1)"]
         BL["半透明 AlphaMode::Blend\nblend_bins.comp (不写主可见性)"]
-        FS["独立森林流送 forest_stream\n私有 RG32UI + 私有深度"]
     end
 
     subgraph Unified["统一可见性契约"]
@@ -57,7 +56,6 @@ flowchart TD
     VB --> VSM
 
     SHADE -->|"SceneLayers.color"| BL
-    FS -->|"深度对比合入主颜色\nforest_actor_resolve.comp"| SHADE
 ```
 
 ## 2. 路由判定：实例如何进入对应几何路径
@@ -70,7 +68,6 @@ flowchart TD
 | 普通几何 `GeometryPath::Ordinary` | 满足以下任一条件即落入普通路径：未启用 `cluster_lod`；网格无 `meshlets`/`hierarchy`；标记 `lab.cluster_lod.ordinary`；`alpha_mode != Opaque`；携带 `surface_vertices`（第二套 UV 或切线）；带 `skin` 但非 `engine.clusters.weighted` 加权簇网格；带 `regional_hlod`；启用了 `Edges`/`Hull`/`Quad` 几何描边或带 `topology` 的边描边 | [geometry.rs](../../src/render/geometry.rs) · [draw_list.rs](../../src/render/geometry/draw_list.rs) |
 | Cluster LOD（场景实例） | 非上述条件且存在 `meshlets` + `hierarchy`（含硬表面静态簇、带 `PlantGeometry` 的风动/体素簇、`engine.clusters.weighted` 加权蒙皮簇） | [clusters/gpu.rs](../../src/render/geometry/clusters/gpu.rs) |
 | Cluster LOD（区域代理实例） | 来自 `WorldIndex` 不可变区域页的 `RegionProxy`，通过 `engine.clusters.region_bindings` 绑定到原型网格与材质 | [clusters/gpu/regions.rs](../../src/render/geometry/clusters/gpu/regions.rs) |
-| 独立森林流送 `forest_stream` | 场景携带 `lab.forest_stream` 组件，作为 `SceneStage::Backdrop` 接入 | [vegetation/streaming.rs](../../src/experiments/vegetation/streaming.rs) |
 
 ## 3. 统一核心契约：可见性编码、表面表与 `surfaceTriangle`
 
@@ -85,7 +82,6 @@ flowchart TD
 | 普通刚体 / 池化蒙皮 / AlphaMask / 水面 / 区域 HLOD | `surface_id + 1`（位于 `prefix.count..`） | `tri`（直接索引 `uvec4 faces[]`） | 主 `Visibility IDs` |
 | Cluster LOD 三角簇（场景与区域代理） | `obj.routing.y + 1`（位于 `0..prefix.count`） | `(cluster_id << 6) \| tri_in_cluster`（单簇最多 64 三角形） | 主 `Visibility IDs` |
 | `4×4×4` 稀疏体素砖（Compute 与 Mesh 两条路径） | `obj.routing.y + 1`（位于 `0..prefix.count`） | `((page_base + (tag >> 24)) << 6) \| tri_in_page`（指向合成 hit/CLAS 盒面页内三角形 `0..63`） | 主 `Visibility IDs` |
-| **分叉路径** `forest_stream`（橡树簇 / 草丛 / 橡树体素） | `(lod << 16) \| (lit8 << 8) \| mat_id` | `packHalf2x16(uv)` | 私有 `Forest hit material and UV` |
 
 **体素与三角形统一的关键设计**：体素离线烘焙时，每个逻辑 `VOXEL_CLUSTER` 后都会在簇表尾部（`streams.count..streams.shadow_count`）追加若干合成**命中 / CLAS 页**（每页至多 8 个暴露单元 × 8 角点 = 64 顶点、64 个暴露面三角形）。无论是 Compute DDA 光栅化还是 Mesh Shader 光栅化，命中体素后写出的 `vis.y` 都是与普通三角簇完全同构的 `(synthetic_cluster_id << 6) | tri_in_page`，因此在着色、运动矢量、虚拟纹理反馈与 GI-1.2 中彻底消除“像素是体素还是三角形”的外部分支差异。[体素砖编码](../../src/render/geometry/clusters/bvh/voxels/bricks.rs) · [体素光栅](../../src/render/geometry/clusters/gpu/bricks.rs)
 
@@ -158,11 +154,11 @@ flowchart TD
 
 | # | 接缝位置 | 具体表现与代价 | 统一方向 |
 | --- | --- | --- | --- |
-| 1 | `forest_stream` 独立平行管线 | `src/experiments/vegetation/streaming.rs` 另起约 20 个着色器、私有 `RG32UI` 编码、另一套 3-word 体素砖格式、独立 `Streamer`/图集/VSM，并强制关闭时域输入（`lacks_temporal_inputs = true`），阻断 TAA/DLSS；`region_grass.mesh` 也绑定于此路径。 | 将森林流送树皮/地表纹理图集与草丛原型并入统一 `ClusterLod` + `material::streamed` + `RegionTables`，废弃 `forest_stream`。 |
+| 1 | ~~`forest_stream` 独立平行管线~~（✅ 已退役） | 原独立 20 个着色器、私有可见性缓冲与 `woodland.json` / `forest-library` 预设已全部移除，森林与远景树冠统一归口 `ClusterLod` + `material::streamed` + `RegionTables`（Mistwood / Highlands / Windward）。 | 已完成清理。 |
 | 2 | `AlphaMode::Blend` 绕过光照与材质栈 | 独立 16×16 块深度剥离混合，禁止 `Shading::Custom`，内联重实现 PBR/Toon 且无 ReSTIR/GI/IBL/VSM，且强迫透明网格退回 `Ordinary` 并覆写运动矢量为零。 | 允许 `Blend` 消费统一 `FrameLighting` 信号（至少 IBL/太阳/VSM），并保留正确刚体/蒙皮运动矢量。 |
 | 3 | 多项特性门槛将网格踢出 `ClusterLod` | `surface_vertices`（UV2 / 作者切线）、`AlphaMode::Mask`、几何描边与非加权蒙皮均被排除在 `ClusterLod` 之外；`physical_surface.glsl` 硬性限定 `item.refs.w == 0u` 才读扩展顶点属性。 | 在 `.clod` / 细页流中增加可选切线与第二套 UV 流，并允许 `cluster.mesh` 支持 alpha-mask 片元路径。 |
 | 4 | 两套骨骼蒙皮架构并存 | 普通蒙皮预先写入全局世界空间顶点池 + CPU 离散 LOD；加权簇蒙皮在光栅/着色/CLAS/运动各阶段重复实时蒙皮，且整角色共用单一保守包围球；VSM 对加权簇角色找不到缓存姿态，被迫用完整源网格重新走 `SkinBatches` 蒙皮。 | 统一加权簇的按骨骼/分段包围盒剔除，并让蒙皮 VSM 直接消费簇姿态或共享蒙皮结果。 |
-| 5 | 体素光栅双后端与缺 Storage Image | Compute 路径需分配 20 B/px 中间缓冲并做两次全屏 `Op::WritePixels` 拷贝；32 位句柄溢出时退回 `brick_resolve_job.comp` 二次 DDA（且该着色器漏出 `prewarm_shaders`）；中帧 Hi-Z 需分叉 `hiz_winners` / `hiz_depth`。 | 在 RDG 开放 Storage Image 写支持，让 Compute 体素解析直接合入或写入图像，减少 2× 全屏拷贝并补齐预热。 |
+| 5 | 体素光栅双后端与缺 Storage Image | Compute 路径需分配 20 B/px 中间缓冲并做两次全屏 `Op::WritePixels` 拷贝；32 位句柄溢出时退回 `brick_resolve_job.comp` 二次 DDA；此外 `brick_seed.comp` 仅在 Main 阶段运行，未在 Post 三角之后二次合并深度，导致 Post 体素无法对新补绘的 Post 三角执行 DDA 早期深度剔除（仅在 `brick_resolve.comp` 阶段被丢弃）；中帧 Hi-Z 需分叉 `hiz_winners` / `hiz_depth`。 | 在 RDG 开放 Storage Image 写支持（或全屏 Draw Resolve）消除 2× 全屏拷贝，并在 Post 三角之后追加 `winners` 深度合并，让 Post 体素也能做早期深度拒斥。 |
 | 6 | 区域代理与场景实例在光追/材质上不对等 | 非 Mega 模式下 `clusters/gpu.rs` 仅对 `Placements::Scene` 发射 RT 代理，`Placements::Regional` 在非 CLAS 光追下完全不可见；区域代理也不能走普通几何、透明或 `surface_vertices` 路径。 | 为非 CLAS 路径补齐区域代理裁剪提交，并逐步统一场景与区域实例的句柄抽象。 |
 | 7 | VSM 完全绕过 Cluster LOD、体素与风动 | 静态/区域 VSM 使用 CPU 简化轮廓与静态八面体包络，不随风动、不复用 GPU 簇切面与体素砖；蒙皮 VSM 又独立一套管线；解析阶段在着色后直接乘暗 `color`，错误压暗 IBL/GI/自发光。 | 将 VSM 作为 `LightingInput::ShadowMap` 接入光照栈仅调制直射太阳光，并逐步让动态/植被阴影共享 GPU 簇或代理。 |
 | 8 | 光追三后端几何一致性断层 | Mega CLAS 支持体素盒面、风动、加权蒙皮与 `rahit` 随机交接；Inline 查询无法用 NV CLAS 只能退回粗糙代理；`GeometryAssets::shadow_proxy` 仅接入普通几何而未接入 `ClusterLod`。 | 统一 `GeometryAssets` 遮挡覆盖到簇路径，并明确记录 Inline/Software 与 CLAS 的代理能力矩阵。 |

@@ -1,6 +1,6 @@
 //! Named experiments and file-backed scenes accepted by the executable and runtime map transitions.
 use crate::{
-    experiments::{citadel, highlands, mistwood, vegetation, windward},
+    experiments::{citadel, highlands, mistwood, windward},
     import,
     render::clusters,
     scene::World,
@@ -14,7 +14,6 @@ pub const PRESETS: &[(&str, SceneBuilder)] = &[
     ("citadel", citadel::scene),
     ("highlands", highlands::scene),
     ("windward-reach", windward::scene),
-    ("forest-library", vegetation::streaming::woodland),
     ("mistwood", mistwood::scene),
 ];
 
@@ -38,16 +37,12 @@ pub fn load_target(target: &str) -> Result<World> {
 pub fn load(name: &str, path: Option<&Path>, npcs: Option<usize>) -> Result<World> {
     if let Some(npcs) = npcs {
         ensure!(
-            path.is_none() && matches!(name, "citadel" | "forest-library" | "mistwood"),
-            "--npcs applies to a new citadel, forest-library or mistwood world"
+            path.is_none() && matches!(name, "citadel" | "mistwood"),
+            "--npcs applies to a new citadel or mistwood world"
         );
         return match name {
             "citadel" => citadel::scene_with_npcs(npcs),
             "mistwood" => mistwood::scene_with_population(Some(npcs)),
-            "forest-library" => vegetation::streaming::woodland_population(
-                vegetation::streaming::woodland_defaults()?.0,
-                npcs,
-            ),
             _ => unreachable!(),
         };
     }
@@ -89,16 +84,8 @@ mod tests {
     #[test]
     fn npc_override_requires_a_supported_world() {
         assert!(load("highlands", None, Some(0)).is_err());
-        assert!(load("forest-library", Some(Path::new("world.json")), Some(8)).is_err());
+        assert!(load("mistwood", Some(Path::new("world.json")), Some(8)).is_err());
         assert!(load("citadel", Some(Path::new("world.json")), Some(8)).is_err());
-        assert!(
-            load(
-                "forest-library",
-                None,
-                Some(vegetation::streaming::MAX_NPCS + 1)
-            )
-            .is_err()
-        );
         assert!(load("citadel", None, Some(citadel::MAX_NPCS + 1)).is_err());
     }
 

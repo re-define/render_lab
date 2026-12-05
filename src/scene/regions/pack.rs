@@ -101,6 +101,7 @@ fn encode_internal(rows: &[Placement], deps: &[PackDependency], kind: u16) -> Ve
     out
 }
 
+#[cfg(test)]
 pub(super) fn decode(data: &[u8], tile: [i64; 2], n: usize) -> Result<Vec<Placement>> {
     Ok(decode_with_deps(data, tile, n)?.rows)
 }

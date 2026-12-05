@@ -483,6 +483,8 @@ pub struct Residency {
     origin: [i64; 2],
     jobs: io::Loader<Vec<(usize, Arc<archive::Region>)>, DecodedPage>,
     requests: staging::Requests,
+    dep_manager: pack::PackageDependencyManager,
+    dep_tickets: BTreeMap<usize, pack::LoadTicket>,
     pages: BTreeMap<usize, DecodedPage>,
     proxy_pages: BTreeMap<usize, ProxyPage>,
     proxy_membership: ProxyMembership,
@@ -830,6 +832,8 @@ impl Residency {
             index,
             jobs,
             requests: Default::default(),
+            dep_manager: Default::default(),
+            dep_tickets: Default::default(),
             pages: Default::default(),
             proxy_pages: Default::default(),
             proxy_membership: Default::default(),
@@ -932,6 +936,7 @@ impl Residency {
     }
     fn service_pages(
         &mut self,
+        world: &mut World,
         interest: PageInterest<'_>,
         now: Instant,
     ) -> Result<(usize, usize, usize)> {
@@ -947,8 +952,22 @@ impl Residency {
         self.requests.failures.retain(|id, _| wanted.contains(id));
         for (id, result) in self.jobs.replies.try_iter() {
             self.requests.complete(&mut self.staging, id);
+            let ticket = self.dep_tickets.remove(&id);
             if wanted.contains(&id) {
-                match result {
+                let committed = result.and_then(|rows| {
+                    if let Some(ticket) = ticket {
+                        let empty = BTreeMap::new();
+                        let accepted = self.dep_manager.commit_load(
+                            ticket,
+                            &rows.dependencies,
+                            &empty,
+                            world.assets_mut(),
+                        )?;
+                        ensure!(accepted, "stale region package ticket");
+                    }
+                    Ok(rows)
+                });
+                match committed {
                     Ok(rows) => {
                         pages_published += 1;
                         published_bytes += rows.bytes();
@@ -956,6 +975,7 @@ impl Residency {
                         self.pages.insert(id, rows);
                     }
                     Err(error) => {
+                        self.dep_manager.cancel_load(id);
                         self.requests.failures.insert(
                             id,
                             (
@@ -966,9 +986,19 @@ impl Residency {
                         );
                     }
                 }
+            } else {
+                self.dep_manager.cancel_load(id);
             }
         }
-        self.pages.retain(|k, _| wanted.contains(k));
+        let dep_manager = &mut self.dep_manager;
+        self.pages.retain(|&k, _| {
+            if wanted.contains(&k) {
+                true
+            } else {
+                dep_manager.unload(k, world.assets_mut());
+                false
+            }
+        });
         // A cold view fills from its nearest cells first. Already resident prefetch pages
         // become drawable when the view moves without another file read.
         let mut requests: Vec<_> = wanted
@@ -1009,6 +1039,7 @@ impl Residency {
                 } else {
                     2
                 };
+                self.dep_tickets.insert(id, self.dep_manager.begin_load(id));
                 jobs[rank].push((id, r.clone()));
             }
         }
@@ -1134,6 +1165,7 @@ impl Residency {
             .collect();
         stages.contact_interest = lap();
         let (pages_published, published_bytes, pages_dispatched) = self.service_pages(
+            world,
             PageInterest {
                 views,
                 actors,

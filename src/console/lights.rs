@@ -24,7 +24,7 @@ pub(super) fn command(engine: &mut Engine, args: &str) -> Result<String> {
     match words.as_slice() {
         ["list"] => {
             let mut descriptions = engine.world.entities.iter().filter_map(|(id, e)| {
-                let light = e.light?;
+                let light = e.light.as_deref()?;
                 let kind = match light.kind {
                     LightKind::Directional => format!("sun ({:.2}°)", light.angular_radius_degrees),
                     LightKind::Point { .. } => "point".into(),
@@ -66,7 +66,7 @@ pub(super) fn command(engine: &mut Engine, args: &str) -> Result<String> {
                 .entities
                 .get(&id)
                 .context("unknown light entity")?;
-            let mut light = e.light.context("entity has no light")?;
+            let mut light = *e.light.as_deref().context("entity has no light")?;
             let mut local = e.local;
             match (*action, values) {
                 ("move", [_, _, _]) => local.w_axis = vector(values)?.extend(1.),
@@ -110,7 +110,7 @@ fn spawn(engine: &mut Engine, name: &str, light: Light, local: Mat4) -> Result<S
     let id = Arc::make_mut(&mut engine.world).spawn(Entity {
         name: name.into(),
         local,
-        light: Some(light),
+        light: Some(Box::new(light)),
         ..Default::default()
     });
     Ok(format!("Created {name} #{id}"))

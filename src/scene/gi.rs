@@ -149,7 +149,7 @@ mod tests {
             ..Default::default()
         };
         let id = w.spawn(Entity {
-            material: Some(definition.clone()),
+            material: Some(Box::new(definition.clone())),
             ..Default::default()
         });
         for style in [Shading::Pbr, Shading::Toon, Shading::Custom("paint".into())] {

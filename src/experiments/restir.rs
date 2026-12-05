@@ -592,7 +592,7 @@ mod tests {
         let mut world = scene::scene()?;
         let light = world.spawn(Entity {
             local: Light::aiming(Vec3::new(0.3, -1., -0.25))?,
-            light: Some(Light::directional([1., 0.6, 0.2], 2.)),
+            light: Some(Box::new(Light::directional([1., 0.6, 0.2], 2.))),
             ..Default::default()
         });
         let mut materials = MaterialPrograms::default();
@@ -664,10 +664,10 @@ mod tests {
             ..Default::default()
         });
         let skin = world.spawn(Entity {
-            skin: Some(Skin {
+            skin: Some(Box::new(Skin {
                 joints: vec![joint],
                 inverse_bind: vec![Mat4::IDENTITY],
-            }),
+            })),
             ..Default::default()
         });
         world.spawn(Entity {

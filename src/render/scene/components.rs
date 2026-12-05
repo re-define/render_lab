@@ -269,6 +269,8 @@ impl SceneExtractor {
             stream_limits: None,
             previous: None,
             cursor: None,
+            last_asset_meshes: Default::default(),
+            last_asset_clusters: Default::default(),
             dependencies: Default::default(),
         }
     }

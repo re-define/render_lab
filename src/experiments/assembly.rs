@@ -36,7 +36,6 @@ const MODULES: &[Registration] = &[
     vegetation::WIND_SYSTEM,
     motion::silver::MODULE,
     motion::silver::contact::MODULE,
-    vegetation::streaming::MODULE,
     super::citadel::MODULE,
     super::highlands::MODULE,
     super::mistwood::MODULE,

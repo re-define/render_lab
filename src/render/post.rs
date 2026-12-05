@@ -881,10 +881,10 @@ mod tests {
                 ..Default::default()
             });
             let skin = world.spawn(Entity {
-                skin: Some(Skin {
+                skin: Some(Box::new(Skin {
                     joints: vec![joint, right_joint],
                     inverse_bind: vec![Mat4::IDENTITY; 2],
-                }),
+                })),
                 ..Default::default()
             });
             let object = world.spawn(Entity {
@@ -1083,7 +1083,7 @@ mod tests {
             ..Default::default()
         });
         let mat = world.spawn(Entity {
-            material: Some(Material::default()),
+            material: Some(Box::new(Material::default())),
             ..Default::default()
         });
         let landmark = world.spawn(Entity {

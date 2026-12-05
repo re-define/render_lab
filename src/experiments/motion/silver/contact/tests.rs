@@ -1030,14 +1030,50 @@ fn rotating_deck_restores_a_low_frequency_clock_without_reversing_its_drive() ->
 
 #[test]
 fn file_backed_forest_advances_world_time_while_character_waits_for_colliders() -> Result<()> {
-    use crate::{
-        experiments::vegetation::streaming::{woodland_defaults, woodland_population},
-        scene::regions::Residency,
+    use crate::scene::{
+        Entity, MOTION_POLICY, MotionPolicy,
+        regions::{Placement, Prototype, Residency, WorldIndex},
     };
-    let mut world = woodland_population(woodland_defaults()?.0, 1)?;
+    let dir = tempfile::tempdir()?;
+    let mut world =
+        super::population::patrol_world(1, |_| Mat4::from_translation(Vec3::new(0., 0., 31.2)))?;
+    let mut floor = Entity::default();
+    floor.components.insert(
+        crate::physics::COLLIDER.into(),
+        serde_json::to_value(crate::physics::BoxCollider {
+            half_extents: Vec3::new(16., 0.5, 16.),
+            ..Default::default()
+        })?,
+    );
+    floor.components.insert(
+        MOTION_POLICY.into(),
+        serde_json::to_value(MotionPolicy::FIXED_COLLIDER)?,
+    );
+    let mut placements = Vec::new();
+    let mut key = 0u64;
+    for cz in -1..=2 {
+        for cx in -1..=1 {
+            placements.push(Placement::in_cell(
+                key,
+                0,
+                [cx, cz],
+                Mat4::from_translation(Vec3::new(16., -0.5, 16.)),
+            ));
+            key += 1;
+        }
+    }
+    let index = WorldIndex::cook(
+        dir.path(),
+        vec![Prototype {
+            mesh: 0,
+            interactive: true,
+            entity: floor,
+        }],
+        placements,
+    )?;
+    world.regions = Some(Arc::new(index));
     let id = actor(&world).unwrap();
     let lane = world.entities[&id].parent.unwrap();
-    world.set_local(lane, Mat4::from_translation(Vec3::new(0., 0., 31.2)))?;
     let world_pos = |w: &World| {
         w.entities[&lane]
             .local
