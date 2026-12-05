@@ -1,6 +1,7 @@
 mod benchmark;
 mod hud;
 mod input;
+mod inspector;
 mod tour;
 mod viewport;
 use crate::cli::WindowMode;
@@ -10,10 +11,63 @@ use render_lab::{
     engine::Engine,
     experiments::inspect,
     rdg::Queue,
-    rhi::{FrameProfile, PassReport},
+    rhi::{FrameMemory, FrameProfile, PassReport, ResourceReport},
 };
-use std::{rc::Rc, sync::Arc, time::Instant};
+use std::{collections::VecDeque, rc::Rc, sync::Arc, time::Instant};
 use tour::Tour;
+
+const HISTORY_LEN: usize = 72;
+
+struct FrameRateTracker {
+    last_completed: Option<Instant>,
+    frame_ms: VecDeque<f32>,
+    gpu_ms: VecDeque<f32>,
+}
+
+impl Default for FrameRateTracker {
+    fn default() -> Self {
+        Self {
+            last_completed: None,
+            frame_ms: VecDeque::with_capacity(HISTORY_LEN),
+            gpu_ms: VecDeque::with_capacity(HISTORY_LEN),
+        }
+    }
+}
+
+impl FrameRateTracker {
+    fn record(&mut self, completed: Instant, gpu_ms: f64) {
+        if let Some(prev) = self.last_completed {
+            let ms = (completed.saturating_duration_since(prev).as_secs_f64() * 1000.)
+                .clamp(0.1, 250.) as f32;
+            if self.frame_ms.len() == HISTORY_LEN {
+                self.frame_ms.pop_front();
+            }
+            self.frame_ms.push_back(ms);
+        }
+        self.last_completed = Some(completed);
+        if self.gpu_ms.len() == HISTORY_LEN {
+            self.gpu_ms.pop_front();
+        }
+        self.gpu_ms.push_back(gpu_ms.clamp(0., 250.) as f32);
+    }
+
+    fn summary(&self) -> (f64, f64, f64) {
+        if self.frame_ms.is_empty() {
+            return (0., 0., 0.);
+        }
+        let sum: f64 = self.frame_ms.iter().map(|&v| f64::from(v)).sum();
+        let avg_ms = sum / self.frame_ms.len() as f64;
+        let fps = if avg_ms > 0. { 1000. / avg_ms } else { 0. };
+        let mut sorted: Vec<f32> = self.frame_ms.iter().copied().collect();
+        sorted.sort_by(f32::total_cmp);
+        let p99_idx = ((sorted.len() as f64 * 0.99).ceil() as usize)
+            .saturating_sub(1)
+            .min(sorted.len() - 1);
+        let p99_ms = f64::from(sorted[p99_idx]).max(0.1);
+        let fps_1pct = 1000. / p99_ms;
+        (fps, fps_1pct, avg_ms)
+    }
+}
 
 struct Studio {
     engine: Engine,
@@ -29,21 +83,26 @@ struct Studio {
     viewport: Rc<viewport::Viewport>,
     counters: render_lab::rhi::FrameCounters,
     passes: Vec<PassReport>,
+    resources: Vec<ResourceReport>,
+    memory: FrameMemory,
+    extent: [u32; 2],
+    presentation: String,
     gpu: String,
     hud: Option<Entity<hud::Hud>>,
     hud_updated: Option<Instant>,
+    tracker: FrameRateTracker,
     profile: FrameProfile,
     command: Option<String>,
     message: String,
     console: Console,
-    selected_pass: usize,
+    inspector: inspector::InspectorState,
 }
 
 fn queue_color(queue: Queue) -> u32 {
     match queue {
-        Queue::Graphics => 0x83ccee,
-        Queue::Compute => 0xb6a3fa,
-        Queue::Transfer => 0xeac685,
+        Queue::Graphics => 0x58c4f6,
+        Queue::Compute => 0xb28dff,
+        Queue::Transfer => 0xf5b963,
     }
 }
 
@@ -52,13 +111,58 @@ fn toolbar_button(id: &'static str, label: &'static str, active: bool) -> Statef
         .id(id)
         .cursor_pointer()
         .rounded_md()
+        .border_1()
+        .border_color(rgb(if active { 0x38bdf8 } else { 0x263549 }))
         .px_3()
-        .py_1()
-        .text_sm()
-        .bg(rgb(if active { 0x244d61 } else { 0x232d3b }))
-        .hover(|style| style.bg(rgb(0x335066)))
+        .py(px(4.))
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .bg(rgb(if active { 0x1b3b52 } else { 0x182231 }))
+        .text_color(rgb(if active { 0xe6f4ff } else { 0xb5c8db }))
+        .hover(|style| style.bg(rgb(0x243a52)))
         .child(label)
 }
+
+fn header_metric(label: &'static str, value: String, accent: u32) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .px_2()
+        .py(px(3.))
+        .rounded_md()
+        .bg(rgb(0x131c29))
+        .border_1()
+        .border_color(rgb(0x213044))
+        .text_xs()
+        .child(div().text_color(rgb(0x7c93aa)).child(label))
+        .child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(accent))
+                .child(value),
+        )
+}
+
+fn keycap(key: &'static str, desc: &'static str) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(
+            div()
+                .px(px(5.))
+                .py(px(1.))
+                .rounded_sm()
+                .bg(rgb(0x1b2738))
+                .border_1()
+                .border_color(rgb(0x2e4159))
+                .text_color(rgb(0xd8e8f8))
+                .child(key),
+        )
+        .child(div().text_color(rgb(0x889fb6)).child(desc))
+}
+
 impl Studio {
     fn control_motion(&mut self, dt: f32) -> bool {
         let Some(id) = self.engine.movement.target(&self.engine.world) else {
@@ -98,125 +202,6 @@ impl Studio {
         true
     }
 
-    fn pass_graph(&self, cx: &mut Context<Self>) -> Div {
-        const ROW: f32 = 48.;
-        let count = self.passes.len();
-        let edges = self
-            .passes
-            .iter()
-            .enumerate()
-            .flat_map(|(to, p)| p.parents.iter().map(move |&from| (from, to)))
-            .collect::<Vec<_>>();
-        let height = px(count as f32 * ROW);
-        let selected = self.selected_pass;
-        let lines = canvas(
-            |_, _, _| (),
-            move |bounds, _, window, _| {
-                for highlighted in [false, true] {
-                    let color = rgb(if highlighted { 0x83ccee } else { 0x344454 });
-                    let segment = |window: &mut Window, x: f32, y: f32, w: f32, h: f32| {
-                        let origin = bounds.origin + point(px(x), px(y));
-                        window.paint_quad(fill(Bounds::new(origin, size(px(w), px(h))), color));
-                    };
-                    for &(from, to) in &edges {
-                        if (from == selected || to == selected) != highlighted {
-                            continue;
-                        }
-                        let x = 4. + (from % 5) as f32 * 4.;
-                        let top = from as f32 * ROW + 28.;
-                        let bottom = to as f32 * ROW + 20.;
-                        segment(window, x, top, 28. - x, 1.);
-                        segment(window, x, top, 1., bottom - top);
-                        segment(window, x, bottom, 28. - x, 1.);
-                    }
-                }
-            },
-        )
-        .w(px(30.))
-        .h(height);
-        let mut nodes = div().flex_col().flex().flex_1().min_w_0();
-        for (row, pass) in self.passes.iter().enumerate() {
-            let node = div()
-                .id(("pass", row))
-                .cursor_pointer()
-                .h(px(42.))
-                .px_2()
-                .flex()
-                .flex_col()
-                .justify_center()
-                .rounded_md()
-                .border_l_2()
-                .border_color(rgb(queue_color(pass.queue)))
-                .bg(rgb(if self.selected_pass == row {
-                    0x283c50
-                } else {
-                    0x1b2432
-                }))
-                .hover(|style| style.bg(rgb(0x283447)))
-                .child(div().text_sm().truncate().child(pass.name.clone()))
-                .child(
-                    div()
-                        .text_xs()
-                        .flex()
-                        .justify_between()
-                        .text_color(rgb(queue_color(pass.queue)))
-                        .child(format!("{:?} · {}", pass.queue, pass.phase.key()))
-                        .child(format!("{:.3} ms", pass.ms)),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.selected_pass = row;
-                    cx.notify();
-                }));
-            nodes = nodes.child(
-                div()
-                    .h(px(ROW))
-                    .flex()
-                    .flex_col()
-                    .justify_center()
-                    .child(node),
-            );
-        }
-        let mut panel = div().flex().flex_col().flex_1().min_h_0().gap_2();
-        if let Some(p) = self.passes.get(self.selected_pass) {
-            let barriers = div()
-                .id("pass-barriers")
-                .max_h(px(106.))
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .children(p.barriers.iter().map(|barrier| {
-                    div()
-                        .text_xs()
-                        .text_color(rgb(0xb9cde1))
-                        .child(barrier.clone())
-                }));
-            panel = panel.child(
-                div()
-                    .rounded_md()
-                    .bg(rgb(0x1b2533))
-                    .p_2()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(div().text_sm().child(p.name.clone()))
-                    .child(div().text_xs().text_color(rgb(0x98abc1)).child(format!(
-                        "{} dependencies   ·   {} barriers",
-                        p.parents.len(),
-                        p.barriers.len()
-                    )))
-                    .child(barriers),
-            );
-        }
-        panel.child(
-            div()
-                .id("rdg-passes")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .child(div().flex().child(lines).child(nodes)),
-        )
-    }
     fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let k = &event.keystroke;
         if let Some(line) = &mut self.command {
@@ -270,6 +255,7 @@ impl Studio {
         cx.notify();
     }
 }
+
 impl Render for Studio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Instant::now();
@@ -280,7 +266,7 @@ impl Render for Studio {
             self.last_region_origin = self.engine.world.region_origin;
             self.tour = Tour::Idle;
             self.motion_anchor = None;
-            self.selected_pass = 0;
+            self.inspector.reset_for_world();
         } else if self.engine.world.region_origin != self.last_region_origin {
             let shift = render_lab::scene::regions::cell_offset(
                 self.engine.world.region_origin,
@@ -356,11 +342,16 @@ impl Render for Studio {
                         cx.quit();
                         break;
                     }
+                    let gpu_ms = f
+                        .profile
+                        .gpu_span_ms
+                        .unwrap_or_else(|| f.passes.iter().map(|p| p.ms).sum());
+                    self.tracker.record(f.completed, gpu_ms);
                     if self.console.show_hud
                         && self
                             .hud_updated
-                            .is_none_or(|previous| now.duration_since(previous).as_millis() >= 125)
-                        && let (Some(hud), Some(mode)) = (&self.hud, f.presentation.as_deref())
+                            .is_none_or(|previous| now.duration_since(previous).as_millis() >= 100)
+                        && let Some(hud) = &self.hud
                     {
                         let temporal = f
                             .passes
@@ -368,22 +359,64 @@ impl Render for Studio {
                             .find_map(|p| match p.name.as_str() {
                                 "Temporal AA resolve" => Some("TAA"),
                                 "NVIDIA DLAA" => Some("DLAA"),
-                                "NVIDIA DLSS Quality" => Some("DLSS Quality"),
+                                "NVIDIA DLSS Quality" => Some("DLSS Q"),
                                 _ => None,
                             })
                             .unwrap_or("AA off");
-                        let gpu_ms = f
-                            .profile
-                            .gpu_span_ms
-                            .unwrap_or_else(|| f.passes.iter().map(|p| p.ms).sum());
-                        let line = format!("{gpu_ms:.1} ms GPU   ·   {mode}   ·   {temporal}");
-                        hud.update(cx, |hud, cx| hud.update(line, cx));
+                        let (fps, fps_1pct, frame_ms) = self.tracker.summary();
+                        let cpu_ms = f.profile.main_ms
+                            + f.profile.build_ms
+                            + f.profile.compile_ms
+                            + f.profile.preparation.rhi_prepare_ms
+                            + f.profile.record_ms;
+                        let used = f.memory.managed.driver_heap_usage_bytes;
+                        let budget = f.memory.managed.driver_heap_budget_bytes;
+                        let vram_used_mib = if used > 0 {
+                            used as f64 / (1024. * 1024.)
+                        } else {
+                            f.memory.device_local_bytes as f64 / (1024. * 1024.)
+                        };
+                        let vram_budget_mib = budget as f64 / (1024. * 1024.);
+                        let vram_pct = if budget > 0 {
+                            used as f64 / budget as f64 * 100.
+                        } else {
+                            0.
+                        };
+                        let metrics = hud::HudMetrics {
+                            fps,
+                            fps_1pct,
+                            frame_ms,
+                            gpu_ms,
+                            cpu_ms,
+                            extent: f.extent,
+                            mode: f.presentation.clone().unwrap_or_else(|| "Offscreen".into()),
+                            temporal,
+                            vram_used_mib,
+                            vram_budget_mib,
+                            vram_pct,
+                            passes: f.passes.len(),
+                            resources: f.resources.len(),
+                            template_hit: f.profile.rdg_template_hit,
+                            history_frame_ms: self.tracker.frame_ms.iter().copied().collect(),
+                            history_gpu_ms: self.tracker.gpu_ms.iter().copied().collect(),
+                        };
+                        hud.update(cx, |hud, cx| hud.update(metrics, cx));
                         self.hud_updated = Some(now);
                     }
                     self.counters = f.counters;
                     self.passes = f.passes;
+                    self.resources = f.resources;
+                    self.memory = f.memory;
+                    self.extent = f.extent;
+                    if let Some(mode) = f.presentation {
+                        self.presentation = mode;
+                    }
                     self.gpu = f.gpu;
                     self.profile = f.profile;
+                    if self.inspector.selected_pass >= self.passes.len() && !self.passes.is_empty()
+                    {
+                        self.inspector.selected_pass = 0;
+                    }
                 }
                 Err(e) => {
                     if self.benchmark.is_some() || automatic {
@@ -402,34 +435,7 @@ impl Render for Studio {
         } else {
             window.request_animation_frame();
         }
-        let mut details = div()
-            .id("experiment-details")
-            .overflow_y_scroll()
-            .max_h(px(128.))
-            .flex()
-            .flex_col()
-            .gap_1()
-            .text_xs()
-            .text_color(rgb(0xb9cde1));
-        if let Some(status) = self.engine.transition_status() {
-            details = details.child(format!(
-                "Map transition · {} · {:?} · {:.0} ms",
-                status.target, status.phase, status.elapsed_ms
-            ));
-        }
-        if let Ok(lines) = inspect::details(
-            &self.engine.world,
-            self.engine.movement.target(&self.engine.world),
-        ) {
-            for line in lines {
-                details = details.child(line);
-            }
-        }
-        for (name, n) in self.counters.iter() {
-            if *n > 0 {
-                details = details.child(format!("{name}   {n}"));
-            }
-        }
+
         let key = render_lab::render::clusters::VISUALIZE;
         let entities = &self.engine.world.entities;
         let visualize = entities.component_owners(key).iter().any(|&id| {
@@ -439,12 +445,17 @@ impl Render for Studio {
                 .and_then(|v| v.as_bool())
                 == Some(true)
         });
-        let mut legend = div().flex().gap_2();
+        let mut legend = div().flex().items_center().gap_2();
         let controls = inspect::controls(&self.engine.world);
         let has_controls = !controls.is_empty();
         let mut control_index = 0usize;
         for group in controls {
-            legend = legend.child(group.label);
+            legend = legend.child(
+                div()
+                    .text_color(rgb(0x88a0b8))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(group.label),
+            );
             for (label, command, selected) in group.buttons {
                 let index = control_index;
                 control_index += 1;
@@ -452,10 +463,14 @@ impl Render for Studio {
                     div()
                         .id(("scene-control", index))
                         .cursor_pointer()
-                        .rounded_md()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(rgb(if selected { 0x38bdf8 } else { 0x263549 }))
                         .px_2()
-                        .py_1()
-                        .bg(rgb(if selected { 0x365563 } else { 0x23333d }))
+                        .py(px(2.))
+                        .bg(rgb(if selected { 0x1e3b52 } else { 0x182332 }))
+                        .text_color(rgb(if selected { 0xe6f4ff } else { 0xb5c8db }))
+                        .hover(|s| s.bg(rgb(0x253c54)))
                         .child(label)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.message = this
@@ -475,21 +490,70 @@ impl Render for Studio {
                     format!("L{i}")
                 };
                 if self.counters.get(name.as_str()).copied().unwrap_or(0) > 0 {
-                    legend = legend.child(div().text_color(rgb(color)).child(name));
+                    legend = legend.child(
+                        div()
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded_sm()
+                            .bg(rgb(0x162130))
+                            .text_color(rgb(color))
+                            .child(name),
+                    );
                 }
             }
         }
+
+        let (fps, _, frame_ms) = self.tracker.summary();
+        let gpu_ms = self
+            .profile
+            .gpu_span_ms
+            .unwrap_or_else(|| self.passes.iter().map(|p| p.ms).sum());
+        let fps_accent = if fps >= 58. {
+            0x4ade80
+        } else if fps >= 30. {
+            0xfbbf24
+        } else {
+            0xf87171
+        };
+
+        let header_stats = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(header_metric(
+                "FPS",
+                if fps > 0. {
+                    format!("{fps:.1} ({frame_ms:.1}ms)")
+                } else {
+                    "—".into()
+                },
+                fps_accent,
+            ))
+            .child(header_metric("GPU", format!("{gpu_ms:.2}ms"), 0x58c4f6))
+            .child(header_metric(
+                "RDG",
+                format!("{}p · {}r", self.passes.len(), self.resources.len()),
+                0xb28dff,
+            ))
+            .when(self.extent[0] > 0, |d| {
+                d.child(header_metric(
+                    "RES",
+                    format!("{}×{}", self.extent[0], self.extent[1]),
+                    0xcbd5e1,
+                ))
+            });
+
         let tools = div()
             .flex()
-            .gap_2()
+            .gap_1()
             .items_center()
             .child(
                 toolbar_button(
                     "pause",
                     if self.console.paused {
-                        "Resume"
+                        "▶ Resume"
                     } else {
-                        "Pause"
+                        "❚❚ Pause"
                     },
                     self.console.paused,
                 )
@@ -513,17 +577,56 @@ impl Render for Studio {
                 })),
             )
             .child(
-                toolbar_button("rdg-toggle", "RDG", self.console.show_graph).on_click(cx.listener(
+                toolbar_button("hud-toggle", "HUD", self.console.show_hud).on_click(cx.listener(
                     |this, _, _, cx| {
-                        this.console.show_graph = !this.console.show_graph;
+                        this.console.show_hud = !this.console.show_hud;
                         cx.notify();
                     },
                 )),
+            )
+            .child(
+                toolbar_button("rdg-toggle", "Inspector", self.console.show_graph).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.console.show_graph = !this.console.show_graph;
+                        cx.notify();
+                    }),
+                ),
             );
+
         let viewport = self.viewport.element(
             self.command.is_none().then_some(&self.navigation),
             self.console.show_hud,
         );
+
+        let mut footer_keys = div()
+            .px_3()
+            .py(px(4.))
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap_3()
+            .text_xs()
+            .bg(rgb(0x111925))
+            .border_t_1()
+            .border_color(rgb(0x1d2a3c));
+
+        if self.engine.camera_route.is_some() {
+            footer_keys = footer_keys.child(keycap("R", "Route"));
+        }
+        if keyboard_motion {
+            footer_keys = footer_keys.child(keycap("IJKL", "Character"));
+        }
+        footer_keys = footer_keys
+            .child(keycap("Tab", "Orbit / Fly"))
+            .child(keycap("WASD / QE", "Move (Shift / Ctrl)"))
+            .child(keycap("Wheel", "Zoom / Speed"))
+            .child(keycap("RMB / MMB", "Rotate / Pan"))
+            .when(
+                !keyboard_motion && self.engine.camera_route.is_none(),
+                |d| d.child(keycap("F", "Fit")),
+            )
+            .child(keycap("/", "Console"));
+
         div()
             .size_full()
             .track_focus(&self.focus)
@@ -531,80 +634,101 @@ impl Render for Studio {
             .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, _| {
                 this.navigation.key(&event.keystroke, false);
             }))
-            .on_modifiers_changed(cx.listener(
-                |this, event: &ModifiersChangedEvent, _, _| {
-                    this.navigation.set_modifiers(event.modifiers);
-                },
-            ))
-            .bg(rgb(0x141b27))
-            .text_color(rgb(0xe5edf0))
+            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, _| {
+                this.navigation.set_modifiers(event.modifiers);
+            }))
+            .bg(rgb(0x0d141e))
+            .text_color(rgb(0xe5edf5))
             .flex()
             .flex_col()
             .font_family("Segoe UI")
             .child(
                 div()
-                    .px_4()
+                    .px_3()
                     .py_2()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_3()
-                    .bg(rgb(0x1b2432))
-                    .child(div().flex().flex_col().min_w_0()
-                        .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("Render Lab"))
-                        .child(div().truncate().text_xs().text_color(rgb(0x9db0c8)).child(self.gpu.clone())))
+                    .bg(rgb(0x111a27))
+                    .border_b_1()
+                    .border_color(rgb(0x1f2e42))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(0xf0f7ff))
+                                            .child("Render Lab"),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(rgb(0x7e96ae))
+                                            .child(self.gpu.clone()),
+                                    ),
+                            )
+                            .child(header_stats),
+                    )
                     .child(tools),
             )
             .when(visualize || has_controls, |root| {
-                root.child(div().px_3().py_1().text_xs().child(legend.items_center().flex_wrap()))
+                root.child(
+                    div()
+                        .px_3()
+                        .py(px(4.))
+                        .bg(rgb(0x131d2b))
+                        .border_b_1()
+                        .border_color(rgb(0x1d2b3e))
+                        .text_xs()
+                        .child(legend.flex_wrap()),
+                )
             })
-            .child(div().flex().flex_1().min_h_0().child(viewport).when(
-                self.console.show_graph,
-                |d| {
-                    d.child(
-                        div()
-                            .id("rdg")
-                            .w(px(304.))
-                            .min_w(px(235.))
-                            .p_2()
-                            .bg(rgb(0x141b27))
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(div().px_1().text_sm().font_weight(FontWeight::SEMIBOLD).child("Render dependency graph"))
-                            .child(div().px_1().text_xs().text_color(rgb(0x9db0c8)).child(format!(
-                                "{} passes   ·   {} waits   ·   {} record workers",
-                                self.passes.len(), self.profile.timeline_waits, self.profile.recording_workers
-                            )))
-                            .child(details)
-                            .child(self.pass_graph(cx)),
-                    )
-                },
-            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(viewport)
+                    .when(self.console.show_graph, |d| {
+                        d.child(self.inspector_drawer(cx))
+                    }),
+            )
+            .child(footer_keys)
             .child(
                 div()
                     .px_3()
-                    .py_1()
+                    .py(px(6.))
                     .text_xs()
-                    .text_color(rgb(0xb3c7ce))
-                    .child(if self.engine.camera_route.is_some() {
-                        "R  Route     Tab  Orbit/Fly     WASD/QE  Move (Shift/Ctrl speed)     Wheel  Zoom/Speed     Right/Mid mouse  Rotate/Pan     /  Console"
-                    } else if keyboard_motion {
-                        "IJKL  Character     Tab  Orbit/Fly     WASD/QE  Camera (Shift/Ctrl)     Wheel  Zoom/Speed     Right/Mid mouse  Rotate/Pan     /  Console"
+                    .bg(rgb(0x090f17))
+                    .border_t_1()
+                    .border_color(rgb(0x182334))
+                    .text_color(rgb(if self.command.is_some() {
+                        0x7dd3fc
                     } else {
-                        "Tab  Orbit/Fly     WASD/QE  Move (Shift/Ctrl speed)     Wheel  Zoom/Speed     Right/Mid mouse  Rotate/Pan     F  Fit     /  Console"
-                    }),
-            )
-            .child(
-                div().px_3().py_2().text_sm().bg(rgb(0x0b121a)).child(
-                    self.command
-                        .as_ref()
-                        .map(|s| format!("❯ {s}▏"))
-                        .unwrap_or_else(|| self.message.clone()),
-                ),
+                        0xaec3d8
+                    }))
+                    .child(
+                        self.command
+                            .as_ref()
+                            .map(|s| format!("❯ {s}▏"))
+                            .unwrap_or_else(|| self.message.clone()),
+                    ),
             )
     }
 }
+
 pub fn run(mut engine: Engine, console: Console, mode: WindowMode) {
     let (benchmark, tour) = match mode {
         WindowMode::Interactive => (None, Tour::Idle),
@@ -620,7 +744,7 @@ pub fn run(mut engine: Engine, console: Console, mode: WindowMode) {
     engine.set_ordered_completions(benchmark.is_some());
     engine.set_substep_interpolation(benchmark.is_none());
     Application::new().run(move |cx| {
-        let bounds = Bounds::centered(None, size(px(1120.), px(690.)), cx);
+        let bounds = Bounds::centered(None, size(px(1400.), px(840.)), cx);
         let studio = cx
             .open_window(
                 WindowOptions {
@@ -667,14 +791,21 @@ pub fn run(mut engine: Engine, console: Console, mode: WindowMode) {
                             viewport,
                             counters: Default::default(),
                             passes: vec![],
+                            resources: vec![],
+                            memory: FrameMemory::default(),
+                            extent: [0, 0],
+                            presentation: String::new(),
                             gpu: String::new(),
                             hud: None,
                             hud_updated: None,
+                            tracker: FrameRateTracker::default(),
                             profile: FrameProfile::default(),
                             command: None,
-                            message: "Type /help for commands".into(),
+                            message:
+                                "Press / for console · Click Inspector for RDG, Passes & Resources"
+                                    .into(),
                             console,
-                            selected_pass: 0,
+                            inspector: inspector::InspectorState::default(),
                         }
                     })
                 },

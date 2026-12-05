@@ -908,9 +908,11 @@ mod tests {
                     interval: None,
                     phase: PassPhase::Raster,
                     queue: Queue::Graphics,
+                    op: "Draw",
                     name: "heavy raster".into(),
                     parents: vec![],
                     barriers: vec![],
+                    resources: vec![],
                     ms: 0.40,
                 },
                 PassReport {
@@ -918,9 +920,11 @@ mod tests {
                     interval: None,
                     phase: PassPhase::Denoise,
                     queue: Queue::Compute,
+                    op: "Compute",
                     name: "async compute".into(),
                     parents: vec![],
                     barriers: vec![],
+                    resources: vec![],
                     ms: 0.002,
                 },
             ]);

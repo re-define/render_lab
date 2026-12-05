@@ -96,11 +96,21 @@ pub enum ImageFormat {
 }
 
 impl ImageFormat {
-    pub(super) fn bytes_per_pixel(self) -> u64 {
+    pub(crate) fn bytes_per_pixel(self) -> u64 {
         match self {
             Self::Depth | Self::Rg16Float | Self::Rgba8 => 4,
             Self::Visibility => 8,
             Self::Rgba32Float => 16,
+        }
+    }
+
+    pub(crate) fn short_name(self) -> &'static str {
+        match self {
+            Self::Visibility => "RG32U",
+            Self::Depth => "D32F",
+            Self::Rgba8 => "RGBA8",
+            Self::Rgba32Float => "RGBA32F",
+            Self::Rg16Float => "RG16F",
         }
     }
 }
@@ -180,7 +190,7 @@ impl Access {
         )
     }
 
-    pub(super) fn reads(self) -> bool {
+    pub fn reads(self) -> bool {
         !matches!(
             self,
             Self::ComputeWrite
@@ -332,6 +342,33 @@ pub struct Dlss {
 }
 
 impl Op {
+    pub fn kind_label(&self) -> &'static str {
+        match self {
+            Self::Draw {
+                count: DrawCount::MeshIndirect { .. },
+                ..
+            } => "DrawIndirect",
+            Self::Draw { .. } => "Draw",
+            Self::Compute { .. } => "Compute",
+            Self::ComputeIndirect { .. } => "ComputeInd",
+            Self::UploadAtlas { .. } => "UploadAtlas",
+            Self::CopyImportedBuffers { .. } => "StreamCopy",
+            Self::ReadPixels { .. } => "ReadPixels",
+            Self::WritePixels { .. } => "WritePixels",
+            Self::Dlss(_) => "DLSS",
+            Self::BuildClusters { .. } => "BuildCLAS",
+            Self::BuildClusterBottom { .. } => "BuildCBLAS",
+            Self::BuildBlas { .. } => "BuildBLAS",
+            Self::BuildTlas { .. } => "BuildTLAS",
+            Self::RayQuery { .. } => "RayQuery",
+            Self::TraceRays { .. } => "TraceRays",
+            Self::HostRead(_) => "HostRead",
+            Self::ExportBuffer(_) => "Export",
+            Self::Present(_) => "Present",
+            Self::Counters { .. } => "Counters",
+        }
+    }
+
     pub fn program(&self) -> Option<&Dispatch> {
         match self {
             Self::Draw { program, .. }
@@ -343,7 +380,7 @@ impl Op {
         }
     }
 
-    pub(super) fn uses(&self) -> Vec<(Resource, Access)> {
+    pub(crate) fn uses(&self) -> Vec<(Resource, Access)> {
         let mut out = self.program().map_or_else(Vec::new, |p| p.bindings.clone());
         match *self {
             Self::Draw {

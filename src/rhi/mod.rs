@@ -30,7 +30,7 @@ mod transient_heap;
 
 pub use frame::{
     AllocationInfo, Frame, FrameCounters, FrameMemory, FrameProfile, PassReport,
-    ResourcePreparationProfile,
+    PassResourceReport, ResourcePreparationProfile, ResourceReport,
 };
 use heap::Heap;
 #[cfg(test)]

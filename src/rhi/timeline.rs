@@ -111,9 +111,11 @@ mod tests {
             interval: Some([start, end]),
             phase: PassPhase::Compute,
             queue: Queue::Compute,
+            op: "Compute",
             name: format!("Q{queue}"),
             parents: Vec::new(),
             barriers: Vec::new(),
+            resources: Vec::new(),
             ms: end - start,
         };
         let mut passes = [

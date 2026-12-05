@@ -168,6 +168,108 @@ impl Backend {
                 }
             }
         }
+        let extent = plan.graph.output_extent();
+        let format_bytes = |bytes: u64| -> String {
+            if bytes >= 1024 * 1024 {
+                format!("{:.2} MiB", bytes as f64 / (1024. * 1024.))
+            } else if bytes >= 1024 {
+                format!("{:.1} KiB", bytes as f64 / 1024.)
+            } else {
+                format!("{bytes} B")
+            }
+        };
+        let describe_resource = |res: Resource| -> (&'static str, &'static str, String, u64) {
+            let (_, storage) = &plan.graph.resources[res.0];
+            let backing = if plan.residency.physical_pages.contains_key(&res)
+                || plan.residency.upload_sources.contains_key(&res)
+            {
+                "Stream"
+            } else if plan.residency.roots.contains(&res) {
+                "Root"
+            } else {
+                match slot.resources.get(res.0) {
+                    Some(Physical::Range(_)) => "Stream",
+                    Some(Physical::SharedBuffer(_)) | Some(Physical::StaticBlas { .. }) => {
+                        "Resident"
+                    }
+                    Some(Physical::Image(img, _)) if img.arena.is_some() => "Transient",
+                    Some(Physical::Image(..)) => "Image",
+                    Some(Physical::Acceleration(_)) | Some(Physical::Clusters(_)) => "Accel",
+                    _ => "Frame",
+                }
+            };
+            match storage {
+                Storage::Buffer { bytes, .. } => {
+                    let b = *bytes as u64;
+                    ("Buf", backing, format_bytes(b), b)
+                }
+                Storage::Color => {
+                    let b = u64::from(extent[0]) * u64::from(extent[1]) * 8;
+                    (
+                        "Vis",
+                        backing,
+                        format!("{}×{} RG32U", extent[0], extent[1]),
+                        b,
+                    )
+                }
+                Storage::Depth => {
+                    let b = u64::from(extent[0]) * u64::from(extent[1]) * 4;
+                    (
+                        "Depth",
+                        backing,
+                        format!("{}×{} D32F", extent[0], extent[1]),
+                        b,
+                    )
+                }
+                Storage::Image(desc) => {
+                    let b = u64::from(desc.extent[0])
+                        * u64::from(desc.extent[1])
+                        * desc.format.bytes_per_pixel();
+                    (
+                        "Img",
+                        backing,
+                        format!(
+                            "{}×{} {}",
+                            desc.extent[0],
+                            desc.extent[1],
+                            desc.format.short_name()
+                        ),
+                        b,
+                    )
+                }
+                Storage::Acceleration(shape) => {
+                    let bytes = match slot.resources.get(res.0) {
+                        Some(Physical::Acceleration(a)) => {
+                            a.allocations().map(|info| info.allocated_bytes).sum()
+                        }
+                        Some(Physical::Clusters(a)) => {
+                            a.allocations().map(|info| info.allocated_bytes).sum()
+                        }
+                        Some(Physical::StaticBlas { blas, .. }) => blas
+                            .acceleration
+                            .allocations()
+                            .map(|info| info.allocated_bytes)
+                            .sum(),
+                        _ => 0,
+                    };
+                    match *shape {
+                        AccelerationShape::Triangles { count, .. } => {
+                            ("BLAS", backing, format!("{count} tris"), bytes)
+                        }
+                        AccelerationShape::Instances { count } => {
+                            ("TLAS", backing, format!("{count} inst"), bytes)
+                        }
+                        AccelerationShape::TriangleClusters { count, .. } => {
+                            ("CLAS", backing, format!("{count} cls"), bytes)
+                        }
+                        AccelerationShape::ClusterBottom { count } => {
+                            ("CBLAS", backing, format!("{count} cls"), bytes)
+                        }
+                    }
+                }
+            }
+        };
+        let mut resource_map = BTreeMap::<usize, ResourceReport>::new();
         for rank in 0..plan.steps.len() {
             let pair = [raw_queries[2 * rank][0], raw_queries[2 * rank + 1][0]];
             let step = &plan.steps[rank];
@@ -187,21 +289,72 @@ impl Backend {
             };
             let ticks =
                 pair[1].wrapping_sub(pair[0]) & (u64::MAX >> (64 - self.gpu.timestamp_bits));
+            let pass = &plan.graph.passes[step.index];
+            let mut pass_resources = Vec::new();
+            let mut seen_res = BTreeMap::<usize, usize>::new();
+            for (res, access) in pass.op.uses() {
+                let (kind, backing, detail, bytes) = describe_resource(res);
+                let name = &plan.graph.resources[res.0].0;
+                let entry = resource_map.entry(res.0).or_insert_with(|| ResourceReport {
+                    id: res.0,
+                    name: name.clone(),
+                    kind,
+                    backing,
+                    detail: detail.clone(),
+                    bytes,
+                    first_pass: rank,
+                    last_pass: rank,
+                    writers: Vec::new(),
+                    readers: Vec::new(),
+                });
+                entry.first_pass = entry.first_pass.min(rank);
+                entry.last_pass = entry.last_pass.max(rank);
+                if access.writes() && entry.writers.last() != Some(&rank) {
+                    entry.writers.push(rank);
+                }
+                if access.reads() && entry.readers.last() != Some(&rank) {
+                    entry.readers.push(rank);
+                }
+                if let Some(&idx) = seen_res.get(&res.0) {
+                    let prev: &mut PassResourceReport = &mut pass_resources[idx];
+                    prev.reads |= access.reads();
+                    prev.writes |= access.writes();
+                    let label = format!("{access:?}");
+                    if !prev.access.contains(&label) {
+                        prev.access.push_str(" | ");
+                        prev.access.push_str(&label);
+                    }
+                } else {
+                    seen_res.insert(res.0, pass_resources.len());
+                    pass_resources.push(PassResourceReport {
+                        id: res.0,
+                        name: name.clone(),
+                        kind,
+                        detail,
+                        access: format!("{access:?}"),
+                        reads: access.reads(),
+                        writes: access.writes(),
+                    });
+                }
+            }
             passes.push(PassReport {
                 batch: batch.clone(),
                 interval,
-                phase: plan.graph.passes[step.index].phase,
-                queue: plan.graph.passes[step.index].queue,
-                name: plan.graph.passes[step.index].name.clone(),
+                phase: pass.phase,
+                queue: pass.queue,
+                op: pass.op.kind_label(),
+                name: pass.name.clone(),
                 parents: step.parents.iter().map(|&i| rows[i]).collect(),
                 barriers: step
                     .barriers
                     .iter()
                     .map(|b| format!("{} → {:?}", plan.graph.resources[b.resource.0].0, b.to))
                     .collect(),
+                resources: pass_resources,
                 ms: ticks as f64 * self.gpu.limits.timestamp_period as f64 * 1e-6,
             });
         }
+        let resources: Vec<ResourceReport> = resource_map.into_values().collect();
         let mut counters = BTreeMap::new();
         if !plan.residency.upload_sources.is_empty() {
             let mut counts = [0u64; 3];
@@ -455,6 +608,7 @@ impl Backend {
             pixels,
             extent: plan.graph.output_extent(),
             passes,
+            resources,
             gpu: self.gpu.name.clone(),
             memory,
         })

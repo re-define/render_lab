@@ -188,6 +188,7 @@ pub struct Frame {
     pub counters: FrameCounters,
     pub extent: [u32; 2],
     pub passes: Vec<PassReport>,
+    pub resources: Vec<ResourceReport>,
     pub gpu: String,
     pub memory: FrameMemory,
     pub presentation: Option<String>,
@@ -200,15 +201,40 @@ pub struct QueueBatch {
     /// Timeline points actually waited by vkQueueSubmit2 after wait coalescing.
     pub waits: Vec<(usize, u64)>,
 }
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct PassResourceReport {
+    pub id: usize,
+    pub name: String,
+    pub kind: &'static str,
+    pub detail: String,
+    pub access: String,
+    pub reads: bool,
+    pub writes: bool,
+}
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ResourceReport {
+    pub id: usize,
+    pub name: String,
+    pub kind: &'static str,
+    pub backing: &'static str,
+    pub detail: String,
+    pub bytes: u64,
+    pub first_pass: usize,
+    pub last_pass: usize,
+    pub writers: Vec<usize>,
+    pub readers: Vec<usize>,
+}
 pub struct PassReport {
     pub batch: Arc<QueueBatch>,
     /// GPU start and end in milliseconds from this frame's earliest scope.
     pub interval: Option<[f64; 2]>,
     pub phase: crate::rdg::PassPhase,
     pub queue: Queue,
+    pub op: &'static str,
     pub name: String,
     /// Indices in Frame::passes, in submission order.
     pub parents: Vec<usize>,
     pub barriers: Vec<String>,
+    pub resources: Vec<PassResourceReport>,
     pub ms: f64,
 }
