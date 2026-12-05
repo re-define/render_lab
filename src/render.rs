@@ -15,13 +15,15 @@ pub(crate) use accel::RayShadowHints;
 use anyhow::{Result, ensure};
 pub(crate) use atlas::{Atlas, AtlasCache};
 use bytemuck::{Pod, Zeroable};
-pub(crate) use draw_list::{MeshTemplate, OrdinaryDrawList};
+pub(crate) use draw_list::OrdinaryDrawList;
 pub(crate) use frame_graph::FrameStamp;
 pub(crate) use geometry::Geometry;
 pub use geometry::clusters;
 use geometry::draw_list;
+#[cfg(test)]
+pub(crate) use geometry::visibility_mesh;
 pub use geometry::{AllTriangles, GeometrySelection};
-pub(crate) use geometry::{MeshCache, PosedSurface, rigid_triangles, visibility_mesh};
+pub(crate) use geometry::{MeshCache, PosedSurface, rigid_triangles};
 pub use geometry::{SkinnedLodSettings, SurfaceBuffers};
 use glam::{Mat3, Mat4, Vec3};
 pub use lighting::ibl;

@@ -122,7 +122,7 @@ Windows、AMD Ryzen 7 9700X（8 核 16 线程）、RTX 5070（驱动 621.14，12
 
 ## 改进顺序与验证
 
-硬件簇加速结构（CLAS）已修复稳定实例键 `ownerKey` 与风动权重 `plantWindWeight` 一致性，保证区域实例顺序变化与缓存复用时光追与光栅结果严格一致。[检查逻辑与阈值](../src/experiments/restir/studies/mega_tests.rs)
+硬件簇加速结构（CLAS）已修复稳定实例键 `ownerKey` 与风动权重 `plantWindWeight` 一致性，保证区域实例顺序变化与缓存复用时光追与光栅结果严格一致。[Citadel CLAS 回归](../src/experiments/citadel.rs)
 
 1. 2026-12-02 的对照保留了七个主要工作缓冲的重建次数与分配耗时，可与后续更改对比。[历史对照 CSV](../captures/citadel-benchmark/rtx5070-production-buffers.csv)
 2. 在相同路线下比较阴影几何表示、更新频率和加速结构复用。自适应代理与投影物预算的收益见[簇流送与阴影预算](algorithms/cluster-voxels.md#预算对照)。

@@ -12,7 +12,7 @@ pub(in crate::render) fn prewarm(shaders: &mut Vec<crate::rdg::Shader>) {
         Shader::Compute(spirv!("vsm_skin_jobs.comp")),
         Shader::Compute(spirv!("vsm_raster_skinned.comp")),
         Shader::Compute(spirv!("vsm_raster.comp")),
-        Shader::Compute(spirv!("city_vsm_resolve.comp")),
+        Shader::Compute(spirv!("skinned_vsm_resolve.comp")),
         Shader::Compute(spirv!("regional_vsm_resolve.comp")),
     ]);
 }
@@ -144,7 +144,7 @@ impl VirtualShadowMap {
             SunReceivers::Skinned { height_range } => (
                 PassPhase::Shade,
                 "Apply dynamic VSM sun shadows",
-                spv!("city_vsm_resolve.comp"),
+                spv!("skinned_vsm_resolve.comp"),
                 bytemuck::bytes_of(&height_range).to_vec(),
             ),
             SunReceivers::Regional { counters } => {

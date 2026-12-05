@@ -1,8 +1,6 @@
 //! Silver Wolf traverses a maintenance course and operates a contact station,
 //! driven by the UAF (`PoseProgram` + `EvaluationPlan`) animation architecture.
 #[cfg(test)]
-mod bench;
-#[cfg(test)]
 mod collision;
 mod commands;
 mod course;
@@ -24,7 +22,9 @@ mod traversal;
 pub use commands::command;
 pub(crate) use population::patrol_world;
 pub(in crate::experiments) use population::{CitadelRole, citadel_population};
-pub use setup::{duo_scene, scene};
+#[cfg(test)]
+pub use setup::duo_scene;
+pub use setup::scene;
 
 use super::*;
 use crate::{
@@ -56,7 +56,6 @@ pub(in crate::experiments) const MODULE: SceneModule = SceneModule {
         crate::scene::RootWriter::new(TURNTABLE, MotionPolicy::MOVING_COLLIDER),
     ],
     key: SETTING,
-    primary: Primary::Simulation,
     restore: Some(hydrate_contact),
     install: |w, a| {
         let players = w.entities.component_owners(PLAYER);

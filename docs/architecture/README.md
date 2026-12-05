@@ -32,7 +32,7 @@
 | `rdg` | 逻辑资源、访问范围、复制的源和目标、依赖、裁剪与调度 | 编译时校验指定源恰好初始化一次，引入的写操作即使没有本帧读者也保留。页 ID、租约、反馈接收器、图集版本归帧绑定和设备端管理。[编译](../../src/rdg/compile.rs) · [裁剪](../../src/rdg/liveness.rs) |
 | `rhi` | Vulkan 分配、提交、队列时间线、物理图集复用与退役 | 根据绑定执行复制并发布设备完成状态，读取 GPU 反馈。设备压力可提出冷页驱逐请求，下一次选页时由 Streamer 消费。[队列](../../src/rhi/queues.rs) · [内存压力](../../src/rhi/streaming.rs) · [帧退役](../../src/rhi/retire.rs) |
 | CLI、UI | CLI 解析启动参数，UI 管理窗口、输入与可见巡游 | 通过引擎接口推进世界，消费帧与遥测。[CLI](../../src/cli.rs) · [窗口](../../src/ui.rs) |
-| `console` | 命令解析、分发和运行期交互状态 | 通用命令调用引擎，实验命令由对应处理函数执行。[控制台](../../src/console.rs) |
+| `console` | 命令解析、分发和运行期交互状态 | 仅依赖核心引擎与 `WorldLoader`；实验命令通过 `CommandExtension` 注入，核心库对 `experiments`/`presets` 零反向依赖。[控制台](../../src/console.rs) |
 | `recording` | 捕获默认值、帧采样、编码器和导出 | 消费帧输出或回读像素，离线路线的推进由启动入口负责。[录制](../../src/recording.rs) · [离线入口](../../src/main.rs) |
 | `config` | 模块配置文件的读取与覆盖规则 | 各模块定义字段、默认值和校验约束。[配置索引](../configuration.md) |
 

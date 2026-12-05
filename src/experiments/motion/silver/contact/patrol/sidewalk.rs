@@ -1,7 +1,11 @@
 use super::*;
 
 /// Extend each local ground and turn the two lanes around before the street corners.
-pub(in crate::experiments) fn sidewalks(w: &mut World, half_length: f32) -> Result<()> {
+#[cfg(test)]
+pub(in crate::experiments::motion::silver::contact) fn sidewalks(
+    w: &mut World,
+    half_length: f32,
+) -> Result<()> {
     for id in w.entities.component_owners(SETTING).to_vec() {
         let mut contact = w
             .typed_component::<Contact>(id, SETTING)?

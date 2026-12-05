@@ -136,19 +136,3 @@ const GRASSES: [Grass; 6] = [
 pub(super) fn meadow_grasses() -> impl Iterator<Item = Grass> {
     GRASSES.into_iter().filter(|grass| !grass.river)
 }
-
-/// Shared prototypes used by the urban planting layout. Each mesh keeps its authored wind rig and voxel recipe.
-pub(in crate::experiments) struct StreetPlants {
-    pub trees: [[Part; 2]; 2],
-    pub grasses: [Part; 2],
-}
-
-impl StreetPlants {
-    pub fn install(w: &mut World) -> Result<Self> {
-        environment(w, Preset::City)?;
-        Ok(Self {
-            trees: [OAK.parts(w), TREES[2].parts(w)],
-            grasses: [GRASSES[3].part(w), GRASSES[4].part(w)],
-        })
-    }
-}

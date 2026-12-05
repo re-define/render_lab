@@ -16,7 +16,7 @@ pub mod tour;
 pub use tour::camera;
 
 use super::{
-    assembly::{Primary, Registration},
+    assembly::Registration,
     windward::{
         self, coast,
         residents::{cargo, crowd},
@@ -135,7 +135,6 @@ fn terrain_tag(tag: Id) -> bool {
 pub(super) const MODULE: Registration = Registration {
     key: SETTING,
     root_writers: &[],
-    primary: Primary::Visibility,
     restore: Some(restore),
     install: |w, a| {
         let cfg: Settings = serde_json::from_value(

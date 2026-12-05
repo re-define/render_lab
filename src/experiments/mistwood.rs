@@ -3,10 +3,7 @@ mod crowns;
 mod districts;
 mod flora;
 mod terrain;
-use super::{
-    assembly::{Primary, Registration},
-    motion::silver::contact,
-};
+use super::{assembly::Registration, motion::silver::contact};
 use crate::{
     assets,
     render::{
@@ -97,7 +94,6 @@ impl Settings {
 pub(super) const MODULE: Registration = Registration {
     key: KEY,
     root_writers: &[],
-    primary: Primary::Visibility,
     restore: None,
     install: |w, a| {
         let cfg: Settings = serde_json::from_value(

@@ -132,7 +132,7 @@ fn default_device_consumes_the_clip() -> Result<()> {
 fn scene_commands_and_replacement_manage_voice_lifetime() -> Result<()> {
     use crate::{
         console::Console,
-        experiments,
+        engine::Engine,
         movement::linear::LinearBody,
         physics::AngularBody,
         scene::{Entity, MotionPolicy, World},
@@ -178,7 +178,7 @@ fn scene_commands_and_replacement_manage_voice_lifetime() -> Result<()> {
         world.validate()?;
         Ok(world)
     };
-    let mut engine = experiments::open(build_scene()?)?;
+    let mut engine = Engine::open(build_scene()?)?;
     let (audio, mut output) = memory();
     engine.audio = audio;
     let mut console = Console::default();
@@ -206,9 +206,9 @@ fn scene_commands_and_replacement_manage_voice_lifetime() -> Result<()> {
     assert_eq!(engine.audio.voices.len(), 2);
     let mut bad = build_scene()?;
     bad.entities.get_mut(&6).unwrap().parent = Some(6);
-    assert!(experiments::replace(&mut engine, bad).is_err());
+    assert!(engine.replace_world(bad).is_err());
     assert_eq!(engine.audio.voices.len(), 2);
-    experiments::replace(&mut engine, build_scene()?)?;
+    engine.replace_world(build_scene()?)?;
     assert!(engine.audio.voices.is_empty() && engine.audio.paused);
     Ok(())
 }

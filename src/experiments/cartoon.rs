@@ -1,9 +1,8 @@
 //! Silver Wolf material and silhouette experiments.
-use crate::experiments::assembly::{Primary, Registration as SceneModule};
+use crate::experiments::assembly::Registration as SceneModule;
 pub(super) const MODULE: SceneModule = SceneModule {
     root_writers: &[],
     key: SETTING,
-    primary: Primary::Visibility,
     restore: None,
     install: |world, a| {
         if world.first_raw_component(super::restir::SETTING).is_some() {

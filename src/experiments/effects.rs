@@ -1,13 +1,9 @@
-//! Two procedural experiments sharing the engine's mesh visibility and material passes.
-use crate::experiments::assembly::{Primary, Registration as SceneModule};
+//! Procedural water and river surface experiments sharing the engine's visibility and material passes.
+use crate::experiments::assembly::Registration as SceneModule;
 use crate::render::material_code;
 pub(super) const MODULE: SceneModule = SceneModule {
-    root_writers: &[crate::scene::RootWriter::new(
-        SHARD,
-        crate::scene::MotionPolicy::KINEMATIC,
-    )],
+    root_writers: &[],
     key: SETTING,
-    primary: Primary::Visibility,
     restore: None,
     install: |world, a| {
         a.camera = Some(configure(
@@ -42,8 +38,6 @@ pub(super) const MODULE: SceneModule = SceneModule {
     },
 };
 use crate::render::FrameGraph;
-mod fracture;
-pub(crate) use fracture::SHARD;
 pub(in crate::experiments) mod river;
 #[cfg(test)]
 mod tests;
@@ -51,26 +45,22 @@ pub(in crate::experiments) mod water;
 use crate::{
     engine::{
         Engine, Schedule, SimulationData, SimulationSystem, SystemAccess, SystemContext,
-        SystemOrder, TransformBindings, TransformTargets,
+        SystemOrder,
     },
     rdg::Shader,
     render::{
         self, Atlas, Camera, Forward, Geometry, MaterialPrograms, MotionSource, Snapshot,
-        SurfaceBuffers, SurfaceInstance, Technique,
+        SurfaceBuffers, SurfaceInstance, Technique, spirv as spv,
     },
-    scene::{Entity, Id, Instance, LocalPose, Material, Mesh, Shading, World},
+    scene::{Entity, Id, Instance, Material, Mesh, Shading, World},
 };
 use anyhow::{Context, Result, bail, ensure};
 use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-use crate::render::spirv as spv;
-
 pub const SETTING: &str = "lab.surface-effects";
 const WATER: &str = "Cascade water";
-const ORE: &str = "Fractured mineral";
-const DISSOLVE: &str = "Dissolving mineral";
 const STONE: &str = "Cut stone";
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -78,7 +68,6 @@ const STONE: &str = "Cut stone";
 enum Kind {
     Water,
     River,
-    Destruction,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -96,7 +85,7 @@ impl Settings {
 fn settings(world: &World) -> Result<(Id, Settings)> {
     let (id, value) = world
         .first_raw_component(SETTING)
-        .context("open water or destruction first")?;
+        .context("open a water or river scene first")?;
     Ok((id, Settings::read(value)?))
 }
 fn mesh(world: &mut World, name: &str, data: Mesh) -> Id {
@@ -150,13 +139,8 @@ fn setup(kind: Kind) -> World {
 pub fn water() -> Result<World> {
     water::scene()
 }
-pub fn destruction() -> Result<World> {
-    fracture::scene()
-}
 
-struct Playback {
-    pieces: Vec<fracture::Piece>,
-}
+struct Playback;
 impl SimulationSystem for Playback {
     fn order(&self) -> SystemOrder<'_> {
         SystemOrder {
@@ -165,31 +149,12 @@ impl SimulationSystem for Playback {
         }
     }
     fn access(&self) -> SystemAccess<'_> {
-        use SimulationData::{Component, LocalTransformsById};
+        use SimulationData::Component;
         SystemAccess {
             name: "Effect playback",
-            reads: if self.pieces.is_empty() {
-                &[Component(SETTING)]
-            } else {
-                &[
-                    Component(SETTING),
-                    Component(crate::scene::MOTION_POLICY),
-                    LocalTransformsById,
-                ]
-            },
-            writes: if self.pieces.is_empty() {
-                &[Component(SETTING)]
-            } else {
-                &[Component(SETTING), LocalTransformsById]
-            },
+            reads: &[Component(SETTING)],
+            writes: &[Component(SETTING)],
         }
-    }
-    fn transform_targets(&self, _: &TransformBindings<'_>) -> Result<TransformTargets> {
-        let joints: Vec<_> = self.pieces.iter().map(|piece| piece.id).collect();
-        Ok(TransformTargets {
-            reads: joints.clone(),
-            writes: joints,
-        })
     }
     fn run(&self, cx: &mut SystemContext<'_>, dt: f32) -> Result<()> {
         if dt == 0. {
@@ -197,19 +162,9 @@ impl SimulationSystem for Playback {
         }
         let (id, raw) = cx
             .first_raw_component(SETTING)?
-            .context("open water or destruction first")?;
+            .context("open a water or river scene first")?;
         let mut s = Settings::read(raw)?;
         s.time += f64::from(dt);
-        if !self.pieces.is_empty() {
-            let mut transforms = Vec::with_capacity(self.pieces.len());
-            for piece in &self.pieces {
-                let policy = cx.motion_policy(piece.id, crate::scene::MotionPolicy::KINEMATIC)?;
-                if piece.is_movable(policy)? && cx.local(piece.id)?.is_some() {
-                    transforms.push(piece.pose(s.time));
-                }
-            }
-            cx.set_pose(transforms)?;
-        }
         cx.set_component(id, SETTING, serde_json::to_value(s)?)
     }
 }
@@ -225,17 +180,6 @@ pub fn command(engine: &mut Engine, args: &str) -> Result<String> {
         "expected nonnegative finite seconds"
     );
     let world = Arc::make_mut(&mut engine.world);
-    if s.kind == Kind::Destruction {
-        let pieces = fracture::pieces(world)?;
-        let mut transforms = Vec::new();
-        for piece in pieces {
-            let policy = world.motion_policy(piece.id, crate::scene::MotionPolicy::KINEMATIC)?;
-            if piece.is_movable(policy)? {
-                transforms.push(piece.pose(s.time));
-            }
-        }
-        LocalPose::prepare(world, transforms)?.apply(world);
-    }
     world.set_setting(id, SETTING, serde_json::to_value(s)?);
     engine.post.reset();
     Ok(format!("Effect time {:.3} s", s.time))
@@ -266,25 +210,9 @@ pub(super) fn configure(
             programs.register(river::WATER, material_code!("river_material.comp"))?;
             super::vegetation::camera("river")?
         }
-        Kind::Destruction => {
-            programs.register(ORE, material_code!("ore_material.comp"))?;
-            programs.register(DISSOLVE, material_code!("dissolve_material.comp"))?;
-            Camera {
-                target: Vec3::new(0., 1.04, 0.),
-                distance: 8.8,
-                yaw: 0.06,
-                pitch: 0.24,
-                near_floor: 0.,
-            }
-        }
-    };
-    let pieces = if s.kind == Kind::Destruction {
-        fracture::pieces(world)?
-    } else {
-        Vec::new()
     };
     if active {
-        schedule.add_frame_system("effects", Arc::new(Playback { pieces }))?;
+        schedule.add_frame_system("effects", Arc::new(Playback))?;
     }
     Ok(camera)
 }
@@ -295,7 +223,7 @@ impl Effects {
         i.material
             .and_then(|id| s.scene.materials.get(&id))
             .is_some_and(
-                |m| matches!(&m.shading,Shading::Custom(name) if name==WATER || name==river::WATER || name==DISSOLVE),
+                |m| matches!(&m.shading, Shading::Custom(name) if name == WATER || name == river::WATER),
             )
     }
     pub fn draw(
@@ -316,50 +244,42 @@ impl Effects {
         let mut mat = t.materials.material(s, i, i.model)?;
         let history = s.surface_history(i)?;
         let previous = history.as_ref().and_then(|h| h.previous);
-        let mut motion = previous.map_or(MotionSource::Unavailable, |prev| {
-            MotionSource::rigid(i.model, prev.model)
+        let old = s
+            .temporal
+            .as_ref()
+            .and_then(|f| f.previous_scene.as_ref())
+            .and_then(|scene| scene.setting(SETTING))
+            .map(Settings::read)
+            .transpose()?;
+        let prior = old
+            .zip(previous)
+            .filter(|(old, _)| old.kind == settings.kind && old.time <= settings.time);
+        let previous = prior.map(|(old, p)| (old.time, p.model));
+        let (vertices, old_positions) = if settings.kind == Kind::River {
+            ensure!(
+                mesh.positions.len() == river::VERTICES,
+                "unexpected river grid dimensions"
+            );
+            river::deform(g, rest, settings.time, previous)
+        } else {
+            ensure!(
+                mesh.positions.len() == water::VERTICES,
+                "unexpected cascade grid dimensions"
+            );
+            water::simulate(g, settings.time, previous)
+        };
+        surface.vertices = vertices;
+        g.publish_ray_surface(render::accel::Surface::new(
+            surface,
+            mat.color,
+            mat.params[0],
+            true,
+            i.material
+                .map_or(0, |m| s.scene.routes.material_slots[&m] as u32),
+        ));
+        let motion = old_positions.map_or(MotionSource::Unavailable, |r| {
+            MotionSource::Skinned(r.into())
         });
-        match settings.kind {
-            Kind::Water | Kind::River => {
-                let old = s
-                    .temporal
-                    .as_ref()
-                    .and_then(|f| f.previous_scene.as_ref())
-                    .and_then(|scene| scene.setting(SETTING))
-                    .map(Settings::read)
-                    .transpose()?;
-                let prior = old
-                    .zip(previous)
-                    .filter(|(old, _)| old.kind == settings.kind && old.time <= settings.time);
-                let previous = prior.map(|(old, p)| (old.time, p.model));
-                let (vertices, old_positions) = if settings.kind == Kind::River {
-                    ensure!(
-                        mesh.positions.len() == river::VERTICES,
-                        "unexpected river grid dimensions"
-                    );
-                    river::deform(g, rest, settings.time, previous)
-                } else {
-                    ensure!(
-                        mesh.positions.len() == water::VERTICES,
-                        "unexpected cascade grid dimensions"
-                    );
-                    water::simulate(g, settings.time, previous)
-                };
-                surface.vertices = vertices;
-                g.publish_ray_surface(render::accel::Surface::new(
-                    surface,
-                    mat.color,
-                    mat.params[0],
-                    true,
-                    i.material
-                        .map_or(0, |m| s.scene.routes.material_slots[&m] as u32),
-                ));
-                motion = old_positions.map_or(MotionSource::Unavailable, |r| {
-                    MotionSource::Skinned(r.into())
-                });
-            }
-            Kind::Destruction => mat.params[3] = fracture::dissolve(settings.time),
-        }
         mat.tex[3] |= SurfaceInstance::TEMPORAL_REACTIVE;
         let item = t.records.register_scene(
             g,
@@ -375,22 +295,7 @@ impl Effects {
             },
             history.map(|h| (h, motion)),
         )?;
-        if settings.kind != Kind::Destruction {
-            render::raster_plain(g, &mut t.targets, s, &surface, item);
-        } else {
-            render::raster_surface(
-                g,
-                &mut t.targets,
-                s,
-                &surface,
-                item,
-                (
-                    Shader::Mesh(spv!("dissolve.mesh"), spv!("dissolve.frag")),
-                    bytemuck::bytes_of(&mat.params[3]),
-                    None,
-                ),
-            );
-        }
+        render::raster_plain(g, &mut t.targets, s, &surface, item);
 
         Ok((settings.kind == Kind::River).then_some(river::Reflector {
             id: item + 1,

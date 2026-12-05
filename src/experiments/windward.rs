@@ -1,7 +1,7 @@
 //! Windward Reach, a continuous tidal causeway with cell-local terrain, signals and a walking character.
 pub(crate) mod coast;
 pub mod residents;
-use super::assembly::{Primary, Registration};
+use super::assembly::Registration;
 use crate::experiments::citadel::assets as heritage;
 use crate::{
     assets::primitives::{
@@ -70,7 +70,6 @@ impl Settings {
 pub(super) const MODULE: Registration = Registration {
     key: SETTING,
     root_writers: &[],
-    primary: Primary::Visibility,
     restore: Some(restore),
     install: |w, a| {
         let cfg: Settings = serde_json::from_value(

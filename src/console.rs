@@ -1,7 +1,7 @@
 //! Shared debug commands for the GPUI console and integration tests.
 use crate::{
     engine::{Engine, TransitionOutcome},
-    experiments, import,
+    import,
     render::{
         Camera, clusters, ibl,
         post::{DebugView, Mode},
@@ -50,11 +50,18 @@ const CORE_HELP: &[&str] = &[
     "rays hardware/software/normals/distance/off",
 ];
 
+/// Optional scene- or host-specific console commands attached outside the core engine.
+pub trait CommandExtension: Send + Sync {
+    fn help(&self) -> &'static [&'static str];
+    fn execute(&self, engine: &mut Engine, verb: &str, args: &str) -> Result<Option<String>>;
+}
+
 pub struct Console {
     pub recording: Option<crate::recording::LiveRecording>,
     pub paused: bool,
     pub show_graph: bool,
     pub show_hud: bool,
+    extension: Option<Arc<dyn CommandExtension>>,
 }
 impl Default for Console {
     fn default() -> Self {
@@ -63,10 +70,18 @@ impl Default for Console {
             paused: false,
             show_graph: true,
             show_hud: true,
+            extension: None,
         }
     }
 }
 impl Console {
+    pub fn with_extension(extension: Arc<dyn CommandExtension>) -> Self {
+        Self {
+            extension: Some(extension),
+            ..Self::default()
+        }
+    }
+
     pub fn toggle_pause(&mut self, engine: &mut Engine) {
         self.paused = !self.paused;
         engine.audio.set_paused(self.paused);
@@ -87,10 +102,14 @@ impl Console {
             .unwrap_or(arg);
         match verb {
             "help" => {
+                let extra = self
+                    .extension
+                    .as_deref()
+                    .map_or(&[][..], CommandExtension::help);
                 return Ok(CORE_HELP
                     .iter()
+                    .chain(extra.iter())
                     .copied()
-                    .chain(experiments::commands::help())
                     .collect::<Vec<_>>()
                     .join(" · "));
             }
@@ -316,12 +335,10 @@ impl Console {
             }
             "save" => engine.save_scene(Path::new(arg))?,
             "load" => {
-                experiments::ensure_world_loader(engine);
                 let world = World::load(Path::new(arg))?;
                 engine.replace_world(world)?;
             }
             "open" | "map" => {
-                experiments::ensure_world_loader(engine);
                 let words: Vec<_> = arg.split_whitespace().collect();
                 match words.as_slice() {
                     [] | ["status"] => {
@@ -340,11 +357,7 @@ impl Console {
                         ));
                     }
                     ["list"] => {
-                        let names: Vec<_> = crate::presets::PRESETS
-                            .iter()
-                            .map(|(n, _)| *n)
-                            .chain(["demo"])
-                            .collect();
+                        let names = engine.effective_world_loader().list_targets();
                         return Ok(format!("Available maps: {}", names.join(", ")));
                     }
                     ["cancel"] => {
@@ -450,7 +463,7 @@ impl Console {
                 let mut candidate = (*engine.world).clone();
                 import::import(&mut candidate, Path::new(arg))?;
                 let camera = Camera::fit(&candidate)?;
-                experiments::configure_candidate(engine, candidate)?;
+                engine.reconfigure_world(candidate)?;
                 engine.camera = camera;
                 engine.post.reset();
             }
@@ -520,8 +533,12 @@ impl Console {
             "light" => return lights::command(engine, arg),
             "ibl" => return ibl::command(engine, arg),
             _ => {
-                if let Some(reply) = experiments::commands::execute(engine, verb, arg)? {
-                    return Ok(reply);
+                if let Some(ext) = self.extension.as_deref() {
+                    if let Some(reply) = ext.execute(engine, verb, arg)? {
+                        return Ok(reply);
+                    }
+                } else {
+                    bail!("Unknown command '{verb}'. Type help.");
                 }
             }
         }

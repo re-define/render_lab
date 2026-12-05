@@ -4,11 +4,9 @@
 #include "surface.glsl"
 #include "restir_types.glsl"
 layout(set=0,binding=2,std430) writeonly buffer Surfaces { Surface surfaces[]; };
-#ifndef PROBE_BARYCENTRIC
 layout(set=0,binding=5,std430) writeonly buffer SurfaceHits { uvec4 surfaceHits[]; };
 layout(binding=6,std430) readonly buffer Atlas {uint texels[];};
 #include "physical_surface.glsl"
-#endif
 layout(local_size_x=8,local_size_y=8) in;
 void main(){
     uvec2 xy=gl_GlobalInvocationID.xy;
@@ -17,9 +15,7 @@ void main(){
     uvec2 vis=visibilityAt(xy);
     if(vis.x==0u || (items[vis.x-1u].obj.tex.w&LIGHT_EMITTER)!=0u) {
         surfaces[pixel]=Surface(vec4(0),vec2(0),0.,0u);
-#ifndef PROBE_BARYCENTRIC
         surfaceHits[pixel]=uvec4(0u,0xffffffffu,0u,0u);
-#endif
         return;
     }
     mat3x4 clip; mat3 positions,normals; mat3x2 uv; uint mask;
@@ -30,14 +26,10 @@ void main(){
     n=normalize(n);
     if(dot(n,eye.xyz-p)<0.0) n=-n;
     vec4 point=vec4(p,(vp*vec4(p,1.0)).w);
-#ifdef PROBE_BARYCENTRIC
-    surfaces[pixel]=Surface(point,b.xy,0.,vis.x);
-#else
     bool leaf=foliageLod(items[vis.x-1u].obj);
     vec2 interpUv=uv*b;
     Item item=items[vis.x-1u];
     vec2 mrUv=interpUv,secondary; surfaceResponse(item,vis.y,positions,uv,b,n,mrUv,secondary);
     surfaces[pixel]=makeReceiver(point,n,vis.x,leaf,receiverSky(n,leaf,interpUv.x));
     surfaceHits[pixel]=uvec4(packHalf2x16(interpUv),item.obj.mr.w,packHalf2x16(secondary),item.appearance.x);
-#endif
 }

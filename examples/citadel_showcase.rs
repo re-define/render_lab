@@ -6,7 +6,6 @@ mod support;
 
 use anyhow::{Context, Result, ensure};
 use render_lab::{
-    console::Console,
     experiments::{
         self, citadel,
         motion::silver::{self, contact::patrol},
@@ -481,7 +480,7 @@ fn benchmark_point(label: &str, npcs: usize, commands: &[&str]) -> Result<SweepP
     let mut engine = experiments::open(world)?;
     engine.set_ordered_completions(true);
     engine.select_post(Mode::Taa)?;
-    let mut console = Console::default();
+    let mut console = experiments::console();
     for &cmd in commands {
         console.execute(&mut engine, &[], cmd)?;
     }
@@ -571,7 +570,7 @@ fn profile(
     engine.set_ordered_completions(true);
     engine.select_post(Mode::Taa)?;
     engine.schedule.set_profiling(true);
-    let mut console = Console::default();
+    let mut console = experiments::console();
     for cmd in commands {
         console.execute(&mut engine, &[], cmd)?;
     }

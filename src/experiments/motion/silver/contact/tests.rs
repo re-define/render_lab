@@ -40,7 +40,6 @@ fn plain_and_contact_characters_follow_their_own_clocks_after_membership_changes
         movement: Default::default(),
         camera: None,
         camera_route: None,
-        technique: None,
         visibility: Default::default(),
     };
     // Install through the module registry with no initial contact actors, then attach the first one live.

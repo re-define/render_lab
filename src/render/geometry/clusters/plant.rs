@@ -38,7 +38,6 @@ pub enum AtmospherePreset {
     #[default]
     Meadow,
     River,
-    City,
     Citadel,
 }
 

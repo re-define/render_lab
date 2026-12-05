@@ -59,7 +59,8 @@ pub(super) fn prepare(w: &mut World) -> Result<()> {
 }
 
 mod sidewalk;
-pub(in crate::experiments) use sidewalk::sidewalks;
+#[cfg(test)]
+pub(super) use sidewalk::sidewalks;
 pub(super) use sidewalk::steer_sidewalk;
 
 pub(super) fn destination(

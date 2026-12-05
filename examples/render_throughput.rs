@@ -1,9 +1,7 @@
 //! Run a fixed simulation route and measure full-pipeline GPU frame retirements.
-#[path = "support/mod.rs"]
-mod support;
 use anyhow::{Context, Result, ensure};
 use render_lab::{
-    experiments::{self, highlands, melbourne},
+    experiments::{self, highlands},
     render::post::Mode,
     rhi::Frame,
 };
@@ -12,7 +10,6 @@ use serde_json::{Value, json};
 use std::{
     fs::File,
     io::{BufWriter, Write},
-    path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
 };
@@ -248,78 +245,9 @@ fn working_set() -> Option<usize> {
 
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let first = args.next().context(
-        "usage: render_throughput [--melbourne DIR] OUT.json [total_frames] [startup_frames]",
-    )?;
-    if first == "--cook-melbourne" {
-        let root = args.next().context("missing survey directory")?;
-        ensure!(args.next().is_none(), "too many arguments");
-        let (_, inventory) = melbourne::world(Path::new(&root), true)?;
-        println!("{}", serde_json::to_string_pretty(&inventory)?);
-        return Ok(());
-    }
-    if first == "--preview-melbourne" {
-        let root = args.next().context("missing survey directory")?;
-        let image = args.next().context("missing preview image path")?;
-        ensure!(args.next().is_none(), "too many arguments");
-        let (world, _) = melbourne::world(Path::new(&root), false)?;
-        let mut engine = experiments::open(world)?;
-        engine.select_post(Mode::Taa)?;
-        engine.camera =
-            engine.route_camera(engine.camera_route.context("missing camera route")?, 0.5);
-        for _ in 0..180 {
-            ensure!(engine.tick(0., EXTENT)?, "preview frame skipped");
-            let frame = support::wait_frame(
-                &engine,
-                Instant::now() + Duration::from_secs(60),
-                Duration::from_millis(1),
-            )?;
-            let visible = frame
-                .counters
-                .get("VT visible samples")
-                .copied()
-                .unwrap_or(0);
-            let fallback = frame
-                .counters
-                .get("VT fallback samples")
-                .copied()
-                .unwrap_or(0);
-            if frame.sequence >= 30
-                && visible > 0
-                && fallback * 100 <= visible
-                && engine
-                    .residency
-                    .as_ref()
-                    .is_some_and(|r| r.counts().missing_visual_sectors == 0)
-                && frame
-                    .counters
-                    .get("PBR pixels")
-                    .copied()
-                    .unwrap_or_default()
-                    > 0
-                && frame
-                    .counters
-                    .get("Virtual cluster page uploads")
-                    .copied()
-                    .unwrap_or_default()
-                    == 0
-            {
-                return render_lab::recording::save_capture(image, EXTENT, frame.pixels);
-            }
-        }
-        anyhow::bail!("city preview did not settle");
-    }
-    let turn = first == "--melbourne-turn";
-    let (city, path) = if first == "--melbourne" || turn {
-        (
-            Some(PathBuf::from(
-                args.next().context("missing survey directory")?,
-            )),
-            args.next().context("missing JSON output path")?,
-        )
-    } else {
-        (None, first)
-    };
+    let path = args
+        .next()
+        .context("usage: render_throughput OUT.json [total_frames] [startup_frames]")?;
     let mut next_count = || {
         args.next()
             .map(|s| s.to_string_lossy().parse::<u32>())
@@ -329,24 +257,18 @@ fn main() -> Result<()> {
     let startup = next_count()?.unwrap_or(2 * SIM_HZ);
     ensure!(args.next().is_none(), "too many arguments");
     let setup = Instant::now();
-    let (world, inventory, name) = if let Some(dir) = &city {
-        let (world, inventory) = melbourne::world(dir, false)?;
-        (world, Some(inventory), "Melbourne CBD 2020")
-    } else {
-        (highlands::scene()?, None, "Highlands")
-    };
+    let world = highlands::scene()?;
     let mut engine = experiments::open(world)?;
     engine.select_post(Mode::Taa)?;
     engine.set_ordered_completions(true);
     let route = engine.camera_route.context("missing camera route")?;
     let last_route_step = (route.seconds * SIM_HZ as f32).round() as u32;
-    let total = requested.unwrap_or(if turn { 600 } else { last_route_step + 1 });
+    let total = requested.unwrap_or(last_route_step + 1);
     ensure!(
         last_route_step > 0 && total <= last_route_step + 1 && total.saturating_sub(startup) >= 2,
         "select a route prefix containing at least two measured frames after startup"
     );
     let mut samples = Vec::with_capacity(total as usize);
-    let mut sector_counts = Vec::new();
     let mut world_samples = Vec::new();
     let mut world_coverage = Vec::with_capacity(total as usize);
     let mut previous_origin = None;
@@ -366,19 +288,7 @@ fn main() -> Result<()> {
         };
     for step in 0..total {
         drain(&engine, &mut samples)?;
-        engine.camera = engine.route_camera(
-            route,
-            if turn {
-                0.5
-            } else {
-                step as f32 / last_route_step as f32
-            },
-        );
-        if turn && step >= total / 2 {
-            let eye = engine.camera.eye();
-            engine.camera.yaw += std::f32::consts::FRAC_PI_2;
-            engine.camera.target += eye - engine.camera.eye();
-        }
+        engine.camera = engine.route_camera(route, step as f32 / last_route_step as f32);
         engine.tick_headless(if step == 0 { 0. } else { 1. / SIM_HZ as f32 }, EXTENT)?;
         let origin = engine.world.region_origin;
         let counts = engine.residency.as_ref().map(|r| r.counts());
@@ -393,17 +303,6 @@ fn main() -> Result<()> {
                 "blocked_actors":counts.as_ref().map(|c|c.blocked_actors)}),
             );
             previous_origin = Some(origin);
-        }
-        if city.is_some() {
-            let residency = engine
-                .residency
-                .as_ref()
-                .context("missing city residency")?;
-            if let Some((key, error)) = residency.page_errors().next() {
-                anyhow::bail!("sector {key}: {error:#}");
-            }
-            let counts = residency.counts();
-            sector_counts.push((counts.visual_sectors, counts.missing_visual_sectors));
         }
     }
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -422,21 +321,21 @@ fn main() -> Result<()> {
         frame.world_coverage = coverage;
     }
     let steady = summary(&samples[startup as usize..]);
-    if city.is_some() {
-        ensure!(
-            samples[startup as usize..]
-                .iter()
-                .any(|s| s.shaded_pixels > 0 && s.main_clusters > 0),
-            "no visible shaded city geometry during measurement"
-        );
-    }
     let report = json!({
-        "scene":name, "turn_frame":turn.then_some(total/2+1), "assets":inventory, "active_and_missing_visual_sectors_by_tick":sector_counts,
-        "world_samples":world_samples, "mode":"headless_throughput", "gpu":gpu, "extent":EXTENT, "post":"TAA",
-        "simulation_hz":SIM_HZ, "simulated_seconds": (total-1) as f64 / f64::from(SIM_HZ),
-        "setup_ms": setup_ms, "first_retire_ms": samples[0].retired_ms,
-        "last_retire_ms": samples.last().unwrap().retired_ms, "startup":summary(&samples[..startup as usize]),
-        "steady":steady, "frames": samples,
+        "scene": "Highlands",
+        "world_samples": world_samples,
+        "mode": "headless_throughput",
+        "gpu": gpu,
+        "extent": EXTENT,
+        "post": "TAA",
+        "simulation_hz": SIM_HZ,
+        "simulated_seconds": (total - 1) as f64 / f64::from(SIM_HZ),
+        "setup_ms": setup_ms,
+        "first_retire_ms": samples[0].retired_ms,
+        "last_retire_ms": samples.last().unwrap().retired_ms,
+        "startup": summary(&samples[..startup as usize]),
+        "steady": steady,
+        "frames": samples,
     });
     let mut writer = BufWriter::new(File::create(path)?);
     serde_json::to_writer(&mut writer, &report)?;

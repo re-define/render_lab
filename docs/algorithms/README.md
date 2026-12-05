@@ -8,5 +8,4 @@
 | 按接收面需求生成阴影页 | [虚拟阴影图](virtual-shadow-maps.md) | [VSM](../../src/render/lighting/shadows.rs) |
 | 分层选择网格与亚像素植被 | [簇与体素](cluster-voxels.md) | [GPU 选择](../../src/render/geometry/clusters/gpu.rs) |
 | 从根几何细化到按需页 | [虚拟资源](virtual-resources.md) | [Streamer](../../src/streaming.rs) |
-| 根据固定时钟重放发丝输入 | [发丝模拟](hair-simulation.md) | [CPU 时间线](../../src/experiments/hair/timeline.rs) · [GPU 求解](../../src/experiments/hair/gpu.rs) |
-| 水、程序化破碎、纹理表示 | [效果与纹理](effects-textures.md) | [效果模块](../../src/experiments/effects.rs) · [Gaussian 纹理](../../src/experiments/gaussian.rs) |
+| 瀑布与河道水面变形与反射 | [水面效果](effects-textures.md) | [效果模块](../../src/experiments/effects.rs) |

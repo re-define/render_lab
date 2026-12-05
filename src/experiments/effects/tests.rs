@@ -1,55 +1,6 @@
 use super::*;
-use crate::{
-    console::Console,
-    experiments,
-    rhi::{Backend, Frame},
-};
+use crate::{experiments, rhi::Backend};
 
-#[test]
-fn closed_fracture_cells_partition_the_crystal_and_settle_above_the_platform() -> Result<()> {
-    let mut world = destruction()?;
-    let volume = |mesh: &Mesh| {
-        mesh.indices
-            .chunks_exact(3)
-            .map(|tri| {
-                let p = |k: usize| Vec3::from(mesh.positions[tri[k] as usize]);
-                p(0).dot(p(1).cross(p(2))) / 6.
-            })
-            .sum::<f32>()
-    };
-    let mut total = 0.;
-    let mut intact = 0.;
-    for entity in world.entities.values() {
-        if let Some(mesh) = &entity.mesh {
-            if entity.name == "Convex fracture cell" {
-                assert!(mesh.uv.iter().any(|uv| uv[0] == 1.));
-                let v = volume(mesh);
-                assert!(v > 0.0);
-                total += v;
-            } else if entity.name == "Intact crystal" {
-                intact = volume(mesh);
-            }
-        }
-    }
-    assert!((total - intact).abs() < 0.0001 && intact > 1.);
-    let pieces = fracture::pieces(&world)?;
-    assert_eq!(pieces.len(), 36);
-    for piece in &pieces {
-        for time in [0., 1.14, 1.97, 4.9] {
-            let (id, model) = piece.pose(time);
-            let instance = world.entities[&id].instance.as_ref().unwrap();
-            let mesh = world.entities[&instance.mesh].mesh.as_ref().unwrap();
-            assert!(
-                mesh.positions
-                    .iter()
-                    .all(|&p| model.transform_point3(p.into()).y >= 0.12 - 0.0001)
-            );
-            world.set_local(id, model)?;
-        }
-        assert_eq!(piece.pose(0.).1, piece.pose(5.4).1);
-    }
-    Ok(())
-}
 #[test]
 #[ignore = "requires Vulkan compute"]
 fn water_parcels_cross_every_riser_and_reproject_the_same_stream() -> Result<()> {
@@ -93,37 +44,6 @@ fn water_parcels_cross_every_riser_and_reproject_the_same_stream() -> Result<()>
     assert_eq!(points, read(0.)?);
     Ok(())
 }
-#[test]
-#[ignore = "requires Vulkan mesh shaders"]
-fn dissolve_updates_visibility_and_restores_after_reload_and_restart() -> Result<()> {
-    let mut engine = experiments::open(destruction()?)?;
-    let mut console = Console::default();
-    let mut draw = |engine: &mut Engine, command: &str| -> Result<Frame> {
-        console.execute(engine, &[], command)?;
-        ensure!(engine.tick(0., [360, 225])?, "render queue full");
-        let start = std::time::Instant::now();
-        loop {
-            if let Some(result) = engine.take_frame() {
-                return result.map_err(anyhow::Error::msg);
-            }
-            ensure!(start.elapsed().as_secs() < 30, "frame timed out");
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-    };
-    let intact = draw(&mut engine, "effect restart")?;
-    let mid = draw(&mut engine, "effect time 2.2")?;
-    assert!(mid.counters[DISSOLVE] > 0 && mid.counters[DISSOLVE] < intact.counters[DISSOLVE]);
-    assert!(mid.counters[ORE] > 0 && mid.pixels != intact.pixels);
-    let saved: World = serde_json::from_slice(&serde_json::to_vec(&*engine.world)?)?;
-    experiments::replace(&mut engine, saved)?;
-    let end = draw(&mut engine, "effect time 4.7")?;
-    assert_eq!(end.counters[DISSOLVE], 0);
-    assert!(end.counters[ORE] > 0);
-    let reset = draw(&mut engine, "effect restart")?;
-    assert_eq!(intact.counters, reset.counters);
-    assert_eq!(intact.pixels, reset.pixels);
-    Ok(())
-}
 
 #[test]
 #[ignore = "requires Vulkan ray tracing"]
@@ -140,7 +60,7 @@ fn translated_water_reaches_both_ray_backends_at_each_simulation_time() -> Resul
     let mut engine = experiments::open(world)?;
     let mut extractor =
         crate::render::SceneExtractor::from_registry(crate::experiments::snapshot_registry());
-    let mut console = Console::default();
+    let mut console = experiments::console();
     let mut gpu = Backend::open()?;
     let mut images = vec![];
     for time in ["0", "1.32"] {

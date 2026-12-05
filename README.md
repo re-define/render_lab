@@ -21,7 +21,6 @@ target/release/render-lab.exe --experiment mistwood --tour
 | 观察森林三角簇与体素切换、风动、8 名巡逻角色及地形碰撞 | [Mistwood](docs/mistwood.md) |
 | 测试区域驻留、实体跨格与浮动原点 | [Highlands 与大世界架构](docs/architecture/seamless-large-world.md) |
 | 组合角色蒙皮、瀑布、直接光、间接光与阴影 | [Citadel](docs/citadel-benchmark.md) |
-| 下载、烘焙和运行 Melbourne 摄影测量场景 | [Melbourne CBD](docs/melbourne-cbd.md) |
 | 查找其他预设及文件加载器 | [实验目录](docs/experiment-catalog.md) |
 
 ## 开发与文件

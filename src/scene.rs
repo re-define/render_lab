@@ -307,8 +307,6 @@ entity_fields! {
     texture: Option<Arc<Texture>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     texture_pages: Option<Arc<TexturePages>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    gaussian_payload: Option<Arc<Vec<u8>>>,
     material: Option<MaterialDefinition>,
     #[serde(skip_serializing_if = "Option::is_none")]
     material_instance: Option<MaterialInstance>,

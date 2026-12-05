@@ -19,10 +19,8 @@ pub mod tour;
 pub use tour::{DURATION, camera};
 
 use super::{
-    assembly::{Primary, Registration},
-    cartoon, composition, effects,
-    motion::silver::contact::citadel_population,
-    restir, vegetation,
+    assembly::Registration, cartoon, composition, effects,
+    motion::silver::contact::citadel_population, restir, vegetation,
 };
 use crate::{
     render::{CameraRoute, clusters, ibl, post},
@@ -48,7 +46,6 @@ pub fn default_npcs() -> Result<usize> {
 pub(super) const MODULE: Registration = Registration {
     key: SETTING,
     root_writers: &[],
-    primary: Primary::Visibility,
     restore: None,
     install: |world, a| {
         let view = View::for_world(world)?;
@@ -452,6 +449,45 @@ mod tests {
                 .schedule
                 .tick(&mut engine.world, 0.0, &engine.tasks)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn citadel_inherits_configured_character_and_spring_defaults() -> Result<()> {
+        let world = scene_with_npcs(5)?;
+        let bodies = world
+            .entities
+            .component_owners(crate::movement::character::CHARACTER_BODY);
+        assert_eq!(bodies.len(), 5);
+        let defaults = crate::movement::character::CharacterBody::new(glam::Vec3::ZERO);
+        for &id in bodies {
+            let b = world
+                .typed_component::<crate::movement::character::CharacterBody>(
+                    id,
+                    crate::movement::character::CHARACTER_BODY,
+                )?
+                .unwrap();
+            assert_eq!(
+                (b.particle.mass, b.gravity, b.jump_impulse),
+                (
+                    defaults.particle.mass,
+                    defaults.gravity,
+                    defaults.jump_impulse
+                )
+            );
+        }
+        let mut springs = Vec::new();
+        for &id in world.entities.component_owners(crate::physics::SPRING) {
+            springs.push(
+                world
+                    .typed_component::<crate::physics::Spring>(id, crate::physics::SPRING)?
+                    .unwrap()
+                    .stiffness,
+            );
+        }
+        assert!(springs.contains(&crate::physics::Spring::new(0.).stiffness));
+        assert!(springs.contains(&11500.));
+        assert_eq!(springs.iter().filter(|s| **s == 9400.).count(), 8);
         Ok(())
     }
 }

@@ -269,7 +269,7 @@ fn import_console_installs_clip_playback_in_a_running_scene() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("arm.glb");
     glb(&path)?;
-    let mut engine = crate::experiments::open(World::demo())?;
+    let mut engine = crate::engine::Engine::open(World::demo())?;
     let mut console = crate::console::Console::default();
     console.execute(&mut engine, &[], &format!("import {}", path.display()))?;
     let list = console.execute(&mut engine, &[], "clip list")?;

@@ -3,15 +3,9 @@ use super::*;
 use crate::rhi::RayCapabilities;
 use anyhow::ensure;
 
-pub(super) enum Primary {
-    Visibility,
-    Exclusive,
-    Simulation,
-}
 pub(super) struct Registration {
     pub key: &'static str,
     pub root_writers: &'static [crate::scene::RootWriter],
-    pub primary: Primary,
     pub restore: Option<fn(&mut World) -> Result<()>>,
     pub install: fn(&World, &mut Assembly) -> Result<()>,
 }
@@ -22,7 +16,6 @@ pub(super) struct Assembly {
     pub movement: crate::engine::MovementControls,
     pub camera: Option<Camera>,
     pub camera_route: Option<crate::render::CameraRoute>,
-    pub technique: Option<Arc<dyn Technique>>,
     pub visibility: composition::GeometryModules,
 }
 
@@ -39,20 +32,15 @@ pub(super) static ROOT_PROVIDERS: std::sync::LazyLock<Vec<crate::scene::RootWrit
 const MODULES: &[Registration] = &[
     vegetation::MODULE,
     effects::MODULE,
-    super::hair::MODULE,
     cartoon::MODULE,
     vegetation::WIND_SYSTEM,
     motion::silver::MODULE,
     motion::silver::contact::MODULE,
     vegetation::streaming::MODULE,
-    super::city::MODULE,
     super::citadel::MODULE,
     super::highlands::MODULE,
-    super::melbourne::MODULE,
     super::mistwood::MODULE,
     super::windward::MODULE,
-    gaussian::MODULE,
-    texture::MODULE,
 ];
 
 pub(crate) type SceneConfiguration = crate::engine::ConfiguredWorld;
@@ -108,31 +96,6 @@ impl SceneConfiguration {
         let has_clusters = has(crate::render::clusters::SETTING)
             || world.entities.values().any(|e| e.hierarchy.is_some());
         let active = MODULES.iter().filter(|m| has(m.key));
-        let lights = LIGHT_REGISTRY
-            .iter()
-            .find(|r| has(r.key) && composition::enabled(world, r.feature));
-        let mut owners = active
-            .clone()
-            .filter(|m| matches!(m.primary, Primary::Exclusive));
-        if let Some(exclusive) = owners.next() {
-            let other = owners
-                .next()
-                .map(|m| m.key)
-                .or_else(|| {
-                    active
-                        .clone()
-                        .find(|m| matches!(m.primary, Primary::Visibility))
-                        .map(|m| m.key)
-                })
-                .or_else(|| has_clusters.then_some(crate::render::clusters::SETTING))
-                .or_else(|| lights.map(|m| m.key));
-            if let Some(other) = other {
-                anyhow::bail!(
-                    "incompatible primary render techniques: {} and {other}",
-                    exclusive.key
-                );
-            }
-        }
         for light in LIGHT_REGISTRY {
             if let Some(check) = light.validate_device
                 && has(light.key)
@@ -154,7 +117,6 @@ impl SceneConfiguration {
             movement: Default::default(),
             camera: None,
             camera_route: None,
-            technique: None,
             visibility: composition::GeometryModules::with_pager(pager),
         };
         crate::engine::assembly::install_simulation(
@@ -188,14 +150,8 @@ impl SceneConfiguration {
         a.movement.validate(world)?;
         a.schedule.restore_clocks(world)?;
         a.schedule.bind_transforms(world)?;
-        let (technique, camera) = match a.technique {
-            Some(technique) => (
-                technique,
-                a.camera
-                    .ok_or_else(|| anyhow::anyhow!("primary experiment needs a camera"))?,
-            ),
-            None => composition::assemble(world, tasks, &mut a.materials, a.visibility, a.camera)?,
-        };
+        let (technique, camera) =
+            composition::assemble(world, tasks, &mut a.materials, a.visibility, a.camera)?;
         Ok(Self {
             snapshot_registry: super::snapshot_registry(),
             camera,
@@ -427,7 +383,10 @@ mod tests {
         let mut world = World::default();
         world.spawn(crate::scene::Entity {
             components: [
-                (effects::SHARD.into(), serde_json::Value::Null),
+                (
+                    motion::silver::contact::SETTING.into(),
+                    serde_json::Value::Null,
+                ),
                 (crate::physics::TURNTABLE.into(), serde_json::Value::Null),
             ]
             .into(),
@@ -437,7 +396,10 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("conflicting root motion providers"));
-        assert!(error.contains(effects::SHARD) && error.contains(crate::physics::TURNTABLE));
+        assert!(
+            error.contains(motion::silver::contact::SETTING)
+                && error.contains(crate::physics::TURNTABLE)
+        );
     }
 
     #[test]
@@ -463,13 +425,17 @@ mod tests {
         let live = Arc::make_mut(&mut engine.world);
         let id = live.spawn(Entity::default());
         live.set_motion_policy(id, MotionPolicy::DYNAMIC)?;
-        let mut incompatible = Entity::default();
-        for key in [texture::SETTING, gaussian::SETTING] {
-            incompatible
-                .components
-                .insert(key.into(), serde_json::json!({}));
-        }
-        live.spawn(incompatible);
+        live.spawn(Entity {
+            components: [
+                (
+                    motion::silver::contact::SETTING.into(),
+                    serde_json::Value::Null,
+                ),
+                (crate::physics::TURNTABLE.into(), serde_json::Value::Null),
+            ]
+            .into(),
+            ..Default::default()
+        });
         let before = engine.world.clone();
         let clocks = engine.schedule.describe();
         assert!(crate::experiments::configure(&mut engine).is_err());
@@ -477,24 +443,5 @@ mod tests {
         assert!(engine.world.linear_body(id)?.is_none());
         assert_eq!(clocks, engine.schedule.describe());
         Ok(())
-    }
-
-    #[test]
-    fn incompatible_primary_modules_are_rejected_before_assets_are_opened() {
-        let mut world = World::default();
-        let mut entity = crate::scene::Entity::default();
-        for key in [texture::SETTING, gaussian::SETTING] {
-            entity.components.insert(key.into(), serde_json::json!({}));
-        }
-        world.spawn(entity);
-        let tasks = rayon::ThreadPoolBuilder::new()
-            .num_threads(1)
-            .build()
-            .unwrap();
-        let error = SceneConfiguration::prepare(&world, &tasks, Default::default())
-            .err()
-            .unwrap()
-            .to_string();
-        assert!(error.contains(texture::SETTING) && error.contains(gaussian::SETTING));
     }
 }

@@ -20,7 +20,7 @@ Citadel 已让两个蒙皮池、五个簇工作列表、当帧/前帧风动关�
 
 ## 风动和角色：按变化来源分配更新量
 
-**先把刚体变换和局部形变分开。** NVIDIA 的动画簇样例支持通过 TLAS 实例变换放置刚体，变形簇则使用新顶点位置构建。Citadel 当前直接把变形或刚性局部点乘上实例矩阵，写入世界空间 CLAS。可先选重复出现、不会变形的树干或石件做小范围试验，共享对象空间几何，仅更新实例变换。比较总 GPU 跨度时要包含新增实例的 TLAS 成本以及射线遍历成本。远景冠层可先用已经存在的阴影代理；近景保留逐姿态更新。在现有风动图像回归达到要求之前，应继续对照强制重建的参考图。[NVIDIA 动画簇样例](https://github.com/nvpro-samples/vk_animated_clusters#introduction) · [Citadel 的变换和缓存键](../shaders/mega_clusters.comp) · [项目图像回归](../src/experiments/restir/studies/mega_tests.rs)
+**先把刚体变换和局部形变分开。** NVIDIA 的动画簇样例支持通过 TLAS 实例变换放置刚体，变形簇则使用新顶点位置构建。Citadel 当前直接把变形或刚性局部点乘上实例矩阵，写入世界空间 CLAS。可先选重复出现、不会变形的树干或石件做小范围试验，共享对象空间几何，仅更新实例变换。比较总 GPU 跨度时要包含新增实例的 TLAS 成本以及射线遍历成本。远景冠层可先用已经存在的阴影代理；近景保留逐姿态更新。[NVIDIA 动画簇样例](https://github.com/nvpro-samples/vk_animated_clusters#introduction) · [Citadel 的变换和缓存键](../shaders/mega_clusters.comp) · [Citadel CLAS 回归](../src/experiments/citadel.rs)
 
 更远期的实验是 AMD 的四面体笼方案。它只更新低分辨率变形笼，把入射光线变换到静止姿态空间，复用细几何的小型 BLAS。代价是额外相交工作和分片线性形变误差。对本场景，应先量清粗代理与对象空间共享的上限，再判断近景风动是否值得引入这套表示。[AMD 研究与限制](https://gpuopen.com/learn/ray-tracing-massive-amounts-animated-geometry/)
 

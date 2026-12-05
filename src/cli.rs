@@ -156,7 +156,6 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>
                 for (name, _) in super::presets::PRESETS {
                     println!("{name}");
                 }
-                println!("melbourne (--scene SURVEY_DIRECTORY)");
                 return Ok(None);
             }
             Some("--help") => {

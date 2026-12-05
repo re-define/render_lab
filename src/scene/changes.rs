@@ -650,7 +650,6 @@ impl Entities {
             geometry_assets,
             texture,
             texture_pages,
-            gaussian_payload,
             material,
             material_instance,
             light,
@@ -676,7 +675,6 @@ impl Entities {
             && texture_pages.is_none()
             && material.is_none()
             && material_instance.is_none()
-            && gaussian_payload.is_none()
             && animation.is_none()
             && meshlets.is_none()
             && hierarchy.is_none()

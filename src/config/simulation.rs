@@ -280,45 +280,13 @@ mod tests {
                 (saved.mass, saved.stiffness, saved.damping),
                 (12., 1300., 530.)
             );
-            // Five NPCs exercises all three Citadel cohorts, including one authored bridge.
-            let world = crate::experiments::citadel::scene_with_npcs(5)?;
-            let bodies = world
-                .entities
-                .component_owners(crate::movement::character::CHARACTER_BODY);
-            assert_eq!(bodies.len(), 5);
-            for &id in bodies {
-                let b = world
-                    .typed_component::<CharacterBody>(
-                        id,
-                        crate::movement::character::CHARACTER_BODY,
-                    )?
-                    .unwrap();
-                assert_eq!(
-                    (b.particle.mass, b.gravity, b.jump_impulse),
-                    (72., 7., 180.)
-                );
-            }
-            let mut springs = Vec::new();
-            for &id in world.entities.component_owners(crate::physics::SPRING) {
-                springs.push(
-                    world
-                        .typed_component::<crate::physics::Spring>(id, crate::physics::SPRING)?
-                        .unwrap()
-                        .stiffness,
-                );
-            }
-            assert!(springs.contains(&1300.)); // Inherited parkour fixture.
-            assert!(springs.contains(&11500.)); // Authored footbridge.
-            assert_eq!(springs.iter().filter(|s| **s == 9400.).count(), 8); // Authored chute pads.
-            let (&id, _) = world
-                .entities
-                .iter()
-                .find(|(_, e)| e.name == "Citadel dynamic rigid body 0-0")
-                .unwrap();
+            let body = CharacterBody::new(Vec3::ZERO);
             assert_eq!(
-                world.linear_body(id)?.unwrap().acceleration,
-                Vec3::NEG_Y * 7.
+                (body.particle.mass, body.gravity, body.jump_impulse),
+                (72., 7., 180.)
             );
+            let linear = crate::movement::linear::LinearBody::default();
+            assert_eq!(linear.acceleration, Vec3::NEG_Y * 7.);
             return Ok(());
         }
         let dir = tempfile::tempdir()?;

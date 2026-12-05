@@ -512,7 +512,6 @@ fn unchanged_static(e: &Entity, orig: &Entity) -> bool {
         geometry_assets,
         texture,
         texture_pages,
-        gaussian_payload,
         material,
         material_instance,
         light,
@@ -534,7 +533,6 @@ fn unchanged_static(e: &Entity, orig: &Entity) -> bool {
         && same_asset(geometry_assets, &orig.geometry_assets)
         && same_asset(texture, &orig.texture)
         && same_asset(texture_pages, &orig.texture_pages)
-        && same_asset(gaussian_payload, &orig.gaussian_payload)
         && material == &orig.material
         && material_instance == &orig.material_instance
         && light == &orig.light

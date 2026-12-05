@@ -124,3 +124,9 @@ cargo run --release --locked --example render_throughput -- target/bench-highlan
 cargo run --release --locked --example windward_pacing -- --gpu-only --mistwood --turn target/mistwood-gpu.jsonl 8 60 1280x720
 cargo run --release --locked --example windward_pacing -- --present --mistwood --turn target/mistwood-present.jsonl 6 60 1280x720
 ```
+
+### 2026-12-05 · 核心解耦与实验场景精简
+
+- **消除全部核心库 → `experiments`/`presets` 反向依赖**：为 `Engine` 增加核心入口 `Engine::open` / `Engine::reconfigure_world`，为 `WorldLoader` 增加 `list_targets`，为 `Console` 引入 `CommandExtension` 扩展 trait 并由 `experiments::console()` 注入实验命令，使 `src/console.rs` 完全脱离 `experiments` 与 `presets`；移除核心 `Entity::gaussian_payload` 字段、`archive.rs` 遗留实验归档键、`AtmospherePreset::City` 与仅被 `hair` 使用的 `Engine::last_counter` / 每帧计数器克隆；将 `shaders/city_vsm_resolve.comp` 重命名为 `shaders/skinned_vsm_resolve.comp`；将 `animation`、`audio`、`config`、`engine::transition` 与 `diffuse_gi` 核心单元测试全部解耦。
+- **精简不必要的实验场景、研究测试与死资产**：移除已被旗舰大世界取代或孤立的 7 组预设及外部加载器（`city`、`city-gi`、`melbourne`、`gaussian`、`texture`、`hair`、`destruction`、`silver-contact-duo`），同步清理 `examples/city_tour.rs`、`examples/mistwood_handoff.rs`、`restir/studies/` 一次性探针测试及对应着色器、配置、脚本与未使用资产（保留 `citadel`、`highlands`、`windward-reach`、`forest-library`、`mistwood` 5 个核心旗舰/流送预设）。
+- **验证**：核心库对 `experiments`/`presets` 引用归零；`cargo fmt --all -- --check`、`cargo clippy --release --locked --all-targets -- -D warnings`、`cargo test --release --locked --lib --bins --tests`、RTX 5070 GPU 测试（`cluster_lod` 6/6、`render_pipeline` 10/10、5 项解耦核心 GPU 测试）与 `tools/` Python 单测（9/9）全部通过，全仓库 Markdown 相对链接零损坏。

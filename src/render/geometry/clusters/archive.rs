@@ -43,8 +43,6 @@ const FLAG_SKIN: u8 = 1 << 4;
 /// `World` files omit raw mesh/DAG payloads and rehydrate automatically on load.
 pub(crate) const WEIGHTED: &str = "engine.clusters.weighted";
 pub const ARCHIVE: &str = "engine.clusters.archive";
-const LEGACY_ARCHIVES: &[&str] = &["lab.windward_reach.clod", "lab.highlands.clod"];
-const LEGACY_BASALT: &str = "lab.windward_reach.basalt";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CookedSummary {
@@ -110,8 +108,8 @@ impl CookedAsset {
     }
 }
 
-/// Rehydrate all entities carrying `engine.clusters.archive` (or legacy archive markers) whose
-/// cooked Cluster-LOD geometry was stripped during scene serialization.
+/// Rehydrate all entities carrying `engine.clusters.archive` whose cooked Cluster-LOD geometry
+/// was stripped during scene serialization.
 pub fn restore_world(world: &mut World) -> Result<()> {
     restore_with(world, |_| None)
 }
@@ -123,31 +121,13 @@ pub(crate) fn restore_with(
         .entities
         .iter()
         .filter(|(_, e)| {
-            (e.hierarchy.is_none() || e.mesh.is_none())
-                && (e.components.contains_key(ARCHIVE)
-                    || e.components.contains_key(LEGACY_BASALT)
-                    || LEGACY_ARCHIVES
-                        .iter()
-                        .any(|key| e.components.contains_key(key)))
+            (e.hierarchy.is_none() || e.mesh.is_none()) && e.components.contains_key(ARCHIVE)
         })
         .map(|(&id, _)| id)
         .collect();
     for id in ids {
         let uri_opt = {
             let ent = &mut world.entities.get_mut(&id).unwrap();
-            if ent.components.remove(LEGACY_BASALT).is_some() {
-                ent.components.insert(
-                    ARCHIVE.into(),
-                    crate::assets::primitives::BASALT_ARCHIVE_URI.into(),
-                );
-            }
-            for &legacy in LEGACY_ARCHIVES {
-                if let Some(val) = ent.components.remove(legacy)
-                    && !ent.components.contains_key(ARCHIVE)
-                {
-                    ent.components.insert(ARCHIVE.into(), val);
-                }
-            }
             ent.components
                 .get(ARCHIVE)
                 .map(|v| {

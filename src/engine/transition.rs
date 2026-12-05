@@ -81,6 +81,9 @@ pub struct TransitionContext {
 
 /// Application-supplied world loader and assembler invoked on background transition threads.
 pub trait WorldLoader: Send + Sync {
+    fn list_targets(&self) -> Vec<&'static str> {
+        vec!["demo"]
+    }
     fn load_target(&self, target: &str) -> Result<World>;
     fn restore(&self, world: &mut World) -> Result<()>;
     fn configure(&self, world: &World, ctx: &TransitionContext) -> Result<ConfiguredWorld>;
@@ -859,7 +862,7 @@ mod tests {
         let mut portal = MapPortal::new(target);
         portal.preload_distance = 10.;
         spawn_portal(&mut source, "gate", Mat4::IDENTITY, portal)?;
-        let mut engine = crate::experiments::open(source)?;
+        let mut engine = Engine::open(source)?;
         let epoch = engine.world_epoch;
         let move_eye = |e: &mut Engine, x| {
             e.camera.target += Vec3::X * x - e.camera.eye();
@@ -1006,7 +1009,7 @@ mod tests {
             },
         )?;
 
-        let mut engine = crate::experiments::open(start_world)?;
+        let mut engine = Engine::open(start_world)?;
         assert_eq!(engine.world_epoch, 1);
         let pager_ptr = Arc::as_ptr(&engine.cluster_pager);
 

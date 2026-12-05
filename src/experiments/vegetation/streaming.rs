@@ -1,6 +1,6 @@
 //! World proxies feed a shared residency cache for the oak cut and bark material.
 use crate::{
-    experiments::assembly::{Primary, Registration},
+    experiments::assembly::Registration,
     rdg::{Access, Dispatch, DrawCount, Op, Resource, Shader, Storage},
     render::{Camera, FrameGraph, Snapshot},
     scene::{
@@ -58,7 +58,6 @@ const DRAW_PAGE_CHUNKS: u32 = 4096;
 pub(in crate::experiments) const MODULE: Registration = Registration {
     key: KEY,
     root_writers: &[],
-    primary: Primary::Visibility,
     restore: None,
     install: |world, a| {
         let (_, settings) = world

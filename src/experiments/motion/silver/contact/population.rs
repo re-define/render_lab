@@ -2,6 +2,7 @@
 use super::*;
 use std::collections::BTreeSet;
 
+#[cfg(test)]
 pub(super) fn populated_world(
     n: usize,
     pool: &rayon::ThreadPool,

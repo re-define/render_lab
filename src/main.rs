@@ -33,7 +33,7 @@ fn main() -> Result<()> {
         output,
         Output::Window(WindowMode::Interactive | WindowMode::Tour { .. })
     ));
-    let mut console = render_lab::console::Console::default();
+    let mut console = experiments::console();
     for line in commands {
         println!("{}", console.execute(&mut engine, &[], &line)?);
     }

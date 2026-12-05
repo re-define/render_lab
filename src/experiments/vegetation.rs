@@ -1,24 +1,21 @@
 //! Seeded foliage, shared plant prototypes and controls for the geometry experiment.
-use crate::experiments::assembly::{Primary, Registration as SceneModule};
+use crate::experiments::assembly::Registration as SceneModule;
 use crate::render::material_code;
 pub(super) const MODULE: SceneModule = SceneModule {
     root_writers: &[],
     key: SETTING,
-    primary: Primary::Visibility,
     restore: None,
     install: |world, a| {
         configure(world, &mut a.materials)?;
         a.camera = Some(initial_camera(world)?);
         if super::composition::enabled(world, "forest") {
             a.visibility.clustered()?;
-            if !matches!(read(world)?.1.preset, Preset::City) {
-                a.visibility.layers.scene.push((
-                    super::composition::SceneStage::Atmosphere,
-                    Box::new(|g, s, view, _| {
-                        crate::render::clusters::ClusterLod::atmosphere(g, s, view)
-                    }),
-                ));
-            }
+            a.visibility.layers.scene.push((
+                super::composition::SceneStage::Atmosphere,
+                Box::new(|g, s, view, _| {
+                    crate::render::clusters::ClusterLod::atmosphere(g, s, view)
+                }),
+            ));
         }
         Ok(())
     },
@@ -26,7 +23,6 @@ pub(super) const MODULE: SceneModule = SceneModule {
 pub(super) const WIND_SYSTEM: SceneModule = SceneModule {
     root_writers: &[],
     key: SETTING,
-    primary: Primary::Simulation,
     restore: None,
     install: |world, a| {
         if super::composition::enabled(world, "forest") {
@@ -60,12 +56,11 @@ fn read(world: &World) -> Result<(Id, Settings)> {
 
 const PROGRAM: &str = "Vegetation pixels";
 const GROUND: &str = "Meadow ground";
-const GI_PROGRAMS: [(&str, crate::render::MaterialCode); 5] = [
+const GI_PROGRAMS: [(&str, crate::render::MaterialCode); 4] = [
     ("GI woodland soil", material_code!("gi_woodland_soil.comp")),
     ("GI limestone", material_code!("gi_limestone.comp")),
     ("GI foliage", material_code!("gi_foliage.comp")),
     ("GI bark", material_code!("gi_bark.comp")),
-    ("GI soil", material_code!("gi_soil.comp")),
 ];
 const BARK: &str = "Tree bark";
 pub(super) fn configure(world: &World, registry: &mut MaterialPrograms) -> Result<()> {
@@ -125,7 +120,7 @@ pub(super) fn camera(preset: &str) -> Result<Camera> {
 
 pub(super) fn initial_camera(world: &World) -> Result<Camera> {
     camera(match read(world)?.1.preset {
-        Preset::Meadow | Preset::City | Preset::Citadel => "overview",
+        Preset::Meadow | Preset::Citadel => "overview",
         Preset::River => "river",
     })
 }

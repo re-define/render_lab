@@ -1,22 +1,17 @@
 mod assembly;
 pub mod cartoon;
 pub mod citadel;
-pub mod city;
 pub(crate) mod commands;
 pub mod composition;
 pub mod effects;
-pub mod gaussian;
-pub mod hair;
 pub mod highlands;
 pub mod inspect;
 mod landmarks;
-pub mod melbourne;
 pub mod mistwood;
 mod worker_rig;
 use assembly::SceneConfiguration;
 pub mod motion;
 pub mod restir;
-pub mod texture;
 pub mod vegetation;
 pub mod windward;
 #[cfg(test)]
@@ -26,8 +21,7 @@ use crate::{
     engine::{ConfiguredWorld, Engine, Schedule, TransitionContext, WorldLoader},
     rdg::Resource,
     render::{
-        Camera, Forward, FrameGraph, MaterialPrograms, Snapshot, SnapshotComponent, Technique,
-        clusters,
+        Camera, Forward, FrameGraph, MaterialPrograms, Snapshot, SnapshotComponent, clusters,
     },
     scene::World,
 };
@@ -37,6 +31,14 @@ use std::sync::Arc;
 struct ExperimentWorldLoader;
 
 impl WorldLoader for ExperimentWorldLoader {
+    fn list_targets(&self) -> Vec<&'static str> {
+        crate::presets::PRESETS
+            .iter()
+            .map(|(name, _)| *name)
+            .chain(["demo"])
+            .collect()
+    }
+
     fn load_target(&self, target: &str) -> Result<World> {
         crate::presets::load_target(target)
     }
@@ -48,6 +50,11 @@ impl WorldLoader for ExperimentWorldLoader {
     fn configure(&self, world: &World, ctx: &TransitionContext) -> Result<ConfiguredWorld> {
         SceneConfiguration::for_context(world, ctx)
     }
+}
+
+/// Build a console equipped with experiment-specific debug commands.
+pub fn console() -> crate::console::Console {
+    crate::console::Console::with_extension(Arc::new(commands::ExperimentCommands))
 }
 
 /// Overlays for the packed color buffer at display resolution after temporal resolve and tone mapping.
@@ -82,7 +89,6 @@ pub fn snapshot_registry() -> crate::render::SnapshotRegistry {
                     SnapshotComponent::setting(composition::SETTING),
                     SnapshotComponent::setting(vegetation::SETTING),
                     SnapshotComponent::setting(restir::REGISTRATION.key),
-                    hair::SNAPSHOT,
                 ]
                 .into_iter()
                 .chain(VISIBILITY_OVERLAYS.iter().map(|overlay| overlay.component)),
@@ -94,27 +100,17 @@ pub fn snapshot_registry() -> crate::render::SnapshotRegistry {
 
 /// Saved experiment settings restore all scene-bound systems and render programs.
 pub fn configure(engine: &mut Engine) -> Result<()> {
-    configure_candidate(engine, (*engine.world).clone())
-}
-
-pub(crate) fn configure_candidate(engine: &mut Engine, mut candidate: World) -> Result<()> {
-    candidate.clocks = engine.schedule.checkpoints(&candidate);
-    candidate.install_motion_providers(&assembly::ROOT_PROVIDERS)?;
-    let prepared = SceneConfiguration::for_engine(&candidate, engine)?;
-    engine.world = Arc::new(candidate);
-    prepared.apply(engine);
-    Ok(())
-}
-
-pub(crate) fn ensure_world_loader(engine: &mut Engine) {
     if engine.world_loader.is_none() {
         engine.set_world_loader(Arc::new(ExperimentWorldLoader));
     }
+    engine.reconfigure_world((*engine.world).clone())
 }
 
 /// Validate and configure the candidate before replacing any live scene state.
 pub fn replace(engine: &mut Engine, world: World) -> Result<()> {
-    ensure_world_loader(engine);
+    if engine.world_loader.is_none() {
+        engine.set_world_loader(Arc::new(ExperimentWorldLoader));
+    }
     engine.replace_world(world)
 }
 

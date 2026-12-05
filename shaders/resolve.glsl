@@ -6,7 +6,7 @@ layout(set=0,binding=6,std430) writeonly buffer Output {vec4 pixels[];};
 layout(set=0,binding=7,std430) readonly buffer Bins{uvec4 bins[];};
 #define PBR_TEXELS texels
 #include "pbr_diffuse.glsl"
-#if defined(CITY_GI) || defined(MATERIAL_INDIRECT)
+#ifdef MATERIAL_INDIRECT
 #define RESOLVE_BINDING_BYTES 40
 #endif
 #ifndef RESOLVE_BINDING_BYTES
@@ -17,18 +17,13 @@ const vec3 palette[10]=vec3[](vec3(57,212,155),vec3(78,165,255),vec3(255,206,75)
 void storeColor(uint pixel,vec3 linear) {
     pixels[pixel]=vec4(max(linear,0.0),1.0);
 }
-#ifdef NEURAL_BASE_COLOR
-#include "materials/texture_grid.glsl"
-#elif defined(GAUSSIAN_BASE_COLOR)
-#include "materials/gaussian.glsl"
-#endif
 #ifdef SURFACE_MATERIAL
 vec3 shadeSurface(vec3 albedo, vec3 normal, vec2 uv, Instance obj);
 #endif
 #ifdef PIXEL_POSITION_MATERIAL
 vec3 shadePosition(uint pixel, vec3 albedo, vec3 position, vec3 normal, vec3 view, vec2 uv, Instance obj);
 #endif
-#if defined(CITY_GI) || defined(MATERIAL_INDIRECT)
+#ifdef MATERIAL_INDIRECT
 #include "indirect_diffuse.glsl"
 #endif
 #ifdef POSITION_FOOTPRINT_MATERIAL
@@ -76,13 +71,7 @@ void main(){
     vec3 N=normalize(n),V=normalize(eye.xyz-pos*b),L=normalize(vec3(-.45,.8,.65));
     if(dot(N,V)<0.)N=-N;
     uvec2 tex=min(uvec2(fract(surfaceUv)*vec2(obj.tex.yz)),obj.tex.yz-1u);
-#ifdef NEURAL_BASE_COLOR
-    vec3 encodedColor=decodeTextureGrid(obj.tex.x,tex);
-#elif defined(GAUSSIAN_BASE_COLOR)
-    vec3 encodedColor=gaussianColor(obj.tex.x,surfaceUv);
-#else
     vec3 encodedColor=unpackUnorm4x8(texels[obj.tex.x+tex.y*obj.tex.y+tex.x]).rgb;
-#endif
 #ifdef FILTERED_BASE_COLOR
     vec2 coord=clamp(surfaceUv*vec2(obj.tex.yz)-.5,vec2(0),vec2(obj.tex.yz-1u));
     uvec2 lo=uvec2(coord),hi=min(lo+1,obj.tex.yz-1u);

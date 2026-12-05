@@ -8,9 +8,6 @@ layout(set=0,binding=1,std430) readonly buffer Faces {uvec4 faces[];};
 layout(set=0,binding=2,std430) readonly buffer Missing { ivec2 cells[]; };
 #endif
 layout(push_constant) uniform Params {layout(offset=16) mat4 vp;uint object;uint triangles;uint vertexOffset;
-#ifdef DISSOLVE
-float progress;
-#endif
 #ifdef DISTRICT_HLOD
 float eyeX; float eyeZ; float radius;
 #ifdef PARTIAL_COVERAGE
@@ -22,10 +19,6 @@ float band; uint originSeed;
 layout(location=0) perprimitiveEXT flat out uvec2 id[];
 #ifdef ALPHA_MASK
 layout(location=1) out vec2 uv[];
-#endif
-#ifdef DISSOLVE
-layout(location=1) out vec3 restPosition[];
-layout(location=2) perprimitiveEXT flat out float threshold[];
 #endif
 #ifdef DISTRICT_HLOD
 #include "regional_handoff.glsl"
@@ -74,13 +67,7 @@ void main(){
         uint k=2u*(p.vertexOffset+faces[tri][j]);
         uv[3*lane+j]=vec2(data[k].w,data[k+1].w);
 #endif
-#ifdef DISSOLVE
-        restPosition[3*lane+j]=position;
-#endif
     }
     gl_PrimitiveTriangleIndicesEXT[lane]=uvec3(3*lane)+uvec3(0,1,2);
     id[lane]=uvec2(p.object+1,tri);
-#ifdef DISSOLVE
-    threshold[lane]=p.progress;
-#endif
 }

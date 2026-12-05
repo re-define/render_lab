@@ -142,6 +142,7 @@ pub(super) fn bind_program(
 }
 
 /// Both lanes use Silver Wolf geometry. The second rig has a longer wrist chain and explicit fingertip.
+#[cfg(test)]
 pub fn duo_scene() -> Result<World> {
     let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build()?;
     let mut world = population::populated_world(2, &pool, true)?;

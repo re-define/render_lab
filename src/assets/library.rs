@@ -18,9 +18,6 @@ pub const SILVER_WOLF: Model = Model {
 pub const DRAGON: Model = Model {
     source: "assets/scenes/dragon/dragon_core.gltf",
 };
-pub const MODERN_HALL: Model = Model {
-    source: "assets/scenes/modern-hall/modern_hall_core.gltf",
-};
 
 /// Merge the four high-detail Stanford Dragon submeshes from `dragon_core.gltf` into a single `Mesh`.
 pub fn dragon_mesh() -> anyhow::Result<crate::scene::Mesh> {

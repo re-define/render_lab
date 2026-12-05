@@ -138,6 +138,16 @@ impl Engine {
         Ok(engine)
     }
 
+    /// Open a world with built-in engine systems and default forward rendering.
+    pub fn open(mut world: World) -> Result<Self> {
+        let loader = transition::DefaultWorldLoader;
+        loader.restore(&mut world)?;
+        let mut engine = Self::start_workers(world, Arc::new(crate::render::Forward::default()))?;
+        let config = loader.configure(&engine.world, &engine.transition_context())?;
+        config.apply(&mut engine);
+        Ok(engine)
+    }
+
     /// Start the pipeline before the caller applies its scene-specific camera and systems.
     pub(crate) fn start_workers(mut world: World, technique: Arc<dyn Technique>) -> Result<Self> {
         world.validate()?;
@@ -262,6 +272,17 @@ impl Engine {
         let loader = self.effective_world_loader();
         let world = loader.load_target(target)?;
         self.replace_world(world)
+    }
+
+    /// Re-restore and reconfigure an edited candidate world in place without resetting residency.
+    pub fn reconfigure_world(&mut self, mut candidate: World) -> Result<()> {
+        let loader = self.effective_world_loader();
+        candidate.clocks = self.schedule.checkpoints(&candidate);
+        loader.restore(&mut candidate)?;
+        let prepared = loader.configure(&candidate, &self.transition_context())?;
+        self.world = Arc::new(candidate);
+        prepared.apply(self);
+        Ok(())
     }
     /// Save committed component state and the clock phase needed to resume at the next substep.
     pub fn save_scene(&self, path: &std::path::Path) -> Result<()> {
@@ -631,9 +652,6 @@ impl Engine {
     }
     pub fn take_secondary_frame(&self) -> Option<FrameResult> {
         self.pipeline.completions().take(true)
-    }
-    pub(crate) fn last_counter(&self, key: &str) -> Option<u64> {
-        self.pipeline.completions().counter(key)
     }
     pub fn last_memory(&self) -> Option<crate::rhi::ManagedMemory> {
         self.pipeline.completions().primary_memory()

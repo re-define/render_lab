@@ -32,16 +32,8 @@ Silver Wolf 把目标前进、侧移与转向转换为角色朝向坐标系中�
 | 16 | 7,989 | 0.259 | 0.363 | 0.030 | 0.026 |
 | 160 | 58,642 | 1.539 | 1.805 | 0.461 | 0.199 |
 
-经典障碍跑道的 `crowd_simulation_profile` 使用 `populated_world`，在单独建成的角色场景上执行 30 步预热和 180 步采样。已有 Ryzen 7 9700X、16 个 worker、release 的历史记录如下。该组数据只说明旧版障碍跑道的规模趋势，当前城堡具有不同的角色队列、平台密度、显示 LOD 和调度内容。[障碍场基准](../../src/experiments/motion/silver/contact/bench.rs)
-
-| 历史障碍跑道人数 | 50 | 300 | 1000 |
-| --- | ---: | ---: | ---: |
-| 子步均值（ms） | 0.619 | 3.081 | 13.338 |
-| 子步 p95（ms） | 0.827 | 3.881 | 14.702 |
-
 ```powershell
 cargo test --release --locked --lib citadel_cpu_simulation_profile -- --ignored --nocapture
-cargo test --release --locked --lib crowd_simulation_profile -- --ignored --nocapture
 cargo test --locked --test uaf_mover_physics --test movement_runtime
 cargo test --locked --lib walks_loads_plate_and_touches_with_the_skinned_vertex
 ```

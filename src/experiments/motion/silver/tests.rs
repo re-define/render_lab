@@ -133,38 +133,19 @@ fn standalone_motion_preserves_fixed_root_and_rejects_unowned_dynamic_authority(
     Ok(())
 }
 #[test]
-fn silver_joints_and_fracture_pieces_share_a_batch_until_rebound() -> Result<()> {
-    use crate::{engine::Schedule, experiments::effects, render::MaterialPrograms};
-    let rig = scene()?;
-    let source = actor(&rig).unwrap();
-    let mut binding = player(&rig, source)?.into_owned();
-    let mut world = effects::destruction()?;
-    // Copy the animated local poses into the destruction scene's entity namespace.
-    for bone in &mut binding.bones {
-        *bone = world.spawn(Entity {
-            local: rig.entities[bone].local,
-            ..Default::default()
-        });
-    }
-    let hip = binding.bones[0];
-    let root = world.spawn(Entity {
-        local: rig.entities[&source].local,
+fn silver_joints_and_turntable_share_a_batch_until_rebound() -> Result<()> {
+    use crate::engine::Schedule;
+    let mut world = scene()?;
+    let root = actor(&world).unwrap();
+    let hip = player(&world, root)?.bones[0];
+    let plate = world.spawn(Entity {
+        name: "Rotating stage".into(),
         ..Default::default()
     });
-    world.set_typed_component(root, PLAYER, binding);
-    let (&piece, _) = world
-        .entities
-        .iter()
-        .find(|(_, e)| e.name == "Crystal fragment")
-        .unwrap();
-    let (hip_before, piece_before) = (world.entities[&hip].local, world.entities[&piece].local);
+    world.set_turntable(plate, 1.5)?;
+    let (hip_before, plate_before) = (world.entities[&hip].local, world.entities[&plate].local);
     let mut schedule = Schedule::default();
-    effects::configure(
-        &world,
-        &mut MaterialPrograms::default(),
-        &mut schedule,
-        true,
-    )?;
+    schedule.add_system(Arc::new(crate::physics::Turntables));
     schedule.add_system(Arc::new(SilverMatcher::load()?));
     schedule.bind_transforms(&world)?;
     let batches: Vec<_> = schedule
@@ -173,20 +154,23 @@ fn silver_joints_and_fracture_pieces_share_a_batch_until_rebound() -> Result<()>
         .collect();
     assert_eq!(
         batches,
-        [vec!["Effect playback", "Silver Wolf motion matcher"]]
+        [vec![
+            "Rotating support drives",
+            "Silver Wolf motion matcher"
+        ]]
     );
     let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
     let mut world = Arc::new(world);
-    schedule.tick(&mut world, 1.125, &pool)?;
-    assert_ne!(world.entities[&piece].local, piece_before);
+    schedule.tick(&mut world, 1. / 30., &pool)?;
+    assert_ne!(world.entities[&plate].local, plate_before);
     assert_ne!(world.entities[&hip].local, hip_before);
     let mut binding = player(&world, root)?.into_owned();
-    binding.bones[0] = piece;
+    binding.bones[0] = plate;
     Arc::make_mut(&mut world).set_typed_component(root, PLAYER, binding);
     schedule.tick(&mut world, 1. / 30., &pool)?;
     assert_eq!(schedule.stages().count(), 2);
     assert!(schedule.describe().contains(&format!(
-        "write/write LocalTransform entity {piece}: Effect playback → Silver Wolf motion matcher"
+        "write/write LocalTransform entity {plate}: Rotating support drives → Silver Wolf motion matcher"
     )));
     Ok(())
 }

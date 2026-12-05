@@ -38,7 +38,7 @@
 
 `streaming.json.cluster_pixel_error` 提供普通资产生成和缺少场景设置时的误差默认值。Citadel 的硬表面阈值由 `cluster_pixel_error` 指定，植被自动模式用 `vegetation.pixels`，同时可调风强、表现模式及砖光栅路径。屏幕误差越小，通常选择越细。区域可视半径和页预算分别影响实例数与可用细节，测量时应保持相机、风相位、分辨率及预算一致。观察候选像素、早期拒绝、DDA 次数、硬件深度差、最终覆盖和 GPU 耗时，才能区分少画了细节与同等画质下的提速。[Citadel 配置](../../config/citadel.json) · [通用配置](../../config/streaming.json) · [计数器](../../src/render/geometry/clusters/gpu/bricks.rs)
 
-`mega_shadows` 请求硬件簇加速结构；`prefer_mega_shadows` 允许设备和光线模式支持时自动使用。其 CLAS 缓存、风相位更新和主视图的三角/体素选择分别影响阴影与可见性，验证时可分开记录。[后端选择](../../src/experiments/restir.rs) · [MegaGeometry 回归](../../src/experiments/restir/studies/mega_tests.rs)
+`mega_shadows` 请求硬件簇加速结构；`prefer_mega_shadows` 允许设备和光线模式支持时自动使用。其 CLAS 缓存、风相位更新和主视图的三角/体素选择分别影响阴影与可见性，验证时可分开记录。[后端选择](../../src/experiments/restir.rs) · [Citadel CLAS 回归](../../src/experiments/citadel.rs)
 
 ## Citadel 的 CLAS 阴影页从哪里来
 
@@ -89,4 +89,4 @@ RTX 5070、160 NPC、1280 × 720，使用容量复用策略、TAA、风动和多
 
 各配置持续接收实际 GPU 耗时反馈，流入细节可随配置和时序变化。32,768 光追页组的可用细组更多，CPU RHI 准备中位数为 21.80 ms，默认组为 13.27 ms，该轮读回墙钟更长。16 页池最多每帧上传一页；0 页池在包括预热的全部 128 帧均无细页读取或上传。预算内的可用细组数按原型计，根遗漏只涵盖进入投影筛选的实例，两者都不能衡量每像素的阴影误差。[流送决策](../../src/streaming.rs) · [配置说明](../configuration.md)
 
-独立硬件回归中，森林 Spruce 树冠的目标为 260 页，原生混合根为 40 页。把预算降到一页时，逐个向 22 个源根三角形的内部发射短射线，22 个均命中；恢复预算后能恢复目标。纯三角分片同样覆盖了预算收紧、近处优先和恢复。两项历史风动图像回归仍未达到原断言阈值，涉及光栅与光追内部采样的一致性，以及缓存与强制重建的图像差异。[硬件预算测试](../../src/experiments/restir/studies/mega_tests/budget.rs) · [风动测试](../../src/experiments/restir/studies/mega_tests.rs)
+在 Citadel 场景的 GPU 回归中，可复用 CLAS 缓存与 GI-1.2 硬件簇探针直接针对池化后的场景几何执行验证。[Citadel CLAS 回归](../../src/experiments/citadel.rs)
