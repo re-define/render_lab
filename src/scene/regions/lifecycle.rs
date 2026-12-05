@@ -207,14 +207,73 @@ impl World {
     }
 }
 
-pub(super) struct Candidates {
+struct Candidates {
     pub required: Vec<(Id, [f32; 4])>,
     pub departing: Vec<Id>,
     pub spawn: Vec<Activation>,
     pub requested_activations: usize,
 }
+pub(super) struct Transitions {
+    pub required: Vec<(Id, [f32; 4])>,
+    pub just_activated: BTreeSet<Id>,
+    pub activated: usize,
+    pub hibernated: usize,
+    pub deferred: usize,
+}
+
 impl Residency {
-    pub(super) fn activation_candidates(
+    pub(super) fn advance_placements(
+        &self,
+        world: &mut World,
+        actors: &[Vec3],
+        focus: &[Vec3],
+        npc_pages: BTreeSet<usize>,
+        stages: &mut ResidencyTimings,
+        lap: &mut impl FnMut() -> u64,
+    ) -> Result<Transitions> {
+        let start = Instant::now();
+        let Candidates {
+            mut required,
+            departing,
+            spawn,
+            requested_activations,
+        } = self.activation_candidates(world, actors, focus, npc_pages)?;
+        let row_limit = self.policy.rows_per_tick;
+        let time_budget = Duration::from_millis(self.policy.row_budget_ms);
+        stages.candidates = lap();
+        let mut activated = 0;
+        let mut just_activated = BTreeSet::new();
+        for activation in spawn.into_iter().take(row_limit) {
+            if activated > 0 && start.elapsed() > time_budget {
+                break;
+            }
+            let id = activation.id;
+            if world.activate_placement(activation, &self.index)? {
+                just_activated.insert(id);
+            }
+            activated += 1;
+        }
+        stages.activate = lap();
+        let requested_departures = departing.len();
+        let mut hibernated = 0;
+        for id in departing.into_iter().take(row_limit) {
+            if hibernated > 0 && start.elapsed() > time_budget {
+                break;
+            }
+            world.hibernate_placement(id)?;
+            hibernated += 1;
+        }
+        stages.hibernate = lap();
+        required.retain(|(id, _)| !world.partition.live.contains_key(id));
+        Ok(Transitions {
+            required,
+            just_activated,
+            activated,
+            hibernated,
+            deferred: (requested_activations - activated) + (requested_departures - hibernated),
+        })
+    }
+    fn activation_candidates(
         &self,
         world: &World,
         actors: &[Vec3],
@@ -252,8 +311,8 @@ impl Residency {
         }
         let mut spawn = Vec::new();
         let mut requested_activations = 0;
-        let mut close = self.contact_pages(actors, self.policy.activate_radius);
-        close.extend(npc_pages);
+        let mut close = npc_pages;
+        self.extend_contact_pages(&mut close, actors, self.policy.activate_radius);
         for i in close {
             let Some(rows) = self.pages.get(&i) else {
                 continue;

@@ -20,13 +20,15 @@ GPU 细页以 64 KiB 为单位从最多 32 MiB 的缓冲中分配。图中引用
 
 `pending` 统计异步 I/O，`deferred_rows` 统计本帧因行数或时间预算延后的激活、休眠行数。测试等待分区稳定时同时检查两项。`activated` 和 `hibernated` 分别统计本次完成激活和休眠的根放置数。视觉兴趣窗口按格缓存页段，细页就绪数量同时服务于粗细切换和覆盖统计。驻留器通过两个版本游标跟踪活跃行及休眠覆盖层，按变更 ID 检查粗细代理缓存。整批原始行编辑或读者落后于日志保留窗口时，重新核对驻留页。[行预算与计数器](../../src/scene/regions.rs) · [代理变化](../../src/scene/regions/proxy_membership.rs)
 
-引擎把每个角色及线性刚体的 ID 送入 `advance_actors`。接触页缺失或必要的碰撞实体尚未提升时，`region_contact_ready(id)` 只阻塞受影响的 actor。独立工具使用匿名位置的 `advance` 时，仍可用 `contact_clocks` 等待整组匿名来源。相机缺页可通过 `page_errors()`、`failed_pages` 和 `missing_visual` 观察。[驻留](../../src/scene/regions.rs) · [引擎入口](../../src/engine.rs)
+主线程通过 `advance_drivers` 收集运动驱动、区域角色和线性刚体。驻留器先检查这一批角色的位置与 ID，再更新格归属。当前帧和上一帧各复用一份连续位置数组，按 ID 查到该角色的采样范围。原点平移时同步移动预测历史；使用匿名位置调用 `advance` 后，下一次具名更新重新建立速度历史。[角色采样与分区归属](../../src/scene/regions/actors.rs)
+
+相机、角色当前位置和预测位置分别决定可见页、当前接触页和预取页。仍有缺页或待激活的碰撞对象时，`region_contact_ready(id)` 单独阻塞受影响的角色。匿名来源通过接触时钟整组等待。激活和休眠各有行数上限，共用本次生命周期处理的时间预算，队列非空且行数上限允许时各可先处理一行。已删除实体等待休眠预算期间跳过接触检查。相机覆盖和读盘失败可通过 `missing_visual`、`failed_pages` 和 `page_errors()` 查看。[兴趣选页](../../src/scene/regions/interest.rs) · [生命周期预算](../../src/scene/regions/lifecycle.rs) · [回归测试](../../src/scene/regions/tests.rs)
 
 `Placement::in_cell` 接受 `[i64; 2]` 和格内矩阵。跨越相邻格会自动换入页。需要主动维护浮点精度时，在帧边界调用 `Engine::rebase_regions`，并从独立副相机的 target 减去返回的位移。引擎同步更新主相机、轨线、根变换、插值、播放状态及接触缓存。应用可以用 `register_region_rebase` 接入含有绝对坐标的组件，载入存档后应随模块重新注册。已卸载修改保留原始坐标帧，在下次提升时才换算。[原点变换](../../src/scene/regions/origin.rs) · [差量索引](../../src/scene/regions/overlays.rs)
 
 ## 区域角色与往返验收
 
-带 `CHARACTER_BODY` 或 `LINEAR_BODY` 的交互原型进入独立的角色页。相机和外部模拟来源在 `actor_radius` 内唤起角色，默认 80 米。刚唤起的角色冻结一次更新，下次按其当前位置确认支撑页和必要碰撞实体，随后恢复运动。区域角色自身不会无限维持所在格的驻留。带 `Instance` 的活动角色走普通场景提取，休眠时保留稳定 ID、所在整数格和组件状态。运动完成后 `complete_actor_step` 更新格归属，`region_actor_cell` 与 `live_actors_in_cell` 可分别查询对象和格。相机接近迁移目的地时，角色从目的地差量恢复。删除或搬移静态物件会使来源格旧的合并网格失效，直到可见细节能反映编辑。[区域驻留](../../src/scene/regions.rs) · [移动物件测试](../../src/scene/regions/tests.rs)
+带 `CHARACTER_BODY` 或 `LINEAR_BODY` 的交互原型进入独立的角色页。相机和外部模拟来源在 `actor_radius` 内唤起角色，默认 80 米。提前准备好接触页和碰撞实体的角色可在唤起当帧移动。其余角色等待就绪后恢复运动。区域角色自身不会无限维持所在格的驻留。带 `Instance` 的活动角色走普通场景提取，休眠时保留稳定 ID、所在整数格和组件状态。运动完成后 `complete_actor_step` 更新格归属，`region_actor_cell` 与 `live_actors_in_cell` 可分别查询对象和格。相机接近迁移目的地时，角色从目的地差量恢复。删除或搬移静态物件会使来源格旧的合并网格失效，直到可见细节能反映编辑。[区域驻留](../../src/scene/regions.rs) · [移动物件测试](../../src/scene/regions/tests.rs)
 
 Windward 每个沿线格配置 8 人，在 384 个格中分布 3,072 名普通居民。4 种职业服装共用两种体型，每种体型从同一套关节步态烘焙 24 个相位网格。近处角色根据 Mover 解算的实际前进距离选择相位，并参与胶囊分离与地面支撑。活动角色通过 `engine.regions.proxy_mesh` 提交相位绑定，休眠时保存根变换与相位。[人群参数](../../config/windward-residents.json) · [人群步态与巡游](../../src/experiments/windward/crowd.rs)
 

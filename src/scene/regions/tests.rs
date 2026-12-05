@@ -37,6 +37,74 @@ fn settle(rt: &mut Residency, w: &mut World, views: &[Vec3], actors: &[Vec3]) ->
 }
 
 #[test]
+fn invalid_actor_batch_preserves_cells_and_last_successful_prediction() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut w = world(dir.path())?;
+    let mut rt = Residency::open(&w)?.unwrap();
+    rt.advance_actors(&mut w, &[], &[(7, Vec3::ZERO)], 1.)?;
+    for invalid in [
+        vec![(7, Vec3::X * CELL), (7, Vec3::X * CELL * 2.)],
+        vec![(7, Vec3::X * CELL), (8, Vec3::NAN)],
+    ] {
+        assert!(rt.advance_actors(&mut w, &[Vec3::X], &invalid, 1.).is_err());
+        assert_eq!(w.region_actor_cell(7), Some([0, 0]));
+        assert_eq!(w.region_actor_cell(8), None);
+        assert!(rt.previous_views.is_empty());
+    }
+    rt.advance_actors(&mut w, &[], &[(7, Vec3::X)], 1.)?;
+    assert_eq!(rt.previous_actors.points, [Vec3::X, Vec3::X * 2.]);
+
+    let shift = w.rebase_regions([1, 0])?;
+    rt.advance_actors(&mut w, &[], &[(7, Vec3::X - shift)], 1.)?;
+    assert_eq!(rt.previous_actors.points, [Vec3::X - shift]);
+    assert!(rt.predicted_contacts.is_empty());
+
+    rt.advance(&mut w, &[], &[])?;
+    rt.advance_actors(&mut w, &[], &[(7, Vec3::X * 2. - shift)], 1.)?;
+    assert_eq!(rt.previous_actors.points, [Vec3::X * 2. - shift]);
+    assert!(rt.predicted_contacts.is_empty());
+    Ok(())
+}
+
+#[test]
+fn removed_actors_can_wait_for_the_hibernation_budget() -> Result<()> {
+    use crate::movement::character::{CHARACTER_BODY, CharacterBody};
+    let dir = tempfile::tempdir()?;
+    let mut entity = Entity::default();
+    entity.components.insert(
+        CHARACTER_BODY.into(),
+        serde_json::to_value(CharacterBody::new(Vec3::ZERO))?,
+    );
+    let index = WorldIndex::cook(
+        dir.path(),
+        vec![Prototype {
+            mesh: 1,
+            interactive: true,
+            entity,
+        }],
+        (0..2).map(|i| Placement::identified(i, 0, Mat4::IDENTITY)),
+    )?;
+    let mut w = World {
+        regions: Some(Arc::new(index)),
+        ..Default::default()
+    };
+    let mut rt = Residency::open(&w)?.unwrap();
+    settle(&mut rt, &mut w, &[Vec3::ZERO], &[Vec3::ZERO])?;
+    for id in [FIRST, FIRST + 1] {
+        assert!(w.entities.remove(&id).is_some());
+    }
+    rt.policy.rows_per_tick = 1;
+    rt.advance(&mut w, &[], &[])?;
+    assert_eq!(rt.counts.hibernated, 1);
+    assert_eq!(rt.counts.deferred_rows, 1);
+    rt.advance(&mut w, &[], &[])?;
+    for id in [FIRST, FIRST + 1] {
+        assert_eq!(w.placement_state(id)?, Some(PlacementState::Destroyed));
+    }
+    Ok(())
+}
+
+#[test]
 fn stationary_visual_pages_survive_an_origin_change() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let mut w = world(dir.path())?;

@@ -14,9 +14,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod actors;
 mod archive;
 mod catalog;
 mod coarse;
+mod interest;
 mod io;
 mod lifecycle;
 mod pack;
@@ -473,7 +475,8 @@ pub struct Residency {
     staging: staging::Budget,
     shapes: BTreeMap<u32, Option<crate::physics::BoxCollider>>,
     leases: BTreeMap<Id, std::sync::Weak<()>>,
-    previous: BTreeMap<Id, Vec3>,
+    previous_actors: actors::ActorContacts,
+    actor_scratch: actors::ActorContacts,
     previous_views: Vec<Vec3>,
     predicted_views: Vec<Vec3>,
     predicted_contacts: Vec<Vec3>,
@@ -781,7 +784,8 @@ impl Residency {
             },
             shapes,
             leases: Default::default(),
-            previous: Default::default(),
+            previous_actors: Default::default(),
+            actor_scratch: Default::default(),
             previous_views: Vec::new(),
             predicted_views: Vec::new(),
             predicted_contacts: Vec::new(),
@@ -841,7 +845,7 @@ impl Residency {
             return;
         }
         let shift = cell_offset(origin, self.origin);
-        for p in self.previous.values_mut() {
+        for p in &mut self.previous_actors.points {
             *p -= shift;
         }
         for p in &mut self.previous_views {
@@ -861,169 +865,6 @@ impl Residency {
         }
         self.proxies = Arc::new(blocks);
     }
-    fn contact_pages(&self, sources: &[Vec3], radius: f32) -> BTreeSet<usize> {
-        let mut pages = BTreeSet::new();
-        for &p in sources {
-            let mut consider = |&i: &usize| {
-                if !pages.contains(&i) {
-                    let r = &self.catalog.descriptors[&i];
-                    if intersects(r.bounds, p - cell_offset(r.tile, self.origin), radius) {
-                        pages.insert(i);
-                    }
-                }
-            };
-            self.catalog.broad.iter().for_each(&mut consider);
-            self.catalog
-                .contacts
-                .within(p, radius, self.origin, |items| {
-                    items.iter().for_each(&mut consider)
-                });
-        }
-        pages
-    }
-    /// Collect world-space positions through the live parent hierarchy, including bodies without input drivers.
-    pub fn advance_drivers(
-        &mut self,
-        world: &mut World,
-        views: &[Vec3],
-        movement: &crate::movement::MovementControls,
-        dt: f32,
-    ) -> Result<()> {
-        let started = Instant::now();
-        let mut ids = movement.candidates(world);
-        ids.extend(world.active_region_actors());
-        ids.extend_from_slice(
-            world
-                .entities
-                .component_owners(crate::movement::linear::LINEAR_BODY),
-        );
-        ids.extend_from_slice(
-            world
-                .entities
-                .component_owners(crate::movement::character::CHARACTER_BODY),
-        );
-        ids.sort_unstable();
-        ids.dedup();
-        ids.retain(|&id| {
-            prefab::owner(id).is_none()
-                && !world
-                    .raw_component(id, LOCAL_SIMULATION)
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-        });
-        let sources = ids
-            .into_iter()
-            .map(|id| (id, actor_position(world, id)))
-            .collect::<Vec<_>>();
-        let controlled = movement.target(world);
-        self.advance_actors_with_focus(world, views, &sources, controlled, dt)?;
-        self.counts.advance_us = started.elapsed().as_micros() as u64;
-        Ok(())
-    }
-    /// Commit cell membership after movement, so position, ownership and the extracted frame agree.
-    pub fn complete_actor_step(&mut self, world: &mut World) {
-        let ids: Vec<_> = world.partition.actor_owners.keys().copied().collect();
-        for id in ids {
-            let cell = world
-                .entities
-                .contains_key(&id)
-                .then(|| absolute(self.origin, tile(actor_position(world, id))));
-            self.counts.actor_migrations += usize::from(world.set_actor_cell(id, cell));
-        }
-    }
-    /// Track separately identified actors, prefetching their bounded velocity projection.
-    pub fn advance_actors(
-        &mut self,
-        world: &mut World,
-        views: &[Vec3],
-        actors: &[(Id, Vec3)],
-        dt: f32,
-    ) -> Result<()> {
-        let controlled = world.control_selection().flatten();
-        self.advance_actors_with_focus(world, views, actors, controlled, dt)
-    }
-    fn advance_actors_with_focus(
-        &mut self,
-        world: &mut World,
-        views: &[Vec3],
-        actors: &[(Id, Vec3)],
-        controlled: Option<Id>,
-        dt: f32,
-    ) -> Result<()> {
-        ensure!(dt.is_finite() && dt >= 0., "invalid interest interval");
-        self.rebase(world.region_origin);
-        self.predicted_views.clear();
-        self.predicted_contacts.clear();
-        if dt > 0. && views.len() == self.previous_views.len() && self.index.prefetch_margin > 0. {
-            for (&view, &old) in views.iter().zip(&self.previous_views) {
-                let offset = (view - old) * Vec3::new(1., 0., 1.);
-                if offset != Vec3::ZERO && offset.length() <= self.index.prefetch_margin {
-                    let ahead = (offset * (self.policy.prediction_seconds / dt))
-                        .clamp_length_max(self.index.prefetch_margin);
-                    self.predicted_views.push(view + ahead);
-                }
-            }
-        }
-        self.previous_views.clear();
-        self.previous_views.extend_from_slice(views);
-        let mut keyed = Vec::with_capacity(actors.len());
-        let mut next = BTreeMap::new();
-        let mut focus = views.to_vec();
-        focus.extend(
-            self.leases
-                .iter()
-                .filter(|(id, lease)| lease.strong_count() > 0 && world.entities.contains_key(id))
-                .map(|(id, _)| actor_position(world, *id)),
-        );
-        focus.extend(
-            actors
-                .iter()
-                .filter(|(id, _)| !world.partition.live.contains_key(id) || Some(*id) == controlled)
-                .map(|p| p.1),
-        );
-        let mut dormant = Vec::new();
-        let retain =
-            self.policy.actor_radius + self.policy.retain_radius - self.policy.activate_radius;
-        let mut migrations = 0;
-        for &(id, p) in actors {
-            migrations +=
-                usize::from(world.set_actor_cell(id, Some(absolute(self.origin, tile(p)))));
-            if world.partition.live.contains_key(&id)
-                && !focus.iter().any(|&v| distance2(v, p) <= retain * retain)
-            {
-                dormant.push(id);
-                continue;
-            }
-            ensure!(
-                next.insert(id, p).is_none() && p.is_finite(),
-                "invalid actor interest"
-            );
-            let mut samples = vec![p];
-            if dt > 0.
-                && let Some(previous) = self.previous.get(&id)
-            {
-                let moved = p - *previous;
-                if moved != Vec3::ZERO && moved.length() <= self.policy.retain_radius {
-                    let ahead = (moved / dt * self.policy.prediction_seconds)
-                        .clamp_length_max(self.policy.contact_prefetch_m);
-                    self.predicted_contacts.push(p + ahead);
-                    samples.push(p + moved);
-                }
-            }
-            keyed.push((id, samples));
-        }
-        self.previous = next;
-        let sources: Vec<_> = keyed.iter().flat_map(|(_, s)| s.iter().copied()).collect();
-        self.update(world, views, &sources, &keyed, &focus, Instant::now())?;
-        world.partition.blocked.extend(
-            dormant
-                .into_iter()
-                .filter(|id| world.entities.contains_key(id)),
-        );
-        self.counts.actor_migrations = migrations;
-        self.counts.blocked_actors = world.partition.blocked.len();
-        Ok(())
-    }
     /// Camera and simulation sources are independent. This operation never waits for disk or GPU.
     pub fn advance(&mut self, world: &mut World, views: &[Vec3], actors: &[Vec3]) -> Result<()> {
         self.advance_at(world, views, actors, Instant::now())
@@ -1035,11 +876,24 @@ impl Residency {
         actors: &[Vec3],
         now: Instant,
     ) -> Result<()> {
+        ensure!(
+            views.iter().chain(actors).all(|p| p.is_finite()),
+            "non-finite world interest"
+        );
+        self.previous_actors.clear();
         self.previous_views.clear();
         self.predicted_views.clear();
         self.predicted_contacts.clear();
-        let focus: Vec<_> = views.iter().chain(actors).copied().collect();
-        self.update(world, views, actors, &[], &focus, now)
+        let mut focus = self.focus_sources(world, views);
+        focus.points.extend_from_slice(actors);
+        self.update(
+            world,
+            views,
+            actors,
+            &actors::ActorContacts::default(),
+            &focus,
+            now,
+        )
     }
     fn service_pages(
         &mut self,
@@ -1143,10 +997,11 @@ impl Residency {
         world: &mut World,
         views: &[Vec3],
         actors: &[Vec3],
-        keyed: &[(Id, Vec<Vec3>)],
-        focus: &[Vec3],
+        keyed: &actors::ActorContacts,
+        focus: &actors::Focus,
         now: Instant,
     ) -> Result<()> {
+        let mut stages = ResidencyTimings::default();
         let mut mark = Instant::now();
         let mut lap = || {
             let now = Instant::now();
@@ -1159,23 +1014,15 @@ impl Residency {
             views.iter().chain(actors).all(|p| p.is_finite()),
             "non-finite world interest"
         );
-        self.leases
-            .retain(|id, lease| lease.strong_count() > 0 && world.entities.contains_key(id));
-        let leased: Vec<_> = self
-            .leases
-            .keys()
-            .map(|id| actor_position(world, *id))
-            .collect();
-        let (mut pinned_focus, mut pinned_contacts) = (Vec::new(), Vec::new());
-        let (focus, actors) = if leased.is_empty() {
-            (focus, actors)
+        let mut pinned_contacts = Vec::new();
+        let actors = if focus.leased().is_empty() {
+            actors
         } else {
-            pinned_focus.extend_from_slice(focus);
-            pinned_focus.extend_from_slice(&leased);
             pinned_contacts.extend_from_slice(actors);
-            pinned_contacts.extend_from_slice(&leased);
-            (&pinned_focus[..], &pinned_contacts[..])
+            pinned_contacts.extend_from_slice(focus.leased());
+            &pinned_contacts
         };
+        let focus = &focus.points[..];
         self.staging.deferred = 0;
         let reach = self.index.visual_radius + self.index.prefetch_margin;
         use catalog::Interest;
@@ -1211,32 +1058,7 @@ impl Residency {
             &self.predicted_views,
             reach,
         );
-        let mut changed_cells = BTreeSet::new();
-        for (&id, live) in &world.partition.live {
-            if self.index.is_actor(live.prototype) {
-                continue;
-            }
-            let current = world.entities.get(&id).map(|e| e.local);
-            if current != Some(live.original.local)
-                || world
-                    .entities
-                    .get(&id)
-                    .is_some_and(|e| e.instance.is_some())
-            {
-                changed_cells.insert(absolute(
-                    self.origin,
-                    tile(live.original.local.w_axis.truncate()),
-                ));
-                if let Some(m) = current {
-                    changed_cells.insert(absolute(self.origin, tile(m.w_axis.truncate())));
-                }
-            }
-        }
-        let dirty = |tile: &[i64; 2]| {
-            world.region_dirty_cells.contains(tile)
-                || world.region_changes.displaced.contains_key(tile)
-                || changed_cells.contains(tile)
-        };
+        let changed_cells = self.changed_visual_cells(world);
         self.coarse_stream.advance(
             self.origin,
             views,
@@ -1245,97 +1067,22 @@ impl Residency {
             &self.policy,
             &mut self.staging,
         )?;
-        let catalog = lap();
-        let detail_radius = self.index.visual_radius * self.policy.detail_radius_fraction;
-        let mut visual = std::collections::HashSet::new();
-        let mut preload = BTreeSet::new();
-        let mut visible_cells = BTreeSet::new();
-        let mut visible = Vec::new();
-        for (slot, r) in self.catalog.view_cells.iter().enumerate() {
-            let pages = &self.catalog.view_pages[r.pages.clone()];
-            let local = cell_offset(r.tile, self.origin);
-            let cell_distance = |p: Vec3| {
-                let d = p - local;
-                let x = d.x - d.x.clamp(0., CELL);
-                let z = d.z - d.z.clamp(0., CELL);
-                x * x + z * z
-            };
-            let dist = views
-                .iter()
-                .copied()
-                .map(cell_distance)
-                .fold(f32::INFINITY, f32::min);
-            let in_view = dist <= self.index.visual_radius * self.index.visual_radius;
-            let fine = r.coarse.is_none() || dirty(&r.tile) || self.coarse_stream.failed(r.tile);
-            let selected = fine || dist <= detail_radius * detail_radius;
-            if in_view {
-                visible_cells.insert(r.tile);
-                visible.push((slot, selected));
-                if selected {
-                    visual.extend(pages.iter().copied());
-                }
-            }
-            let finer = detail_radius + self.index.prefetch_margin;
-            if fine
-                || dist <= finer * finer
-                || self
-                    .predicted_views
-                    .iter()
-                    .any(|&p| cell_distance(p) <= finer * finer)
-            {
-                preload.extend(pages.iter().copied());
-            }
-        }
-        let visual_interest = lap();
-        let mut npc_pages = BTreeSet::new();
-        for &p in focus {
-            self.catalog.actors.within(
-                p,
-                self.policy.actor_radius + self.policy.contact_prefetch_m,
-                self.origin,
-                |ids| npc_pages.extend(ids),
-            );
-        }
+        stages.catalog = lap();
+        let interest::VisualPages {
+            visual,
+            preload,
+            visible_cells,
+            visible,
+        } = self.visual_interest(world, views, &changed_cells);
+        stages.visual_interest = lap();
         let required_sources = actors;
-        let mut anticipated = Vec::new();
-        let mut prepared_actors = BTreeSet::new();
-        for i in &npc_pages {
-            if let Some(rows) = self.pages.get(i) {
-                for row in rows.iter() {
-                    if !world.partition.live.contains_key(&row.id())
-                        && !world.region_changes.records.contains_key(&row.id())
-                    {
-                        let p = row.model(self.origin).w_axis.truncate();
-                        if focus.iter().any(|&f| {
-                            distance2(p, f)
-                                <= (self.policy.actor_radius + self.policy.contact_prefetch_m)
-                                    .powi(2)
-                        }) {
-                            anticipated.push(p);
-                            prepared_actors.insert(row.id());
-                        }
-                    }
-                }
-            }
-        }
-        for id in world.region_changes.near(
-            focus,
-            self.policy.actor_radius + self.policy.contact_prefetch_m,
-            self.origin,
-        ) {
-            if !world.partition.live.contains_key(&id)
-                && let Some(d) = &world.region_changes.records[&id]
-                && self.index.is_actor(d.prototype)
-            {
-                prepared_actors.insert(id);
-                anticipated
-                    .push(cell_offset(d.origin, self.origin) + d.entity.local.w_axis.truncate());
-            }
-        }
-        let current_contact = self.contact_pages(actors, self.policy.retain_radius);
-        let mut contact = current_contact.clone();
-        contact.extend(self.contact_pages(&anticipated, self.policy.retain_radius));
-        contact.extend(self.contact_pages(&self.predicted_contacts, self.policy.retain_radius));
+        let interest::ContactPages {
+            npc_pages,
+            prepared_actors,
+            anticipated,
+            current_contact,
+            contact,
+        } = self.contact_interest(world, actors, focus);
         let prefetched_contact_pages = contact.len() - current_contact.len();
         let mut all_sources = Vec::new();
         let actors = if anticipated.is_empty() {
@@ -1350,7 +1097,7 @@ impl Residency {
             .copied()
             .chain(npc_pages.iter().copied())
             .collect();
-        let contact_interest = lap();
+        stages.contact_interest = lap();
         let (pages_published, published_bytes, pages_dispatched) = self.service_pages(
             PageInterest {
                 views,
@@ -1362,98 +1109,18 @@ impl Residency {
             },
             now,
         )?;
-        let page_io = lap();
-        let start = Instant::now();
-        let lifecycle::Candidates {
-            mut required,
-            departing,
-            spawn,
-            requested_activations,
-        } = self.activation_candidates(world, actors, focus, npc_pages)?;
-        let spawn_cap = self.policy.rows_per_tick;
-        let mut spawn_budget = spawn_cap;
-        let candidates = lap();
-        let mut just_activated = BTreeSet::new();
-        for activation in spawn {
-            if spawn_budget == 0
-                || (start.elapsed() > Duration::from_millis(self.policy.row_budget_ms)
-                    && spawn_budget < spawn_cap)
-            {
-                break;
-            }
-            let id = activation.id;
-            if world.activate_placement(activation, &self.index)? {
-                just_activated.insert(id);
-            }
-            spawn_budget -= 1;
-        }
-        let activate = lap();
-        let requested_departures = departing.len();
-        let mut demote_budget = self.policy.rows_per_tick;
-        for id in departing {
-            if demote_budget == 0
-                || (start.elapsed() > Duration::from_millis(self.policy.row_budget_ms)
-                    && demote_budget < self.policy.rows_per_tick)
-            {
-                break;
-            }
-            world.hibernate_placement(id)?;
-            demote_budget -= 1;
-        }
-        let hibernate = lap();
-        required.retain(|(id, _)| !world.partition.live.contains_key(id));
-        let missing_contact: Vec<_> = contact
-            .iter()
-            .filter(|i| !self.pages.contains_key(i))
-            .map(|&i| &self.catalog.descriptors[&i])
-            .collect();
-        let activated_shapes_ready = |sources: &[Vec3]| {
-            required.iter().all(|(_, bounds)| {
-                sources
-                    .iter()
-                    .all(|&p| !intersects(*bounds, p, self.policy.activate_radius))
-            })
-        };
-        let ready = |sources: &[Vec3]| {
-            sources.iter().all(|&p| {
-                self.catalog
-                    .ready(&self.index, self.origin, p, self.policy.activate_radius)
-            }) && activated_shapes_ready(sources)
-                && missing_contact.iter().all(|r| {
-                    let offset = cell_offset(r.tile, self.origin);
-                    sources
-                        .iter()
-                        .all(|&p| !intersects(r.bounds, p - offset, self.policy.activate_radius))
-                })
-        };
-        world.partition.blocked.clear();
-        world.partition.waiting = keyed.is_empty() && !ready(required_sources);
-        let tracked: BTreeSet<_> = keyed.iter().map(|(id, _)| *id).collect();
-        for (&id, live) in &world.partition.live {
-            if self.index.is_actor(live.prototype) && !tracked.contains(&id) && {
-                let pos = world.entities[&id].local.w_axis.truncate();
-                (just_activated.contains(&id) && !prepared_actors.contains(&id))
-                    || !self.catalog.ready(
-                        &self.index,
-                        self.origin,
-                        pos,
-                        self.policy.activate_radius,
-                    )
-                    || !activated_shapes_ready(&[pos])
-                    || self
-                        .contact_pages(&[pos], self.policy.activate_radius)
-                        .iter()
-                        .any(|i| !self.pages.contains_key(i))
-            } {
-                world.partition.blocked.insert(id);
-            }
-        }
-        for (id, sources) in keyed {
-            if !ready(sources) {
-                world.partition.blocked.insert(*id);
-            }
-        }
-        let readiness = lap();
+        stages.page_io = lap();
+        let transitions =
+            self.advance_placements(world, actors, focus, npc_pages, &mut stages, &mut lap)?;
+        self.update_actor_readiness(
+            world,
+            required_sources,
+            keyed,
+            &contact,
+            &prepared_actors,
+            &transitions,
+        );
+        stages.readiness = lap();
         let publication::Report {
             missing_visual,
             detailed_cells,
@@ -1478,7 +1145,7 @@ impl Residency {
         let scenery = self
             .scenery
             .advance(world, views, now, &self.policy, &mut self.staging)?;
-        let visual_packages = lap();
+        stages.visual_packages = lap();
         self.counts = Counts {
             visual_sectors: scenery.resident,
             missing_visual_sectors: scenery.missing,
@@ -1505,27 +1172,17 @@ impl Residency {
             cpu_staging_peak_bytes: self.staging.peak,
             cpu_staging_deferred: self.staging.deferred,
             prefetched_contact_pages,
-            deferred_rows: requested_activations - (spawn_cap - spawn_budget)
-                + requested_departures
-                - (self.policy.rows_per_tick - demote_budget),
+            deferred_rows: transitions.deferred,
             proxy_pages_checked,
             advance_us: 0,
             stages_us: ResidencyTimings {
-                catalog,
-                visual_interest,
-                contact_interest,
-                page_io,
-                candidates,
-                activate,
-                hibernate,
-                readiness,
                 proxy_pages,
                 proxy_motion,
                 coverage,
-                visual_packages,
+                ..stages
             },
-            activated: spawn_cap - spawn_budget,
-            hibernated: self.policy.rows_per_tick - demote_budget,
+            activated: transitions.activated,
+            hibernated: transitions.hibernated,
             detailed_cells,
             partial_cells,
             uncovered_cells,
