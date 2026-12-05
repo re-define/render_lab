@@ -120,9 +120,6 @@ impl Descriptor {
                     | ComputeWriteThenRead
                     | ComputeReadWrite
                     | ComputeSample
-                    | ImageRead
-                    | ImageWrite
-                    | ImageReadWrite
             ),
             _ => matches!(access, RayRead | RayWrite | RayReadWrite),
         };
@@ -144,9 +141,7 @@ impl Descriptor {
                     | RayReadWrite
             ),
             Kind::Image { sampled: true, .. } => access == ComputeSample,
-            Kind::Image { sampled: false, .. } => {
-                matches!(access, ImageRead | ImageWrite | ImageReadWrite)
-            }
+            Kind::Image { sampled: false, .. } => false,
         };
         ensure!(
             type_matches,
@@ -179,10 +174,7 @@ impl Descriptor {
                 let image = graph
                     .image_desc(resource)
                     .context("expected a graph image or image view")?;
-                ensure!(
-                    arrayed == (image.array_layers > 1),
-                    "shader array dimension does not match image view"
-                );
+                ensure!(!arrayed, "shader array dimension does not match image view");
                 let (image_scalar, image_format) = match image.format {
                     ImageFormat::Visibility => (ScalarKind::Unsigned, 35), // Rg32ui
                     ImageFormat::Depth => (ScalarKind::Float, 0),

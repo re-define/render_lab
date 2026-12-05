@@ -15,7 +15,7 @@ pub(super) struct ImageAlias {
 pub(super) struct ArenaPlan {
     pub memory_type: u32,
     pub size: u64,
-    pub leader_name: String,
+    pub alignment: u64,
 }
 
 #[derive(Default)]
@@ -44,7 +44,7 @@ struct ImageOccupant {
 struct WorkingArena {
     memory_type: u32,
     size: u64,
-    leader_name: String,
+    alignment: u64,
     occupants: Vec<ImageOccupant>,
 }
 
@@ -112,13 +112,12 @@ impl WorkingArena {
 impl Reuse {
     #[cfg(test)]
     pub fn plan(plan: &mut FramePlan, queues: usize) -> Self {
-        Self::plan_with(plan, queues, true, |_, _| None)
+        Self::plan_with(plan, queues, |_, _| None)
     }
 
     pub fn plan_with(
         plan: &mut FramePlan,
         queues: usize,
-        retain_capacity: bool,
         mut image_req: impl FnMut(ImageDesc, ImageUsage) -> Option<ImageAliasReq>,
     ) -> Self {
         let output = plan.output;
@@ -127,19 +126,22 @@ impl Reuse {
             .map(|_| Interval::default())
             .collect();
         let mut forbidden = BTreeSet::from([output]);
-        forbidden.extend(plan.graph.addresses.values().flatten().map(|e| e.resource));
+        forbidden.extend(
+            plan.graph
+                .addresses
+                .values()
+                .flat_map(|table| &table.entries)
+                .map(|e| e.resource),
+        );
         forbidden.extend(plan.graph.histories.keys().copied());
         forbidden.extend(plan.graph.scratch_owners.keys().copied());
         forbidden.extend(plan.graph.cluster_caches.keys().copied());
         for pass in &plan.graph.passes {
             if let Op::UploadAtlas { image, .. } = pass.op {
-                forbidden.insert(plan.graph.root_resource(image));
+                forbidden.insert(image);
             }
         }
         let mut buffer_forbidden = forbidden.clone();
-        if retain_capacity {
-            buffer_forbidden.extend(plan.graph.retained_capacity.keys());
-        }
         let mut queue_clocks = [[0usize; 3]; 3];
         let mut clocks = vec![[0usize; 3]; plan.steps.len()];
         for (rank, step) in plan.steps.iter().enumerate() {
@@ -154,7 +156,7 @@ impl Reuse {
             queue_clocks[q] = seen;
             clocks[step.index] = seen;
             for &(raw_r, access) in &plan.pass_uses[step.index] {
-                let r = plan.graph.root_resource(raw_r);
+                let r = raw_r;
                 if matches!(plan.graph.resources[r.0].1, Storage::Buffer { .. })
                     && !matches!(
                         access,
@@ -244,7 +246,6 @@ impl Reuse {
                 resource: r,
                 from: previous.accesses.clone(),
                 to: first_access,
-                range: None,
                 discard: false,
             });
             result.saved_bytes += bytes as u64;
@@ -267,7 +268,7 @@ impl Reuse {
             let Some(desc) = storage.image(plan.graph.extent) else {
                 continue;
             };
-            if forbidden.contains(&r) || plan.unused.contains(&r) || plan.graph.split_image(r) {
+            if forbidden.contains(&r) || plan.unused.contains(&r) {
                 continue;
             }
             let Some((
@@ -275,8 +276,7 @@ impl Reuse {
                 first_access @ (Access::ColorClear
                 | Access::DepthClear
                 | Access::CopyDst
-                | Access::SdkImageWrite
-                | Access::ImageWrite),
+                | Access::SdkImageWrite),
             )) = intervals[index].first
             else {
                 continue;
@@ -306,7 +306,7 @@ impl Reuse {
                 arenas.push(WorkingArena {
                     memory_type: req.memory_type,
                     size: req.size,
-                    leader_name: plan.graph.resources[r.0].0.clone(),
+                    alignment: req.alignment,
                     occupants: vec![ImageOccupant {
                         resource: r,
                         range: 0..req.size,
@@ -357,11 +357,11 @@ impl Reuse {
                         resource: r,
                         from: aliasing_from,
                         to: first_access,
-                        range: None,
                         discard: true,
                     });
                 }
             }
+            arena.alignment = arena.alignment.max(req.alignment);
             arena.size = next_size;
             arena.occupants.push(ImageOccupant {
                 resource: r,
@@ -376,7 +376,7 @@ impl Reuse {
             result.image_arenas.push(ArenaPlan {
                 memory_type: arena.memory_type,
                 size: arena.size,
-                leader_name: arena.leader_name,
+                alignment: arena.alignment,
             });
             for occ in arena.occupants {
                 result.image_aliases.insert(
@@ -415,9 +415,7 @@ mod tests {
         };
         let first = g.pass("write A", write(a));
         let second = g.pass("write B", write(b));
-        // The probe observes both producers even when its display output is constant.
-        g.mark_external_effect(first)?;
-        g.mark_external_effect(second)?;
+        let mut producers = vec![first, second];
         g.passes[second].queue = second_queue;
         if order {
             g.passes[second].after.push(first);
@@ -434,25 +432,14 @@ mod tests {
                     groups: [1; 3],
                 },
             );
-            g.mark_external_effect(read)?;
+            producers.push(read);
             g.passes[read].after.push(second);
         }
         let output = g.input("output", vec![0; 64 * 64 * 4]);
+        let export = g.pass("Observe completed producers", Op::ExportBuffer(output));
+        g.passes[export].after = producers;
         g.set_output(output);
         g.compile()
-    }
-
-    #[test]
-    fn retention_excludes_both_alias_leaders_and_successors_only_when_enabled() -> Result<()> {
-        for marker in [Resource(0), Resource(1)] {
-            for enabled in [false, true] {
-                let mut plan = graph(Queue::Compute, false, false)?;
-                plan.commands.graph.retain_buffer_capacity(marker);
-                let reuse = Reuse::plan_with(&mut plan, 1, enabled, |_, _| None);
-                assert_eq!(reuse.groups.is_empty(), enabled);
-            }
-        }
-        Ok(())
     }
 
     #[test]
@@ -601,47 +588,42 @@ mod tests {
             Storage::Image(ImageDesc::new([64, 64], ImageFormat::Rgba8)),
         );
         let output = g.input("output", vec![0; 64 * 64 * 4]);
-        let p0 = g.pass(
+        let upload = g.input("source", vec![0; 64 * 64 * 16]);
+        g.pass(
             "write big",
-            Op::Compute {
-                program: Dispatch {
-                    shader: Shader::Compute(&[]),
-                    bindings: vec![(big, Access::ImageWrite)],
-                    push: vec![],
-                },
-                groups: [8, 8, 1],
+            Op::WritePixels {
+                buffer: upload,
+                image: big,
             },
         );
-        let p1 = g.pass(
-            "consume big & produce half_a + half_b",
-            Op::Compute {
-                program: Dispatch {
-                    shader: Shader::Compute(&[]),
-                    bindings: vec![(big, Access::ImageRead), (output, Access::ComputeWrite)],
-                    push: vec![],
-                },
-                groups: [8, 8, 1],
+        let sample = |images: &[Resource]| Op::Compute {
+            program: Dispatch {
+                shader: Shader::Compute(&[]),
+                bindings: images
+                    .iter()
+                    .map(|&r| (r, Access::ComputeSample))
+                    .chain([(output, Access::ComputeWrite)])
+                    .collect(),
+                push: vec![],
             },
-        );
-        g.passes[p1].after.push(p0);
-        // After p1 finishes reading `big` (64 KiB), `half_a` (16 KiB) and `half_b` (16 KiB) are live concurrently!
-        let p2 = g.pass(
-            "write both halves",
-            Op::Compute {
-                program: Dispatch {
-                    shader: Shader::Compute(&[]),
-                    bindings: vec![(half_a, Access::ImageWrite), (half_b, Access::ImageWrite)],
-                    push: vec![],
+            groups: [8, 8, 1],
+        };
+        let p1 = g.pass("consume big", sample(&[big]));
+        let writes = [half_a, half_b].map(|image| {
+            let pass = g.pass(
+                "upload half",
+                Op::WritePixels {
+                    buffer: upload,
+                    image,
                 },
-                groups: [8, 8, 1],
-            },
-        );
-        g.passes[p2].after.push(p1);
-        g.mark_external_effect(p2)?;
+            );
+            g.passes[pass].after.push(p1);
+            pass
+        });
+        g.pass("consume both halves", sample(&[half_a, half_b]));
         g.set_output(output);
-
         let mut plan = g.compile()?;
-        let reuse = Reuse::plan_with(&mut plan, 1, true, |desc, _| {
+        let reuse = Reuse::plan_with(&mut plan, 1, |desc, _| {
             let bpp = match desc.format {
                 ImageFormat::Rgba32Float => 16u64,
                 ImageFormat::Rgba8 => 4u64,
@@ -660,16 +642,16 @@ mod tests {
         assert_eq!(reuse.image_aliases[&big].offset, 0);
         assert_eq!(reuse.image_aliases[&half_a].offset, 0);
         assert_eq!(reuse.image_aliases[&half_b].offset, 16384);
-        let step_p2 = plan.steps.iter().find(|s| s.index == p2).unwrap();
-        for target in [half_a, half_b] {
+        for (target, write) in [half_a, half_b].into_iter().zip(writes) {
+            let step_p2 = plan.steps.iter().find(|s| s.index == write).unwrap();
             let b = step_p2
                 .barriers
                 .iter()
                 .find(|b| b.resource == target)
                 .expect("aliasing discard barrier");
             assert!(b.discard);
-            assert!(b.from.contains(&Access::ImageRead));
-            assert!(b.from.contains(&Access::ImageWrite));
+            assert!(b.from.contains(&Access::ComputeSample));
+            assert!(b.from.contains(&Access::CopyDst));
         }
         Ok(())
     }

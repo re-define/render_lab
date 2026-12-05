@@ -93,6 +93,8 @@ pub(super) struct Region {
     pub(super) bounds: [f32; 4],
     pub(super) pack: String,
     pub(super) offset: u64,
+    #[serde(default)]
+    pub(super) stored_bytes: usize,
     pub(super) digest: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[serde(alias = "terrain_ids")]
@@ -101,6 +103,13 @@ pub(super) struct Region {
     pub(super) local_templates: Arc<BTreeMap<u32, catalog::ContactTemplate>>,
 }
 impl Region {
+    pub(super) fn file_bytes(&self) -> usize {
+        if self.stored_bytes == 0 {
+            self.count * size_of::<Placement>()
+        } else {
+            self.stored_bytes
+        }
+    }
     pub(super) fn decode_bytes(&self, index: &WorldIndex) -> Result<usize> {
         let mut n = 3 * self.count * size_of::<Placement>();
         for &id in &self.contact_ids {
@@ -307,6 +316,10 @@ pub(super) fn publish(dir: &Path, key: &str, bytes: &[u8]) -> Result<()> {
     }
     Ok(())
 }
+pub(super) fn valid_key(key: &str) -> bool {
+    key.len() == 64 && key.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
 impl WorldIndex {
     /// Apply the scene's interest policy both to a freshly published manifest and to a reused layout.
     pub(crate) fn open_or_cook_with_interest(
@@ -329,7 +342,7 @@ impl WorldIndex {
         directory: &Path,
         build: impl FnOnce(&Path) -> Result<Self>,
     ) -> Result<Self> {
-        let manifest = directory.join("directory-v3.json");
+        let manifest = directory.join("directory-v4.json");
         let existing = match fs::File::open(&manifest) {
             Ok(file) => Some(file),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -357,7 +370,7 @@ impl WorldIndex {
         index
             .validate()
             .context("validating authored world directory")?;
-        publish(directory, "directory-v3.json", &serde_json::to_vec(&index)?)?;
+        publish(directory, "directory-v4.json", &serde_json::to_vec(&index)?)?;
         Ok(index)
     }
     pub fn cook(
@@ -426,7 +439,7 @@ impl WorldIndex {
             items.sort_unstable_by_key(|r| r.key);
             let (pack, members) = packs.entry(macro_cell).or_default();
             for page in items.chunks(PAGE_ROWS) {
-                let bytes = bytemuck::cast_slice(page);
+                let bytes = super::pack::encode(page);
                 let mut bounds = [
                     f32::INFINITY,
                     f32::INFINITY,
@@ -451,7 +464,8 @@ impl WorldIndex {
                     bounds,
                     offset: pack.len() as u64,
                     count: page.len(),
-                    digest: digest(bytes),
+                    digest: digest(&bytes),
+                    stored_bytes: bytes.len(),
                     contact_ids: page
                         .iter()
                         .filter(|row| prototypes[row.prototype as usize].contact_only())
@@ -462,7 +476,7 @@ impl WorldIndex {
                     local_templates: Default::default(),
                     pack: String::new(),
                 });
-                pack.extend_from_slice(bytes);
+                pack.extend_from_slice(&bytes);
             }
         }
         for (_, (bytes, members)) in packs {
@@ -606,16 +620,14 @@ impl WorldIndex {
     pub(in crate::scene) fn validate(&self) -> Result<()> {
         ensure!(self.format == 2, "unsupported world index");
         settings::view_range(self.visual_radius, self.prefetch_margin)?;
-        let valid_key = |key: &str| key.len() == 64 && key.bytes().all(|c| c.is_ascii_hexdigit());
         ensure!(valid_key(&self.objects), "invalid object directory");
         for r in &self.regions {
             ensure!(
                 (1..=PAGE_ROWS).contains(&r.count)
+                    && (r.stored_bytes == 0 || super::pack::valid_len(r.count, r.stored_bytes))
                     && valid_key(&r.digest)
                     && valid_key(&r.pack)
-                    && r.offset
-                        .checked_add((r.count * size_of::<Placement>()) as u64)
-                        .is_some()
+                    && r.offset.checked_add(r.file_bytes() as u64).is_some()
                     && r.bounds.iter().all(|v| v.is_finite())
                     && r.bounds[0] <= r.bounds[2]
                     && r.bounds[1] <= r.bounds[3],
@@ -668,7 +680,7 @@ impl WorldIndex {
     pub(super) fn read_batch(
         &self,
         mut jobs: Vec<(usize, Arc<Region>)>,
-        send: &mpsc::Sender<(usize, Result<DecodedPage>)>,
+        send: &mpsc::Sender<io::Reply<DecodedPage>>,
     ) {
         jobs.sort_unstable_by(|a, b| (&a.1.pack, a.1.offset).cmp(&(&b.1.pack, b.1.offset)));
         for group in jobs.chunk_by(|a, b| a.1.pack == b.1.pack) {
@@ -691,13 +703,10 @@ impl WorldIndex {
             };
             for run in group.chunk_by(|a, b| {
                 let r = &a.1;
-                r.offset + (r.count * size_of::<Placement>()) as u64 == b.1.offset
+                r.offset + r.file_bytes() as u64 == b.1.offset
             }) {
                 let start = run[0].1.offset;
-                let length: usize = run
-                    .iter()
-                    .map(|(_, r)| r.count * size_of::<Placement>())
-                    .sum();
+                let length: usize = run.iter().map(|(_, r)| r.file_bytes()).sum();
                 let mut data = Vec::with_capacity(length);
                 let read = file.seek(SeekFrom::Start(start)).and_then(|_| {
                     Read::by_ref(&mut file)
@@ -709,7 +718,7 @@ impl WorldIndex {
                     let result = match &read {
                         Err(e) => Err(anyhow::anyhow!("{e}")),
                         Ok(_) => data
-                            .get(offset..offset + r.count * size_of::<Placement>())
+                            .get(offset..offset + r.file_bytes())
                             .context("truncated world page")
                             .and_then(|bytes| self.decode(r, bytes))
                             .and_then(|rows| DecodedPage::load(self, rows, r)),
@@ -772,9 +781,18 @@ impl WorldIndex {
     }
     fn decode(&self, region: &Region, data: &[u8]) -> Result<Arc<[Placement]>> {
         ensure!(digest(data) == region.digest, "corrupt world region");
-        let mut rows = Vec::new();
-        for bytes in data.chunks_exact(size_of::<Placement>()) {
-            let row: Placement = bytemuck::pod_read_unaligned(bytes);
+        ensure!(
+            data.len() == region.file_bytes(),
+            "invalid placement payload length"
+        );
+        let rows = if region.stored_bytes == 0 {
+            data.chunks_exact(size_of::<Placement>())
+                .map(bytemuck::pod_read_unaligned)
+                .collect()
+        } else {
+            super::pack::decode(data, region.tile, region.count)?
+        };
+        for row in &rows {
             ensure!(
                 (row.prototype as usize) < self.prototype_count
                     && row.local().is_finite()
@@ -791,7 +809,6 @@ impl WorldIndex {
                         .is_some_and(|p| p.interactive == region.contact),
                 "invalid world page row"
             );
-            rows.push(row);
         }
         Ok(rows.into())
     }

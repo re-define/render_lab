@@ -5,7 +5,7 @@ use crate::{
         RootMotionRequest,
         character::{PROPOSED, ProposedMotion},
     },
-    physics::{BoxCollider, COLLIDER, articulation::push_out_of_box},
+    physics::{BoxCollider, COLLIDER, articulation::ContactBox},
 };
 use glam::{Mat4, Quat, Vec3};
 
@@ -82,14 +82,20 @@ pub(crate) fn rebase_player(w: &mut World, id: Id, shift: Vec3) -> Result<()> {
 }
 
 fn model(w: &World, id: Id) -> Result<Mat4> {
+    resolve_model(id, |node| {
+        let e = w.entities.get(&node).context("missing ragdoll entity")?;
+        Ok((e.local, e.parent))
+    })
+}
+fn resolve_model(id: Id, mut lookup: impl FnMut(Id) -> Result<(Mat4, Option<Id>)>) -> Result<Mat4> {
     let mut m = Mat4::IDENTITY;
     let mut current = Some(id);
     let mut seen = BTreeSet::new();
     while let Some(next) = current {
         ensure!(seen.insert(next), "cycle in ragdoll hierarchy");
-        let e = w.entities.get(&next).context("missing ragdoll entity")?;
-        m = e.local * m;
-        current = e.parent;
+        let (local, parent) = lookup(next)?;
+        m = local * m;
+        current = parent;
     }
     ensure!(
         m.is_finite() && m.determinant().abs() > f32::EPSILON,
@@ -269,8 +275,37 @@ pub fn recover(w: &mut World, player: Id, fade_seconds: f32) -> Result<Vec3> {
     Ok(v)
 }
 
-pub(super) fn advance(w: &World, cx: &mut SystemContext<'_>, player: Id, dt: f32) -> Result<bool> {
-    let Some(sim) = w.typed_component::<Simulation>(player, SIMULATION)? else {
+pub(super) fn targets(
+    bindings: &TransformBindings<'_>,
+    player: Id,
+    targets: &mut TransformTargets,
+) -> Result<()> {
+    if let Some(sim) = bindings.component::<Simulation>(player, SIMULATION)? {
+        targets.writes.push(sim.profile.actor);
+        targets
+            .writes
+            .extend(sim.profile.joints.iter().map(|j| j.entity));
+        let mut seen = BTreeSet::new();
+        for start in std::iter::once(&sim.profile.actor).chain(&sim.profile.colliders) {
+            let mut node = Some(*start);
+            while let Some(id) = node {
+                if !seen.insert(id) {
+                    break;
+                }
+                targets.reads.push(id);
+                node = bindings
+                    .world()
+                    .entities
+                    .get(&id)
+                    .and_then(|row| row.parent);
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn advance(cx: &mut SystemContext<'_>, player: Id, dt: f32) -> Result<bool> {
+    let Some(sim) = cx.component::<Simulation>(player, SIMULATION)? else {
         return Ok(false);
     };
     let mut sim = sim.into_owned();
@@ -286,32 +321,46 @@ pub(super) fn advance(w: &World, cx: &mut SystemContext<'_>, player: Id, dt: f32
     );
     let actor = sim.profile.actor;
     ensure!(
-        w.typed_component::<Id>(actor, OWNER)?.as_deref() == Some(&player),
+        cx.component::<Id>(actor, OWNER)?.as_deref() == Some(&player),
         "ragdoll root ownership mismatch"
     );
     if !cx.region_contact_ready(actor) || dt == 0. {
         return Ok(true);
     }
-    let e = w.entities.get(&actor).context("missing ragdoll root")?;
-    let external_delta = e.local.w_axis.truncate() - sim.root.translation;
+    let external_delta = cx
+        .local(actor)?
+        .context("missing ragdoll root")?
+        .w_axis
+        .truncate()
+        - sim.root.translation;
     for p in &mut sim.points {
         p.position += external_delta;
     }
-    let parent_inverse = e
-        .parent
-        .map(|p| model(w, p))
+    let world_model = |id| {
+        resolve_model(id, |node| {
+            Ok((
+                cx.local(node)?.context("missing ragdoll entity")?,
+                cx.parent(node)?,
+            ))
+        })
+    };
+    let parent_inverse = cx
+        .parent(actor)?
+        .map(&world_model)
         .transpose()?
         .unwrap_or(Mat4::IDENTITY)
         .inverse();
     let mut boxes = Vec::with_capacity(sim.profile.colliders.len());
     for &id in &sim.profile.colliders {
-        let Some(collider) = w.typed_component::<BoxCollider>(id, COLLIDER)? else {
+        let Some(collider) = cx.component::<BoxCollider>(id, COLLIDER)? else {
             continue;
         };
-        let Ok(m) = model(w, id) else {
+        let Ok(m) = world_model(id) else {
             continue;
         };
-        boxes.push(collider.box_transform(parent_inverse * m));
+        if let Some(surface) = ContactBox::new(collider.box_transform(parent_inverse * m)) {
+            boxes.push(surface);
+        }
     }
     let cfg = crate::config::simulation::physics();
     let steps = (dt * f32::from(cfg.limb_substep_hz)).ceil().max(1.) as usize;
@@ -339,7 +388,7 @@ pub(super) fn advance(w: &World, cx: &mut SystemContext<'_>, player: Id, dt: f32
             }
             for (p, joint) in sim.points.iter_mut().zip(&sim.profile.joints) {
                 for &surface in &boxes {
-                    push_out_of_box(&mut p.position, surface, joint.radius);
+                    surface.push(&mut p.position, joint.radius);
                 }
             }
         }

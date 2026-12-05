@@ -38,31 +38,11 @@ impl Trace {
             serde_json::json!({"packs":packs,"cells":cells,"placements":placements,"sector_cells":i.sector_cells(),
                 "visual_radius_m":i.visual_radius,"prefetch_margin_m":i.prefetch_margin})
         });
-        let crowd = engine
-            .residency
-            .as_ref()
-            .filter(|_| {
-                world.first_raw_component("lab.windward_reach").is_some()
-                    || world.first_raw_component("lab.highlands").is_some()
-            })
-            .map(|r| {
-                render_lab::experiments::windward::residents::census(
-                    world,
-                    r,
-                    engine.camera,
-                    f.extent,
-                )
-            });
+        let crowd = render_lab::experiments::inspect::population(engine, f.extent);
         let mut actors = Vec::new();
         for &id in world.entities.component_owners(CHARACTER_BODY) {
             let entity = &world.entities[&id];
-            let mut transform = entity.local;
-            let mut parent = entity.parent;
-            while let Some(p) = parent {
-                let e = &world.entities[&p];
-                transform = e.local * transform;
-                parent = e.parent;
-            }
+            let transform = world.world_transform(id)?;
             let resolved = world.resolved_motion(id)?;
             let mut actor = serde_json::json!({
                 "id":id,"name":entity.name,"position":transform.w_axis.truncate(),
@@ -88,13 +68,7 @@ impl Trace {
         {
             if let Some(body) = world.linear_body(id)? {
                 let e = &world.entities[&id];
-                let mut transform = e.local;
-                let mut parent = e.parent;
-                while let Some(p) = parent {
-                    let row = &world.entities[&p];
-                    transform = row.local * transform;
-                    parent = row.parent;
-                }
+                let transform = world.world_transform(id)?;
                 bodies.push(serde_json::json!({"id":id,"name":e.name,"parent":e.parent,
                     "position":transform.w_axis.truncate(),"velocity":body.momentum/body.mass,"support":body.support}));
             }
@@ -107,7 +81,7 @@ impl Trace {
                 "regions":engine.residency.as_ref().map(|r|r.counts()),"counters":f.counters,
                 "sector_cells":sector_cells,"layout":layout,"crowd":crowd,"initial_view":engine.initial_view,
                 "gpu_ms":p.gpu_span_ms,"gpu_pass_ms":gpu_pass_ms,"main_ms":p.main_ms,"extract_ms":p.extract_ms,
-                "build_ms":p.build_ms,"compile_ms":p.compile_ms,"rhi_prepare_ms":p.rhi_prepare_ms,
+                "build_ms":p.build_ms,"compile_ms":p.compile_ms,"rhi_prepare_ms":p.preparation.rhi_prepare_ms,
                 "readback_wall_ms":elapsed.as_secs_f64()*1000.,"submitted":p.submission_id,
                 "skipped":p.skipped_render_ticks,"table_upload_bytes":p.scene_table_upload_bytes,"updated_palettes":p.updated_palettes,
                 "stream_pool_bytes":f.memory.managed.stream_pool_bytes,

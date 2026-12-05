@@ -17,13 +17,15 @@ use std::{
 mod archive;
 mod catalog;
 mod coarse;
+mod io;
 mod lifecycle;
+mod pack;
 mod staging;
-use lifecycle::Activation;
 pub use lifecycle::PlacementState;
 mod origin;
 mod overlays;
 mod proxy_membership;
+mod publication;
 use proxy_membership::{ProxyMembership, key_bounds};
 mod prefab;
 pub use prefab::{PlacementLease, PrefabReferences, WeakPlacement, member_ref, placement_member};
@@ -319,8 +321,13 @@ pub struct ProxyMotion {
 impl World {
     /// Register a policy when building or restoring a world, before opening residency.
     pub fn register_proxy_motion(&mut self, policy: ProxyMotion) {
-        if !self.region_proxy_motion.iter().any(|p| p.key == policy.key) {
-            self.region_proxy_motion.push(policy);
+        if !self
+            .partition
+            .proxy_motion
+            .iter()
+            .any(|p| p.key == policy.key)
+        {
+            self.partition.proxy_motion.push(policy);
         }
     }
 }
@@ -448,6 +455,15 @@ impl SectorGrid {
         }
     }
 }
+struct PageInterest<'a> {
+    views: &'a [Vec3],
+    actors: &'a [Vec3],
+    wanted: &'a BTreeSet<usize>,
+    current_contact: &'a BTreeSet<usize>,
+    contact: &'a BTreeSet<usize>,
+    visual: &'a std::collections::HashSet<usize>,
+}
+
 pub struct Residency {
     policy: Regions,
     index: Arc<WorldIndex>,
@@ -462,10 +478,8 @@ pub struct Residency {
     predicted_views: Vec<Vec3>,
     predicted_contacts: Vec<Vec3>,
     origin: [i64; 2],
-    jobs: mpsc::SyncSender<Vec<(usize, Arc<archive::Region>)>>,
-    replies: mpsc::Receiver<(usize, Result<DecodedPage>)>,
-    pending: BTreeMap<usize, usize>,
-    failures: BTreeMap<usize, (Instant, anyhow::Error)>,
+    jobs: io::Loader<Vec<(usize, Arc<archive::Region>)>, DecodedPage>,
+    requests: staging::Requests,
     pages: BTreeMap<usize, DecodedPage>,
     proxy_pages: BTreeMap<usize, ProxyPage>,
     proxy_membership: ProxyMembership,
@@ -477,37 +491,58 @@ pub struct Residency {
     visible_cells: BTreeSet<[i64; 2]>,
 }
 fn unchanged_static(e: &Entity, orig: &Entity) -> bool {
-    e.local == orig.local
-        && e.parent == orig.parent
-        && e.name == orig.name
-        && e.skin_binding == orig.skin_binding
-        && e.instance.is_none()
-        && orig.instance.is_none()
-        && e.mesh.is_none()
-        && orig.mesh.is_none()
-        && e.geometry_assets.is_none()
-        && orig.geometry_assets.is_none()
-        && e.texture.is_none()
-        && orig.texture.is_none()
-        && e.gaussian_payload.is_none()
-        && orig.gaussian_payload.is_none()
-        && e.material.is_none()
-        && orig.material.is_none()
-        && e.light.is_none()
-        && orig.light.is_none()
-        && e.skin.is_none()
-        && orig.skin.is_none()
-        && e.animation.is_none()
-        && orig.animation.is_none()
-        && e.meshlets.is_none()
-        && orig.meshlets.is_none()
-        && e.hierarchy.is_none()
-        && orig.hierarchy.is_none()
-        && e.topology.is_none()
-        && orig.topology.is_none()
-        && e.plant.is_none()
-        && orig.plant.is_none()
-        && e.components == orig.components
+    fn same_asset<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+        match (a, b) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+    // Exhaustive: every new entity field must participate before skipping a durable comparison.
+    let Entity {
+        name,
+        parent,
+        local,
+        instance,
+        mesh,
+        surface_vertices,
+        geometry_assets,
+        texture,
+        texture_pages,
+        gaussian_payload,
+        material,
+        material_instance,
+        light,
+        skin,
+        skin_binding,
+        animation,
+        meshlets,
+        hierarchy,
+        topology,
+        plant,
+        components,
+    } = e;
+    name == &orig.name
+        && parent == &orig.parent
+        && local == &orig.local
+        && instance == &orig.instance
+        && same_asset(mesh, &orig.mesh)
+        && same_asset(surface_vertices, &orig.surface_vertices)
+        && same_asset(geometry_assets, &orig.geometry_assets)
+        && same_asset(texture, &orig.texture)
+        && same_asset(texture_pages, &orig.texture_pages)
+        && same_asset(gaussian_payload, &orig.gaussian_payload)
+        && material == &orig.material
+        && material_instance == &orig.material_instance
+        && light == &orig.light
+        && skin == &orig.skin
+        && skin_binding == &orig.skin_binding
+        && same_asset(animation, &orig.animation)
+        && same_asset(meshlets, &orig.meshlets)
+        && same_asset(hierarchy, &orig.hierarchy)
+        && same_asset(topology, &orig.topology)
+        && same_asset(plant, &orig.plant)
+        && components == &orig.components
 }
 
 fn changed(id: Id, row: &LiveRow, world: &World) -> Result<Option<Option<Override>>> {
@@ -549,18 +584,22 @@ fn changed(id: Id, row: &LiveRow, world: &World) -> Result<Option<Option<Overrid
 impl World {
     /// Current ownership, including a migrated placement whose simulated entity is dormant.
     pub fn region_actor_cell(&self, actor: Id) -> Option<[i64; 2]> {
-        self.region_actor_owners.get(&actor).copied().or_else(|| {
-            let delta = self.region_changes.records.get(&actor)?.as_ref()?;
-            self.regions
-                .as_ref()?
-                .is_actor(delta.prototype)
-                .then(|| absolute(delta.origin, tile(delta.entity.local.w_axis.truncate())))
-        })
+        self.partition
+            .actor_owners
+            .get(&actor)
+            .copied()
+            .or_else(|| {
+                let delta = self.region_changes.records.get(&actor)?.as_ref()?;
+                self.regions
+                    .as_ref()?
+                    .is_actor(delta.prototype)
+                    .then(|| absolute(delta.origin, tile(delta.entity.local.w_axis.truncate())))
+            })
     }
     /// Inspect live or dormant component state in its saved local frame, including its integer origin.
     /// Copies typed component values only when a caller requests a diagnostic snapshot.
     pub fn inspect_region_actor(&self, id: Id) -> Result<Option<([i64; 2], Entity)>> {
-        if let Some(live) = self.region_live.get(&id)
+        if let Some(live) = self.partition.live.get(&id)
             && self
                 .regions
                 .as_ref()
@@ -585,34 +624,40 @@ impl World {
             }))
     }
     pub fn active_region_actors(&self) -> impl Iterator<Item = Id> + '_ {
-        self.region_actor_owners
+        self.partition
+            .actor_owners
             .keys()
             .copied()
-            .filter(|id| self.region_live.contains_key(id))
+            .filter(|id| self.partition.live.contains_key(id))
     }
     pub fn live_actors_in_cell(&self, cell: [i64; 2]) -> impl Iterator<Item = Id> + '_ {
-        self.region_actor_members
+        self.partition
+            .actor_members
             .get(&cell)
             .into_iter()
             .flat_map(|ids| ids.iter().copied())
     }
     fn set_actor_cell(&mut self, id: Id, cell: Option<[i64; 2]>) -> bool {
-        let old = self.region_actor_owners.get(&id).copied();
+        let old = self.partition.actor_owners.get(&id).copied();
         if old == cell {
             return false;
         }
         if let Some(old) = old {
-            self.region_actor_owners.remove(&id);
-            if let Some(members) = self.region_actor_members.get_mut(&old) {
+            self.partition.actor_owners.remove(&id);
+            if let Some(members) = self.partition.actor_members.get_mut(&old) {
                 members.remove(&id);
                 if members.is_empty() {
-                    self.region_actor_members.remove(&old);
+                    self.partition.actor_members.remove(&old);
                 }
             }
         }
         if let Some(new) = cell {
-            self.region_actor_owners.insert(id, new);
-            self.region_actor_members.entry(new).or_default().insert(id);
+            self.partition.actor_owners.insert(id, new);
+            self.partition
+                .actor_members
+                .entry(new)
+                .or_default()
+                .insert(id);
         }
         old.is_some() && cell.is_some()
     }
@@ -620,14 +665,15 @@ impl World {
         absolute(self.region_origin, tile(position))
     }
     pub fn region_contact_ready(&self, actor: Id) -> bool {
-        !self.region_waiting
+        !self.partition.waiting
             && !self
-                .region_blocked
+                .partition
+                .blocked
                 .contains(&prefab::owner(actor).unwrap_or(actor))
     }
     pub(super) fn saved_region_changes(&self) -> Result<Changes> {
         let mut changes = (*self.region_changes).clone();
-        for (&id, live) in &self.region_live {
+        for (&id, live) in &self.partition.live {
             if let Some(value) = changed(id, live, self)? {
                 changes.insert(id, value);
             } else {
@@ -653,9 +699,10 @@ impl World {
 
             ensure!(
                 self.entities.keys().all(|id| *id < FIRST
-                    || self.region_live.contains_key(id)
-                    || prefab::owner(*id).is_some_and(|root| self.region_live.contains_key(&root))
-                    || self.visual_rows.contains(id)),
+                    || self.partition.live.contains_key(id)
+                    || prefab::owner(*id)
+                        .is_some_and(|root| self.partition.live.contains_key(&root))
+                    || self.partition.visual_rows.contains(id)),
                 "persistent entity overlaps placement ID range"
             );
             for (&id, v) in &self.region_changes.records {
@@ -704,7 +751,7 @@ impl Residency {
             && self.counts.missing_visual_sectors == 0
             && self.counts.partial_cells == 0
             && self.counts.uncovered_cells == 0
-            && !world.region_waiting
+            && !world.partition.waiting
             && traveler.is_none_or(|id| world.region_contact_ready(id))
     }
 
@@ -723,17 +770,8 @@ impl Residency {
             .map(|(i, p)| Ok((i, contact_shape(&p.entity)?)))
             .collect::<Result<_>>()?;
         let policy = settings::Settings::load()?.regions;
-        let (jobs, worker) =
-            mpsc::sync_channel::<Vec<(usize, Arc<archive::Region>)>>(policy.max_pending_pages);
-        let (out, replies) = mpsc::channel();
         let files = index.clone();
-        std::thread::Builder::new()
-            .name("lab-world-pages".into())
-            .spawn(move || {
-                for batch in worker {
-                    files.read_batch(batch, &out);
-                }
-            })?;
+        let jobs = io::Loader::new(move |batch, out| files.read_batch(batch, out))?;
         Ok(Some(Self {
             policy,
             catalog,
@@ -748,16 +786,11 @@ impl Residency {
             predicted_views: Vec::new(),
             predicted_contacts: Vec::new(),
             origin: world.region_origin,
-            coarse_stream: coarse::CoarseStream::open(
-                index.clone(),
-                policy.visual_pending_sectors,
-            )?,
-            scenery: visual::VisualStream::open(index.clone(), policy.visual_pending_sectors)?,
+            coarse_stream: coarse::CoarseStream::open(index.clone())?,
+            scenery: visual::VisualStream::open(index.clone())?,
             index,
             jobs,
-            replies,
-            pending: Default::default(),
-            failures: Default::default(),
+            requests: Default::default(),
             pages: Default::default(),
             proxy_pages: Default::default(),
             proxy_membership: Default::default(),
@@ -783,18 +816,21 @@ impl Residency {
     }
     /// Page digests and the last read error for currently wanted pages awaiting recovery.
     pub fn page_errors(&self) -> impl Iterator<Item = (&str, &anyhow::Error)> {
-        self.failures
+        self.requests
+            .failures
             .iter()
             .map(|(&id, (_, error))| (self.catalog.descriptors[&id].digest.as_str(), error))
             .chain(
                 self.catalog
-                    .errors
+                    .requests
+                    .failures
                     .iter()
                     .map(|(&i, (_, e))| (self.index.shards[i].key.as_str(), e)),
             )
             .chain(self.scenery.errors())
             .chain(
                 self.coarse_stream
+                    .requests
                     .failures
                     .iter()
                     .map(|(&i, (_, e))| (self.index.packages[i].key.as_str(), e)),
@@ -886,7 +922,7 @@ impl Residency {
     }
     /// Commit cell membership after movement, so position, ownership and the extracted frame agree.
     pub fn complete_actor_step(&mut self, world: &mut World) {
-        let ids: Vec<_> = world.region_actor_owners.keys().copied().collect();
+        let ids: Vec<_> = world.partition.actor_owners.keys().copied().collect();
         for id in ids {
             let cell = world
                 .entities
@@ -942,7 +978,7 @@ impl Residency {
         focus.extend(
             actors
                 .iter()
-                .filter(|(id, _)| !world.region_live.contains_key(id) || Some(*id) == controlled)
+                .filter(|(id, _)| !world.partition.live.contains_key(id) || Some(*id) == controlled)
                 .map(|p| p.1),
         );
         let mut dormant = Vec::new();
@@ -952,7 +988,7 @@ impl Residency {
         for &(id, p) in actors {
             migrations +=
                 usize::from(world.set_actor_cell(id, Some(absolute(self.origin, tile(p)))));
-            if world.region_live.contains_key(&id)
+            if world.partition.live.contains_key(&id)
                 && !focus.iter().any(|&v| distance2(v, p) <= retain * retain)
             {
                 dormant.push(id);
@@ -979,13 +1015,13 @@ impl Residency {
         self.previous = next;
         let sources: Vec<_> = keyed.iter().flat_map(|(_, s)| s.iter().copied()).collect();
         self.update(world, views, &sources, &keyed, &focus, Instant::now())?;
-        world.region_blocked.extend(
+        world.partition.blocked.extend(
             dormant
                 .into_iter()
                 .filter(|id| world.entities.contains_key(id)),
         );
         self.counts.actor_migrations = migrations;
-        self.counts.blocked_actors = world.region_blocked.len();
+        self.counts.blocked_actors = world.partition.blocked.len();
         Ok(())
     }
     /// Camera and simulation sources are independent. This operation never waits for disk or GPU.
@@ -1004,6 +1040,103 @@ impl Residency {
         self.predicted_contacts.clear();
         let focus: Vec<_> = views.iter().chain(actors).copied().collect();
         self.update(world, views, actors, &[], &focus, now)
+    }
+    fn service_pages(
+        &mut self,
+        interest: PageInterest<'_>,
+        now: Instant,
+    ) -> Result<(usize, usize, usize)> {
+        let PageInterest {
+            views,
+            actors,
+            wanted,
+            current_contact,
+            contact,
+            visual,
+        } = interest;
+        let (mut pages_published, mut published_bytes) = (0, 0);
+        self.requests.failures.retain(|id, _| wanted.contains(id));
+        for (id, result) in self.jobs.replies.try_iter() {
+            self.requests.complete(&mut self.staging, id);
+            if wanted.contains(&id) {
+                match result {
+                    Ok(rows) => {
+                        pages_published += 1;
+                        published_bytes += rows.bytes();
+                        self.requests.failures.remove(&id);
+                        self.pages.insert(id, rows);
+                    }
+                    Err(error) => {
+                        self.requests.failures.insert(
+                            id,
+                            (
+                                now.checked_add(Duration::from_millis(self.policy.retry_ms))
+                                    .context("region retry deadline overflow")?,
+                                error,
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        self.pages.retain(|k, _| wanted.contains(k));
+        // A cold view fills from its nearest cells first. Already resident prefetch pages
+        // become drawable when the view moves without another file read.
+        let mut requests: Vec<_> = wanted
+            .iter()
+            .copied()
+            .filter(|i| !self.pages.contains_key(i) && self.requests.eligible(*i, now))
+            .collect();
+        requests.sort_by_cached_key(|&i| {
+            let center = cell_offset(self.catalog.descriptors[&i].tile, self.origin)
+                + Vec3::new(CELL / 2., 0., CELL / 2.);
+            let interactive = contact.contains(&i);
+            let d = (if interactive { actors } else { views })
+                .iter()
+                .map(|p| distance2(*p, center))
+                .fold(f32::INFINITY, f32::min);
+            (
+                !current_contact.contains(&i),
+                !interactive,
+                !visual.contains(&i),
+                d.to_bits(),
+            )
+        });
+        let mut jobs: [Vec<_>; 3] = Default::default();
+        for id in requests {
+            if self.requests.pending.len() >= self.policy.max_pending_pages {
+                break;
+            }
+            let r = &self.catalog.descriptors[&id];
+            let bytes = r.decode_bytes(&self.index)?;
+            if self
+                .requests
+                .admit(&mut self.staging, id, bytes, now, self.policy.retry_ms)
+            {
+                let rank = if contact.contains(&id) {
+                    0
+                } else if visual.contains(&id) {
+                    1
+                } else {
+                    2
+                };
+                jobs[rank].push((id, r.clone()));
+            }
+        }
+        let pages_dispatched = jobs.iter().map(Vec::len).sum();
+        for (priority, batch) in [
+            io::Priority::Contact,
+            io::Priority::Visible,
+            io::Priority::Fine,
+        ]
+        .into_iter()
+        .zip(jobs)
+        {
+            if !batch.is_empty() {
+                self.jobs.submit(priority, batch);
+            }
+        }
+        Ok((pages_published, published_bytes, pages_dispatched))
     }
     fn update(
         &mut self,
@@ -1079,7 +1212,7 @@ impl Residency {
             reach,
         );
         let mut changed_cells = BTreeSet::new();
-        for (&id, live) in &world.region_live {
+        for (&id, live) in &world.partition.live {
             if self.index.is_actor(live.prototype) {
                 continue;
             }
@@ -1133,7 +1266,7 @@ impl Residency {
                 .map(cell_distance)
                 .fold(f32::INFINITY, f32::min);
             let in_view = dist <= self.index.visual_radius * self.index.visual_radius;
-            let fine = !r.has_coarse || dirty(&r.tile) || self.coarse_stream.failed(r.tile);
+            let fine = r.coarse.is_none() || dirty(&r.tile) || self.coarse_stream.failed(r.tile);
             let selected = fine || dist <= detail_radius * detail_radius;
             if in_view {
                 visible_cells.insert(r.tile);
@@ -1169,7 +1302,7 @@ impl Residency {
         for i in &npc_pages {
             if let Some(rows) = self.pages.get(i) {
                 for row in rows.iter() {
-                    if !world.region_live.contains_key(&row.id())
+                    if !world.partition.live.contains_key(&row.id())
                         && !world.region_changes.records.contains_key(&row.id())
                     {
                         let p = row.model(self.origin).w_axis.truncate();
@@ -1190,7 +1323,7 @@ impl Residency {
             self.policy.actor_radius + self.policy.contact_prefetch_m,
             self.origin,
         ) {
-            if !world.region_live.contains_key(&id)
+            if !world.partition.live.contains_key(&id)
                 && let Some(d) = &world.region_changes.records[&id]
                 && self.index.is_actor(d.prototype)
             {
@@ -1218,242 +1351,27 @@ impl Residency {
             .chain(npc_pages.iter().copied())
             .collect();
         let contact_interest = lap();
-        let (mut pages_published, mut published_bytes) = (0, 0);
-        self.failures.retain(|id, _| wanted.contains(id));
-        for (id, result) in self.replies.try_iter() {
-            self.staging.release(self.pending.remove(&id).unwrap());
-            if wanted.contains(&id) {
-                match result {
-                    Ok(rows) => {
-                        pages_published += 1;
-                        published_bytes += rows.bytes();
-                        self.failures.remove(&id);
-                        self.pages.insert(id, rows);
-                    }
-                    Err(error) => {
-                        self.failures.insert(
-                            id,
-                            (
-                                now.checked_add(Duration::from_millis(self.policy.retry_ms))
-                                    .context("region retry deadline overflow")?,
-                                error,
-                            ),
-                        );
-                    }
-                }
-            }
-        }
-        self.pages.retain(|k, _| wanted.contains(k));
-        // A cold view fills from its nearest cells first. Already resident prefetch pages
-        // become drawable when the view moves without another file read.
-        let mut requests: Vec<_> = wanted
-            .iter()
-            .copied()
-            .filter(|i| !self.pages.contains_key(i) && !self.pending.contains_key(i))
-            .filter(|i| self.failures.get(i).is_none_or(|(retry, _)| *retry <= now))
-            .collect();
-        requests.sort_by_cached_key(|&i| {
-            let center = cell_offset(self.catalog.descriptors[&i].tile, self.origin)
-                + Vec3::new(CELL / 2., 0., CELL / 2.);
-            let interactive = contact.contains(&i);
-            let d = (if interactive { actors } else { views })
-                .iter()
-                .map(|p| distance2(*p, center))
-                .fold(f32::INFINITY, f32::min);
-            (
-                !current_contact.contains(&i),
-                !interactive,
-                !visual.contains(&i),
-                d.to_bits(),
-            )
-        });
-        let mut jobs = Vec::new();
-        for id in requests {
-            if self.pending.len() >= self.policy.max_pending_pages {
-                break;
-            }
-            let r = &self.catalog.descriptors[&id];
-            let bytes = r.decode_bytes(&self.index)?;
-            match self.staging.reserve(bytes) {
-                Ok(true) => {
-                    self.pending.insert(id, bytes);
-                    jobs.push((id, r.clone()));
-                }
-                Ok(false) => continue,
-                Err(e) => {
-                    self.failures
-                        .insert(id, (now + Duration::from_millis(self.policy.retry_ms), e));
-                }
-            }
-        }
-        let mut pages_dispatched = jobs.len();
-        if !jobs.is_empty()
-            && let Err(e) = self.jobs.try_send(jobs)
-        {
-            match e {
-                mpsc::TrySendError::Disconnected(_) => anyhow::bail!("world loader stopped"),
-                mpsc::TrySendError::Full(batch) => {
-                    pages_dispatched = 0;
-                    for (id, _) in batch {
-                        self.staging.release(self.pending.remove(&id).unwrap());
-                    }
-                }
-            }
-        }
+        let (pages_published, published_bytes, pages_dispatched) = self.service_pages(
+            PageInterest {
+                views,
+                actors,
+                wanted: &wanted,
+                current_contact: &current_contact,
+                contact: &contact,
+                visual: &visual,
+            },
+            now,
+        )?;
         let page_io = lap();
-        let near = |model: Mat4, shape, r: f32| {
-            let b = footprint(shape, model);
-            actors.iter().any(|&a| intersects(b, a, r))
-        };
-        let keep = |model: Mat4, proto: u32, shape, r: f32| {
-            if self.index.is_actor(proto) {
-                let radius = self.policy.actor_radius + r - self.policy.activate_radius;
-                focus
-                    .iter()
-                    .any(|&p| distance2(model.w_axis.truncate(), p) <= radius * radius)
-            } else {
-                near(model, shape, r)
-            }
-        };
-        let mut required = Vec::new();
+        let start = Instant::now();
+        let lifecycle::Candidates {
+            mut required,
+            departing,
+            spawn,
+            requested_activations,
+        } = self.activation_candidates(world, actors, focus, npc_pages)?;
         let spawn_cap = self.policy.rows_per_tick;
         let mut spawn_budget = spawn_cap;
-        let start = Instant::now();
-        let mut departing = Vec::new();
-        for (&id, live) in &world.region_live {
-            if world.entities.get(&id).is_none_or(|e| {
-                !keep(
-                    e.local,
-                    live.prototype,
-                    live.shape,
-                    self.policy.retain_radius,
-                )
-            }) {
-                departing.push(id);
-            }
-        }
-        let mut spawn = Vec::new();
-        let mut requested_activations = 0;
-        let mut close = self.contact_pages(actors, self.policy.activate_radius);
-        close.extend(npc_pages);
-        for i in close {
-            let Some(rows) = self.pages.get(&i) else {
-                continue;
-            };
-            for row in rows.iter() {
-                let id = row.id();
-                let model = row.model(self.origin);
-                let local = self.catalog.descriptors[&i]
-                    .local_templates
-                    .get(&row.prototype);
-                let prototype = self
-                    .index
-                    .shared(row.prototype)
-                    .or_else(|| local.map(|p| &p.template))
-                    .context("missing placement template")?;
-                let shape = local
-                    .map(|p| p.shape)
-                    .or_else(|| self.shapes.get(&row.prototype).copied())
-                    .flatten();
-                if !prototype.interactive
-                    || world.region_changes.records.contains_key(&id)
-                    || !keep(model, row.prototype, shape, self.policy.activate_radius)
-                {
-                    continue;
-                }
-                if !regional_actor(prototype) || near(model, shape, self.policy.activate_radius) {
-                    required.push((id, footprint(shape, model)));
-                }
-                if !world.region_live.contains_key(&id) {
-                    requested_activations += 1;
-                    if spawn.len() == spawn_cap {
-                        continue;
-                    }
-                    let mut e = prototype.entity.clone();
-                    if let Some(field) = rows.fields.get(&row.prototype) {
-                        e.components.insert(
-                            crate::physics::HEIGHTFIELD.into(),
-                            serde_json::to_value(field)?,
-                        );
-                    }
-                    let shift = e.local.w_axis.truncate() - model.w_axis.truncate();
-                    e.local = model;
-                    spawn.push(Activation {
-                        id,
-                        prototype: row.prototype,
-                        entity: e.clone(),
-                        original: e,
-                        shift,
-                        fresh: true,
-                    });
-                }
-            }
-        }
-        let mut nearby =
-            world
-                .region_changes
-                .near(actors, self.policy.activate_radius, self.origin);
-        nearby.extend(
-            world
-                .region_changes
-                .near(focus, self.policy.actor_radius, self.origin)
-                .into_iter()
-                .filter(|id| {
-                    world.region_changes.records[id]
-                        .as_ref()
-                        .is_some_and(|d| self.index.is_actor(d.prototype))
-                }),
-        );
-        for id in nearby {
-            let Some(d) = &world.region_changes.records[&id] else {
-                continue;
-            };
-            let shift = cell_offset(self.origin, d.origin);
-            let rebase = Mat4::from_translation(-shift);
-            let model = rebase * d.entity.local;
-            let bounds = footprint(
-                world.region_changes.shapes.get(&id).copied().flatten(),
-                model,
-            );
-            let interactive = actors
-                .iter()
-                .any(|&a| intersects(bounds, a, self.policy.activate_radius));
-            let wanted = if self.index.is_actor(d.prototype) {
-                keep(
-                    model,
-                    d.prototype,
-                    world.region_changes.shapes.get(&id).copied().flatten(),
-                    self.policy.activate_radius,
-                )
-            } else {
-                interactive
-            };
-            if world.region_live.contains_key(&id) || !wanted {
-                continue;
-            }
-            required.push((id, bounds));
-            requested_activations += 1;
-            if spawn.len() < spawn_cap {
-                let mut original = d
-                    .contact_original
-                    .as_ref()
-                    .or_else(|| self.index.shared(d.prototype).map(|p| &p.entity))
-                    .context("missing original contact prototype")?
-                    .clone();
-                original.local = rebase * d.authored;
-                let mut entity = d.entity.clone();
-                entity.local = model;
-                spawn.push(Activation {
-                    id,
-                    prototype: d.prototype,
-                    entity,
-                    original,
-                    shift,
-                    fresh: false,
-                });
-            }
-        }
-
         let candidates = lap();
         let mut just_activated = BTreeSet::new();
         for activation in spawn {
@@ -1483,7 +1401,7 @@ impl Residency {
             demote_budget -= 1;
         }
         let hibernate = lap();
-        required.retain(|(id, _)| !world.region_live.contains_key(id));
+        required.retain(|(id, _)| !world.partition.live.contains_key(id));
         let missing_contact: Vec<_> = contact
             .iter()
             .filter(|i| !self.pages.contains_key(i))
@@ -1508,10 +1426,10 @@ impl Residency {
                         .all(|&p| !intersects(r.bounds, p - offset, self.policy.activate_radius))
                 })
         };
-        world.region_blocked.clear();
-        world.region_waiting = keyed.is_empty() && !ready(required_sources);
+        world.partition.blocked.clear();
+        world.partition.waiting = keyed.is_empty() && !ready(required_sources);
         let tracked: BTreeSet<_> = keyed.iter().map(|(id, _)| *id).collect();
-        for (&id, live) in &world.region_live {
+        for (&id, live) in &world.partition.live {
             if self.index.is_actor(live.prototype) && !tracked.contains(&id) && {
                 let pos = world.entities[&id].local.w_axis.truncate();
                 (just_activated.contains(&id) && !prepared_actors.contains(&id))
@@ -1527,354 +1445,36 @@ impl Residency {
                         .iter()
                         .any(|i| !self.pages.contains_key(i))
             } {
-                world.region_blocked.insert(id);
+                world.partition.blocked.insert(id);
             }
         }
         for (id, sources) in keyed {
             if !ready(sources) {
-                world.region_blocked.insert(*id);
+                world.partition.blocked.insert(*id);
             }
         }
         let readiness = lap();
-        let mut missing_visual = 0;
-        let mut coarse = BTreeSet::new();
-        let mut fine_pages = BTreeSet::new();
-        let motions = &world.region_proxy_motion;
-        let now_s = world.time_seconds();
-        let simulation_radius =
-            self.policy.actor_radius + self.policy.retain_radius - self.policy.activate_radius;
-        let sample = |mut p: Proxy, policy: ProxyMotion| {
-            let origin = p.model.w_axis.truncate();
-            let distance = focus
-                .iter()
-                .map(|at| distance2(*at, origin))
-                .fold(f32::INFINITY, f32::min)
-                .sqrt();
-            if distance > simulation_radius {
-                (policy.sample)(&mut p, now_s, distance - simulation_radius);
-            }
-            p
-        };
-        let sample_dormant = |p: Proxy| {
-            motions
-                .iter()
-                .find(|m| (m.accepts)(p.mesh))
-                .map_or(p, |&m| sample(p, m))
-        };
-        let (mut detailed_cells, mut partial_cells, mut uncovered_cells) = (0, 0, 0);
-        let mut holes = Vec::new();
-        for (slot, selected) in visible {
-            let cell = &self.catalog.view_cells[slot];
-            let pages = &self.catalog.view_pages[cell.pages.clone()];
-            let ready = pages.iter().filter(|i| self.pages.contains_key(i)).count();
-            if selected {
-                missing_visual += pages.len() - ready;
-            }
-            let tile = cell.tile;
-            if (!selected || ready != pages.len())
-                && !world.region_dirty_cells.contains(&tile)
-                && !world.region_changes.displaced.contains_key(&tile)
-                && !changed_cells.contains(&tile)
-                && self.coarse_stream.available(cell.coarse)
-            {
-                coarse.insert(tile);
-                continue;
-            }
-            if selected {
-                fine_pages.extend(pages.iter().copied());
-            }
-            if ready != pages.len()
-                && !world.region_dirty_cells.contains(&tile)
-                && !world.region_changes.displaced.contains_key(&tile)
-            {
-                let [x, z] = tile;
-                if let (Ok(x), Ok(z)) = (
-                    i32::try_from(i128::from(x) - i128::from(self.origin[0])),
-                    i32::try_from(i128::from(z) - i128::from(self.origin[1])),
-                ) {
-                    holes.push([x, z]);
-                }
-            }
-            if ready == pages.len() {
-                detailed_cells += 1;
-            } else if ready == 0 {
-                uncovered_cells += 1;
-            } else {
-                partial_cells += 1;
-            }
-        }
-        let before_coarse = self.coarse_pages.len();
-        self.coarse_pages.retain(|t, _| coarse.contains(t));
-        let mut coarse_rebuild = before_coarse != self.coarse_pages.len();
-        let (next_membership, full_check, changed_ids) = self.proxy_membership.changes(world);
-        let mut proxy_pages_checked = 0;
-        for &tile in &coarse {
-            if self
-                .coarse_pages
-                .get(&tile)
-                .is_some_and(|p| !p.needs_membership_check(full_check, &changed_ids))
-            {
-                continue;
-            }
-            proxy_pages_checked += 1;
-            let (first, rows) = self.coarse_stream.rows(tile);
-            let omitted_coarse = |id: Id, key_present: bool| {
-                key_present
-                    && (world.region_changes.records.get(&id).is_some_and(|delta| {
-                        delta
-                            .as_ref()
-                            .is_none_or(|d| self.index.is_actor(d.prototype))
-                    }) || world.region_live.get(&id).is_some_and(|live| {
-                        self.index.is_actor(live.prototype)
-                            || world
-                                .entities
-                                .get(&id)
-                                .is_some_and(|e| e.instance.is_some())
-                    }))
-            };
-            let mut omitted: Vec<_> = rows
-                .iter()
-                .enumerate()
-                .filter_map(|(n, proxy)| {
-                    let id = proxy
-                        .key
-                        .map_or((1u64 << 63) + (first + n) as u64, |key| FIRST + key);
-                    omitted_coarse(id, proxy.key.is_some()).then_some(id)
-                })
-                .collect();
-            omitted.sort_unstable();
-            if self
-                .coarse_pages
-                .get(&tile)
-                .is_some_and(|p| p.omitted == omitted)
-            {
-                continue;
-            }
-            let interest_cell = Some([0.; 2]);
-            let mut proxies = Vec::new();
-            let mut animated = Vec::new();
-            for (n, proxy) in rows.iter().enumerate() {
-                let id = proxy
-                    .key
-                    .map_or((1u64 << 63) + (first + n) as u64, |key| FIRST + key);
-                if omitted.binary_search(&id).is_ok() {
-                    continue;
-                }
-                let p = Proxy {
-                    appearance: Default::default(),
-                    interest_cell,
-                    id,
-                    mesh: proxy.mesh,
-                    model: proxy.local,
-                };
-                if let Some(&motion) = motions.iter().find(|m| (m.accepts)(p.mesh)) {
-                    animated.push((p, motion));
-                } else {
-                    proxies.push(p);
-                }
-            }
-            self.coarse_pages.insert(
-                tile,
-                ProxyPage {
-                    keys: key_bounds(rows.iter().filter_map(|p| p.key.map(|key| FIRST + key))),
-                    omitted,
-                    rows: ProxyBlock::new(tile, proxies),
-                    animated,
-                },
-            );
-            coarse_rebuild = true;
-        }
-        let before = self.proxy_pages.len();
-        self.proxy_pages.retain(|i, _| fine_pages.contains(i));
-        let mut rebuild = coarse_rebuild || before != self.proxy_pages.len();
-        for i in fine_pages {
-            let Some(rows) = self.pages.get(&i) else {
-                continue;
-            };
-            if self
-                .proxy_pages
-                .get(&i)
-                .is_some_and(|p| !p.needs_membership_check(full_check, &changed_ids))
-            {
-                continue;
-            }
-            proxy_pages_checked += 1;
-            let omitted: Vec<_> = rows
-                .iter()
-                .map(Placement::id)
-                .filter(|id| {
-                    world.region_changes.records.contains_key(id)
-                        || world.region_live.contains_key(id)
-                })
-                .collect();
-            if self
-                .proxy_pages
-                .get(&i)
-                .is_some_and(|p| p.omitted == omitted)
-            {
-                continue;
-            }
-            let tile = self.catalog.descriptors[&i].tile;
-            let interest_cell = self.index.has_coarse(tile).then_some([0.; 2]);
-            let mut proxies = Vec::new();
-            let mut animated = Vec::new();
-            for row in rows.iter() {
-                let id = row.id();
-                if world.region_changes.records.contains_key(&id)
-                    || world.region_live.contains_key(&id)
-                {
-                    continue;
-                }
-                let local = row.model(tile);
-                let p = Proxy {
-                    appearance: self
-                        .index
-                        .shared(row.prototype)
-                        .and_then(|p| p.entity.instance.as_ref())
-                        .map(|i| i.appearance)
-                        .unwrap_or_default(),
-                    interest_cell,
-                    id,
-                    mesh: self
-                        .index
-                        .shared(row.prototype)
-                        .context("missing visual prototype")?
-                        .mesh,
-                    model: local,
-                };
-                if let Some(&motion) = motions.iter().find(|m| (m.accepts)(p.mesh)) {
-                    animated.push((p, motion));
-                } else {
-                    proxies.push(p);
-                }
-            }
-            self.proxy_pages.insert(
-                i,
-                ProxyPage {
-                    keys: key_bounds(rows.iter().map(Placement::id)),
-                    omitted,
-                    rows: ProxyBlock::new(tile, proxies),
-                    animated,
-                },
-            );
-            rebuild = true;
-        }
-        let proxy_pages = lap();
-        let dynamic_proxy =
-            |id: Id, prototype: u32, model: Mat4, mesh: Option<Id>, entity: &Entity| {
-                if self.index.shared(prototype)?.contact_only() {
-                    return None;
-                }
-                let pos = model.w_axis.truncate();
-                let cell = absolute(self.origin, tile(pos));
-                let actor = self.index.is_actor(prototype);
-                if !actor && coarse.contains(&cell) {
-                    return None;
-                }
-                let interest_cell = (!actor && self.index.has_coarse(cell)).then(|| {
-                    let c = cell_offset(cell, self.origin);
-                    [c.x, c.z]
-                });
-                let p = Proxy {
-                    appearance: entity
-                        .instance
-                        .as_ref()
-                        .map(|i| i.appearance)
-                        .unwrap_or_default(),
-                    id,
-                    mesh: mesh.unwrap_or(self.index.shared(prototype)?.mesh),
-                    model,
-                    interest_cell,
-                };
-                views
-                    .iter()
-                    .any(|&eye| p.visible_from(eye, self.index.visual_radius))
-                    .then_some(p)
-            };
-        let mut overrides: Vec<_> = world
-            .region_changes
-            .near(views, self.index.visual_radius + CELL, self.origin)
-            .into_iter()
-            .filter_map(|id| {
-                if world.region_live.contains_key(&id) {
-                    return None;
-                }
-                let d = world.region_changes.records[&id].as_ref()?;
-                let model =
-                    Mat4::from_translation(cell_offset(d.origin, self.origin)) * d.entity.local;
-                dynamic_proxy(
-                    id,
-                    d.prototype,
-                    model,
-                    d.entity.components.get(PROXY_MESH).and_then(|m| m.as_u64()),
-                    &d.entity,
-                )
-                .map(sample_dormant)
-            })
-            .collect();
-        for page in self.proxy_pages.values().chain(self.coarse_pages.values()) {
-            let offset = cell_offset(page.rows.cell, self.origin);
-            overrides.extend(
-                page.animated
-                    .iter()
-                    .map(|&(p, m)| sample(p.translated(offset), m)),
-            );
-        }
-        for (&id, row) in &world.region_live {
-            if let Some(e) = world.entities.get(&id)
-                && e.instance.is_none()
-                && let Some(proxy) = dynamic_proxy(
-                    id,
-                    row.prototype,
-                    e.local,
-                    world.raw_component(id, PROXY_MESH).and_then(|m| m.as_u64()),
-                    e,
-                )
-            {
-                overrides.push(proxy);
-            }
-        }
-        if self.overrides[..] != overrides[..]
-            || (!overrides.is_empty() && self.overrides.cell != self.origin)
-        {
-            self.overrides = ProxyBlock::new(self.origin, overrides);
-            rebuild = true;
-        }
-        if rebuild {
-            self.publish_proxy_blocks();
-        }
-        self.proxy_membership = next_membership;
-        let proxy_motion = lap();
-        if !self.catalog.missing.is_empty() {
-            for &eye in views {
-                visit(eye, self.index.visual_radius, self.origin, |cell| {
-                    let p = cell_offset(cell, self.origin);
-                    if !visible_cells.contains(&cell)
-                        && !world.region_dirty_cells.contains(&cell)
-                        && !world.region_changes.displaced.contains_key(&cell)
-                        && !changed_cells.contains(&cell)
-                        && !self.catalog.ready(
-                            &self.index,
-                            self.origin,
-                            p + Vec3::new(CELL / 2., 0., CELL / 2.),
-                            CELL,
-                        )
-                        && let (Ok(x), Ok(z)) = (
-                            i32::try_from(i128::from(cell[0]) - i128::from(self.origin[0])),
-                            i32::try_from(i128::from(cell[1]) - i128::from(self.origin[1])),
-                        )
-                    {
-                        holes.push([x, z]);
-                    }
-                });
-            }
-            holes.sort_unstable();
-            holes.dedup();
-        }
-        if self.coverage_holes.as_ref() != holes {
-            self.coverage_holes = holes.into();
-        }
-        let coverage = lap();
+        let publication::Report {
+            missing_visual,
+            detailed_cells,
+            partial_cells,
+            uncovered_cells,
+            coarse_cells,
+            proxy_pages_checked,
+            proxy_pages,
+            proxy_motion,
+            coverage,
+        } = self.publish_proxies(
+            world,
+            publication::Interest {
+                views,
+                focus,
+                visible,
+                visible_cells: &visible_cells,
+                changed_cells: &changed_cells,
+            },
+            &mut lap,
+        )?;
         let scenery = self
             .scenery
             .advance(world, views, now, &self.policy, &mut self.staging)?;
@@ -1933,19 +1533,19 @@ impl Residency {
             pages_published,
             published_bytes,
             actor_migrations: 0,
-            blocked_actors: world.region_blocked.len(),
-            coarse_cells: coarse.len(),
+            blocked_actors: world.partition.blocked.len(),
+            coarse_cells,
             pages: self.pages.len(),
-            pending: self.catalog.pending.len()
-                + self.pending.len()
+            pending: self.catalog.requests.pending.len()
+                + self.requests.pending.len()
                 + scenery.pending
-                + self.coarse_stream.pending.len(),
-            failed_pages: self.catalog.errors.len()
-                + self.failures.len()
+                + self.coarse_stream.requests.pending.len(),
+            failed_pages: self.catalog.requests.failures.len()
+                + self.requests.failures.len()
                 + scenery.failures
-                + self.coarse_stream.failures.len(),
+                + self.coarse_stream.requests.failures.len(),
             missing_visual,
-            active: world.region_live.len(),
+            active: world.partition.live.len(),
             proxies: self.proxies.iter().map(|p| p.len()).sum(),
             payload_bytes: self.pages.values().map(DecodedPage::bytes).sum(),
         };

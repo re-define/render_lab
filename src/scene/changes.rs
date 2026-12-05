@@ -46,17 +46,6 @@ impl LocalPose {
         }
         Ok(Self(transforms))
     }
-    pub(crate) fn previous(&self, world: &World) -> Self {
-        // Capture only the first pre-image per entity so duplicate joint writes roll back to the initial value.
-        let mut seen = HashSet::with_capacity(self.0.len());
-        Self(
-            self.0
-                .iter()
-                .filter(|(id, _)| seen.insert(*id))
-                .filter_map(|(id, _)| world.entities.get(id).map(|e| (*id, e.local)))
-                .collect(),
-        )
-    }
     /// Preserve input order for duplicate joints. An earlier structural edit may have removed a row.
     pub fn apply(self, world: &mut World) {
         for (id, local) in self.0 {
@@ -234,7 +223,7 @@ impl Journal {
 #[derive(Default, Deserialize)]
 #[serde(transparent)]
 pub struct Entities {
-    pub(crate) rows: Arc<BTreeMap<Id, Entity>>,
+    pub(crate) rows: Arc<super::EntityRows>,
     #[serde(skip)]
     pub(crate) pool: TypedPool,
     #[serde(skip)]
@@ -270,14 +259,14 @@ impl Clone for Entities {
     }
 }
 impl Deref for Entities {
-    type Target = BTreeMap<Id, Entity>;
+    type Target = super::EntityRows;
     fn deref(&self) -> &Self::Target {
         &self.rows
     }
 }
 impl<'a> IntoIterator for &'a Entities {
     type Item = (&'a Id, &'a Entity);
-    type IntoIter = std::collections::btree_map::Iter<'a, Id, Entity>;
+    type IntoIter = super::entity_rows::RowIter<'a>;
     fn into_iter(self) -> Self::IntoIter {
         self.rows.iter()
     }
@@ -322,7 +311,7 @@ impl Entities {
         self.pool.export_into(id, &mut row.components)?;
         Ok(Some(row))
     }
-    fn set_local_if_present(&mut self, id: Id, local: Mat4) -> Option<()> {
+    pub(crate) fn set_local_if_present(&mut self, id: Id, local: Mat4) -> Option<()> {
         if self.rows.get(&id)?.local == local {
             return Some(());
         }
@@ -522,7 +511,7 @@ impl Entities {
             .is_some_and(|e| e.components.contains_key(key))
             && let Some(e) = Arc::make_mut(&mut self.rows).get_mut(&id)
         {
-            removed_raw = e.components.remove(key).is_some();
+            removed_raw = e.components.discard(key);
         }
         if removed_raw {
             self.clear_raw_owners();
@@ -540,24 +529,48 @@ impl Entities {
         crate::physics::COLLIDER,
     ];
     pub(crate) fn plain_leaf(e: &Entity) -> bool {
-        (e.instance.is_some()
-            || e.light.is_some()
-            || e.components.contains_key(crate::physics::COLLIDER))
-            && e.components
+        let Entity {
+            name: _,
+            parent: _,
+            local: _,
+            instance,
+            mesh,
+            surface_vertices,
+            geometry_assets,
+            texture,
+            texture_pages,
+            gaussian_payload,
+            material,
+            material_instance,
+            light,
+            skin,
+            skin_binding,
+            animation,
+            meshlets,
+            hierarchy,
+            topology,
+            plant,
+            components,
+        } = e;
+        (instance.is_some() || light.is_some() || components.contains_key(crate::physics::COLLIDER))
+            && components
                 .keys()
                 .all(|k| Self::LEAF_SIMULATION_KEYS.contains(&k.as_str()))
-            && e.mesh.is_none()
-            && e.geometry_assets.is_none()
-            && e.skin.is_none()
-            && e.skin_binding.is_none()
-            && e.texture.is_none()
-            && !e.has_material()
-            && e.gaussian_payload.is_none()
-            && e.animation.is_none()
-            && e.meshlets.is_none()
-            && e.hierarchy.is_none()
-            && e.topology.is_none()
-            && e.plant.is_none()
+            && mesh.is_none()
+            && surface_vertices.is_none()
+            && geometry_assets.is_none()
+            && skin.is_none()
+            && skin_binding.is_none()
+            && texture.is_none()
+            && texture_pages.is_none()
+            && material.is_none()
+            && material_instance.is_none()
+            && gaussian_payload.is_none()
+            && animation.is_none()
+            && meshlets.is_none()
+            && hierarchy.is_none()
+            && topology.is_none()
+            && plant.is_none()
     }
     pub(super) fn touch_proxy(&mut self, id: Id) {
         if (regions::FIRST..1u64 << 63).contains(&id) {
@@ -642,7 +655,7 @@ impl Entities {
         self.structure_changed(*id, Some(&row));
         Some(row)
     }
-    fn editable_rows(&mut self) -> &mut BTreeMap<Id, Entity> {
+    fn editable_rows(&mut self) -> &mut super::EntityRows {
         self.hierarchy_revision = self.hierarchy_revision.wrapping_add(1);
         self.raw_owners.take();
         self.mixed_owners.take();
@@ -652,10 +665,10 @@ impl Entities {
         self.pool.demote_all(rows);
         rows
     }
-    pub fn values_mut(&mut self) -> std::collections::btree_map::ValuesMut<'_, Id, Entity> {
-        self.editable_rows().values_mut()
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut Entity> {
+        self.editable_rows().iter_mut().map(|(_, row)| row)
     }
-    pub fn iter_mut(&mut self) -> std::collections::btree_map::IterMut<'_, Id, Entity> {
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&Id, &mut Entity)> {
         self.editable_rows().iter_mut()
     }
     pub fn retain(&mut self, keep: impl FnMut(&Id, &mut Entity) -> bool) {
@@ -683,18 +696,10 @@ impl World {
     pub fn set_light_instance(&mut self, id: Id, light: Light, local: Mat4) -> Result<()> {
         let entity = self.entities.get(&id).context("missing light entity")?;
         let old = entity.light.context("entity has no light")?;
-        let mut parent = entity.parent;
-        let mut chain = Vec::new();
-        while let Some(next) = parent {
-            ensure!(
-                chain.len() < self.entities.len(),
-                "cycle in light hierarchy"
-            );
-            let ancestor = self.entities.get(&next).context("missing light parent")?;
-            chain.push(ancestor.local);
-            parent = ancestor.parent;
-        }
-        light.validate(chain.into_iter().rev().fold(Mat4::IDENTITY, |m, t| m * t) * local)?;
+        let parent_model = entity
+            .parent
+            .map_or(Ok(Mat4::IDENTITY), |p| self.world_transform(p))?;
+        light.validate(parent_model * local)?;
         if old != light {
             self.entities.edit(id, Write::Light).unwrap().light = Some(light);
         }
@@ -709,12 +714,8 @@ impl World {
             .context("missing texture entity")?;
         if !Arc::ptr_eq(old, &texture) {
             if let Some(spec) = &self.entities[&id].texture_pages {
-                let tail = spec
-                    .levels()
-                    .last()
-                    .map_or(spec.extent, |e| e.map(|v| (v / 2).max(1)));
                 ensure!(
-                    tail == [texture.width, texture.height],
+                    spec.tail_extent() == [texture.width, texture.height],
                     "replacement must match the virtual texture tail"
                 );
             }

@@ -24,7 +24,7 @@ fn crowd_simulation_profile() -> Result<()> {
         }
         schedule.set_profiling(true);
         let ticks = 180;
-        let mut totals: BTreeMap<&'static str, Duration> = BTreeMap::new();
+        let mut totals: BTreeMap<Arc<str>, Duration> = BTreeMap::new();
         let mut commit = Duration::ZERO;
         let mut samples = Vec::with_capacity(ticks);
         for _ in 0..ticks {
@@ -32,7 +32,7 @@ fn crowd_simulation_profile() -> Result<()> {
             schedule.tick(&mut w, 1. / 60., &pool)?;
             samples.push(start.elapsed());
             for (name, d) in schedule.system_profile().unwrap() {
-                *totals.entry(name).or_default() += *d;
+                *totals.entry(name.clone()).or_default() += *d;
             }
             commit += schedule.tick_profile().unwrap().commit;
         }

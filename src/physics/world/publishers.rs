@@ -22,19 +22,20 @@ pub struct CollisionPublisherSpec {
 }
 
 struct BoundPublisher {
+    indexes: Arc<super::SharedIndexes>,
     binding: Arc<CollisionBinding>,
     spec: CollisionPublisherSpec,
 }
 
 impl SimulationSystem for BoundPublisher {
-    fn order(&self) -> SystemOrder {
+    fn order(&self) -> SystemOrder<'_> {
         SystemOrder {
             key: Some(self.spec.resource_key),
             after: self.spec.after,
         }
     }
 
-    fn access(&self) -> SystemAccess {
+    fn access(&self) -> SystemAccess<'_> {
         SystemAccess {
             name: "Shared character collision BVH",
             reads: self.spec.reads,
@@ -50,7 +51,7 @@ impl SimulationSystem for BoundPublisher {
     }
 
     fn run(&self, cx: &mut SystemContext<'_>, _: f32) -> Result<()> {
-        publish_snapshot(&self.binding, self.spec.resource_key, cx)
+        publish_snapshot(&self.binding, &self.indexes, self.spec.resource_key, cx)
     }
 }
 
@@ -61,7 +62,9 @@ pub fn register_bound(
     spec: CollisionPublisherSpec,
 ) -> Result<()> {
     let mut systems = BoundSystems::<Arc<CollisionBinding>>::default();
+    let indexes = schedule.shared_service::<super::SharedIndexes>();
     systems.register(move |b| BoundPublisher {
+        indexes: indexes.clone(),
         binding: b.clone(),
         spec,
     });
@@ -98,6 +101,7 @@ struct CachedDynamic {
 }
 
 struct DynamicPublisher {
+    indexes: Arc<super::SharedIndexes>,
     spec: CollisionPublisherSpec,
     cache: Mutex<Option<CachedDynamic>>,
 }
@@ -137,14 +141,14 @@ impl DynamicPublisher {
 }
 
 impl SimulationSystem for DynamicPublisher {
-    fn order(&self) -> SystemOrder {
+    fn order(&self) -> SystemOrder<'_> {
         SystemOrder {
             key: Some(self.spec.resource_key),
             after: self.spec.after,
         }
     }
 
-    fn access(&self) -> SystemAccess {
+    fn access(&self) -> SystemAccess<'_> {
         SystemAccess {
             name: "Linear body collision BVH",
             reads: self.spec.reads,
@@ -170,15 +174,17 @@ impl SimulationSystem for DynamicPublisher {
         };
         let binding = cached.binding.clone();
         drop(guard);
-        publish_snapshot(&binding, self.spec.resource_key, cx)
+        publish_snapshot(&binding, &self.indexes, self.spec.resource_key, cx)
     }
 }
 
 /// Register a dynamically-bound `CollisionWorld` publisher (no `&World` needed at install time).
 pub fn register_dynamic(schedule: &mut Schedule, spec: CollisionPublisherSpec) -> Result<()> {
+    let indexes = schedule.shared_service::<super::SharedIndexes>();
     schedule.add_fixed_system(
         spec.domain,
         Arc::new(DynamicPublisher {
+            indexes,
             spec,
             cache: Mutex::new(None),
         }),

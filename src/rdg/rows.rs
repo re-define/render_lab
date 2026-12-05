@@ -10,13 +10,17 @@ pub(crate) struct Rows {
 }
 impl Rows {
     pub fn new<T: bytemuck::Pod>(records: &[T]) -> Self {
+        Self::with_page_size(records, PAGE)
+    }
+    pub fn with_page_size<T: bytemuck::Pod>(records: &[T], records_per_page: usize) -> Self {
+        assert!(records_per_page.is_power_of_two());
         Self {
             stride: size_of::<T>(),
-            records_per_page: PAGE,
+            records_per_page,
             len: records.len(),
             pages: Arc::new(
                 records
-                    .chunks(PAGE)
+                    .chunks(records_per_page)
                     .map(|p| Arc::from(bytemuck::cast_slice(p)))
                     .collect(),
             ),
@@ -82,6 +86,9 @@ impl Rows {
             source = &source[n..];
         }
         changed
+    }
+    pub fn pages(&self) -> &[Arc<[u8]>] {
+        &self.pages
     }
     pub fn bytes(&self) -> usize {
         self.stride * self.len

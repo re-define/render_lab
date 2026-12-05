@@ -319,11 +319,7 @@ fn run_render(
         frame.snapshot.ray_caps = ray_caps;
         let secondary = frame.secondary.map(|view| {
             (
-                {
-                    let mut snapshot = frame.snapshot.for_camera(view.camera, view.extent);
-                    snapshot.selected = view.selected.map(|v| v.id);
-                    snapshot
-                },
+                frame.snapshot.for_camera(view.camera, view.extent),
                 view.post,
             )
         });

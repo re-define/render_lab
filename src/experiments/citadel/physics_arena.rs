@@ -4,9 +4,7 @@ use crate::{
     assets::primitives,
     movement::linear::LinearBody,
     physics::{AngularBody, BoxCollider, Capsule, Spring},
-    scene::{
-        Entity, GiHitMaterial, GiTexture, Id, Instance, Material, MotionPolicy, Shading, World,
-    },
+    scene::{Entity, Id, Instance, MotionPolicy, Shading, World},
 };
 use anyhow::Result;
 use glam::{Mat4, Quat, Vec3};
@@ -22,23 +20,8 @@ pub(super) struct PhysicsMaterials {
 }
 
 pub(super) fn spawn_physics_materials(w: &mut World) -> PhysicsMaterials {
-    let mut make = |name: &str, shading: Shading, rgb: [f32; 3], metallic: f32, roughness: f32| {
-        w.spawn(Entity {
-            name: name.into(),
-            material: Some(Material {
-                shading,
-                base_color: [rgb[0], rgb[1], rgb[2], 1.0],
-                metallic,
-                roughness,
-                gi_hit: GiHitMaterial {
-                    reflectance: Some(rgb),
-                    texture: GiTexture::Constant,
-                    ..Default::default()
-                },
-                ..Default::default()
-            }),
-            ..Default::default()
-        })
+    let mut make = |name, shading, rgb, metallic, roughness| {
+        primitives::spawn_solid_material(w, name, shading, rgb, metallic, roughness)
     };
     PhysicsMaterials {
         pbr_gold: make(

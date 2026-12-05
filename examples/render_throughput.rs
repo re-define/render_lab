@@ -20,6 +20,12 @@ use std::{
 const EXTENT: [u32; 2] = [1280, 720];
 const SIM_HZ: u32 = 60;
 
+#[derive(Clone, Copy, Serialize)]
+struct WorldCoverage {
+    uncovered_cells: usize,
+    blocked_actors: usize,
+}
+
 #[derive(Serialize)]
 struct Sample {
     tick: u64,
@@ -59,7 +65,13 @@ struct Sample {
     resident_geometry_units: u64,
     shadow_pages_requested: u64,
     sun_shadowed_pixels: u64,
+    sun_shadow_uncovered_interior_pixels: Option<u64>,
+    world_coverage: Option<WorldCoverage>,
     peak_device_local_bytes: u64,
+    heap_usage_bytes: u64,
+    heap_budget_bytes: u64,
+    driver_allocations: u64,
+    driver_frees: u64,
 }
 
 fn collect(frame: Frame, expected: u64, start: Instant) -> Result<Sample> {
@@ -81,12 +93,12 @@ fn collect(frame: Frame, expected: u64, start: Instant) -> Result<Sample> {
         "presentation or output readback at tick {expected}"
     );
     let cpu = p.cpu_times_us.context("missing CPU timeline")?;
-    let rhi_ms = p.rhi_prepare_ms + p.record_ms + p.submit_ms;
+    let rhi_ms = p.preparation.rhi_prepare_ms + p.record_ms + p.submit_ms;
     let slow_rhi_detail = (rhi_ms > 1000. / f64::from(SIM_HZ)).then(|| {
         json!({
-            "slot_setup_ms": p.rhi_slot_setup_ms, "materialize_ms": p.rhi_materialize_ms,
-            "addresses_ms": p.rhi_addresses_ms, "pass_setup_ms": p.rhi_pass_setup_ms,
-            "buffers": p.rhi_buffer_preparation
+            "slot_setup_ms": p.preparation.rhi_slot_setup_ms, "materialize_ms": p.preparation.rhi_materialize_ms,
+            "addresses_ms": p.preparation.rhi_addresses_ms, "pass_setup_ms": p.preparation.rhi_pass_setup_ms,
+            "buffers": p.preparation.rhi_buffer_preparation
         })
     });
     Ok(Sample {
@@ -101,12 +113,12 @@ fn collect(frame: Frame, expected: u64, start: Instant) -> Result<Sample> {
         build_stages_us: p.build_stages_us,
         rhi_prepare_record_submit_ms: rhi_ms,
         slow_rhi_detail,
-        rhi_prepare_ms: p.rhi_prepare_ms,
+        rhi_prepare_ms: p.preparation.rhi_prepare_ms,
         rhi_record_ms: p.record_ms,
         rhi_submit_ms: p.submit_ms,
         pipeline_create_ms: p.pipeline_create_ms,
         pipeline_creations: p.pipeline_creations,
-        slow_resources_ms: p.rhi_slow_resources_ms,
+        slow_resources_ms: p.preparation.rhi_slow_resources_ms,
         gpu_span_ms: p.gpu_span_ms,
         tick_to_retire_ms: p
             .tick_to_completion_ms
@@ -173,7 +185,16 @@ fn collect(frame: Frame, expected: u64, start: Instant) -> Result<Sample> {
             .get("Sun shadowed pixels")
             .copied()
             .unwrap_or_default(),
+        sun_shadow_uncovered_interior_pixels: frame
+            .counters
+            .get("Sun shadow uncovered interior pixels")
+            .copied(),
+        world_coverage: None,
         peak_device_local_bytes: frame.memory.managed.peak_device_local_bytes,
+        heap_usage_bytes: frame.memory.managed.driver_heap_usage_bytes,
+        heap_budget_bytes: frame.memory.managed.driver_heap_budget_bytes,
+        driver_allocations: frame.memory.managed.activity.allocations,
+        driver_frees: frame.memory.managed.activity.frees,
     })
 }
 
@@ -206,6 +227,23 @@ fn summary(samples: &[Sample]) -> Value {
         "tick_to_retire_ms": distribution(samples.iter().map(|s| s.tick_to_retire_ms)),
         "peak_frames_in_flight": samples.iter().map(|s| s.frames_in_flight).max(),
     })
+}
+
+#[cfg(windows)]
+fn working_set() -> Option<usize> {
+    use windows_sys::Win32::System::{
+        ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+        Threading::GetCurrentProcess,
+    };
+    let mut counters = PROCESS_MEMORY_COUNTERS::default();
+    let n = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+    counters.cb = n;
+    let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, n) };
+    (ok != 0).then_some(counters.WorkingSetSize)
+}
+#[cfg(not(windows))]
+fn working_set() -> Option<usize> {
+    None
 }
 
 fn main() -> Result<()> {
@@ -309,6 +347,9 @@ fn main() -> Result<()> {
     );
     let mut samples = Vec::with_capacity(total as usize);
     let mut sector_counts = Vec::new();
+    let mut world_samples = Vec::new();
+    let mut world_coverage = Vec::with_capacity(total as usize);
+    let mut previous_origin = None;
     let mut gpu = String::new();
     let start = Instant::now();
     let setup_ms = (start - setup).as_secs_f64() * 1000.;
@@ -339,6 +380,20 @@ fn main() -> Result<()> {
             engine.camera.target += eye - engine.camera.eye();
         }
         engine.tick_headless(if step == 0 { 0. } else { 1. / SIM_HZ as f32 }, EXTENT)?;
+        let origin = engine.world.region_origin;
+        let counts = engine.residency.as_ref().map(|r| r.counts());
+        world_coverage.push(counts.as_ref().map(|c| WorldCoverage {
+            uncovered_cells: c.uncovered_cells,
+            blocked_actors: c.blocked_actors,
+        }));
+        if previous_origin != Some(origin) || step % SIM_HZ == 0 || step + 1 == total {
+            world_samples.push(
+                json!({"tick":step+1,"origin":origin,"working_set_bytes":working_set(),
+                "uncovered_cells":counts.as_ref().map(|c|c.uncovered_cells),
+                "blocked_actors":counts.as_ref().map(|c|c.blocked_actors)}),
+            );
+            previous_origin = Some(origin);
+        }
         if city.is_some() {
             let residency = engine
                 .residency
@@ -362,6 +417,10 @@ fn main() -> Result<()> {
             thread::sleep(Duration::from_millis(1));
         }
     }
+    // A returned frame can trail the simulation by several ticks. Pair by the validated tick order.
+    for (frame, coverage) in samples.iter_mut().zip(world_coverage) {
+        frame.world_coverage = coverage;
+    }
     let steady = summary(&samples[startup as usize..]);
     if city.is_some() {
         ensure!(
@@ -373,7 +432,7 @@ fn main() -> Result<()> {
     }
     let report = json!({
         "scene":name, "turn_frame":turn.then_some(total/2+1), "assets":inventory, "active_and_missing_visual_sectors_by_tick":sector_counts,
-        "mode":"headless_throughput", "gpu":gpu, "extent":EXTENT, "post":"TAA",
+        "world_samples":world_samples, "mode":"headless_throughput", "gpu":gpu, "extent":EXTENT, "post":"TAA",
         "simulation_hz":SIM_HZ, "simulated_seconds": (total-1) as f64 / f64::from(SIM_HZ),
         "setup_ms": setup_ms, "first_retire_ms": samples[0].retired_ms,
         "last_retire_ms": samples.last().unwrap().retired_ms, "startup":summary(&samples[..startup as usize]),

@@ -113,14 +113,6 @@ impl LightTable {
     }
 }
 
-/// Changes between two published snapshots, keyed by entity ID independently of GPU array slots.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LightChange {
-    Added,
-    Removed,
-    Updated { spatial: bool, radiometric: bool },
-}
-
 #[derive(Clone)]
 pub(crate) struct SceneLights {
     /// An authored table remains selected when every light is disabled.
@@ -136,50 +128,6 @@ impl SceneLights {
         self.table.bind(graph)
     }
 
-    pub(super) fn changes_since(&self, previous: &Self, mut visit: impl FnMut(Id, LightChange)) {
-        if std::ptr::eq(self, previous) {
-            return;
-        }
-        let mut old = previous.entries.iter().peekable();
-        let mut new = self.entries.iter().peekable();
-        while let (Some(a), Some(b)) = (old.peek(), new.peek()) {
-            match a.id.cmp(&b.id) {
-                std::cmp::Ordering::Less => {
-                    visit(a.id, LightChange::Removed);
-                    old.next();
-                }
-                std::cmp::Ordering::Greater => {
-                    visit(b.id, LightChange::Added);
-                    new.next();
-                }
-                std::cmp::Ordering::Equal => {
-                    if a != b {
-                        let spatial = a.kind != b.kind
-                            || a.position != b.position
-                            || a.direction != b.direction
-                            || a.angular_radius_degrees != b.angular_radius_degrees;
-                        let radiometric =
-                            a.radiance != b.radiance || a.sky_fraction != b.sky_fraction;
-                        visit(
-                            a.id,
-                            LightChange::Updated {
-                                spatial,
-                                radiometric,
-                            },
-                        );
-                    }
-                    old.next();
-                    new.next();
-                }
-            }
-        }
-        for a in old {
-            visit(a.id, LightChange::Removed);
-        }
-        for b in new {
-            visit(b.id, LightChange::Added);
-        }
-    }
     fn hash(light: &RenderLight) -> u64 {
         let mut hash = DefaultHasher::new();
         light.id.hash(&mut hash);
@@ -285,29 +233,7 @@ mod tests {
             (3, Some(moved)),
             (4, Some(brighter)),
         ]);
-        let mut changes = Vec::new();
-        current.changes_since(&old, |id, change| changes.push((id, change)));
-        assert_eq!(
-            changes,
-            vec![
-                (1, LightChange::Added),
-                (2, LightChange::Removed),
-                (
-                    3,
-                    LightChange::Updated {
-                        spatial: true,
-                        radiometric: false
-                    }
-                ),
-                (
-                    4,
-                    LightChange::Updated {
-                        spatial: false,
-                        radiometric: true
-                    }
-                ),
-            ]
-        );
+        assert_eq!(current.entries, vec![point(1), moved, brighter]);
         let mut g = FrameGraph::new([1; 2]);
         let prior = old.bind(&mut g);
         let next = current.bind(&mut g);

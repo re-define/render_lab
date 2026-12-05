@@ -1,6 +1,40 @@
 # Citadel 场景性能与复现
 
-本页记录精确尺寸基线与接入按帧槽容量保留（`Graph::retain_buffer_capacity`）及光追切面预算后的实测结果。当前蒙皮池、簇工作列表与透明瓦片缓冲默认启用容量保留，场景几何细页与硬件光追切面分别受流送和构建预算控制。详见[缓冲对照 CSV](../captures/citadel-benchmark/rtx5070-production-buffers.csv)与[簇流送与阴影预算](algorithms/cluster-voxels.md#预算对照)。
+当前版本按用途分配跨帧槽缓冲、图像和加速结构的显存。复现命令使用仓库内的 RHI 默认配置。[RHI 实现](../src/rhi/transient_heap.rs) · [流送与阴影预算](algorithms/cluster-voxels.md#预算对照)
+
+## 2026-12-05 流式框架验收
+
+RTX 5070、release、原生 1280 × 720。Citadel 沿广场固定镜头路线逐帧读回，跳过 32 帧后测 96 帧。Highlands 关闭交换链和像素回读，允许双帧在途，沿 3.4 公里路线运行 3,601 个 tick，跳过前 120 个。模拟与休眠另起进程单独计时。[机器可读摘要](../captures/citadel-benchmark/rtx5070-streaming-framework.json) · [广场基准](../examples/citadel_showcase.rs) · [巡游基准](../examples/render_throughput.rs)
+
+| 实测项 | 结果 | 验收口径 |
+| --- | --- | --- |
+| Citadel 160 NPC，RHI 准备 | P50 2.04 ms，P95 2.86 ms | P50 目标 4 ms |
+| Citadel 160 NPC，GPU 执行 | P50 27.26 ms，P95 29.65 ms | 60 Hz 的单帧预算为 16.67 ms |
+| Citadel 驱动显存活动 | 分配 0 次，释放 0 次 | 96 帧全程计数差值，目标均为零 |
+| Citadel 160 NPC，独立模拟 | 4 workers，均值 1.695 ms，P95 1.977 ms。其中 Mover 均值 0.694 ms | 固定子步均值目标 1 ms |
+| 1,000 个交互根实体休眠 | 8 批中位数 0.450 ms，最大 0.643 ms | 未修改的交互实例，通过实际激活与休眠入口，目标低于 0.2 ms |
+| Highlands 完成间隔 | P50 5.75 ms，P95 6.42 ms，最大 8.55 ms | 3,480 个稳态间隔中有 0 个超过 16.67 ms |
+| Highlands 进程与设备内存 | 稳态 RSS 699–916 MiB，设备堆用量占驱动预算的峰值 7.57% | RSS 目标 ±5%，设备堆预算上限 85% |
+
+同路线上，调整加速结构分配前的 RHI 准备 P50 为 4.39 ms，驱动分配和释放分别为 2,027 次和 212 次。整设备本地显存峰值提交量从 1,708 MiB 降到 1,601 MiB。方案要求的“工作缓冲相对双槽独占下降 30%”仍需按相同工作堆范围测量。[分配统计](../captures/citadel-benchmark/rtx5070-streaming-framework.json)
+
+同一二进制将持久块 / 瞬态缓冲块分别设为 64 / 64、64 / 128、128 / 128 MiB，三次测试各有 2、1、0 次稳态驱动分配，峰值提交量分别为 1,657、1,593、1,601 MiB。默认配置采用 128 / 128 MiB。Highlands 对照轮的进程工作集由 637–876 MiB 升至 702–919 MiB。[RHI 配置](../config/rhi.json)
+
+Citadel 的 GPU 开销集中在选中三角簇的 CLAS 构建、阴影簇蒙皮、体素簇展开，三个 pass 的中位数分别为 5.59、5.39、2.93 ms。并行队列的时间可以重叠。[逐 pass 计时摘要](../captures/citadel-benchmark/rtx5070-streaming-framework.json)
+
+Highlands 在第 849、1,412、2,587 个 tick 平移原点。3,481 个稳态 tick 全部有几何覆盖，区域太阳阴影有效范围内的未覆盖接收像素数始终为零。其中 190 个 tick 有角色等待接触页，最多同时 10 人。RSS 来自 62 个定期和原点变化采样点。[区域生命周期](architecture/entity-resource-streaming.md)
+
+Woodland 的 320 × 180 功能回放包含两名 NPC，180 帧均同时观测到虚拟材质、几何、VSM 和流入的体素砖，最大角色根位置误差按米计到六位小数为零。[Woodland 回放](../examples/world_residency.rs)
+
+```powershell
+cargo run --release --locked --example citadel_showcase -- target/bench-citadel --profile-only --npcs 160
+cargo run --release --locked --example render_throughput -- target/bench-highlands.json 3601 120
+cargo test --release --locked --lib citadel_cpu_simulation_profile -- --ignored --nocapture
+cargo test --release --locked --lib thousand_placement_sector_hibernation -- --ignored --nocapture
+cargo run --release --locked --example world_residency -- library-bench target/bench-woodland 180 320 1.5 2
+```
+
+## 2026-12-02 历史基线
 
 2026-12-02 的 RTX 5070 实测中，启用 4 MiB 分档保留容量后，160 NPC、1280 × 720 广场路线的七个核心工作缓冲在 96 个稳态帧中由 645 次重建降至 **8 次**，CPU RHI 资源准备中位数由 180.59 ms 降至 **13.54 ms**，单帧读回墙钟由 236.93 ms 降至 **67.85 ms**；进一步叠加光追投影物预算或自适应植被阴影后，GPU 跨度中位数分别降至 **26.87 ms** 与 **18.52 ms**。
 
@@ -17,7 +51,7 @@ Citadel 将地形、建筑、植被、瀑布、角色和刚体滑道装配进同
 
 具体顺序、输入与按功能启用的 pass 见[世界与渲染](architecture/README.md)、[可见性与光照](algorithms/visibility-lighting.md)和[角色更新](architecture/character-motion.md)。资产和配置入口见[预制几何](../assets/citadel/)与[Citadel 默认值](../config/citadel.json)。
 
-## 当前瓶颈与对照实测
+## 2026-12-02 广场对照实测
 
 Windows、AMD Ryzen 7 9700X（8 核 16 线程）、RTX 5070（驱动 621.14，12,227 MiB 显存）。同一 release 可执行文件、原生 1280 × 720、TAA、固定模拟步长 1/30 秒。每组单独启动进程，预热 32 帧，再用 96 帧沿 `citadel::camera(0.74..0.84)` 从同一路径通过广场。每次等待上一帧的完整读回，开启 CPU 系统计时，跳过窗口、视频编码与截图写盘。下表采用中位数 / P95（毫秒）。RHI 从开始准备到回收，也覆盖一部分 GPU 执行时间，两列不能相加。该模式测量单帧延迟，多帧在途窗口的实际 FPS 需要另测。[基准入口](../examples/citadel_showcase.rs)
 
@@ -59,7 +93,7 @@ Windows、AMD Ryzen 7 9700X（8 核 16 线程）、RTX 5070（驱动 621.14，12
 
 硬件簇加速结构（CLAS）已修复稳定实例键 `ownerKey` 与风动权重 `plantWindWeight` 一致性，保证区域实例顺序变化与缓存复用时光追与光栅结果严格一致。[检查逻辑与阈值](../src/experiments/restir/studies/mega_tests.rs)
 
-1. 两个蒙皮池、簇/体素工作列表和透明瓦片引用列表已全部接入按帧槽保留容量的正式策略。[正式对照 CSV](../captures/citadel-benchmark/rtx5070-production-buffers.csv)
+1. 2026-12-02 的对照保留了七个主要工作缓冲的重建次数与分配耗时，可与后续更改对比。[历史对照 CSV](../captures/citadel-benchmark/rtx5070-production-buffers.csv)
 2. 在相同路线下比较阴影几何表示、更新频率和加速结构复用。自适应代理与投影物预算的收益见[簇流送与阴影预算](algorithms/cluster-voxels.md#预算对照)。
 3. 分开调试骨骼求值、根运动、接触和提取。使用独立固定子步数据决定角色 CPU 优化，用新骨架、新移动模式、双向接触用例验收框架能力。[子步实测](algorithms/animation-physics.md) · [功能与设计缺口](architecture/motion-extensibility.md)
 
@@ -70,9 +104,6 @@ Windows、AMD Ryzen 7 9700X（8 核 16 线程）、RTX 5070（驱动 621.14，12
 ```powershell
 cargo build --release --locked --example citadel_showcase
 $bench = ".\target\release\examples\citadel_showcase.exe"
-$exact = New-Item -ItemType Directory -Force target/citadel-benchmark/config-exact
-[System.IO.File]::WriteAllText((Join-Path $exact.FullName 'rhi.json'), '{"transient_buffer_quantum_bytes":0}')
-$env:RENDER_LAB_CONFIG_DIR = $exact.FullName
 & $bench target/citadel-benchmark/160 --profile-only --npcs 160
 & $bench target/citadel-benchmark/0 --profile-only --npcs 0
 & $bench target/citadel-benchmark/direct --profile-only --npcs 160 --command "restir gi direct"
@@ -80,7 +111,6 @@ $env:RENDER_LAB_CONFIG_DIR = $exact.FullName
 $env:RENDER_LAB_PROFILE_RESOURCES = "1"
 & $bench target/citadel-benchmark/bindings --profile-only --npcs 160
 Remove-Item Env:RENDER_LAB_PROFILE_RESOURCES
-Remove-Item Env:RENDER_LAB_CONFIG_DIR
 ```
 
 ```powershell

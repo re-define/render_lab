@@ -1,8 +1,9 @@
 use crate::{
-    assets::{self, citadel, foliage, primitives::spawn_material},
+    assets::{self, foliage, primitives::spawn_material},
+    experiments::citadel::assets as citadel,
     import,
     render::clusters::{RegionClusterBinding, archive},
-    scene::{Entity, Id, Material, PbrMap, PlantBone, World},
+    scene::{Entity, Id, Material, Mesh, PbrMap, PlantBone, World},
 };
 use anyhow::{Context, Result, ensure};
 use std::{fs, path::Path};
@@ -153,7 +154,7 @@ pub(super) fn load(
     parts.push(tree(w, citadel::BLOSSOM_FERN_CLOD, frond)?);
     parts.push(assets::scans::spawn(w, "boulder_01")?);
     parts.push(assets::scans::spawn(w, "tree_stump_01")?);
-    let mut grass = foliage::empty();
+    let mut grass = Mesh::default();
     let mut rng = foliage::Random::new(1349);
     for n in 0..16 {
         let (tuft, _) = foliage::river_grass(n + 73, (n % 3) as usize);

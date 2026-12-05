@@ -1,23 +1,6 @@
 use super::*;
 
-// UV.x selects a physical paint/wood/stone entry, so each landmark is a single cluster instance.
-#[derive(Clone, Copy)]
-#[repr(usize)]
-pub(crate) enum Finish {
-    Plaster,
-    Timber,
-    Tile,
-    Slate,
-    SeaGreen,
-    Glass,
-    Canvas,
-    Ochre,
-    Brick,
-    Iron,
-    Fish,
-    Pine,
-}
-use Finish::*;
+use crate::experiments::landmarks::{Builder, Finish::*};
 const COLORS: [[f32; 3]; 12] = [
     [0.83, 0.74, 0.54],
     [0.21, 0.105, 0.056],
@@ -46,87 +29,6 @@ pub(crate) fn palette(w: &mut World) -> Id {
         })
         .collect::<Vec<_>>();
     primitives::spawn_surface_palette(w, "Windward harbor surfaces", COLORS.len(), &entries)
-}
-pub(crate) struct Builder(pub Mesh);
-impl Builder {
-    pub fn new() -> Self {
-        Self(Mesh {
-            positions: vec![],
-            normals: vec![],
-            indices: vec![],
-            uv: vec![],
-            joints: vec![],
-            weights: vec![],
-        })
-    }
-    pub(crate) fn polygon(&mut self, p: &[Vec3], f: Finish) {
-        let normal = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
-        let first = self.0.positions.len() as u32;
-        for &v in p {
-            self.0.positions.push(v.into());
-            self.0.normals.push(normal.into());
-            self.0.uv.push([f as usize as f32, 0.]);
-        }
-        for i in 1..p.len() - 1 {
-            self.0
-                .indices
-                .extend([first, first + i as u32, first + i as u32 + 1]);
-        }
-    }
-    pub(crate) fn block(&mut self, at: Vec3, size: Vec3, f: Finish) {
-        self.oriented(at, size, Quat::IDENTITY, f);
-    }
-    pub(crate) fn oriented(&mut self, at: Vec3, size: Vec3, r: Quat, f: Finish) {
-        for (n, a, b) in [
-            (Vec3::X, Vec3::Y, Vec3::Z),
-            (-Vec3::X, Vec3::Y, -Vec3::Z),
-            (Vec3::Y, Vec3::Z, Vec3::X),
-            (-Vec3::Y, Vec3::Z, -Vec3::X),
-            (Vec3::Z, Vec3::X, Vec3::Y),
-            (-Vec3::Z, -Vec3::X, Vec3::Y),
-        ] {
-            self.polygon(
-                &[n - a - b, n + a - b, n + a + b, n - a + b].map(|p| at + r * (size * 0.5 * p)),
-                f,
-            );
-        }
-    }
-    pub(crate) fn beam(&mut self, a: Vec3, b: Vec3, w: f32, f: Finish) {
-        self.oriented(
-            (a + b) * 0.5,
-            Vec3::new(w, (b - a).length(), w),
-            Quat::from_rotation_arc(Vec3::Y, (b - a).normalize()),
-            f,
-        );
-    }
-    pub(crate) fn roof(&mut self, x: f32, z: f32, y: f32, h: f32, f: Finish) {
-        for s in [-1., 1.] {
-            let pts = [
-                Vec3::new(-x, y, s * z),
-                Vec3::new(x, y, s * z),
-                Vec3::new(x, y + h, 0.),
-                Vec3::new(-x, y + h, 0.),
-            ];
-            if s > 0. {
-                self.polygon(&pts, f)
-            } else {
-                self.polygon(&[pts[3], pts[2], pts[1], pts[0]], f)
-            };
-            self.beam(pts[0], pts[1], 0.18, Timber);
-        }
-        for s in [-1., 1.] {
-            let pts = [
-                Vec3::new(x * s, y, -z),
-                Vec3::new(x * s, y + h, 0.),
-                Vec3::new(x * s, y, z),
-            ];
-            if s > 0. {
-                self.polygon(&pts, Plaster)
-            } else {
-                self.polygon(&[pts[2], pts[1], pts[0]], Plaster)
-            };
-        }
-    }
 }
 fn v(x: f32, y: f32, z: f32) -> Vec3 {
     Vec3::new(x, y, z)
@@ -457,18 +359,7 @@ pub(crate) fn distant_assets(w: &World, bindings: &[(Id, Id)]) -> Vec<Option<Mes
                 for (offset, k) in [(v(-0.15, -0.20, 0.14), 0.72), (v(0.12, 0.19, -0.10), 0.76)] {
                     let center = c + offset * s;
                     let r = s * k * 0.49;
-                    let ring = [
-                        center + v(r.x, 0., 0.),
-                        center + v(0., 0., -r.z),
-                        center - v(r.x, 0., 0.),
-                        center + v(0., 0., r.z),
-                    ];
-                    for j in 0..4 {
-                        let a = ring[j];
-                        let d = ring[(j + 1) % 4];
-                        b.polygon(&[a, d, center + Vec3::Y * r.y], Pine);
-                        b.polygon(&[d, a, center - Vec3::Y * r.y * 0.37], Pine);
-                    }
+                    b.crown(center, r, 0.37);
                 }
             } else if is(Form::PineWood) || is(Form::BanyanWood) {
                 let base = v(0., lo.y, 0.);

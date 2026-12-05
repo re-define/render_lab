@@ -319,11 +319,11 @@ fn teleport_drops_late_directory_reads_and_detects_corruption() -> Result<()> {
     drop(f);
     settle(&mut rt, &mut w, &[Vec3::ZERO], &[Vec3::ZERO])?;
     assert_eq!(rt.counts().failed_pages, 1);
-    assert!(w.region_waiting);
+    assert!(w.partition.waiting);
     assert!(w.entities.is_empty());
     rt.advance(&mut w, &[], &[])?;
     assert_eq!(rt.counts().failed_pages, 0);
-    assert!(!w.region_waiting);
+    assert!(!w.partition.waiting);
     Ok(())
 }
 
@@ -349,28 +349,28 @@ fn failed_prefetch_and_visual_pages_retry_without_stalling_healthy_contacts() ->
     assert_eq!(rt.counts().missing_visual, 0);
     assert_eq!(rt.counts().active, 1);
     assert_eq!(rt.counts().proxies, 2);
-    assert!(!w.region_waiting);
+    assert!(!w.partition.waiting);
 
     let far = Vec3::X * 90.;
     let views = [Vec3::ZERO, far];
     rt.advance_at(&mut w, &views, &[Vec3::ZERO], now)?;
     assert_eq!(rt.counts().missing_visual, 1);
     assert_eq!(rt.coverage_holes().as_ref(), &[[2, 0]]);
-    assert!(!w.region_waiting);
+    assert!(!w.partition.waiting);
 
     fs::write(&path, payload)?;
     let actors = [Vec3::ZERO, far];
     let retry = now + Duration::from_millis(rt.policy.retry_ms);
     rt.advance_at(&mut w, &views, &actors, retry - Duration::from_nanos(1))?;
     assert_eq!(rt.counts().pending, 0);
-    assert!(w.region_waiting);
+    assert!(w.partition.waiting);
     settle_at(&mut rt, &mut w, &views, &actors, retry)?;
     assert_eq!(rt.counts().failed_pages, 0);
     assert_eq!(rt.counts().missing_visual, 0);
     assert_eq!(rt.counts().active, 2);
     assert!(rt.coverage_holes().is_empty());
     assert_eq!(rt.counts().proxies, 3);
-    assert!(!w.region_waiting);
+    assert!(!w.partition.waiting);
     Ok(())
 }
 
@@ -490,7 +490,7 @@ fn coarse_cell_is_continuous_and_cross_cell_contacts_are_actor_local() -> Result
     rt.advance_actors(&mut w, &[Vec3::ZERO], &actors, 0.016)?;
     assert!(!w.region_contact_ready(7));
     assert!(w.region_contact_ready(8));
-    assert!(!w.region_waiting);
+    assert!(!w.partition.waiting);
     assert_eq!(rt.counts.coarse_cells, 1);
     assert_eq!(rt.proxies.iter().map(|p| p.len()).sum::<usize>(), 1);
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -762,7 +762,7 @@ fn publishes_reopens_and_exports_beyond_windows_max_path() -> Result<()> {
         dir.push("mapped-sector-catalog-for-large-worlds");
     }
     let packed = WorldIndex::open_or_cook(&dir, |p| Ok((*world(p)?.regions.unwrap()).clone()))?;
-    assert!(dir.join("directory-v3.json").is_file());
+    assert!(dir.join("directory-v4.json").is_file());
     assert!(dir.join(&packed.objects).is_file());
     // A second publisher validates the immutable pack and table already at their final names.
     world(&dir)?;
@@ -826,7 +826,7 @@ fn contact_tiles_export_join_retry_and_evict_without_creating_visual_proxies() -
     let mut rt = Residency::open(&w)?.unwrap();
     let now = Instant::now();
     settle_at(&mut rt, &mut w, &[joint], &[joint], now)?;
-    assert!(w.region_waiting);
+    assert!(w.partition.waiting);
     assert_eq!(rt.counts().failed_pages, 1);
     assert_eq!(rt.counts().active, 3);
     assert!(!w.entities.contains_key(&FIRST));
@@ -988,7 +988,7 @@ fn failed_activation_releases_bindings_and_retries_the_same_placement() -> Resul
     assert!(!w.entities.pool.has_any_for_entity(id));
     assert_eq!(w.placement_state(id)?, Some(PlacementState::Authored));
     assert!(w.saved_region_changes()?.is_empty());
-    w.region_rebase_hooks.clear();
+    w.partition.rebase_hooks.clear();
     settle(&mut rt, &mut w, &[], &[at])?;
     assert!(matches!(
         w.placement_state(id)?,
@@ -1269,7 +1269,10 @@ fn square_world_extent_does_not_increase_the_set_of_loaded_sectors_at_a_fixed_vi
             settle(&mut rt, &mut w, &[at], &[])?;
             let c = rt.counts();
             assert_eq!((c.failed_pages, c.missing_visual_sectors), (0, 0));
-            assert_eq!(w.visual_rows.len(), c.visual_sectors * 2);
+            assert_eq!(
+                w.partition.visual_rows.len(),
+                c.visual_sectors + usize::from(c.visual_sectors != 0)
+            );
             states.push((
                 c.visual_sectors,
                 c.visual_sector_bytes,
@@ -1310,7 +1313,7 @@ fn failed_visual_package_preserves_other_views_and_retries_after_repair() -> Res
     let now = Instant::now();
     settle_at(&mut rt, &mut w, &[Vec3::ZERO], &[], now)?;
     assert_eq!(rt.counts().missing_visual_sectors, 4);
-    assert!(w.visual_rows.is_empty() && !rt.spawn_ready(&w, None));
+    assert!(w.partition.visual_rows.is_empty() && !rt.spawn_ready(&w, None));
     fs::write(path, data)?;
     settle_at(
         &mut rt,
@@ -1320,12 +1323,20 @@ fn failed_visual_package_preserves_other_views_and_retries_after_repair() -> Res
         now + Duration::from_secs(2),
     )?;
     assert!(rt.spawn_ready(&w, None));
-    let first = w.visual_rows.clone();
+    let first = w.partition.visual_rows.clone();
     let far = Vec3::new(1600., 0., 1600.);
     settle(&mut rt, &mut w, &[Vec3::ZERO, far], &[])?;
-    assert!(first.is_subset(&w.visual_rows) && w.visual_rows.len() > first.len());
+    assert!(
+        first.is_subset(&w.partition.visual_rows) && w.partition.visual_rows.len() > first.len()
+    );
     settle(&mut rt, &mut w, &[far], &[])?;
-    assert!(first.is_disjoint(&w.visual_rows));
+    // Both districts use the same immutable mesh. Only that row survives the move.
+    let shared: Vec<_> = first
+        .intersection(&w.partition.visual_rows)
+        .copied()
+        .collect();
+    assert_eq!(shared.len(), 1);
+    assert!(w.entities[&shared[0]].mesh.is_some());
     Ok(())
 }
 
@@ -1371,7 +1382,7 @@ fn last_visual_part_missing_a_shared_dependency_cannot_publish_a_partial_sector(
     let mut rt = Residency::open(&w)?.unwrap();
     let now = Instant::now();
     settle_at(&mut rt, &mut w, &[Vec3::ZERO], &[], now)?;
-    assert!(w.visual_rows.is_empty());
+    assert!(w.partition.visual_rows.is_empty());
     assert_eq!(rt.counts().failed_pages, 1);
     let demo = World::demo();
     let mesh = demo.entities.values().find_map(|e| e.mesh.clone()).unwrap();
@@ -1389,7 +1400,7 @@ fn last_visual_part_missing_a_shared_dependency_cannot_publish_a_partial_sector(
         &[],
         now + Duration::from_secs(2),
     )?;
-    assert_eq!(w.visual_rows.len(), 3);
+    assert_eq!(w.partition.visual_rows.len(), 3);
     assert_eq!(rt.counts().failed_pages, 0);
     Ok(())
 }
@@ -1429,11 +1440,11 @@ fn directory_fault_blocks_contacts_across_a_sector_edge_and_recovers() -> Result
     settle_at(&mut rt, &mut world, &[at], &[at], now)?;
     assert_eq!(rt.counts().page_descriptors, 0);
     assert_eq!(rt.counts().failed_pages, 1);
-    assert!(world.region_waiting && !rt.spawn_ready(&world, None));
+    assert!(world.partition.waiting && !rt.spawn_ready(&world, None));
     fs::write(path, bytes)?;
     let retry = now + Duration::from_millis(rt.policy.retry_ms + 1);
     settle_at(&mut rt, &mut world, &[at], &[at], retry)?;
-    assert!(!world.region_waiting);
+    assert!(!world.partition.waiting);
     assert_eq!(rt.counts().page_descriptors, 1);
     assert!(world.entities.contains_key(&(FIRST + 10)));
     world.set_typed_component(FIRST + 10, "game.surface_phase", 7u32);
@@ -1515,5 +1526,58 @@ fn collision_only_templates_leave_shared_mesh_slots_stable_after_reopening() -> 
             .has_component(FIRST + 1, crate::physics::COLLIDER)
     );
     assert_eq!(rt.proxies().iter().map(|p| p.len()).sum::<usize>(), 1);
+    Ok(())
+}
+
+#[test]
+#[ignore = "release benchmark for main-thread hibernation of a 1,000-root interactive sector"]
+fn thousand_placement_sector_hibernation() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let prototype = Entity {
+        instance: Some(crate::scene::Instance::new(1, None)),
+        ..Default::default()
+    };
+    let index = Arc::new(WorldIndex::cook(
+        directory.path(),
+        vec![Prototype {
+            mesh: 1,
+            interactive: true,
+            entity: prototype.clone(),
+        }],
+        (0..1000).map(|key| Placement::identified(key, 0, Mat4::IDENTITY)),
+    )?);
+    let mut world = World {
+        regions: Some(index.clone()),
+        ..Default::default()
+    };
+    let mut times = Vec::new();
+    for _ in 0..8 {
+        for id in FIRST..FIRST + 1000 {
+            world.activate_placement(
+                lifecycle::Activation {
+                    id,
+                    prototype: 0,
+                    entity: prototype.clone(),
+                    original: prototype.clone(),
+                    shift: Vec3::ZERO,
+                    fresh: true,
+                },
+                &index,
+            )?;
+        }
+        let start = Instant::now();
+        for id in FIRST..FIRST + 1000 {
+            world.hibernate_placement(id)?;
+        }
+        times.push(start.elapsed().as_secs_f64() * 1000.);
+        assert!(world.partition.live.is_empty() && world.entities.is_empty());
+        assert!(world.region_changes.is_empty());
+    }
+    times.sort_by(f64::total_cmp);
+    eprintln!(
+        "Hibernating 1,000 unchanged interactive roots, main thread: median {:.3} ms, max {:.3} ms",
+        (times[3] + times[4]) * 0.5,
+        times[7]
+    );
     Ok(())
 }

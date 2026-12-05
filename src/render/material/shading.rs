@@ -1,5 +1,5 @@
 use crate::{
-    rdg::{Access, Dispatch, Op, PassPhase, Resource, Shader, Storage},
+    rdg::{Access, Dispatch, Op, PassPhase, Resource, Shader},
     render::{FrameGraph, Snapshot, lighting::FrameLighting, visibility::ResolveInputs},
 };
 use Access::{ComputeRead as R, ComputeReadWrite as RW, ComputeSample as S, ComputeWrite as W};
@@ -23,20 +23,7 @@ pub(in crate::render) fn shade(
         camera: view,
         ..
     } = inputs;
-    let output = g.resource(
-        if lighting.linear_hdr {
-            "Linear HDR scene color"
-        } else {
-            "Shaded BGRA pixels"
-        },
-        Storage::Buffer {
-            bytes: count * if lighting.linear_hdr { 16 } else { 4 },
-            initial: None,
-        },
-    );
-    if lighting.linear_hdr {
-        g.prefer_local_buffer(output);
-    }
+    let output = g.local_buffer("Linear HDR scene color", count * 16);
     let models = &s.materials.kernels;
     let bins = g.input("Material shading bins", vec![0; 16 * models.len()]);
     // Classification and scattering contend on these counters for every
@@ -55,14 +42,7 @@ pub(in crate::render) fn shade(
     g.pass_in(
         PassPhase::Bins,
         "Classify visible pixels",
-        classify(
-            if lighting.linear_hdr {
-                spirv!("classify_hdr.comp")
-            } else {
-                spirv!("classify.comp")
-            },
-            output,
-        ),
+        classify(spirv!("classify.comp"), output),
     );
     g.pass_in(
         PassPhase::Bins,
@@ -108,7 +88,7 @@ pub(in crate::render) fn shade(
             &format!("Shade {name}"),
             Op::ComputeIndirect {
                 program: Dispatch {
-                    shader: Shader::Compute(shader.select(lighting.linear_hdr, name)?),
+                    shader: Shader::Compute(shader),
                     bindings,
                     push: bin.to_ne_bytes().to_vec(),
                 },

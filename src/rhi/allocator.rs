@@ -1,4 +1,4 @@
-//! Buffer-only Vulkan memory blocks. Ranges return here when their timeline-safe owners drop.
+//! Device-memory blocks partitioned by memory type and Vulkan resource domain.
 use super::*;
 use std::{ops::Range, ptr::NonNull};
 
@@ -25,13 +25,9 @@ impl Target {
             }
         }
         let req = result.memory_requirements;
-        let requires_dedicated = match self {
-            Self::Buffer(..) => {
-                dedicated.requires_dedicated_allocation != 0
-                    || dedicated.prefers_dedicated_allocation != 0
-            }
-            Self::Image(_) => dedicated.requires_dedicated_allocation != 0,
-        };
+        // A driver preference does not prohibit suballocation. A hard requirement
+        // still binds the resource to its own VkDeviceMemory allocation.
+        let requires_dedicated = dedicated.requires_dedicated_allocation != 0;
         (req, requires_dedicated)
     }
 
@@ -81,6 +77,9 @@ pub(super) struct Backing {
 }
 
 impl Backing {
+    pub(super) fn host_ptr(&self, offset: u64) -> Option<NonNull<u8>> {
+        self.mapping.map(|m| unsafe { m.0.add(offset as usize) })
+    }
     /// The caller must exclusively own the bound range and retire conflicting GPU accesses.
     pub unsafe fn host_slice(&mut self, offset: u64, size: usize) -> Option<&mut [u8]> {
         self.mapping.map(|base| unsafe {
@@ -89,50 +88,47 @@ impl Backing {
     }
 }
 
-struct FreeRanges(Vec<Range<u64>>);
-
+/// Vulkan returns a byte offset at release; keep the corresponding TLSF token in the owning block.
+pub(super) struct FreeRanges {
+    heap: xalloc::SysTlsf<u64>,
+    live: HashMap<u64, xalloc::SysTlsfRegion>,
+}
 impl FreeRanges {
-    fn new(bytes: u64) -> Self {
-        Self(std::iter::once(0..bytes).collect())
+    pub(super) fn new(bytes: u64) -> Self {
+        Self {
+            heap: xalloc::SysTlsf::new(bytes),
+            live: HashMap::new(),
+        }
     }
-    fn take(&mut self, bytes: u64, alignment: u64) -> Option<u64> {
-        let (i, start, end) = self.0.iter().enumerate().find_map(|(i, r)| {
-            let start = r.start.checked_next_multiple_of(alignment)?;
-            let end = start.checked_add(bytes)?;
-            (end <= r.end).then_some((i, start, end))
-        })?;
-        let old = self.0.remove(i);
-        if end < old.end {
-            self.0.insert(i, end..old.end);
-        }
-        if old.start < start {
-            self.0.insert(i, old.start..start);
-        }
-        Some(start)
+    pub(super) fn take(&mut self, bytes: u64, alignment: u64) -> Option<u64> {
+        let (token, offset) = self.heap.alloc_aligned(bytes, alignment)?;
+        let prior = self.live.insert(offset, token);
+        debug_assert!(prior.is_none());
+        Some(offset)
     }
-    fn release(&mut self, mut r: Range<u64>) {
-        let mut i = self.0.partition_point(|span| span.start < r.start);
-        if i > 0 && self.0[i - 1].end == r.start {
-            i -= 1;
-            r.start = self.0.remove(i).start;
+    pub(super) fn release(&mut self, range: Range<u64>) {
+        let token = self
+            .live
+            .remove(&range.start)
+            .expect("live allocation offset");
+        // Tokens are removed exactly once from this heap’s offset map.
+        unsafe {
+            self.heap.dealloc_unchecked(token);
         }
-        if i < self.0.len() && self.0[i].start == r.end {
-            r.end = self.0.remove(i).end;
-        }
-        self.0.insert(i, r);
     }
 }
-
 struct Block {
-    stream: bool,
+    image: bool,
+    local: bool,
+    empty_since: Option<u64>,
     backing: Backing,
     ty: u32,
     bytes: u64,
     free: FreeRanges,
 }
 
-#[derive(Default)]
 pub(super) struct Allocator {
+    block_bytes: u64,
     pub stats: ManagedMemory,
     blocks: Vec<Block>,
     tracker: purposes::Tracker,
@@ -148,9 +144,16 @@ impl std::fmt::Display for NoCompatibleMemoryType {
 }
 impl std::error::Error for NoCompatibleMemoryType {}
 
-pub(super) const MAX_POOLED_BUFFER: u64 = 8 << 20;
-
 impl Allocator {
+    pub fn new(config: crate::config::Rhi) -> Self {
+        Self {
+            block_bytes: u64::from(config.persistent_heap_mib) << 20,
+            stats: ManagedMemory::default(),
+            blocks: Vec::new(),
+            tracker: Default::default(),
+        }
+    }
+
     pub fn allocate(
         &mut self,
         g: &Gpu,
@@ -243,13 +246,16 @@ impl Allocator {
     ) -> Result<(Backing, AllocationInfo)> {
         let class = tag.class;
         let (req, dedicated) = target.requirements(g);
-        let poolable = matches!(target, Target::Buffer(..))
-            && !dedicated
+        let poolable = !dedicated
             && matches!(
                 class,
-                Class::Transient | Class::History | Class::Asset | Class::StreamPage
+                Class::Transient
+                    | Class::History
+                    | Class::Asset
+                    | Class::Acceleration
+                    | Class::BuildScratch
             )
-            && req.size <= MAX_POOLED_BUFFER;
+            && req.size <= self.block_bytes / 2;
         let compatible = (0..g.memory.memory_type_count).filter(|&ty| {
             req.memory_type_bits & (1 << ty) != 0
                 && g.memory.memory_types[ty as usize]
@@ -282,13 +288,8 @@ impl Allocator {
                 ..Default::default()
             };
             if poolable
-                && let Some((backing, offset)) = self.try_range(
-                    g,
-                    target,
-                    req.alignment,
-                    &binding,
-                    (id, class == Class::StreamPage),
-                )?
+                && let Some((backing, offset)) =
+                    self.try_range(g, target, req.alignment, &binding, id)?
             {
                 binding.pooled = true;
                 binding.offset = offset;
@@ -319,7 +320,7 @@ impl Allocator {
                 Ok(memory) => {
                     self.stats.allocate(class, local, req.size);
                     if class == Class::StreamPage {
-                        self.stats.stream_dedicated_bytes += req.size;
+                        self.stats.stream_pool_bytes += req.size;
                     }
                     self.tracker.row(id).driver_allocated(req.size);
                     return Ok((
@@ -355,26 +356,30 @@ impl Allocator {
         target: Target,
         alignment: u64,
         info: &AllocationInfo,
-        (opener, stream): (usize, bool),
+        opener: usize,
     ) -> Result<Option<(Backing, u64)>> {
         let size = info.allocated_bytes;
         let ty = info.memory_type;
         for block in self
             .blocks
             .iter_mut()
-            .filter(|block| block.ty == ty && block.stream == stream)
+            .filter(|block| block.ty == ty && block.image == matches!(target, Target::Image(_)))
         {
             if let Some(offset) = block.free.take(size, alignment) {
+                block.empty_since = None;
                 return Ok(Some((block.backing, offset)));
             }
         }
-        let bytes = if size <= 128 << 10 { 2 << 20 } else { 16 << 20 };
-        if (stream && bytes > self.stats.stream_available())
-            || !self.stats.allows(info.device_local, bytes)
-        {
+        // Small resources need little standby space, especially on host-visible heaps.
+        let bytes = if size <= 128 << 10 {
+            self.block_bytes.min(2 << 20)
+        } else {
+            self.block_bytes
+        };
+        if !self.stats.allows(info.device_local, bytes) {
             return Ok(None);
         }
-        match self.open_block(g, target, ty, bytes, info.device_local, (opener, stream)) {
+        match self.open_block(g, target, ty, bytes, info.device_local, opener) {
             Ok(block) => {
                 let offset = block
                     .free
@@ -394,7 +399,7 @@ impl Allocator {
         ty: u32,
         bytes: u64,
         local: bool,
-        (opener, stream): (usize, bool),
+        opener: usize,
     ) -> Result<&mut Block, vk::ErrorCode> {
         let memory = target.allocate_memory(g, ty, bytes, false)?;
         self.stats.allocate(Class::PoolFree, local, bytes);
@@ -425,7 +430,9 @@ impl Allocator {
             None
         };
         self.blocks.push(Block {
-            stream,
+            image: matches!(target, Target::Image(_)),
+            local,
+            empty_since: None,
             backing: Backing {
                 memory,
                 mapping,
@@ -437,9 +444,6 @@ impl Allocator {
             free: FreeRanges::new(bytes),
         });
         self.stats.pool_blocks += 1;
-        if stream {
-            self.stats.stream_pool_bytes += bytes;
-        }
         Ok(self.blocks.last_mut().unwrap())
     }
 
@@ -449,7 +453,7 @@ impl Allocator {
         row.unbind(info.allocated_bytes, backing.capacity, backing.used);
         row.driver_freed(info.allocated_bytes);
         if class == Class::StreamPage {
-            self.stats.stream_dedicated_bytes -= info.allocated_bytes;
+            self.stats.stream_pool_bytes -= info.allocated_bytes;
         }
         self.stats
             .free(class, info.device_local, info.allocated_bytes);
@@ -483,23 +487,30 @@ impl Allocator {
             .release(info.offset..info.offset + info.allocated_bytes);
         self.stats
             .range(class, info.device_local, info.allocated_bytes, false);
-        if matches!(block.free.0.as_slice(), [range] if range.start == 0 && range.end == block.bytes)
-        {
-            let block = self.blocks.swap_remove(i);
-            if block.stream {
-                self.stats.stream_pool_bytes -= block.bytes;
+        if block.free.live.is_empty() {
+            block.empty_since = Some(self.stats.submission);
+        }
+    }
+    pub fn trim_standby(&mut self, device: &vulkanalia::Device, standby: u64) {
+        for i in (0..self.blocks.len()).rev() {
+            if self.blocks[i]
+                .empty_since
+                .is_none_or(|frame| self.stats.submission.saturating_sub(frame) < standby)
+            {
+                continue;
             }
+            let block = self.blocks.swap_remove(i);
+            let backing = block.backing;
             unsafe {
                 if backing.mapping.is_some() {
-                    g.dev.unmap_memory(backing.memory);
+                    device.unmap_memory(backing.memory);
                 }
                 driver_profile::measure(
                     |t| &mut t.free_memory_ms,
-                    || g.dev.free_memory(backing.memory, None),
+                    || device.free_memory(backing.memory, None),
                 );
             }
-            self.stats
-                .free(Class::PoolFree, info.device_local, block.bytes);
+            self.stats.free(Class::PoolFree, block.local, block.bytes);
             self.tracker
                 .row(block.backing.purpose)
                 .driver_freed(block.bytes);
@@ -523,13 +534,13 @@ mod tests {
         ranges.release(0..13);
         ranges.release(16..32);
         assert_eq!(ranges.take(128, 64), Some(0));
-        assert!(ranges.0.is_empty());
+        assert!(ranges.take(1, 1).is_none());
     }
 
     #[test]
     #[ignore = "requires a Vulkan device"]
     fn buffers_share_aligned_blocks_and_return_ranges_after_drop() -> Result<()> {
-        let gpu = Gpu::open(false)?;
+        let gpu = Gpu::open(false, crate::config::rhi()?)?;
         let make = |name, bytes| {
             Buffer::new(
                 &gpu,
@@ -584,6 +595,11 @@ mod tests {
         );
         drop((first, last, replacement));
         let mut allocator = gpu.allocator.lock().unwrap();
+        assert_eq!(allocator.stats.pool_blocks, 1);
+        allocator.trim_standby(&gpu.dev, 120);
+        assert_eq!(allocator.stats.activity.frees, 0);
+        allocator.stats.submission += 120;
+        allocator.trim_standby(&gpu.dev, 120);
         assert_eq!(allocator.stats.pool_blocks, 0);
         assert_eq!(allocator.stats.activity.frees, 1);
         assert_eq!(

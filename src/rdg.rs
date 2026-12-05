@@ -1,7 +1,6 @@
 //! Render dependency graph declaration and resource metadata builder.
 mod compile;
 mod liveness;
-mod range_cache;
 mod ranges;
 pub(crate) mod rows;
 mod schedule_cache;
@@ -29,20 +28,27 @@ pub(crate) struct ClusterCache {
     pub force_rebuild: bool,
 }
 
+#[derive(Clone)]
+pub(crate) struct AddressTable<T> {
+    pub entries: Vec<T>,
+    /// False for native commands that only copy addresses. The eventual consumer declares access.
+    pub follow_pointees: bool,
+}
+impl<T> std::ops::Deref for AddressTable<T> {
+    type Target = [T];
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
 pub struct Graph {
     pub(crate) cluster_caches: BTreeMap<Resource, ClusterCache>,
-    // Unlisted tables inherit the use of their binding. None exposes addresses without
-    // touching pointees; Some(access) declares a different pointee access than the table read.
-    address_overrides: BTreeMap<Resource, Option<Access>>,
     cluster_children: BTreeMap<Resource, Resource>,
     pub(crate) tables: BTreeMap<Resource, Rows>,
     pub(crate) asset_tables: BTreeMap<Resource, bool>,
     pub extent: [u32; 2],
     pub(crate) display_extent: Option<[u32; 2]>,
     pub(crate) local_buffers: BTreeSet<Resource>,
-    /// Ordinary frame buffers whose private physical allocation may outlive their logical size.
-    pub(crate) retained_capacity: BTreeMap<Resource, u64>,
-    /// A frame-local work buffer keeps its allocation by name and owner across retired frames.
+    /// Stable owner for matching work resources when a graph changes layout.
     pub(crate) scratch_owners: BTreeMap<Resource, u64>,
     // Imported buffers can only be initialized from their designated transfer source.
     imported_buffers: BTreeSet<Resource>,
@@ -50,11 +56,10 @@ pub struct Graph {
     pub(crate) resident_inputs: BTreeSet<Resource>,
     pub resources: Vec<(String, Storage)>,
     pub passes: Vec<Pass>,
-    pub(crate) addresses: BTreeMap<Resource, Vec<AddressEntry>>,
+    pub(crate) addresses: BTreeMap<Resource, AddressTable<AddressEntry>>,
     pub(crate) append_lists: BTreeSet<Resource>,
     pub(crate) histories: BTreeMap<Resource, u64>,
     extent_independent: BTreeSet<Resource>,
-    external_effects: BTreeSet<usize>,
     subranges: ranges::Declarations,
 }
 
@@ -63,39 +68,19 @@ impl Graph {
         self.display_extent.unwrap_or(self.extent)
     }
 
-    pub fn root_resource(&self, resource: Resource) -> Resource {
-        match self.resources.get(resource.0) {
-            Some((_, Storage::ImageView { parent, .. })) => *parent,
-            _ => resource,
-        }
-    }
-
     pub(crate) fn image_desc(&self, resource: Resource) -> Option<ImageDesc> {
-        match &self.resources.get(resource.0)?.1 {
-            Storage::ImageView { parent, range } => {
-                let base = self.resources.get(parent.0)?.1.image(self.extent)?;
-                Some(ImageDesc {
-                    extent: base.mip_extent(range.base_mip),
-                    format: base.format,
-                    mip_levels: range.mip_count,
-                    array_layers: range.layer_count,
-                })
-            }
-            s => s.image(self.extent),
-        }
+        self.resources.get(resource.0)?.1.image(self.extent)
     }
 
     pub fn new(extent: [u32; 2]) -> Self {
         Self {
             extent,
-            address_overrides: Default::default(),
             cluster_children: Default::default(),
             cluster_caches: Default::default(),
             tables: Default::default(),
             asset_tables: Default::default(),
             display_extent: None,
             local_buffers: Default::default(),
-            retained_capacity: Default::default(),
             scratch_owners: Default::default(),
             imported_buffers: Default::default(),
             upload_targets: Default::default(),
@@ -104,7 +89,6 @@ impl Graph {
             passes: vec![],
             histories: Default::default(),
             extent_independent: Default::default(),
-            external_effects: Default::default(),
             subranges: Default::default(),
             append_lists: Default::default(),
             addresses: Default::default(),
@@ -122,6 +106,17 @@ impl Graph {
             && !self.tables.contains_key(&resource)
             && !self.cluster_caches.contains_key(&resource)
             && !self.scratch_owners.contains_key(&resource)
+    }
+
+    /// Each immutable page owns an independent GPU binding. An older submitted
+    /// snapshot keeps its page identities when later tables grow or replace a row.
+    pub(crate) fn paged_table(&mut self, name: &str, rows: &Rows) -> Resource {
+        let pages = rows
+            .pages()
+            .iter()
+            .map(|page| self.resident_input(name, page.clone()))
+            .collect();
+        self.address_table(pages)
     }
 
     pub(crate) fn table(&mut self, name: &str, rows: &Rows) -> Resource {
@@ -152,65 +147,9 @@ impl Graph {
     }
 
     pub fn resource(&mut self, name: &str, storage: Storage) -> Resource {
-        if let Storage::ImageView { parent, .. } = &storage {
-            self.subranges.split.insert(*parent);
-        }
         let r = Resource(self.resources.len());
         self.resources.push((name.into(), storage));
         r
-    }
-
-    pub fn image_view(
-        &mut self,
-        name: &str,
-        parent: Resource,
-        range: ImageRange,
-    ) -> Result<Resource> {
-        let root = self.root_resource(parent);
-        let final_range = match self.resources.get(parent.0) {
-            Some((_, Storage::ImageView { range: outer, .. })) => {
-                ensure!(
-                    range.mip_count > 0
-                        && range.layer_count > 0
-                        && range
-                            .base_mip
-                            .checked_add(range.mip_count)
-                            .is_some_and(|end| end <= outer.mip_count)
-                        && range
-                            .base_layer
-                            .checked_add(range.layer_count)
-                            .is_some_and(|end| end <= outer.layer_count),
-                    "nested image view exceeds parent view range"
-                );
-                ImageRange {
-                    base_mip: outer.base_mip + range.base_mip,
-                    mip_count: range.mip_count,
-                    base_layer: outer.base_layer + range.base_layer,
-                    layer_count: range.layer_count,
-                }
-            }
-            _ => range,
-        };
-        let desc = self
-            .resources
-            .get(root.0)
-            .and_then(|(_, s)| s.image(self.extent))
-            .context("image_view parent must be an image")?;
-        ensure!(
-            desc.mip_levels > 0 && desc.mip_levels <= desc.max_mips() && desc.array_layers > 0,
-            "invalid parent image mip or layer count"
-        );
-        ensure!(
-            final_range.in_bounds(desc),
-            "image view subresource range out of bounds"
-        );
-        Ok(self.resource(
-            name,
-            Storage::ImageView {
-                parent: root,
-                range: final_range,
-            },
-        ))
     }
 
     pub(crate) fn imported_buffer(&mut self, name: &str, bytes: usize) -> Resource {
@@ -288,19 +227,6 @@ impl Graph {
         self.local_buffers.insert(buffer);
     }
 
-    /// Allow a frame slot to keep a private allocation when the logical buffer shrinks.
-    /// Bindings, initialization and host reads still use this frame's declared byte range.
-    /// Contents do not become history. Dedicated resources such as histories, resident
-    /// inputs, address tables and owner-scoped scratch cannot use this policy.
-    pub fn retain_buffer_capacity(&mut self, buffer: Resource) {
-        self.retained_capacity.entry(buffer).or_default();
-    }
-
-    /// Optional physical reserve. Descriptors, scheduling and draw bounds keep the logical size.
-    pub(crate) fn reserve_buffer_capacity(&mut self, buffer: Resource, bytes: u64) {
-        self.retained_capacity.insert(buffer, bytes);
-    }
-
     pub(crate) fn resident_input(&mut self, name: &str, data: Arc<[u8]>) -> Resource {
         let resource = self.frame_input(name, data);
         self.resident_inputs.insert(resource);
@@ -326,16 +252,29 @@ impl Graph {
     }
 
     pub fn address_slice_table(&mut self, refs: Vec<AddressEntry>) -> Resource {
-        let r = self.input("Geometry addresses", vec![0; 8 * refs.len().max(1)]);
+        let r = self.resource(
+            "Geometry addresses",
+            Storage::Buffer {
+                bytes: 8 * refs.len().max(1),
+                // RHI fills every entry after physical addresses are known.
+                initial: Some(Arc::from([])),
+            },
+        );
         self.prefer_local_buffer(r);
-        self.addresses.insert(r, refs);
+        self.addresses.insert(
+            r,
+            AddressTable {
+                entries: refs,
+                follow_pointees: true,
+            },
+        );
         r
     }
 
     /// This pass copies address values into native indirect records. Consumers declare the eventual accesses.
     pub(crate) fn build_addresses(&mut self, refs: Vec<Resource>) -> Resource {
         let table = self.address_table(refs);
-        self.address_overrides.insert(table, None);
+        self.addresses.get_mut(&table).unwrap().follow_pointees = false;
         table
     }
 
@@ -369,14 +308,10 @@ impl Graph {
                         append(child, access)?;
                     }
                     if let Some(refs) = self.addresses.get(&r)
-                        && let Some(mode) = self
-                            .address_overrides
-                            .get(&r)
-                            .copied()
-                            .unwrap_or(Some(access))
+                        && refs.follow_pointees
                     {
-                        for entry in refs {
-                            append(entry.resource, mode)?;
+                        for entry in &refs.entries {
+                            append(entry.resource, access)?;
                         }
                     }
                 }

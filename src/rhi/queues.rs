@@ -325,7 +325,7 @@ pub(super) fn remove_semaphore_covered_reads(plan: &mut Plan, queue_count: usize
 /// Queues in one universal family share ownership of all frame resources. Each physical
 /// queue has its own monotonically increasing semaphore, including on two-queue devices.
 pub(super) struct Timelines {
-    generation: u64,
+    pub(super) generation: u64,
     gpu: Arc<Gpu>,
     sems: Vec<vk::Semaphore>,
     values: Vec<u64>,
@@ -361,6 +361,57 @@ impl Timelines {
             });
         }
         Ok(result)
+    }
+    pub fn point_complete(&self, q: usize, point: u64) -> Result<bool> {
+        Ok(unsafe { self.gpu.dev.get_semaphore_counter_value(self.sems[q])? } >= point)
+    }
+    pub fn submit_moves(
+        &mut self,
+        cmd: vk::CommandBuffer,
+        moves: &[stream_pool::Move],
+    ) -> Result<(usize, u64)> {
+        let q = physical_queue(Queue::Transfer, self.sems.len());
+        let value = self.values[q] + 1;
+        let mut needed = vec![0u64; self.sems.len()];
+        for m in moves {
+            for (src, point) in m.uploaded.into_iter().chain(
+                m.from
+                    .copy_ready
+                    .get()
+                    .filter(|(gen_id, _, _)| *gen_id == self.generation)
+                    .map(|&(_, q, v)| (q, v)),
+            ) {
+                needed[src] = needed[src].max(point);
+            }
+        }
+        let waits: Vec<_> = needed
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| **v != 0)
+            .map(|(src, &v)| {
+                vk::SemaphoreSubmitInfo::builder()
+                    .semaphore(self.sems[src])
+                    .value(v)
+                    .stage_mask(Stage::COPY)
+                    .build()
+            })
+            .collect();
+        let signal = [vk::SemaphoreSubmitInfo::builder()
+            .semaphore(self.sems[q])
+            .value(value)
+            .stage_mask(Stage::ALL_COMMANDS)];
+        let commands = [vk::CommandBufferSubmitInfo::builder().command_buffer(cmd)];
+        let info = vk::SubmitInfo2::builder()
+            .wait_semaphore_infos(&waits)
+            .command_buffer_infos(&commands)
+            .signal_semaphore_infos(&signal);
+        unsafe {
+            self.gpu
+                .dev
+                .queue_submit2(self.gpu.queues[q], &[info], vk::Fence::null())?;
+        }
+        self.values[q] = value;
+        Ok((q, value))
     }
     pub fn recording_layout(&self, p: &Plan, workers: usize) -> RecordingLayout {
         let queue = |step: &Step| {
@@ -433,9 +484,9 @@ impl Timelines {
                         let stages = uses[step.index]
                             .iter()
                             .filter(|(r, access)| {
-                                let root_r = p.graph.root_resource(*r);
+                                let root_r = *r;
                                 uses[parent].iter().any(|(prior, source)| {
-                                    p.graph.root_resource(*prior) == root_r
+                                    *prior == root_r
                                         && (source.writes()
                                             || access.writes()
                                             || p.graph.image_desc(*r).is_some())
@@ -454,6 +505,12 @@ impl Timelines {
                     }
                 }
                 for &(r, a) in &uses[step.index] {
+                    if let Physical::Range(range) = &resources[r.0]
+                        && let Some(&(generation, src, point)) = range.copy_ready.get()
+                        && generation == self.generation
+                    {
+                        require(src, point, wait_stage(a));
+                    }
                     if let Some(page) = p.residency.physical_pages.get(&r)
                         && let Some((src, point)) = page.wait_point(self.generation)
                     {

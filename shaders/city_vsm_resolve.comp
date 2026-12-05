@@ -10,6 +10,8 @@ layout(set=0,binding=4,std430) readonly buffer ShadowTable { uint shadowPages[];
 layout(set=0,binding=5,std430) readonly buffer ShadowDepths { uint shadowDepths[]; };
 #include "vsm_sample.glsl"
 
+layout(push_constant) uniform Receiver { layout(offset=24) vec2 heightRange; } receiver;
+
 void main() {
     uvec2 xy = gl_GlobalInvocationID.xy;
     uvec2 size = uvec2(textureSize(visibilityImage, 0));
@@ -19,8 +21,7 @@ void main() {
     if (z <= 0.0) return;
     vec2 uv = (vec2(xy) + 0.5) / vec2(size);
     vec3 w = worldPoint(uv, z);
-    // Cover sunken Parkour courts (y = -1.12) through elevated plaza terraces without darkening distant peaks.
-    if (w.y < -3.0 || w.y > 18.0) return;
+    if (w.y < receiver.heightRange.x || w.y > receiver.heightRange.y) return;
     vec3 sunDir = vec3(light.worldToSun[0][2], light.worldToSun[1][2], light.worldToSun[2][2]);
     vec3 sampleW = w + sunDir * 0.025;
     vec2 coarseP = (light.worldToSun * vec4(sampleW, 1.0)).xy / pageWidth(VSM_LEVELS - 1u)

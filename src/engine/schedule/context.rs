@@ -19,7 +19,7 @@ pub(super) trait StagedBatch: Send + Sync {
     fn apply_timed(
         self: Box<Self>,
         world: &mut World,
-        undo: Option<&mut Vec<Undo>>,
+        undo: Option<&mut UndoArena>,
         capture: Option<&mut Duration>,
         counts: Option<&mut super::CommitCounts>,
     );
@@ -114,7 +114,7 @@ impl<T: Clone + Serialize + Send + Sync + 'static> StagedBatch for TypedBatch<T>
     fn apply_timed(
         self: Box<Self>,
         world: &mut World,
-        undo: Option<&mut Vec<Undo>>,
+        undo: Option<&mut UndoArena>,
         capture: Option<&mut Duration>,
         counts: Option<&mut super::CommitCounts>,
     ) {
@@ -216,8 +216,37 @@ pub(super) enum Change {
     Whole(Edit),
 }
 
-pub(super) enum Undo {
-    Pose(LocalPose),
+/// A schedule owns one transaction at a time. Reuse the record and pose backing
+/// stores across substeps, but release all component/world references on commit.
+#[derive(Default)]
+pub(super) struct UndoArena {
+    records: Vec<Undo>,
+    poses: Vec<(Id, Mat4)>,
+}
+impl UndoArena {
+    pub fn clear(&mut self) {
+        self.records.clear();
+        self.poses.clear();
+    }
+    pub fn rollback(&mut self, world: &mut World) {
+        for record in self.records.drain(..).rev() {
+            record.restore(world, &self.poses);
+        }
+        self.poses.clear();
+    }
+    fn capture(&mut self, world: &World, ids: impl Iterator<Item = Id>) -> std::ops::Range<usize> {
+        let start = self.poses.len();
+        self.poses
+            .extend(ids.filter_map(|id| Some((id, world.entities.get(&id)?.local))));
+        start..self.poses.len()
+    }
+    fn push(&mut self, record: Undo) {
+        self.records.push(record);
+    }
+}
+enum Undo {
+    Pose(std::ops::Range<usize>),
+    PublishedPose(std::ops::Range<usize>),
     RawComponent {
         id: Id,
         key: &'static str,
@@ -229,9 +258,18 @@ pub(super) enum Undo {
 }
 
 impl Undo {
-    pub fn restore(self, world: &mut World) {
+    fn restore(self, world: &mut World, poses: &[(Id, Mat4)]) {
         match self {
-            Self::Pose(pose) => pose.apply(world),
+            Self::Pose(range) => {
+                for &(id, local) in &poses[range] {
+                    world.entities.set_local_if_present(id, local);
+                }
+            }
+            Self::PublishedPose(range) => {
+                for &(id, local) in &poses[range] {
+                    let _ = world.set_local(id, local);
+                }
+            }
             Self::RawComponent {
                 id,
                 key,
@@ -262,6 +300,7 @@ impl Change {
     fn capture_undo(
         &self,
         world: &World,
+        arena: &mut UndoArena,
         counts: Option<&mut super::CommitCounts>,
     ) -> Option<Undo> {
         Some(match self {
@@ -271,26 +310,18 @@ impl Change {
                 Undo::Other(Box::new(move |w| w.entities.replace_mesh(id, prior)))
             }
             Self::Pose(pose) => {
-                let old = pose.previous(world);
+                let range = arena.capture(world, pose.entries().iter().map(|&(id, _)| id));
                 if let Some(c) = counts {
-                    c.undo_pose_bytes += old.matrix_bytes();
+                    c.undo_pose_bytes += range.len() * size_of::<Mat4>();
                 }
-                Undo::Pose(old)
+                Undo::Pose(range)
             }
             Self::PublishedPose(_, layout, _) => {
-                let old: Vec<_> = layout
-                    .joints()
-                    .iter()
-                    .filter_map(|id| world.entities.get(id).map(|e| (*id, e.local)))
-                    .collect();
+                let range = arena.capture(world, layout.joints().iter().copied());
                 if let Some(c) = counts {
-                    c.undo_pose_bytes += old.len() * size_of::<Mat4>();
+                    c.undo_pose_bytes += range.len() * size_of::<Mat4>();
                 }
-                Undo::Other(Box::new(move |w| {
-                    for (id, local) in old {
-                        let _ = w.set_local(id, local);
-                    }
-                }))
+                Undo::PublishedPose(range)
             }
             Self::RawComponent(..) | Self::TypedBatch(..) => {
                 unreachable!("component updates capture undo inline")
@@ -314,14 +345,14 @@ impl Change {
         })
     }
 
-    pub(super) fn apply(self, world: &mut World, undo: Option<&mut Vec<Undo>>) {
+    pub(super) fn apply(self, world: &mut World, undo: Option<&mut UndoArena>) {
         self.apply_timed(world, undo, None, None, None);
     }
 
     pub(super) fn apply_timed(
         self,
         world: &mut World,
-        undo: Option<&mut Vec<Undo>>,
+        undo: Option<&mut UndoArena>,
         capture: Option<&mut Duration>,
         mut counts: Option<&mut super::CommitCounts>,
         fixed_clock: Option<&'static str>,
@@ -375,8 +406,9 @@ impl Change {
             return;
         }
         if let Some(undo) = undo
-            && let Some(entry) =
-                super::timed(capture, || self.capture_undo(world, counts.as_deref_mut()))
+            && let Some(entry) = super::timed(capture, || {
+                self.capture_undo(world, undo, counts.as_deref_mut())
+            })
         {
             undo.push(entry);
             if let Some(c) = counts {
@@ -440,7 +472,7 @@ fn record_substep_priors(
 /// A system can only inspect its declared inputs and enqueue writes to its declared outputs.
 pub struct SystemContext<'w> {
     world: &'w World,
-    access: SystemAccess,
+    access: SystemAccess<'w>,
     targets: Option<&'w TransformTargets>,
     changes: Vec<Change>,
 }
@@ -448,7 +480,7 @@ pub struct SystemContext<'w> {
 impl<'w> SystemContext<'w> {
     pub(super) fn new(
         world: &'w World,
-        access: SystemAccess,
+        access: SystemAccess<'w>,
         targets: Option<&'w TransformTargets>,
     ) -> Self {
         Self {
@@ -523,6 +555,25 @@ impl<'w> SystemContext<'w> {
         f: impl Fn(&T, &mut SystemContext<'w>) -> Result<()> + Sync,
     ) -> Result<()> {
         self.for_each_parallel_init(items, || (), |(), item, cx| f(item, cx))
+    }
+
+    /// Evaluate read-only items against the same snapshot in input order. Each worker
+    /// borrows the access declaration without sharing any pending write buffers.
+    pub(crate) fn filter_map_parallel<T: Sync, U: Send>(
+        &self,
+        items: &[T],
+        f: impl Fn(&T, &SystemContext<'w>) -> Result<Option<U>> + Send + Sync,
+    ) -> Result<Vec<U>> {
+        use rayon::prelude::*;
+        let (world, access, targets) = (self.world, self.access, self.targets);
+        items
+            .par_iter()
+            .map_init(
+                || Self::new(world, access, targets),
+                |reader, item| f(item, reader),
+            )
+            .filter_map(Result::transpose)
+            .collect()
     }
 
     /// Each Rayon job reuses private scratch across its items. Only staged world edits
@@ -622,6 +673,32 @@ impl<'w> SystemContext<'w> {
             false,
         )?;
         self.world.motion_policy(id, fallback)
+    }
+    pub(crate) fn clip_tracks(&self, id: Id) -> Result<&'w [crate::scene::Track]> {
+        self.access.require(SimulationData::ClipTracks, false)?;
+        self.world
+            .entities
+            .get(&id)
+            .and_then(|e| e.animation.as_ref())
+            .map(|clip| clip.as_slice())
+            .with_context(|| format!("missing animation clip {id}"))
+    }
+    pub(crate) fn parent(&self, id: Id) -> Result<Option<Id>> {
+        self.access.require(SimulationData::Hierarchy, false)?;
+        Ok(self
+            .world
+            .entities
+            .get(&id)
+            .context("missing transform entity")?
+            .parent)
+    }
+    pub(crate) fn root_driven(&self, id: Id) -> Result<bool> {
+        for writer in self.world.motion_writers {
+            for key in writer.inputs() {
+                self.access.require(SimulationData::Component(key), false)?;
+            }
+        }
+        Ok(self.world.root_provider(id).is_some())
     }
     pub fn local(&self, id: Id) -> Result<Option<Mat4>> {
         if let Some(ids) = self.local_scope(false)? {

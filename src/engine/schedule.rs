@@ -31,6 +31,8 @@ pub enum SimulationData {
     LocalTransformsById,
     /// Vertex data on mesh asset entities, including instance-local morph outputs.
     Mesh,
+    ClipTracks,
+    Hierarchy,
     Component(&'static str),
     Resource(&'static str),
 }
@@ -53,6 +55,8 @@ impl fmt::Display for SimulationData {
             Self::LocalTransform => f.write_str("LocalTransform"),
             Self::LocalTransformsById => f.write_str("entity local transforms"),
             Self::Mesh => f.write_str("mesh geometry"),
+            Self::ClipTracks => f.write_str("animation clip tracks"),
+            Self::Hierarchy => f.write_str("entity parents"),
             Self::Component(key) => write!(f, "component {key}"),
             Self::Resource(key) => write!(f, "resource {key}"),
         }
@@ -60,12 +64,32 @@ impl fmt::Display for SimulationData {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SystemAccess {
+pub struct AccessDeclaration<R> {
     pub name: &'static str,
-    pub reads: &'static [SimulationData],
-    pub writes: &'static [SimulationData],
+    pub reads: R,
+    pub writes: R,
 }
-impl SystemAccess {
+pub type SystemAccess<'a> = AccessDeclaration<&'a [SimulationData]>;
+pub type SystemAccessReport = AccessDeclaration<Arc<[SimulationData]>>;
+impl SystemAccessReport {
+    fn view(&self) -> SystemAccess<'_> {
+        SystemAccess {
+            name: self.name,
+            reads: &self.reads,
+            writes: &self.writes,
+        }
+    }
+}
+impl From<SystemAccess<'_>> for SystemAccessReport {
+    fn from(spec: SystemAccess<'_>) -> Self {
+        Self {
+            name: spec.name,
+            reads: spec.reads.into(),
+            writes: spec.writes.into(),
+        }
+    }
+}
+impl SystemAccess<'_> {
     fn scoped(self) -> bool {
         self.reads.contains(&SimulationData::LocalTransformsById)
             || self.writes.contains(&SimulationData::LocalTransformsById)
@@ -125,15 +149,26 @@ impl SystemAccess {
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub struct SystemOrder {
+pub struct Dependencies<R> {
     /// A stable, unique key for systems referenced by other modules.
     pub key: Option<&'static str>,
-    pub after: &'static [&'static str],
+    pub after: R,
+}
+
+pub type SystemOrder<'a> = Dependencies<&'a [&'static str]>;
+type InstalledOrder = Dependencies<Box<[&'static str]>>;
+impl From<SystemOrder<'_>> for InstalledOrder {
+    fn from(spec: SystemOrder<'_>) -> Self {
+        Self {
+            key: spec.key,
+            after: spec.after.into(),
+        }
+    }
 }
 
 /// Implement this interface for systems that can share a parallel simulation batch.
 pub trait SimulationSystem: Send + Sync {
-    fn access(&self) -> SystemAccess;
+    fn access(&self) -> SystemAccess<'_>;
     /// When all target IDs come from this system's immutable binding, supply them
     /// once per bound system instance. A rebind installs a replacement instance.
     fn bound_transforms(&self) -> Option<TransformTargets> {
@@ -144,7 +179,7 @@ pub trait SimulationSystem: Send + Sync {
     fn transform_targets(&self, _: &TransformBindings<'_>) -> Result<TransformTargets> {
         Ok(TransformTargets::default())
     }
-    fn order(&self) -> SystemOrder {
+    fn order(&self) -> SystemOrder<'_> {
         SystemOrder::default()
     }
     fn run(&self, context: &mut SystemContext<'_>, dt: f32) -> Result<()>;
@@ -152,14 +187,14 @@ pub trait SimulationSystem: Send + Sync {
 
 /// Compatibility interface. An opaque update can inspect and change the entire world.
 pub trait System: Send + Sync {
-    fn access(&self) -> SystemAccess {
+    fn access(&self) -> SystemAccess<'_> {
         SystemAccess {
             name: std::any::type_name::<Self>(),
             reads: &[SimulationData::World],
             writes: &[SimulationData::World],
         }
     }
-    fn order(&self) -> SystemOrder {
+    fn order(&self) -> SystemOrder<'_> {
         SystemOrder::default()
     }
     fn update(&self, world: &World, dt: f32) -> Result<Edit>;
@@ -169,10 +204,10 @@ pub trait System: Send + Sync {
     }
 }
 impl<T: SimulationSystem + 'static> System for T {
-    fn access(&self) -> SystemAccess {
+    fn access(&self) -> SystemAccess<'_> {
         SimulationSystem::access(self)
     }
-    fn order(&self) -> SystemOrder {
+    fn order(&self) -> SystemOrder<'_> {
         SimulationSystem::order(self)
     }
     fn checked(self: Arc<Self>) -> Option<Arc<dyn SimulationSystem>> {
@@ -217,8 +252,9 @@ enum Implementation {
 }
 struct Entry {
     system: Implementation,
-    access: SystemAccess,
-    order: SystemOrder,
+    profile_names: OnceLock<[Arc<str>; 2]>,
+    access: SystemAccessReport,
+    order: InstalledOrder,
     bound: Option<Arc<TransformTargets>>,
 }
 impl Entry {
@@ -232,8 +268,9 @@ impl Entry {
                         t.normalize();
                         Arc::new(t)
                     }),
-                access: checked.access(),
-                order: checked.order(),
+                access: checked.access().into(),
+                order: checked.order().into(),
+                profile_names: OnceLock::new(),
                 system: Implementation::Checked(checked),
             }
         } else {
@@ -242,8 +279,10 @@ impl Entry {
                     name: system.access().name,
                     reads: &[SimulationData::World],
                     writes: &[SimulationData::World],
-                },
-                order: system.order(),
+                }
+                .into(),
+                order: system.order().into(),
+                profile_names: OnceLock::new(),
                 system: Implementation::Opaque(system),
                 bound: None,
             }
@@ -255,7 +294,7 @@ impl Entry {
         }
         match &self.system {
             Implementation::Checked(s) => {
-                Ok(resolve_targets(s.as_ref(), self.access, world)?.map(Arc::new))
+                Ok(resolve_targets(s.as_ref(), self.access.view(), world)?.map(Arc::new))
             }
             Implementation::Opaque(_) => Ok(None),
         }
@@ -268,7 +307,7 @@ impl Entry {
     ) -> Result<Vec<Change>> {
         match &self.system {
             Implementation::Checked(system) => {
-                let mut context = SystemContext::new(world, self.access, targets);
+                let mut context = SystemContext::new(world, self.access.view(), targets);
                 system.run(&mut context, dt)?;
                 Ok(context.finish())
             }
@@ -310,14 +349,16 @@ fn timed<T>(counter: Option<&mut Duration>, work: impl FnOnce() -> T) -> T {
 }
 /// Per-system evaluation time (wall clock inside `run`, summed across substeps) for the
 /// most recent tick. Commit time is reported separately in `TickProfile::commit`.
-pub type SystemProfile = BTreeMap<&'static str, Duration>;
+pub type SystemProfile = BTreeMap<Arc<str>, Duration>;
 
 #[derive(Default)]
 pub struct Schedule {
+    services: std::collections::HashMap<std::any::TypeId, Arc<dyn std::any::Any + Send + Sync>>,
     interrupted: bool,
     profiling: bool,
     profile: TickProfile,
     system_profile: SystemProfile,
+    undo: std::sync::Mutex<context::UndoArena>,
     phases: Vec<Phase>,
     fixed_owners: std::collections::BTreeSet<&'static str>,
     compiled: OnceLock<std::result::Result<Plan, String>>,
@@ -439,6 +480,15 @@ struct FixedStep {
 }
 
 impl Schedule {
+    /// One service per installation, including systems rebuilt after a streamed membership change.
+    pub(crate) fn shared_service<T: Default + Send + Sync + 'static>(&mut self) -> Arc<T> {
+        self.services
+            .entry(std::any::TypeId::of::<T>())
+            .or_insert_with(|| Arc::new(T::default()))
+            .clone()
+            .downcast::<T>()
+            .unwrap()
+    }
     pub fn add_system(&mut self, system: Arc<dyn System>) {
         self.compiled.take();
         if self.phases.last().is_none_or(|p| !p.automatic) {
@@ -541,7 +591,7 @@ impl Schedule {
         let plan = self.compiled.get_mut().unwrap().as_mut().unwrap();
         plan.preview(&self.phases, world)
     }
-    pub fn stages(&self) -> impl Iterator<Item = (&[SystemAccess], u64)> {
+    pub fn stages(&self) -> impl Iterator<Item = (&[SystemAccessReport], u64)> {
         self.plan()
             .ok()
             .into_iter()
@@ -584,7 +634,7 @@ impl Schedule {
                     p.completed
                 );
                 for (&i, a) in g.ids.iter().zip(&g.access) {
-                    let order = p.entries[i].order;
+                    let order = &p.entries[i].order;
                     let _ = write!(
                         out,
                         "\n  {} [{}]: read {:?}, write {:?}",
@@ -600,10 +650,10 @@ impl Schedule {
                             targets.reads.len(),
                             targets.writes.len()
                         );
-                    } else if a.scoped() {
+                    } else if a.view().scoped() {
                         out.push_str("; local entities pending binding");
                     }
-                    for key in order.after {
+                    for key in &order.after {
                         let _ = write!(out, "\n    after {key}");
                     }
                 }
@@ -642,7 +692,7 @@ impl Schedule {
         }
         let end = world.time_seconds() + f64::from(dt);
         for phase in &mut self.phases {
-            if world.region_waiting
+            if world.partition.waiting
                 && phase.clock.is_some_and(|c| {
                     world
                         .regions
@@ -765,6 +815,7 @@ impl Schedule {
             run_substep(
                 phase,
                 &mut plan.phases[first],
+                self.undo.get_mut().unwrap(),
                 world,
                 interval,
                 pool,
@@ -791,6 +842,7 @@ struct Profiler<'a> {
 fn run_substep(
     phase: &Phase,
     segments: &mut [plan::Segment],
+    undo: &mut context::UndoArena,
     world: &mut Arc<World>,
     dt: f32,
     pool: &ThreadPool,
@@ -802,7 +854,7 @@ fn run_substep(
         Some(p) => &mut *p.profile,
         None => &mut scratch,
     };
-    let mut system_times: Vec<(&'static str, Duration, bool)> = Vec::new();
+    let mut system_times: Vec<(usize, Duration, bool)> = Vec::new();
     let fixed_clock = phase
         .fixed
         .as_ref()
@@ -826,7 +878,6 @@ fn run_substep(
         }
         (clock_name, removed)
     });
-    let mut undo = Vec::new();
     let segment_count = segments.len();
     let result = (|| {
         for (index, segment) in segments.iter_mut().enumerate() {
@@ -855,22 +906,21 @@ fn run_substep(
                 let mut capture = Duration::ZERO;
                 timed(enabled.then_some(&mut profile.commit), || {
                     for (&i, (changes, elapsed)) in batch.ids.iter().zip(edits) {
-                        let name = phase.entries[i].access.name;
                         if let Some(elapsed) = elapsed {
-                            system_times.push((name, elapsed, false));
+                            system_times.push((i, elapsed, false));
                         }
                         let start = enabled.then(std::time::Instant::now);
                         for change in changes {
                             change.apply_timed(
                                 Arc::make_mut(world),
-                                more.then_some(&mut undo),
+                                more.then_some(&mut *undo),
                                 enabled.then_some(&mut capture),
                                 enabled.then_some(&mut profile.counts),
                                 fixed_clock,
                             );
                         }
                         if let Some(start) = start {
-                            system_times.push((name, start.elapsed(), true));
+                            system_times.push((i, start.elapsed(), true));
                         }
                     }
                 });
@@ -882,9 +932,7 @@ fn run_substep(
     })();
     if result.is_err() {
         timed(enabled.then_some(&mut profile.rollback), || {
-            for revert in undo.into_iter().rev() {
-                revert.restore(Arc::make_mut(world));
-            }
+            undo.rollback(Arc::make_mut(world));
             if let Some((clock_name, removed)) = prior_substep_history {
                 let history = Arc::make_mut(&mut Arc::make_mut(world).substep_history);
                 history.retain(|_, (c, _)| *c != clock_name);
@@ -892,20 +940,18 @@ fn run_substep(
             }
         });
     }
+    undo.clear();
     if let Some(p) = profiler {
-        for (name, elapsed, commit) in system_times {
-            let key = if commit { commit_key(name) } else { name };
-            *p.systems.entry(key).or_default() += elapsed;
+        for (i, elapsed, commit) in system_times {
+            let entry = &phase.entries[i];
+            let names = entry.profile_names.get_or_init(|| {
+                let name = entry.access.name;
+                [Arc::from(name), Arc::from(format!("{name} · commit"))]
+            });
+            *p.systems
+                .entry(names[usize::from(commit)].clone())
+                .or_default() += elapsed;
         }
     }
     result
-}
-
-/// Interned `"<system> · commit"` labels so per-system commit time shares the `&'static str` key space.
-fn commit_key(name: &'static str) -> &'static str {
-    static KEYS: std::sync::Mutex<BTreeMap<&'static str, &'static str>> =
-        std::sync::Mutex::new(BTreeMap::new());
-    let mut keys = KEYS.lock().expect("commit profile keys");
-    keys.entry(name)
-        .or_insert_with(|| Box::leak(format!("{name} · commit").into_boxed_str()))
 }

@@ -24,14 +24,5 @@
   "vsm_updates": 80,
   "cluster_pixel_error": 1.0,
   "texture_pages": { "requests": 64, "upload_pages": 32, "in_flight": 96, "pool_pages": 1536 },
-  "cluster_pages": { "requests": 64, "upload_pages": 32, "in_flight": 64, "pool_pages": 512, "cache_frames": 24 },
-  "woodland": {
-    "visual_radius": 192.0,
-    "prefetch_margin": 32.0,
-    "tree_distance": 160.0,
-    "pixel_error": 1.25,
-    "default_npcs": 8,
-    "cache_frames": 75,
-    "pool_pages": 128
-  }
+  "cluster_pages": { "requests": 64, "upload_pages": 32, "in_flight": 64, "pool_pages": 512, "cache_frames": 24 }
 }

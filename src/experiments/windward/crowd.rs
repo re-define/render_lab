@@ -357,13 +357,13 @@ pub(crate) fn install(schedule: &mut Schedule) -> Result<()> {
 }
 struct Pedestrians;
 impl SimulationSystem for Pedestrians {
-    fn order(&self) -> SystemOrder {
+    fn order(&self) -> SystemOrder<'_> {
         SystemOrder {
             key: Some(CROWD),
             after: &[CHARACTER_BODY],
         }
     }
-    fn access(&self) -> SystemAccess {
+    fn access(&self) -> SystemAccess<'_> {
         SystemAccess {
             name: "Resolve coastal pedestrian stride",
             reads: &[Component(CROWD), Component(RESOLVED)],

@@ -267,8 +267,13 @@ impl Backend {
                         });
                     }
                 }
-                Physical::Vacant | Physical::ImageView(_) => continue,
+                Physical::Vacant => continue,
                 Physical::Buffer(b) => account(&b.allocation),
+                Physical::Range(range) => {
+                    if shared.insert(range.buffer.address) {
+                        account(&range.buffer.allocation);
+                    }
+                }
                 Physical::SharedBuffer(b) => {
                     if shared.insert(b.address) {
                         account(&b.allocation);
@@ -276,8 +281,12 @@ impl Backend {
                 }
                 Physical::Image(i, ..) => {
                     if let Some(arena) = &i.arena {
-                        if shared_arenas.insert(arena.backing.memory.as_raw()) {
-                            account(&arena.allocation);
+                        if shared_arenas.insert((arena.block.backing.memory.as_raw(), arena.offset))
+                        {
+                            let mut slice = arena.block.allocation.clone();
+                            slice.allocated_bytes = arena.bytes;
+                            slice.offset = arena.offset;
+                            account(&slice);
                         }
                     } else {
                         account(&i.allocation);
@@ -388,6 +397,12 @@ impl Backend {
         {
             slot.resources[r.0] = Physical::Vacant;
             slot.heap.slots[r.0] = None;
+        }
+        for (i, item) in slot.resources.iter_mut().enumerate() {
+            if matches!(item, Physical::Range(_)) {
+                *item = Physical::Vacant;
+                slot.heap.slots[i] = None;
+            }
         }
         let completed = Instant::now();
         if let (Some(origin), Some(times)) = (plan.stamp.origin, profile.cpu_times_us.as_mut()) {

@@ -37,10 +37,6 @@ pub enum Storage {
     Color,
     Depth,
     Image(ImageDesc),
-    ImageView {
-        parent: Resource,
-        range: ImageRange,
-    },
     Acceleration(AccelerationShape),
 }
 
@@ -113,128 +109,11 @@ impl ImageFormat {
 pub struct ImageDesc {
     pub extent: [u32; 2],
     pub format: ImageFormat,
-    pub mip_levels: u32,
-    pub array_layers: u32,
 }
 
 impl ImageDesc {
     pub const fn new(extent: [u32; 2], format: ImageFormat) -> Self {
-        Self {
-            extent,
-            format,
-            mip_levels: 1,
-            array_layers: 1,
-        }
-    }
-
-    pub const fn with_mips(mut self, mip_levels: u32) -> Self {
-        self.mip_levels = mip_levels;
-        self
-    }
-
-    pub fn max_mips(self) -> u32 {
-        let max_dim = self.extent[0].max(self.extent[1]);
-        if max_dim == 0 {
-            0
-        } else {
-            32 - max_dim.leading_zeros()
-        }
-    }
-
-    pub const fn mip_extent(self, mip: u32) -> [u32; 2] {
-        if mip >= 32 {
-            [1, 1]
-        } else {
-            let w = self.extent[0] >> mip;
-            let h = self.extent[1] >> mip;
-            [if w > 1 { w } else { 1 }, if h > 1 { h } else { 1 }]
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ImageRange {
-    pub base_mip: u32,
-    pub mip_count: u32,
-    pub base_layer: u32,
-    pub layer_count: u32,
-}
-
-impl ImageRange {
-    pub const fn full(desc: ImageDesc) -> Self {
-        Self {
-            base_mip: 0,
-            mip_count: desc.mip_levels,
-            base_layer: 0,
-            layer_count: desc.array_layers,
-        }
-    }
-
-    pub const fn mip(mip: u32) -> Self {
-        Self {
-            base_mip: mip,
-            mip_count: 1,
-            base_layer: 0,
-            layer_count: 1,
-        }
-    }
-
-    pub fn in_bounds(self, desc: ImageDesc) -> bool {
-        self.mip_count > 0
-            && self.layer_count > 0
-            && self
-                .base_mip
-                .checked_add(self.mip_count)
-                .is_some_and(|end| end <= desc.mip_levels)
-            && self
-                .base_layer
-                .checked_add(self.layer_count)
-                .is_some_and(|end| end <= desc.array_layers)
-    }
-
-    pub fn overlaps(self, other: Self) -> bool {
-        let mip_end = self.base_mip.saturating_add(self.mip_count);
-        let other_mip_end = other.base_mip.saturating_add(other.mip_count);
-        let layer_end = self.base_layer.saturating_add(self.layer_count);
-        let other_layer_end = other.base_layer.saturating_add(other.layer_count);
-        self.base_mip < other_mip_end
-            && other.base_mip < mip_end
-            && self.base_layer < other_layer_end
-            && other.base_layer < layer_end
-    }
-
-    pub(crate) fn coalesce(self, other: Self) -> Option<Self> {
-        if self.base_layer == other.base_layer && self.layer_count == other.layer_count {
-            if self.base_mip.saturating_add(self.mip_count) == other.base_mip {
-                return Some(Self {
-                    mip_count: self.mip_count + other.mip_count,
-                    ..self
-                });
-            }
-            if other.base_mip.saturating_add(other.mip_count) == self.base_mip {
-                return Some(Self {
-                    base_mip: other.base_mip,
-                    mip_count: self.mip_count + other.mip_count,
-                    ..self
-                });
-            }
-        }
-        if self.base_mip == other.base_mip && self.mip_count == other.mip_count {
-            if self.base_layer.saturating_add(self.layer_count) == other.base_layer {
-                return Some(Self {
-                    layer_count: self.layer_count + other.layer_count,
-                    ..self
-                });
-            }
-            if other.base_layer.saturating_add(other.layer_count) == self.base_layer {
-                return Some(Self {
-                    base_layer: other.base_layer,
-                    layer_count: self.layer_count + other.layer_count,
-                    ..self
-                });
-            }
-        }
-        None
+        Self { extent, format }
     }
 }
 
@@ -260,9 +139,6 @@ pub enum Access {
     /// The dispatch initializes each location before it reads it. No prior contents are consumed.
     ComputeWriteThenRead,
     ComputeReadWrite,
-    ImageRead,
-    ImageWrite,
-    ImageReadWrite,
     SdkImageRead,
     SdkImageWrite,
     Indirect,
@@ -271,7 +147,6 @@ pub enum Access {
     DepthClear,
     DepthLoad,
     /// Test against an existing depth attachment while preserving its contents.
-    DepthRead,
     CopySrc,
     CopyDst,
     HostRead,
@@ -293,8 +168,6 @@ impl Access {
             Self::ComputeWrite
                 | Self::ComputeWriteThenRead
                 | Self::ComputeReadWrite
-                | Self::ImageWrite
-                | Self::ImageReadWrite
                 | Self::SdkImageWrite
                 | Self::ColorClear
                 | Self::ColorLoad
@@ -312,7 +185,6 @@ impl Access {
             self,
             Self::ComputeWrite
                 | Self::ComputeWriteThenRead
-                | Self::ImageWrite
                 | Self::SdkImageWrite
                 | Self::ColorClear
                 | Self::DepthClear
@@ -323,57 +195,10 @@ impl Access {
     }
 }
 
-/// Color attachment formats supported by a programmable mesh raster pass.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum RasterColor {
-    #[default]
-    Rgba8,
-    Rgba32Float,
-}
-
-impl From<RasterColor> for ImageFormat {
-    fn from(color: RasterColor) -> Self {
-        match color {
-            RasterColor::Rgba8 => Self::Rgba8,
-            RasterColor::Rgba32Float => Self::Rgba32Float,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum RasterBlend {
-    #[default]
-    Replace,
-    /// Straight-alpha source over destination, including the destination alpha.
-    SourceOver,
-    /// Add source and destination component-wise (ONE, ONE).
-    Additive,
-}
-
-/// Single-color, single-sample rasterization with a D32 reverse-Z depth test.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct RasterState {
-    pub color: RasterColor,
-    pub blend: RasterBlend,
-    pub depth_write: bool,
-}
-
-impl Default for RasterState {
-    fn default() -> Self {
-        Self {
-            color: RasterColor::Rgba8,
-            blend: RasterBlend::Replace,
-            depth_write: true,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Shader {
     Compute(&'static [u8]),
     Mesh(&'static [u8], &'static [u8]),
-    /// Mesh / fragment stages producing a floating-point color at location zero.
-    MeshRaster(&'static [u8], &'static [u8], RasterState),
     ClusterShadows(&'static [u8], &'static [u8], &'static [u8]),
     /// Generation, miss, cluster coverage any-hit, and material closest-hit.
     ClusterRays(&'static [u8], &'static [u8], &'static [u8], &'static [u8]),
@@ -381,20 +206,6 @@ pub enum Shader {
 }
 
 impl Shader {
-    pub(crate) fn depth_writes(self) -> bool {
-        !matches!(
-            self,
-            Self::MeshRaster(
-                _,
-                _,
-                RasterState {
-                    depth_write: false,
-                    ..
-                }
-            )
-        )
-    }
-
     pub(crate) fn supports_clusters(self) -> bool {
         matches!(self, Self::ClusterShadows(..) | Self::ClusterRays(..))
     }
@@ -531,7 +342,7 @@ impl Op {
         let mut out = self.program().map_or_else(Vec::new, |p| p.bindings.clone());
         match *self {
             Self::Draw {
-                ref program,
+                program: _,
                 color,
                 depth,
                 clear,
@@ -550,10 +361,8 @@ impl Op {
                     depth,
                     if clear {
                         Access::DepthClear
-                    } else if program.shader.depth_writes() {
-                        Access::DepthLoad
                     } else {
-                        Access::DepthRead
+                        Access::DepthLoad
                     },
                 ));
                 if let DrawCount::MeshIndirect { args: r, .. } = count {
@@ -716,7 +525,6 @@ pub struct Barrier {
     pub resource: Resource,
     pub from: Vec<Access>,
     pub to: Access,
-    pub range: Option<ImageRange>,
     pub discard: bool,
 }
 

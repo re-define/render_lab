@@ -2,7 +2,7 @@
 use crate::render::Camera;
 use glam::Vec3;
 
-pub use crate::config::builtin_presets::CITADEL_SECONDS as DURATION;
+pub use super::builtin_presets::CITADEL_SECONDS as DURATION;
 
 #[derive(Clone, Copy)]
 struct Keyframe {
@@ -87,13 +87,5 @@ pub fn camera(progress: f32) -> Camera {
 
     let eye = catmull_rom(k0.eye, k1.eye, k2.eye, k3.eye, u);
     let target = catmull_rom(k0.target, k1.target, k2.target, k3.target, u);
-    let arm = eye - target;
-    let dist = arm.length().max(0.5);
-    Camera {
-        target,
-        distance: dist,
-        pitch: (arm.y / dist).clamp(-0.98, 0.98).asin(),
-        yaw: arm.x.atan2(arm.z),
-        near_floor: 0.12,
-    }
+    Camera::look_at(eye, target, 0.12)
 }

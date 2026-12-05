@@ -6,7 +6,6 @@ use std::sync::LazyLock;
 const BUILTIN: &str = include_str!("../../config/streaming.json");
 /// Fixed physical page count shared by the shadow pool and its update budget.
 pub const VSM_PHYSICAL_SLOTS: usize = 128;
-pub const MAX_WOODLAND_NPCS: usize = 128;
 pub(crate) static EMBEDDED: LazyLock<Settings> =
     LazyLock::new(|| serde_json::from_str(BUILTIN).expect("built-in streaming.json"));
 
@@ -36,18 +35,6 @@ pub(crate) struct Regions {
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Woodland {
-    pub visual_radius: f32,
-    pub prefetch_margin: f32,
-    pub tree_distance: f32,
-    pub pixel_error: f32,
-    pub default_npcs: usize,
-    pub cache_frames: u64,
-    pub pool_pages: usize,
-}
-
-#[derive(Clone, Copy, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct Settings {
     pub shared: SharedLimits,
     pub regions: Regions,
@@ -59,7 +46,6 @@ pub(crate) struct Settings {
     pub vsm_updates: u32,
     pub cluster_pages: StreamBudgetConfig,
     pub cluster_pixel_error: f32,
-    pub woodland: Woodland,
 }
 
 const fn default_cpu_staging() -> usize {
@@ -141,27 +127,11 @@ impl Settings {
                 && self.retry_frames > 0,
             "invalid GPU streaming target FPS or retry interval"
         );
-        let forest = self.woodland;
-        view_range(forest.visual_radius, forest.prefetch_margin)?;
-        ensure!(
-            forest.tree_distance.is_finite() && forest.tree_distance > 0.,
-            "woodland tree distance must be finite and positive"
-        );
-        ensure!(
-            forest.pixel_error.is_finite()
-                && forest.pixel_error > 0.
-                && forest.default_npcs <= MAX_WOODLAND_NPCS,
-            "invalid woodland pixel error or default NPC count"
-        );
         ensure!(
             self.cluster_pixel_error.is_finite() && self.cluster_pixel_error >= 0.,
             "invalid cluster pixel error"
         );
-        Budget {
-            pool_pages: forest.pool_pages,
-            ..self.pages
-        }
-        .validate()
+        Ok(())
     }
 }
 

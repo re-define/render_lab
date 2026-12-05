@@ -69,13 +69,6 @@ pub(super) fn scope(a: Access) -> (S, A, L) {
             L::SHADER_READ_ONLY_OPTIMAL,
         ),
         ComputeWrite => (S::COMPUTE_SHADER, A::SHADER_STORAGE_WRITE, L::UNDEFINED),
-        ImageRead => (S::COMPUTE_SHADER, A::SHADER_STORAGE_READ, L::GENERAL),
-        ImageWrite => (S::COMPUTE_SHADER, A::SHADER_STORAGE_WRITE, L::GENERAL),
-        ImageReadWrite => (
-            S::COMPUTE_SHADER,
-            A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE,
-            L::GENERAL,
-        ),
         SdkImageRead => (S::ALL_COMMANDS, A::MEMORY_READ, L::GENERAL),
         SdkImageWrite => (S::ALL_COMMANDS, A::MEMORY_WRITE, L::GENERAL),
         ComputeWriteThenRead | ComputeReadWrite => (
@@ -92,11 +85,6 @@ pub(super) fn scope(a: Access) -> (S, A, L) {
             S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS,
             A::DEPTH_STENCIL_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_WRITE,
             L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-        ),
-        DepthRead => (
-            S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS,
-            A::DEPTH_STENCIL_ATTACHMENT_READ,
-            L::DEPTH_STENCIL_READ_ONLY_OPTIMAL,
         ),
         CopySrc => (S::COPY, A::TRANSFER_READ, L::TRANSFER_SRC_OPTIMAL),
         CopyDst => (S::COPY, A::TRANSFER_WRITE, L::TRANSFER_DST_OPTIMAL),
@@ -192,16 +180,7 @@ impl Recorder {
             }
             match &res[b.resource.0] {
                 Physical::Image(i, ..) => {
-                    let subrange = match b.range {
-                        Some(sub) => vk::ImageSubresourceRange::builder()
-                            .aspect_mask(i.range.aspect_mask)
-                            .base_mip_level(sub.base_mip)
-                            .level_count(sub.mip_count)
-                            .base_array_layer(sub.base_layer)
-                            .layer_count(sub.layer_count)
-                            .build(),
-                        None => i.range,
-                    };
+                    let subrange = i.range;
                     images.push(
                         vk::ImageMemoryBarrier2::builder()
                             // Cross-queue waits target the consuming stage. Chain that wait
@@ -225,6 +204,7 @@ impl Recorder {
                 }
                 Physical::Buffer(_)
                 | Physical::SharedBuffer(_)
+                | Physical::Range(_)
                 | Physical::StaticBlas { .. }
                 | Physical::Acceleration(_)
                 | Physical::Clusters(_)
@@ -324,7 +304,7 @@ impl Recorder {
         let op = &plan.graph.passes[step.index].op;
         if let Some(p) = op.program() {
             let point = match p.shader {
-                Shader::Mesh(..) | Shader::MeshRaster(..) => vk::PipelineBindPoint::GRAPHICS,
+                Shader::Mesh(..) => vk::PipelineBindPoint::GRAPHICS,
                 Shader::RayTracing(..) | Shader::ClusterShadows(..) | Shader::ClusterRays(..) => {
                     vk::PipelineBindPoint::RAY_TRACING_KHR
                 }
@@ -359,7 +339,7 @@ impl Recorder {
         }
         match *op {
             Op::Draw {
-                ref program,
+                program: _,
                 color,
                 depth,
                 clear,
@@ -381,20 +361,11 @@ impl Recorder {
                         color: vk::ClearColorValue { uint32: [0; 4] },
                     })
                     .build()];
-                let depth_read_only = !clear && !program.shader.depth_writes();
                 let z = vk::RenderingAttachmentInfo::builder()
                     .image_view(res[depth.0].attachment_view())
-                    .image_layout(if depth_read_only {
-                        L::DEPTH_STENCIL_READ_ONLY_OPTIMAL
-                    } else {
-                        L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-                    })
+                    .image_layout(L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
                     .load_op(load)
-                    .store_op(if depth_read_only {
-                        vk::AttachmentStoreOp::NONE
-                    } else {
-                        vk::AttachmentStoreOp::STORE
-                    })
+                    .store_op(vk::AttachmentStoreOp::STORE)
                     .clear_value(vk::ClearValue {
                         depth_stencil: vk::ClearDepthStencilValue {
                             depth: 0.,
@@ -429,7 +400,7 @@ impl Recorder {
                     DrawCount::MeshIndirect { args, offset } => d.cmd_draw_mesh_tasks_indirect_ext(
                         cmd,
                         res[args.0].buffer().raw,
-                        offset,
+                        res[args.0].buffer_offset() + offset,
                         1,
                         12,
                     ),
@@ -442,9 +413,11 @@ impl Recorder {
             | Op::Compute {
                 groups: [x, y, z], ..
             } => d.cmd_dispatch(cmd, x, y, z),
-            Op::ComputeIndirect { args, offset, .. } => {
-                d.cmd_dispatch_indirect(cmd, res[args.0].buffer().raw, offset)
-            }
+            Op::ComputeIndirect { args, offset, .. } => d.cmd_dispatch_indirect(
+                cmd,
+                res[args.0].buffer().raw,
+                res[args.0].buffer_offset() + offset,
+            ),
             Op::BuildClusters {
                 records,
                 count,
@@ -471,14 +444,14 @@ impl Recorder {
                 allocation.record(
                     &gpu,
                     cmd,
-                    res[records.0].buffer().address,
+                    res[records.0].address(),
                     if triangle_build {
-                        res[count.0].buffer().address
+                        res[count.0].address()
                     } else {
                         0
                     },
                     if triangle_build {
-                        res[addresses.0].buffer().address
+                        res[addresses.0].address()
                     } else {
                         0
                     },
@@ -497,8 +470,8 @@ impl Recorder {
                     if build {
                         pending.push((
                             acceleration,
-                            res[b.vertices.0].buffer().address + b.vertex_offset,
-                            res[b.indices.0].buffer().address,
+                            res[b.vertices.0].address() + b.vertex_offset,
+                            res[b.indices.0].address(),
                         ));
                     }
                 }
@@ -551,10 +524,11 @@ impl Recorder {
                         );
                         (import.buffer, import.offset)
                     }
-                    source => (source.buffer().raw, 0),
+                    source => (source.buffer().raw, source.buffer_offset()),
                 };
                 let region = vk::BufferCopy::builder()
                     .src_offset(offset)
+                    .dst_offset(res[dst.0].buffer_offset())
                     .size(bytes as u64);
                 d.cmd_copy_buffer(cmd, source, res[dst.0].buffer().raw, &[region]);
                 #[cfg(lab_directstorage)]
@@ -583,7 +557,7 @@ impl Recorder {
                     .layer_count(1);
                 for span in spans.iter() {
                     let rect = vk::BufferImageCopy::builder()
-                        .buffer_offset(span.byte_offset)
+                        .buffer_offset(res[span.source.0].buffer_offset() + span.byte_offset)
                         .image_subresource(*layers)
                         .image_offset(vk::Offset3D {
                             x: span.origin[0] as i32,
@@ -614,6 +588,7 @@ impl Recorder {
                     .base_array_layer(sub_range.base_array_layer)
                     .layer_count(1);
                 let region = vk::BufferImageCopy::builder()
+                    .buffer_offset(res[buffer.0].buffer_offset())
                     .image_subresource(*layers)
                     .image_extent(vk::Extent3D {
                         width,
@@ -665,7 +640,13 @@ impl Recorder {
             }
             Op::Present(r) => {
                 if let Some(frame) = image {
-                    frame.copy(d, cmd, res[r.0].buffer().raw, plan.graph.output_extent());
+                    frame.copy(
+                        d,
+                        cmd,
+                        res[r.0].buffer().raw,
+                        res[r.0].buffer_offset(),
+                        plan.graph.output_extent(),
+                    );
                 }
             }
             Op::HostRead(_) | Op::ExportBuffer(_) | Op::Counters { .. } => (),

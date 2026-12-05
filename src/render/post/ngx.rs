@@ -10,11 +10,10 @@ impl Backend for Nvidia {
         graph: &mut FrameGraph,
         frame: &TemporalFrame,
         inputs: Inputs,
-    ) -> Result<ColorInput> {
+    ) -> Result<Output> {
         use Access::{ComputeRead as R, ComputeWrite as W};
         let input_extent = graph.extent;
         let output_extent = graph.output_extent();
-        let hdr = inputs.color.encoding == ColorEncoding::LinearRgba32;
         let image = |g: &mut FrameGraph, name, format, extent| {
             g.resource(name, Storage::Image(ImageDesc::new(extent, format)))
         };
@@ -47,13 +46,12 @@ impl Backend for Nvidia {
             "Prepare DLSS color and motion",
             Op::Compute {
                 program: Dispatch {
-                    shader: Shader::Compute(if hdr {
-                        include_bytes!(concat!(env!("OUT_DIR"), "/dlss_input_hdr.comp.spv"))
-                    } else {
-                        include_bytes!(concat!(env!("OUT_DIR"), "/dlss_input.comp.spv"))
-                    }),
+                    shader: Shader::Compute(include_bytes!(concat!(
+                        env!("OUT_DIR"),
+                        "/dlss_input.comp.spv"
+                    ))),
                     bindings: vec![
-                        (inputs.color.resource, R),
+                        (inputs.color, R),
                         (inputs.motion, R),
                         (packed, W),
                         (vectors, W),
@@ -89,7 +87,7 @@ impl Backend for Nvidia {
                 depth: inputs.depth,
                 motion,
                 output,
-                hdr,
+                hdr: true,
                 reset: frame.reset,
                 jitter: frame.jitter,
             }),
@@ -102,31 +100,6 @@ impl Backend for Nvidia {
                 buffer: unpack,
             },
         );
-        if hdr {
-            return Ok(ColorInput {
-                resource: unpack,
-                encoding: inputs.color.encoding,
-            });
-        }
-        let resolved = buffer(graph, "DLSS resolved color", output_extent, 4);
-        graph.pass_in(
-            PassPhase::Post,
-            "Unpack DLSS frame color",
-            Op::Compute {
-                program: Dispatch {
-                    shader: Shader::Compute(include_bytes!(concat!(
-                        env!("OUT_DIR"),
-                        "/dlss_output.comp.spv"
-                    ))),
-                    bindings: vec![(unpack, R), (resolved, W)],
-                    push: bytemuck::bytes_of(&output_extent).to_vec(),
-                },
-                groups: groups(output_extent),
-            },
-        );
-        Ok(ColorInput {
-            resource: resolved,
-            encoding: inputs.color.encoding,
-        })
+        Ok(Output::SceneRadiance(unpack))
     }
 }

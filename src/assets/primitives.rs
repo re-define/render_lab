@@ -40,6 +40,32 @@ pub(crate) fn spawn_material(
     })
 }
 
+pub(crate) fn spawn_solid_material(
+    w: &mut World,
+    name: &str,
+    shading: crate::scene::Shading,
+    rgb: [f32; 3],
+    metallic: f32,
+    roughness: f32,
+) -> Id {
+    w.spawn(Entity {
+        name: name.into(),
+        material: Some(Material {
+            shading,
+            base_color: [rgb[0], rgb[1], rgb[2], 1.],
+            metallic,
+            roughness,
+            gi_hit: crate::scene::GiHitMaterial {
+                reflectance: Some(rgb),
+                texture: crate::scene::GiTexture::Constant,
+                ..Default::default()
+            },
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+}
+
 pub(crate) fn surface_texture(
     w: &mut World,
     id: Id,
@@ -165,11 +191,7 @@ fn ridge_height(x: f32, z: f32) -> f32 {
 
 fn rocky_tile(n: u32) -> Mesh {
     let height = ridge_height;
-    let mut geom = cube();
-    geom.positions.clear();
-    geom.normals.clear();
-    geom.indices.clear();
-    geom.uv.clear();
+    let mut geom = Mesh::default();
     for j in 0..=n {
         for i in 0..=n {
             let (x, z) = (i as f32 / n as f32, j as f32 / n as f32);

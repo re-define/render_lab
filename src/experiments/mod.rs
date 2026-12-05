@@ -8,18 +8,17 @@ pub mod effects;
 pub mod gaussian;
 pub mod hair;
 pub mod highlands;
+pub mod inspect;
+mod landmarks;
 pub mod melbourne;
 pub mod mistwood;
+mod worker_rig;
 use assembly::SceneConfiguration;
 pub mod motion;
 pub mod restir;
 pub mod texture;
 pub mod vegetation;
 pub mod windward;
-pub use crate::engine::transition::{
-    MAP_PORTAL, MapPortal, TransitionDestination, TransitionOutcome, TransitionPhase,
-    TransitionStatus, begin_switch, preload, spawn_portal,
-};
 #[cfg(test)]
 #[path = "windward/streaming_acceptance.rs"]
 mod windward_acceptance;
@@ -117,11 +116,6 @@ pub(crate) fn ensure_world_loader(engine: &mut Engine) {
 pub fn replace(engine: &mut Engine, world: World) -> Result<()> {
     ensure_world_loader(engine);
     engine.replace_world(world)
-}
-
-pub fn replace_target(engine: &mut Engine, target: &str) -> Result<()> {
-    ensure_world_loader(engine);
-    engine.replace_target(target)
 }
 
 pub fn open(mut world: World) -> Result<Engine> {

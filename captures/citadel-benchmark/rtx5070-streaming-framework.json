@@ -1,0 +1,220 @@
+{
+  "date": "2026-12-05",
+  "device": "NVIDIA GeForce RTX 5070",
+  "citadel_intermediate_before_as_pooling": {
+    "npcs": 160,
+    "extent": [
+      1280,
+      720
+    ],
+    "warmup": 32,
+    "frames": 96,
+    "rhi_prepare_ms": {
+      "median": 4.3883,
+      "p95": 7.2173,
+      "max": 13.1351
+    },
+    "gpu_span_ms": {
+      "median": 28.191,
+      "p95": 30.5248,
+      "max": 31.1926
+    },
+    "driver": {
+      "allocations": 2027,
+      "allocated_bytes": 459415808,
+      "frees": 212,
+      "freed_bytes": 55463424
+    },
+    "peak_committed_device_local_mib": 1707.66,
+    "peak_live_device_local_mib": 1453.57
+  },
+  "citadel_16mib_persistent_heap": {
+    "npcs": 160,
+    "extent": [
+      1280,
+      720
+    ],
+    "warmup": 32,
+    "frames": 96,
+    "rhi_prepare_ms": {
+      "median": 2.2785,
+      "p95": 2.9532,
+      "max": 3.0831
+    },
+    "gpu_span_ms": {
+      "median": 27.0606,
+      "p95": 29.5765,
+      "max": 30.8676
+    },
+    "driver": {
+      "allocations": 7,
+      "allocated_bytes": 234881024,
+      "frees": 0,
+      "freed_bytes": 0
+    },
+    "peak_committed_device_local_mib": 1558.4,
+    "peak_live_device_local_mib": 1452.32
+  },
+  "citadel": {
+    "npcs": 160,
+    "extent": [
+      1280,
+      720
+    ],
+    "warmup": 32,
+    "frames": 96,
+    "rhi_prepare_ms": {
+      "median": 2.04,
+      "p95": 2.8607,
+      "max": 3.1843
+    },
+    "gpu_span_ms": {
+      "median": 27.2553,
+      "p95": 29.6458,
+      "max": 30.9955
+    },
+    "driver": {
+      "allocations": 0,
+      "allocated_bytes": 0,
+      "frees": 0,
+      "freed_bytes": 0
+    },
+    "peak_committed_device_local_mib": 1600.75,
+    "peak_live_device_local_mib": 1452.32,
+    "top_gpu_pass_median_ms": {
+      "Build selected triangle CLAS": 5.5891,
+      "Pose selected shadow clusters": 5.3887,
+      "Expand selected voxel clusters into CLAS pages": 2.9253,
+      "GPU cluster cull": 2.6746,
+      "GI-1.2 trace hardware cluster probe paths": 0.7218
+    },
+    "driver_allocation_events": []
+  },
+  "simulation": {
+    "mode": "camera",
+    "entities": 58642,
+    "workers": 4,
+    "mean_ms": 1.695,
+    "p95_ms": 1.977,
+    "mover_mean_ms": 0.694
+  },
+  "hibernation": {
+    "roots": 1000,
+    "batches": 8,
+    "median_ms": 0.45,
+    "max_ms": 0.643
+  },
+  "highlands": {
+    "extent": [
+      1280,
+      720
+    ],
+    "mode": "headless_throughput",
+    "ticks": 3601,
+    "startup_ticks": 120,
+    "frames_in_flight": 2,
+    "rebasing_ticks": [
+      849,
+      1412,
+      2587
+    ],
+    "retire_interval_ms": {
+      "samples": 3480,
+      "p50": 5.745100000000093,
+      "p95": 6.419600000001083,
+      "p99": 6.742399999999179,
+      "max": 8.552699999999732
+    },
+    "intervals_over_60hz": 0,
+    "gpu_ms": {
+      "samples": 3481,
+      "p50": 5.739808,
+      "p95": 6.411936,
+      "p99": 6.7171199999999995,
+      "max": 8.474528
+    },
+    "steady_world_samples": 62,
+    "steady_rss_mib": [
+      699.0,
+      915.99
+    ],
+    "peak_heap_usage_percent": 7.57,
+    "peak_sampled_uncovered": 0,
+    "peak_sampled_blocked_actors": 5,
+    "steady_driver_allocations": 1,
+    "steady_driver_frees": 1,
+    "measured_coverage_ticks": 3481,
+    "ticks_with_uncovered_cells": 0,
+    "ticks_with_contact_waits": 190,
+    "peak_blocked_actors": 10,
+    "shadow_coverage_frames": 3481,
+    "frames_with_uncovered_shadow_pixels": 0,
+    "peak_uncovered_shadow_pixels": 0,
+    "longest_interval": {
+      "retired_tick": 417,
+      "previous_retired_tick": 416,
+      "rhi_prepare_ms": 1.1656,
+      "gpu_span_ms": 7.615936,
+      "driver_allocation_delta": 0,
+      "driver_free_delta": 0
+    }
+  },
+  "citadel_heap_comparison": [
+    {
+      "persistent_block_mib": 64,
+      "transient_buffer_block_mib": 64,
+      "steady_allocations": 2,
+      "steady_frees": 0,
+      "peak_committed_device_local_mib": 1657.0,
+      "rhi_prepare_p50_ms": 2.338
+    },
+    {
+      "persistent_block_mib": 64,
+      "transient_buffer_block_mib": 128,
+      "steady_allocations": 1,
+      "steady_frees": 0,
+      "peak_committed_device_local_mib": 1593.0,
+      "rhi_prepare_p50_ms": 2.2024
+    },
+    {
+      "persistent_block_mib": 128,
+      "transient_buffer_block_mib": 128,
+      "steady_allocations": 0,
+      "steady_frees": 0,
+      "peak_committed_device_local_mib": 1600.75,
+      "rhi_prepare_p50_ms": 2.2277
+    }
+  ],
+  "highlands_heap_comparison": [
+    {
+      "persistent_and_transient_buffer_mib": 64,
+      "steady_rss_mib": [
+        636.7,
+        876.43
+      ],
+      "p95_retire_ms": 6.5011,
+      "over_60hz_budget": 1
+    },
+    {
+      "persistent_and_transient_buffer_mib": 128,
+      "steady_rss_mib": [
+        701.9,
+        919.38
+      ],
+      "p95_retire_ms": 6.6243,
+      "over_60hz_budget": 0
+    }
+  ],
+  "woodland": {
+    "extent": [
+      320,
+      180
+    ],
+    "npcs": 2,
+    "frames": 180,
+    "joint_evidence_frames": 180,
+    "streamed_brick_frames": 180,
+    "page_uploads": true,
+    "max_resolved_root_error_m": 0.0
+  }
+}

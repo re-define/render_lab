@@ -9,7 +9,7 @@ use super::{
 use crate::scene::regions::{VisualAsset, VisualSector};
 use crate::{
     assets::primitives::spawn_mesh,
-    experiments::windward::coast::buildings,
+    experiments::landmarks::Builder,
     render::clusters::archive,
     scene::{
         Id, Mesh, World,
@@ -17,7 +17,7 @@ use crate::{
     },
 };
 use anyhow::Result;
-use glam::{Mat3, Mat4, Quat, Vec3};
+use glam::{Mat4, Quat, Vec3};
 use std::path::Path;
 
 fn v(x: f32, y: f32, z: f32) -> Vec3 {
@@ -26,7 +26,7 @@ fn v(x: f32, y: f32, z: f32) -> Vec3 {
 
 /// Low-poly color-matched silhouettes indexed by `highlands::Form` for `FAR_DISTRICTS`.
 fn distant_assets(w: &World, bindings: &[(Id, Id)]) -> Vec<Option<Mesh>> {
-    use buildings::{Builder, Finish::*};
+    use crate::experiments::landmarks::Finish::*;
     bindings
         .iter()
         .enumerate()
@@ -46,19 +46,7 @@ fn distant_assets(w: &World, bindings: &[(Id, Id)]) -> Vec<Option<Mesh>> {
                 for (offset, k) in [(v(-0.14, -0.18, 0.12), 0.72), (v(0.12, 0.18, -0.10), 0.76)] {
                     let center = c + offset * s;
                     let r = s * k * 0.49;
-                    let ring = [
-                        center + v(r.x, 0., 0.),
-                        center + v(0., 0., -r.z),
-                        center - v(r.x, 0., 0.),
-                        center + v(0., 0., r.z),
-                    ];
-                    for j in 0..4 {
-                        b.polygon(&[ring[j], ring[(j + 1) % 4], center + Vec3::Y * r.y], Pine);
-                        b.polygon(
-                            &[ring[(j + 1) % 4], ring[j], center - Vec3::Y * r.y * 0.36],
-                            Pine,
-                        );
-                    }
+                    b.crown(center, r, 0.36);
                 }
             } else if is(Form::PineWood) || is(Form::BanyanWood) {
                 let base = v(0., lo.y, 0.);
@@ -258,7 +246,7 @@ pub(super) fn cook(
         for sz in (-cfg.half_width_cells).div_euclid(width)..=cfg.half_width_cells.div_euclid(width)
         {
             let z0 = sz * width;
-            let mut scenery = buildings::Builder::new().0;
+            let mut scenery = Builder::new();
             for x in start..end {
                 for z in z0.max(-cfg.half_width_cells)..=(z0 + width - 1).min(cfg.half_width_cells)
                 {
@@ -273,27 +261,12 @@ pub(super) fn cook(
                         let Some(Some(asset)) = silhouettes.get(idx) else {
                             continue;
                         };
-                        let first = scenery.positions.len() as u32;
-                        let normal = Mat3::from_mat4(xf).inverse().transpose();
-                        for ((p, n), uv) in
-                            asset.positions.iter().zip(&asset.normals).zip(&asset.uv)
-                        {
-                            scenery
-                                .positions
-                                .push((cell_base + xf.transform_point3((*p).into())).into());
-                            scenery
-                                .normals
-                                .push((normal * Vec3::from(*n)).normalize_or_zero().into());
-                            scenery.uv.push([uv[0], key]);
-                        }
-                        scenery
-                            .indices
-                            .extend(asset.indices.iter().map(|&i| i + first));
+                        scenery.instance(asset, xf, cell_base, key);
                     }
                 }
             }
-            if !scenery.indices.is_empty() {
-                let asset = VisualAsset::cook_mesh(dir, &scenery)?;
+            if !scenery.0.indices.is_empty() {
+                let asset = VisualAsset::cook_mesh(dir, &scenery.0)?;
                 let mut p = part(
                     "Highland horizon district",
                     asset,

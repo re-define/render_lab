@@ -1051,7 +1051,7 @@ fn file_backed_forest_advances_world_time_while_character_waits_for_colliders() 
     install(&world, &mut schedule)?;
     let workers = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
     residency.advance(Arc::make_mut(&mut world), &[], &[start])?;
-    assert!(world.region_waiting);
+    assert!(world.partition.waiting);
     schedule.tick(&mut world, 1. / 30., &workers)?;
     assert!(world.time_seconds() > 0.);
     assert_eq!(world_pos(&world), start);
@@ -1066,7 +1066,7 @@ fn file_backed_forest_advances_world_time_while_character_waits_for_colliders() 
         );
         let before = world_pos(&world);
         residency.advance(Arc::make_mut(&mut world), &[], &[before])?;
-        let waiting = world.region_waiting;
+        let waiting = world.partition.waiting;
         schedule.tick(&mut world, 1. / 30., &workers)?;
         let pos = world_pos(&world);
         if waiting {

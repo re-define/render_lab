@@ -3,36 +3,11 @@ use crate::{
     movement::character::MoverSettings,
     physics::{Capsule, Spring},
 };
-use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, de::DeserializeOwned};
+use anyhow::{Result, ensure};
+use serde::Deserialize;
 use std::sync::LazyLock;
 
-struct Checked<T> {
-    values: T,
-    error: Option<String>,
-}
-
-impl<T: DeserializeOwned> Checked<T> {
-    fn load(name: &str, embedded: &str, validate: fn(&T) -> Result<()>) -> Self {
-        let checked = super::module(name, embedded).and_then(|value| {
-            validate(&value).with_context(|| format!("invalid config/{name}"))?;
-            Ok(value)
-        });
-        match checked {
-            Ok(values) => Self {
-                values,
-                error: None,
-            },
-            Err(error) => Self {
-                // Infallible constructors can be called before engine startup (e.g. by asset tools).
-                // The fallible assembly boundary still reports the original configuration error.
-                values: serde_json::from_str(embedded)
-                    .expect("invalid embedded simulation defaults"),
-                error: Some(format!("{error:#}")),
-            },
-        }
-    }
-}
+use super::Checked;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -168,9 +143,6 @@ pub(crate) struct Animation {
     pub simulation_lod_enabled: bool,
     pub full_distance_m: f32,
     pub medium_distance_m: f32,
-    pub silver_drive_rate_per_s: f32,
-    pub silver_brake_rate_per_s: f32,
-    pub silver_turn_rate_per_s: f32,
     pub inertial_decay_per_s: f32,
     pub inertial_horizon_s: f32,
 }
@@ -190,16 +162,6 @@ impl Animation {
                 && self.full_distance_m >= 0.
                 && self.medium_distance_m >= self.full_distance_m,
             "expected 0 <= full_distance_m <= medium_distance_m"
-        );
-        ensure!(
-            [
-                self.silver_drive_rate_per_s,
-                self.silver_brake_rate_per_s,
-                self.silver_turn_rate_per_s
-            ]
-            .into_iter()
-            .all(|r| r.is_finite() && r > 0.),
-            "Silver Wolf trajectory rates must be finite and positive"
         );
         Ok(())
     }

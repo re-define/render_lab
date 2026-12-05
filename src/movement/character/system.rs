@@ -21,10 +21,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use glam::{Mat4, Vec3};
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex},
-};
+use std::sync::Arc;
 
 /// Where and after which producers the character mover runs.
 #[derive(Clone, Copy)]
@@ -68,32 +65,6 @@ const DEFAULT_READS: &[SimulationData] = &[
     LocalTransformsById,
 ];
 
-/// Interned static slices so repeated `install()` calls across scene loads never leak memory.
-fn intern_after(producers: &[&'static str]) -> &'static [&'static str] {
-    static CACHE: Mutex<BTreeMap<Vec<&'static str>, &'static [&'static str]>> =
-        Mutex::new(BTreeMap::new());
-    let mut key = producers.to_vec();
-    key.push(CHARACTER_COLLISION);
-    let mut cache = CACHE.lock().expect("character mover order cache");
-    cache
-        .entry(key)
-        .or_insert_with_key(|k| Box::leak(k.clone().into_boxed_slice()))
-}
-
-fn intern_reads(actor_component: &'static str) -> &'static [SimulationData] {
-    if actor_component == CHARACTER_BODY {
-        return DEFAULT_READS;
-    }
-    static CACHE: Mutex<BTreeMap<&'static str, &'static [SimulationData]>> =
-        Mutex::new(BTreeMap::new());
-    let mut cache = CACHE.lock().expect("character mover reads cache");
-    cache.entry(actor_component).or_insert_with(|| {
-        let mut list = DEFAULT_READS.to_vec();
-        list.push(Component(actor_component));
-        Box::leak(list.into_boxed_slice())
-    })
-}
-
 /// Install turntable drives, the character collision snapshot and the root solver on
 /// `spec.domain`. Any entity owning `spec.actor_component` (and `CharacterBody`) with a
 /// `ProposedMotion` is simulated.
@@ -108,8 +79,20 @@ pub fn install(world: &World, schedule: &mut Schedule, spec: CharacterPhysics) -
             actor_component: spec.actor_component,
             modes: spec.modes,
             advance_springs,
-            after: intern_after(spec.producers),
-            reads: intern_reads(spec.actor_component),
+            after: spec
+                .producers
+                .iter()
+                .copied()
+                .chain([CHARACTER_COLLISION])
+                .collect(),
+            reads: DEFAULT_READS
+                .iter()
+                .copied()
+                .chain(
+                    (spec.actor_component != CHARACTER_BODY)
+                        .then_some(Component(spec.actor_component)),
+                )
+                .collect(),
         }),
     )
 }
@@ -146,22 +129,22 @@ struct CharacterMover {
     advance_springs: bool,
     modes: &'static [super::modes::ModeDefinition],
     actor_component: &'static str,
-    after: &'static [&'static str],
-    reads: &'static [SimulationData],
+    after: Box<[&'static str]>,
+    reads: Box<[SimulationData]>,
 }
 
 impl SimulationSystem for CharacterMover {
-    fn order(&self) -> SystemOrder {
+    fn order(&self) -> SystemOrder<'_> {
         SystemOrder {
             key: Some(CHARACTER_BODY),
-            after: self.after,
+            after: &self.after,
         }
     }
 
-    fn access(&self) -> SystemAccess {
+    fn access(&self) -> SystemAccess<'_> {
         SystemAccess {
             name: "Character mover",
-            reads: self.reads,
+            reads: &self.reads,
             writes: &[
                 Component(RESOLVED),
                 Component(crate::movement::linear::LINEAR_BODY),
@@ -199,8 +182,7 @@ impl SimulationSystem for CharacterMover {
         let mut springs = SpringSet::predict(cx, dt, self.advance_springs)?;
 
         // 2. Solve all roots in parallel against the immutable snapshot.
-        let solved = std::sync::Mutex::new(Vec::with_capacity(actors.len()));
-        cx.for_each_parallel(actors, |&actor, cx| {
+        let mut solved = cx.filter_map_parallel(actors, |&actor, cx| {
             if !cx.region_contact_ready(actor)
                 || cx
                     .component::<crate::scene::Id>(
@@ -209,15 +191,10 @@ impl SimulationSystem for CharacterMover {
                     )?
                     .is_some()
             {
-                return Ok(());
+                return Ok(None);
             }
-            if let Some(result) = solve(actor, cx, dt, &springs, query, self.modes)? {
-                solved.lock().expect("character solved").push(result);
-            }
-            Ok(())
+            solve(actor, cx, dt, &springs, query, self.modes)
         })?;
-        let mut solved = solved.into_inner().expect("character solved");
-        solved.sort_unstable_by_key(|r| r.actor);
 
         // 3. Deterministically reduce spring impulses across all occupants.
         for result in &solved {

@@ -35,6 +35,17 @@ impl Default for Camera {
     }
 }
 impl Camera {
+    pub fn look_at(eye: Vec3, target: Vec3, near_floor: f32) -> Self {
+        let arm = eye - target;
+        let distance = arm.length().max(0.05);
+        Self {
+            target,
+            distance,
+            yaw: arm.x.atan2(arm.z),
+            pitch: (arm.y / distance).clamp(-0.999, 0.999).asin(),
+            near_floor,
+        }
+    }
     pub fn eye(self) -> Vec3 {
         self.target
             + self.distance

@@ -63,7 +63,7 @@ pub(super) fn composite(
     g: &mut FrameGraph,
     s: &Snapshot,
     inputs: ResolveInputs,
-    color: post::ColorInput,
+    color: Resource,
     atlas: Resource,
     blended: &[BlendSurface],
 ) -> Result<()> {
@@ -123,16 +123,15 @@ pub(super) fn composite(
         (triangles, R),
         (atlas, R),
         (lights, R),
-        (color.resource, RW),
+        (color, RW),
     ];
     if let Some(motion) = inputs.motion {
         bindings.push((motion, RW));
     }
-    let shader: &[u8] = match (color.encoding, inputs.motion.is_some()) {
-        (post::ColorEncoding::Bgra8, false) => spirv!("blend_resolve.comp"),
-        (post::ColorEncoding::LinearRgba32, false) => spirv!("blend_resolve_hdr.comp"),
-        (post::ColorEncoding::Bgra8, true) => spirv!("blend_resolve_motion.comp"),
-        (post::ColorEncoding::LinearRgba32, true) => spirv!("blend_resolve_hdr_motion.comp"),
+    let shader: &[u8] = if inputs.motion.is_some() {
+        spirv!("blend_resolve_motion.comp")
+    } else {
+        spirv!("blend_resolve.comp")
     };
     g.pass_in(
         PassPhase::Shade,
@@ -156,9 +155,7 @@ pub(in crate::render) fn prewarm(shaders: &mut Vec<crate::rdg::Shader>) {
         Shader::Mesh(spirv!("alpha_mask.mesh"), spirv!("alpha_mask.frag")),
         Shader::Compute(spirv!("blend_bins.comp")),
         Shader::Compute(spirv!("blend_resolve.comp")),
-        Shader::Compute(spirv!("blend_resolve_hdr.comp")),
         Shader::Compute(spirv!("blend_resolve_motion.comp")),
-        Shader::Compute(spirv!("blend_resolve_hdr_motion.comp")),
     ]);
 }
 
@@ -232,71 +229,63 @@ mod tests {
             base_color: color,
             ..Default::default()
         };
-        let build =
-            |layers: &[(f32, f32, Material)], hdr: bool, temporal: bool| -> Result<FrameGraph> {
-                let mut world = World::default();
-                world.spawn(Entity {
-                    light: Some(Light::directional([1.; 3], 0.)),
+        let build = |layers: &[(f32, f32, Material)], temporal: bool| -> Result<FrameGraph> {
+            let mut world = World::default();
+            world.spawn(Entity {
+                light: Some(Light::directional([1.; 3], 0.)),
+                ..Default::default()
+            });
+            for (z, slope, material) in layers {
+                let quad = world.spawn(Entity {
+                    mesh: Some(Arc::new(Mesh {
+                        positions: vec![
+                            [-2., -2., z - slope],
+                            [2., -2., z + slope],
+                            [2., 2., z + slope],
+                            [-2., 2., z - slope],
+                        ],
+                        normals: vec![[0., 0., 1.]; 4],
+                        uv: vec![],
+                        indices: vec![0, 1, 2, 0, 2, 3],
+                        joints: vec![],
+                        weights: vec![],
+                    })),
                     ..Default::default()
                 });
-                for (z, slope, material) in layers {
-                    let quad = world.spawn(Entity {
-                        mesh: Some(Arc::new(Mesh {
-                            positions: vec![
-                                [-2., -2., z - slope],
-                                [2., -2., z + slope],
-                                [2., 2., z + slope],
-                                [-2., 2., z - slope],
-                            ],
-                            normals: vec![[0., 0., 1.]; 4],
-                            uv: vec![],
-                            indices: vec![0, 1, 2, 0, 2, 3],
-                            joints: vec![],
-                            weights: vec![],
-                        })),
-                        ..Default::default()
-                    });
-                    let mat = world.spawn(Entity {
-                        material: Some(material.clone()),
-                        ..Default::default()
-                    });
-                    world.spawn(Entity {
-                        instance: Some(Instance::new(quad, Some(mat))),
-                        ..Default::default()
-                    });
-                }
-                let camera = Camera {
-                    yaw: 0.,
-                    pitch: 0.,
-                    distance: 4.,
+                let mat = world.spawn(Entity {
+                    material: Some(material.clone()),
                     ..Default::default()
-                };
-                let mut s = Snapshot::new(&world, camera, [32, 32], Default::default())?;
-                let forward = Forward::default();
-                if temporal {
-                    let technique: Arc<dyn Technique> = Arc::new(Forward::default());
-                    let mut settings = post::Settings::default();
-                    settings.select(post::Mode::Taa);
-                    post::Sequence::default().assign(settings, &technique, &mut s);
-                }
-                crate::render::pipeline::build_frame_with_lighting(
-                    &s,
-                    Atlas::cached(&s.scene)?,
-                    |g, t| forward.draw_subset(g, t, &s, |_| true),
-                    |_, _| {
-                        Ok(crate::render::lighting::FrameLighting {
-                            linear_hdr: hdr,
-                            ..Default::default()
-                        })
-                    },
-                    |_, _| Ok(()),
-                    |_, _| Ok(()),
-                )
+                });
+                world.spawn(Entity {
+                    instance: Some(Instance::new(quad, Some(mat))),
+                    ..Default::default()
+                });
+            }
+            let camera = Camera {
+                yaw: 0.,
+                pitch: 0.,
+                distance: 4.,
+                ..Default::default()
             };
+            let mut s = Snapshot::new(&world, camera, [32, 32], Default::default())?;
+            let forward = Forward::default();
+            if temporal {
+                let technique: Arc<dyn Technique> = Arc::new(Forward::default());
+                let mut settings = post::Settings::default();
+                settings.select(post::Mode::Taa);
+                post::Sequence::default().assign(settings, &technique, &mut s);
+            }
+            crate::render::pipeline::build_frame_with_lighting(
+                &s,
+                Atlas::cached(&s.scene)?,
+                |g, t| forward.draw_subset(g, t, &s, |_| true),
+                |_, _| Ok(Default::default()),
+                |_, _| Ok(()),
+                |_, _| Ok(()),
+            )
+        };
         let mut render = |layers: &[(f32, f32, Material)]| -> Result<Vec<u8>> {
-            Ok(gpu
-                .execute(build(layers, false, false)?.compile()?, &pool)?
-                .pixels)
+            Ok(gpu.execute(build(layers, false)?.compile()?, &pool)?.pixels)
         };
         let red = shade([1., 0., 0., 0.5]);
         let blue = shade([0., 0., 1., 0.5]);
@@ -335,24 +324,44 @@ mod tests {
         };
         assert_eq!(render(&[(0., 0., cutout(0.49))])?, background);
         assert_eq!(render(&[(0., 0., cutout(0.5))])?, opaque);
+        let blend_source = render(&[(0., 0., shade([1., 0., 0., 1.]))])?;
         let through = 0.96_f32.powi(35);
-        let linear = |b: u8| (f32::from(b) / 255.).powf(2.2);
+        // Recover scene radiance from the displayed opaque/background samples.
+        let linear = |b: u8| {
+            let s = f32::from(b) / 255.;
+            let y = if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            };
+            let a = 2.51 - 2.43 * y;
+            let b = 0.03 - 0.59 * y;
+            ((b * b + 4. * a * 0.14 * y).sqrt() - b) / (2. * a)
+        };
+        let display = |x: f32| {
+            let y = (x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14)).clamp(0., 1.);
+            255. * if y <= 0.0031308 {
+                12.92 * y
+            } else {
+                1.055 * y.powf(1. / 2.4) - 0.055
+            }
+        };
         for (x, y) in [(8, 16), (15, 16), (24, 16)] {
             let actual = rgb(&deep, x, y);
             let dst = rgb(&background, x, y);
-            let src = rgb(&opaque, x, y);
+            let src = rgb(&blend_source, x, y);
+            assert!(src[0] > dst[0], "blend surface has a crack at ({x},{y})");
             for i in 0..3 {
-                let expected = ((1. - through) * linear(src[i]) + through * linear(dst[i]))
-                    .powf(1. / 2.2)
-                    * 255.;
+                let expected = display((1. - through) * linear(src[i]) + through * linear(dst[i]));
                 assert!(
                     (f32::from(actual[i]) - expected).abs() <= 2.,
-                    "channel {i}: actual {actual:?}, expected {expected}"
+                    "pixel ({x},{y}) channel {i}: actual {actual:?}, expected {expected}, source {src:?}, background {dst:?}, opaque {:?}",
+                    rgb(&opaque, x, y)
                 );
             }
         }
-        for hdr in [false, true] {
-            let mut graph = build(&[(0., 0., red.clone())], hdr, true)?;
+        {
+            let mut graph = build(&[(0., 0., red.clone())], true)?;
             let motion = graph.products.motion.unwrap();
             graph.set_output(motion);
             let pixels = gpu.execute(graph.compile()?, &pool)?.pixels;

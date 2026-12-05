@@ -129,7 +129,7 @@ impl Default for RegionTables {
         Self {
             owners: Default::default(),
             pages: Default::default(),
-            models: Rows::new::<[u32; 24]>(&[]),
+            models: Rows::with_page_size::<[u32; 24]>(&[], 512),
         }
     }
 }
@@ -332,10 +332,8 @@ impl Span<'_> {
 pub(super) fn cull_to_view(
     groups: &mut BTreeMap<MeshId, VisibleGroup<'_>>,
     assets: &BTreeMap<MeshId, Arc<bvh::Packed>>,
-    frame: &paging::FramePaging,
     view: &Snapshot,
-    error_per_meter: f32,
-) -> u64 {
+) {
     let rows = view.view_projection().transpose();
     let planes = [
         rows.w_axis + rows.x_axis,
@@ -344,28 +342,14 @@ pub(super) fn cull_to_view(
         rows.w_axis - rows.y_axis,
     ]
     .map(|p| p / p.truncate().length());
-    let mut offscreen = 0u64;
     groups.retain(|id, group| {
         let reach = assets[id].streams.root_reach();
-        let resident = assets[id]
-            .paging
-            .as_deref()
-            .and_then(|p| frame.asset_binding(p));
-        group.spans.retain(|s| {
-            let visible = s.bounds.in_view(&planes, s.offset, reach);
-            if !visible {
-                let per = resident.map_or(assets[id].streams.count, |(_, groups)| {
-                    s.work(groups, view.camera.eye(), error_per_meter).clusters
-                });
-                offscreen =
-                    offscreen.saturating_add(u64::from(per).saturating_mul(s.rows.len() as u64));
-            }
-            visible
-        });
+        group
+            .spans
+            .retain(|s| s.bounds.in_view(&planes, s.offset, reach));
         group.count = group.spans.iter().map(|s| s.rows.len()).sum();
         group.count != 0
     });
-    offscreen
 }
 
 pub(super) struct Draws {
@@ -452,7 +436,7 @@ impl Draws {
                 "Regional draw ranges",
                 bytemuck::cast_slice(&self.blocks).to_vec(),
             ),
-            g.table("Resident regional models", &tables.models),
+            g.paged_table("Resident regional models", &tables.models),
             g.input(
                 "Regional history exceptions",
                 bytemuck::cast_slice(&self.previous).to_vec(),

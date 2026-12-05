@@ -6,7 +6,7 @@ layout(binding=1) uniform texture2D tileAtlas;
 #include "stream_requests.glsl"
 layout(local_size_x=8,local_size_y=8) in;
 layout(binding=2,std430) readonly buffer Bindings {Unit units[];};
-layout(binding=3,std430) buffer OutputColor {uint colors[];};
+layout(binding=3,std430) buffer OutputColor {vec4 colors[];};
 layout(binding=5,std430) buffer Stats {uint stats[];};
 layout(binding=6,std430) readonly buffer ShadowDepths {uint shadowDepths[];};
 #define VSM_FRAME 7
@@ -32,7 +32,6 @@ void wantTile(uint id, uint score) {
 }
 #ifdef ACTOR_DEPTH
 layout(binding=11) uniform texture2D actorDepth;
-layout(binding=12,std430) readonly buffer Actors { uint actor[]; };
 #endif
 #include "forest_virtual_texture.glsl"
 vec2 landUV(vec2 xy) {
@@ -46,9 +45,9 @@ void shadePixel(){
     float actorZ=texelFetch(actorDepth,ivec2(p),0).r;
     if(actorZ>texelFetch(mainDepth,ivec2(p),0).r) {
         uint i=p.y*size.x+p.x;
-        vec4 c=unpackUnorm4x8(actor[i]);
-        c.rgb*=sqrt(sunlight(worldPoint((vec2(p)+.5)/vec2(size),actorZ)));
-        colors[i]=packUnorm4x8(c);
+        vec4 c=colors[i];
+        c.rgb*=sunlight(worldPoint((vec2(p)+.5)/vec2(size),actorZ));
+        colors[i]=c;
         return;
     }
 #endif
@@ -59,13 +58,13 @@ void shadePixel(){
     if(mat==1u){
         float lod=float(v.x>>16)/16.;
         bool fine;
-        color=sqrt(clamp(sampleVirtual(0u,uv*vec2(1.,.125),lod,fine)*illumination,0.,1.));
+        color=clamp(sampleVirtual(0u,uv*vec2(1.,.125),lod,fine)*illumination,0.,1.);
         atomicAdd(totals[fine?3:2],1u);
-    }else if(mat==3u){color=sqrt(mix(vec3(.055,.126,.025),vec3(.13,.207,.042),uv.y)*illumination);
+    }else if(mat==3u){color=mix(vec3(.055,.126,.025),vec3(.13,.207,.042),uv.y)*illumination;
     }else if(mat==2u || mat==4u || mat==5u){
         if(mat>=4u)atomicAdd(totals[8],1u);
         if(mat==5u)atomicAdd(totals[16],1u);
-        color=sqrt(vec3(.115,.225,.073)*illumination*(.65+.26*clamp(uv.y,0.,1.)+.12*fract(uv.x)));
+        color=vec3(.115,.225,.073)*illumination*(.65+.26*clamp(uv.y,0.,1.)+.12*fract(uv.x));
     }
     vec2 xy=(vec2(p)+.5)/vec2(size);
     if(mat!=0u){
@@ -76,7 +75,7 @@ void shadePixel(){
             float crownTint=.5+.5*sin(dot(w.xz,vec2(.17,.11))+.45*sin(w.y*.58));
             color*=mix(vec3(.80,.94,.91),vec3(1.16,1.09,.80),crownTint);
         }
-        color*=sqrt(sun)*mix(vec3(.87,.94,1.05),vec3(1.06,1.02,.92),sun);
+        color*=sun*mix(vec3(.87,.94,1.05),vec3(1.06,1.02,.92),sun);
         color=mix(color,vec3(.55,.65,.68),.48*smoothstep(23.,120.,length(w-worldPoint(xy,1.))));
     }else{
         vec3 a=worldPoint(xy,1.),d=worldPoint(xy,0.)-a;
@@ -92,11 +91,11 @@ void shadePixel(){
                 bool fine;
                 vec3 soil=sampleVirtual(1u,fract(w.xz*.125),lod,fine);
                 atomicAdd(totals[fine?12:11],1u);
-                color=mix(sqrt(soil*sunlight(w)),color,fog);
+                color=mix(soil*sunlight(w),color,fog);
             }
         }
     }
-    colors[p.y*size.x+p.x]=packUnorm4x8(vec4(color.bgr,1));
+    colors[p.y*size.x+p.x]=vec4(color,1);
 }
 void main() {
     uint i=gl_LocalInvocationIndex;

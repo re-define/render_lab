@@ -20,7 +20,7 @@
 | `movement`（Mover） | 移动意图、移动方式、角色根运动及当前线性刚体的时步集成 | 使用物理模块发布的碰撞场景，通过世界组件提交运动结果。根变换写入者由运动策略选定。[角色运动](character-motion.md) · [刚体集成](../../src/movement/linear/integrate.rs) |
 | `physics` | 碰撞形状、空间索引、查询、接触与姿态求解 | 向运动和模拟系统提供当步碰撞数据，并保留求解所需历史。[物理模块](../../src/physics.rs) · [碰撞发布](../../src/physics/world.rs) |
 | `audio` | 声部、混音、场景音效的播放状态 | 引擎在世界更新和切换时驱动音频。[音频生命周期](audio.md) |
-| `assets` | 框架随附资产的定位、加载和场景资产准备 | 向场景构造和烘焙提供资源，运行中可见性和 GPU 分配由各自模块决定。[资产入口](../../src/assets.rs) · [资产目录](../../assets/README.md) |
+| `assets` | 通用资产定位、加载、流式内容注册与生成代数 | 按内容键共享已解码载荷并给出带代数的句柄。实验专用烘焙器随场景装配。[资产入口](../../src/assets.rs) · [资产目录](../../assets/README.md) |
 | `import` | 外部模型格式解析、几何与材质转换 | 产出引擎可用的世界数据，由调用方决定何时装配或替换活动世界。[导入器](../../src/import.rs) |
 | `presets` | 预设名、输入文件与建场入口的映射 | 供 CLI 与地图加载器选择场景。[预设注册](../../src/presets.rs) |
 | `experiments` | 实验组件、算法组合、镜头与专有系统 | 通过 `ConfiguredWorld` 提供技术、材质、调度与 `SnapshotRegistry`。新场景功能在这里登记。[实验装配](../../src/experiments/assembly.rs) |
@@ -53,10 +53,11 @@
 | `lighting` | 按声明的依赖运行直接光、间接漫反射及环境光贡献，输出材质需要的光照资源。`lighting::shadows` 管虚拟阴影页、预算与缓存，并向几何发布需要保留投影体的空间范围。算法历史由各自的生产者维护。[光照信号](../../src/render/lighting/stages.rs) · [虚拟阴影](../../src/render/lighting/shadows.rs) |
 | `post` | 管理视图的时序状态，消费场景颜色、深度和运动矢量，按配置完成 TAA、DLSS 或 DLAA，线性 HDR 路径另做色调映射。[时序重建](../../src/render/post.rs) · [色调映射](../../src/render/post/tone_map.rs) |
 | `pipeline` | 装配几何、光照和后处理阶段，安排透明与显示空间叠加，指定最终颜色和呈现或读回。`FrameProducts` 只发布最终颜色、可见性、深度和运动句柄。驻留绑定随帧计划传给 RHI。[组合](../../src/render/pipeline/composition.rs) · [帧产品](../../src/render/pipeline/frame_graph.rs) · [驻留绑定](../../src/render/pipeline/stream_resources.rs) |
+| `outline` | 共享几何轮廓（`edges`、`hull`、`quad`）的拓扑构建与蒙皮后外扩，以及显示阶段屏幕空间 `image` 描边与视图选中轮廓渲染。[描边模块](../../src/render/outline.rs) |
 
 `render::clusters` 和 `render::ibl` 保留为公开导出路径，分别指向几何和光照内部的同一个实现。外部技术仍可通过 `Technique` 构建帧图；内置组合器及其写入接口由引擎内部使用。[公开入口](../../src/render.rs) · [技术接口](../../src/render/pipeline.rs)
 
-**光源跨分区。** 同一世界内，`RenderScene::light_changes_since` 可比较任意两个已发布快照。它按稳定实体 ID 报告新增、移除、空间参数变化和辐射参数变化。移动或改色的灯可以保留身份，增删其他灯造成的 GPU 槽位变化不会被当成这盏灯的变化。当前 VSM 的太阳方向来自投影配置，ReSTIR 以灯表签名维护算法历史。新增逐灯缓存时，按稳定 ID 关联灯，以空间变化判断需要更新的投影。[光源变化与回归](../../src/render/lights.rs) · [ReSTIR](../../src/experiments/restir/graph.rs) · [阴影配置](../../src/render/lighting/shadows.rs)
+**光源跨分区。** 同一世界内，`SceneLights` 按稳定实体 ID 排序维护活动光源并发布只读 GPU 灯表与哈希签名（增删其他灯造成的 GPU 槽位变化不影响实体身份）。当前 VSM 的太阳方向来自投影配置，ReSTIR 以灯表签名维护算法历史。[光源与绑定](../../src/render/lights.rs) · [ReSTIR](../../src/experiments/restir/graph.rs) · [阴影配置](../../src/render/lighting/shadows.rs)
 
 **描边**跨越可见性与显示两个阶段。共享几何模块在当前姿态上分类轮廓边，或用 `Hull`、`Quad` 追加轮廓几何，写入可见性和深度。显示阶段的 `Image` 按可见对象筛选参与像素，并将墨线合入输出。每个视图独立保存选择。卡通模块给角色提供画法、线宽和面部阴影的默认设置。[共享几何描边](../../src/render/outline.rs) · [显示阶段](../../src/render/pipeline.rs) · [角色装配](../../src/experiments/cartoon/renderer.rs)
 
@@ -74,4 +75,4 @@
 | 新的实验控制台命令 | 在实验命令表登记用法及处理函数。帮助文本和查询、修改命令的分发读取同一项。[命令登记](../../src/experiments/commands.rs) |
 | 新的 GPU 资源路径 | 在图中声明资源、使用范围及访问模式。后端准备帧槽并按当前绑定信息更新描述符。[RDG 与 RHI](render-graph.md) |
 
-角色专用动作库和数据映射、大世界流送预算以及历史实测的适用范围见[角色运动](character-motion.md)和[无缝大世界](seamless-large-world.md)。
+角色专用动作库和数据映射、扩展设计边界、大世界流送预算以及历史实测的适用范围见[角色运动](character-motion.md)、[动作与物理扩展性](motion-extensibility.md)和[无缝大世界](seamless-large-world.md)。

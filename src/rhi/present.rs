@@ -20,6 +20,7 @@ impl Acquired {
         d: &vulkanalia::Device,
         cmd: vk::CommandBuffer,
         src: vk::Buffer,
+        offset: u64,
         [width, height]: [u32; 2],
     ) {
         let range = vk::ImageSubresourceRange::builder()
@@ -53,6 +54,7 @@ impl Acquired {
             A::TRANSFER_WRITE,
         );
         let region = vk::BufferImageCopy::builder()
+            .buffer_offset(offset)
             .image_subresource(
                 vk::ImageSubresourceLayers::builder()
                     .aspect_mask(vk::ImageAspectFlags::COLOR)

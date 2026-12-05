@@ -6,7 +6,7 @@
 
 1. **请求。** 接收面标记 pass 由主视图深度反投影得到世界位置，标记其滤波足迹需要的页。每页同时有潜在投影体的分箱信息与版本。[接收面标记](../../shaders/vsm_mark.comp)
 2. **分配。** 分配器优先覆盖粗层。没有投影体的页直接标为全亮；已有相同光空间坐标、层与投影体版本的物理页复用。其余请求受物理槽和更新预算限制，得到槽位的脏页进入间接工作列表。[页分配](../../shaders/vsm_allocate.comp)
-3. **绘制。** 清理脏页，再写入投影体深度。森林使用代理包络；三角形路径处理刚体或读取已经变形的 GPU 蒙皮顶点。蒙皮路径计算光空间边界和页版本，生成以 64 面为一项的工作，再将三角形并行光栅到脏页。相机视锥外的物体仍可能向屏内投影。[蒙皮投影体](../../src/render/lighting/shadows/triangles.rs) · [作业生成](../../shaders/vsm_skin_jobs.comp) · [光栅化](../../shaders/vsm_raster_skinned.comp)
+3. **绘制。** 清理脏页，再写入投影体深度。区域静态轮廓和逐帧 GPU 蒙皮作业共同更新同一张页目录。静态轮廓按网格版本缓存，动态顶点由蒙皮通道提供。蒙皮路径计算光空间边界和页版本，生成以 64 面为一项的工作，再将三角形并行光栅到脏页。相机视锥外的物体仍可能向屏内投影。[蒙皮投影体](../../src/render/lighting/shadows/skinned.rs) · [作业生成](../../shaders/vsm_skin_jobs.comp) · [光栅化](../../shaders/vsm_raster_skinned.comp)
 4. **采样。** 每级检查覆盖像素的四个深度样本，通过四次比较与双线性权重得出可见性。足迹缺页时尝试更粗一级，全都无覆盖时返回全亮。Citadel 仅选蒙皮实例为这张图的投影体，在世界高度 −3 至 18 米的可见接收面上，将阴影因子乘入已经着色的场景颜色。ReSTIR 的灯光遮挡另有射线查询。[跨页采样](../../shaders/vsm_sample.glsl) · [角色阴影合成](../../shaders/city_vsm_resolve.comp)
 
 ## 覆盖、预算和布局
@@ -32,4 +32,4 @@
 
 每个视图缓存每个不可变代理页的光空间轮廓、包围范围和各级页成员。代理页更换、同身份活动实例接管或相关级别的网格原点移动时，CPU 更新受影响的分箱。坐标系重定基时，CPU 重新投影。每帧将缓存的成员与活动实例的投影合并，再由 GPU 决定重画哪些物理阴影页。巡游日志的 `shadow_proxy_pages` 统计 CPU 重新分箱的源代理页数，物理阴影页的重画量由 GPU 计数器单独记录。[代理页缓存](../../src/render/lighting/shadows/regional/cache.rs) · [身份交接与浮动原点回归](../../src/render/lighting/shadows/tests.rs)
 
-物理页网格按整页移动，接收面使用未取整的视点计算跨级混合和最外圈淡出。默认最细页宽 6 米，最粗页宽 96 米。在光平面上按两个坐标偏移的最大值计，最外圈从 192 米到 288 米逐渐过渡到全亮。预算不足的细页可以采样父级。录像的 `Sun shadow deferred pages` 统计缺失的逻辑页请求，`Sun shadow uncovered interior pixels` 则统计进入阴影范围、所有级别都无法提供深度的实际接收像素。[分辨率配置](../../config/windward-shadows.json) · [连续滤波](../../shaders/vsm_sample.glsl) · [接收面计数](../../shaders/regional_vsm_resolve.comp)
+物理页网格按整页移动，接收面使用未取整的视点计算跨级混合和最外圈淡出。Windward 默认配置最细页宽 6 米、最粗页宽 96 米（在光平面上按两个坐标偏移的最大值计，最外圈从 192 米到 288 米逐渐过渡到全亮）；Highlands 与 Melbourne 采用 11 米 / 176 米，`VsmConfig::default()` 默认为 2.0 米。预算不足的细页可以采样父级。录像的 `Sun shadow deferred pages` 统计缺失的逻辑页请求，`Sun shadow uncovered interior pixels` 则统计进入阴影范围、所有级别都无法提供深度的实际接收像素。[分辨率配置](../../config/windward-shadows.json) · [连续滤波](../../shaders/vsm_sample.glsl) · [接收面计数](../../shaders/regional_vsm_resolve.comp)

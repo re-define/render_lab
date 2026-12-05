@@ -104,8 +104,6 @@ pub(super) fn prepare(
     );
     // Visibility writes only the current logical rows. Let the frame slot keep its backing
     // allocation as streaming adds and removes placements.
-    g.retain_buffer_capacity(cull);
-    g.retain_buffer_capacity(shading);
     let palette = wind
         .map(|r| t.records.motion_address(r))
         .transpose()?

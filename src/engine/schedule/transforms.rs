@@ -27,7 +27,7 @@ impl TransformTargets {
 /// Resolve pose bindings from declared components without reading or changing poses.
 pub struct TransformBindings<'w> {
     pub(super) world: &'w World,
-    pub(super) access: SystemAccess,
+    pub(super) access: SystemAccess<'w>,
 }
 impl<'w> TransformBindings<'w> {
     pub(crate) fn world(&self) -> &'w World {

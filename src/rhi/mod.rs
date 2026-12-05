@@ -15,25 +15,28 @@ mod prepare;
 mod present;
 mod purposes;
 mod queues;
-#[cfg(test)]
-mod raster_tests;
 mod ray;
 mod record;
-#[cfg(test)]
-mod retained_buffer_tests;
 mod retire;
-mod retired_buffers;
+mod ring_staging;
 mod slot;
+mod stream_pool;
 mod streaming;
 pub mod timeline;
 mod transient;
+#[cfg(test)]
+mod transient_buffer_tests;
+mod transient_heap;
 
-pub use frame::{AllocationInfo, Frame, FrameCounters, FrameMemory, FrameProfile, PassReport};
+pub use frame::{
+    AllocationInfo, Frame, FrameCounters, FrameMemory, FrameProfile, PassReport,
+    ResourcePreparationProfile,
+};
 use heap::Heap;
 #[cfg(test)]
 use heap::HeapBinding;
 use memory::Class;
-pub use memory::{AllocationActivity, Class as MemoryClass, ManagedMemory, MemoryBreakdown};
+pub use memory::{AllocationActivity, ManagedMemory, MemoryBreakdown};
 use pipeline::Pipeline;
 pub(crate) use pipeline::PipelineLibrary;
 pub use pipeline::PipelineWarmup;
@@ -61,8 +64,8 @@ enum Physical {
     Vacant,
     Buffer(Buffer),
     SharedBuffer(Arc<Buffer>),
+    Range(Arc<stream_pool::BufferRange>),
     Image(Image, ImageDesc),
-    ImageView(device::ImageSubView),
     Acceleration(Box<ray::Acceleration>),
     StaticBlas {
         blas: Arc<ray::StaticBlas>,
@@ -82,7 +85,6 @@ impl Physical {
     fn attachment_view(&self) -> vk::ImageView {
         match self {
             Self::Image(i, ..) => i.view,
-            Self::ImageView(v) => v.view,
             _ => unreachable!(),
         }
     }
@@ -90,15 +92,25 @@ impl Physical {
     fn image_copy_target(&self) -> (vk::Image, vk::ImageSubresourceRange) {
         match self {
             Self::Image(i, ..) => (i.raw, i.range),
-            Self::ImageView(v) => (v.parent_raw, v.range),
             _ => unreachable!(),
         }
     }
 
+    fn buffer_offset(&self) -> u64 {
+        if let Self::Range(slice) = self {
+            slice.offset
+        } else {
+            0
+        }
+    }
+    fn address(&self) -> u64 {
+        self.buffer().address + self.buffer_offset()
+    }
     fn buffer(&self) -> &Buffer {
         match self {
             Self::Buffer(b) => b,
             Self::SharedBuffer(b) => b,
+            Self::Range(slice) => &slice.buffer,
             _ => unreachable!(),
         }
     }
@@ -121,8 +133,6 @@ pub(crate) fn device_lost(e: &anyhow::Error) -> bool {
 pub struct Backend {
     live_trace: Option<live_trace::Trace>,
     gpu: Arc<Gpu>,
-    buffer_policy: crate::config::Rhi,
-    retired_buffers: retired_buffers::RetiredBuffers,
     slots: [FrameSlot; 2],
     pending: VecDeque<Submitted>,
     completed: VecDeque<Frame>,
@@ -131,7 +141,12 @@ pub struct Backend {
     page_retirement: Arc<std::sync::mpsc::Sender<(u64, usize)>>,
     retired_pages: std::sync::mpsc::Receiver<(u64, usize)>,
     stream_roots: BTreeSet<(usize, u32)>,
-    stream_pages: HashMap<(u64, usize), (Weak<crate::streaming::Lease>, Arc<Buffer>)>,
+    stream_pages: stream_pool::ResidentPages,
+    compaction: stream_pool::Compaction,
+    stream_pool: stream_pool::StreamPagePool,
+    staging: ring_staging::RingStaging,
+    transient_heaps: transient_heap::TransientHeapPool,
+    standby_submissions: u64,
     resident: HashMap<(usize, u32), ResidentBuffer>,
     paged_assets: HashMap<(usize, u32), Weak<Buffer>>,
     static_blas: ray::StaticCache,
@@ -181,7 +196,7 @@ impl Backend {
     pub fn open() -> Result<Self> {
         let config = crate::config::rhi()?;
         let live_trace = live_trace::Trace::open()?;
-        let gpu = Gpu::open(live_trace.is_some())?;
+        let gpu = Gpu::open(live_trace.is_some(), config)?;
         if let Some(value) = std::env::var_os("RENDER_LAB_GPU_BUDGET_MIB") {
             let mib: u64 = value
                 .to_str()
@@ -210,10 +225,6 @@ impl Backend {
         let timelines = queues::Timelines::new(&gpu)?;
         let (page_retirement, retired_pages) = std::sync::mpsc::channel();
         Ok(Self {
-            buffer_policy: config,
-            retired_buffers: retired_buffers::RetiredBuffers::new(
-                u64::from(config.retired_buffer_mib) << 20,
-            )?,
             gpu,
             slots,
             pending: VecDeque::new(),
@@ -223,6 +234,11 @@ impl Backend {
             page_retirement: Arc::new(page_retirement),
             retired_pages,
             stream_pages: HashMap::new(),
+            compaction: Default::default(),
+            stream_pool: Default::default(),
+            staging: Default::default(),
+            transient_heaps: transient_heap::TransientHeapPool::new(config),
+            standby_submissions: config.standby_submissions,
             stream_roots: Default::default(),
             resident: HashMap::new(),
             paged_assets: HashMap::new(),
@@ -339,6 +355,7 @@ impl Backend {
         }
         self.pending.clear();
         self.surface.take();
+        self.compaction = Default::default();
         self.timelines = queues::Timelines::new(&self.gpu)?;
         self.static_blas = Default::default();
         self.histories.clear();
@@ -382,15 +399,10 @@ impl Backend {
         queues::remove_semaphore_covered_reads(&mut plan.commands, queue_count);
         let rhi_queue_plan_ms = ms(stage);
         let stage = Instant::now();
-        let reuse = transient::Reuse::plan_with(
-            &mut plan,
-            queue_count,
-            self.buffer_policy.transient_buffer_quantum_bytes != 0,
-            |desc, declared| {
-                self.gpu
-                    .transient_image_req(desc, Image::usage_for(desc.format, declared))
-            },
-        );
+        let reuse = transient::Reuse::plan_with(&mut plan, queue_count, |desc, declared| {
+            self.gpu
+                .transient_image_req(desc, Image::usage_for(desc.format, declared))
+        });
         let rhi_transient_plan_ms = ms(stage);
         let stage = Instant::now();
         let uploads = self.prepare_with_budget(&plan, index, &reuse)?;
@@ -565,6 +577,7 @@ impl Backend {
             culled_passes: plan.culled_passes,
             pipeline_creations: warmup.created,
             pipeline_create_ms: warmup.elapsed_ms,
+            preparation: frame::ResourcePreparationProfile {
             rhi_prepare_ms: prepare_ms,
             rhi_queue_plan_ms,
             rhi_transient_plan_ms,
@@ -575,6 +588,7 @@ impl Backend {
             rhi_pass_setup_ms: uploads.pass_setup_ms,
             rhi_slow_resources_ms: uploads.slow_resources,
             rhi_buffer_preparation: uploads.buffers,
+            },
             acquire_ms,
             record_ms,
             submit_ms,

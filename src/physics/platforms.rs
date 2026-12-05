@@ -239,14 +239,14 @@ impl World {
 pub struct Turntables;
 
 impl SimulationSystem for Turntables {
-    fn order(&self) -> SystemOrder {
+    fn order(&self) -> SystemOrder<'_> {
         SystemOrder {
             key: Some(TURNTABLE),
             after: &[],
         }
     }
 
-    fn access(&self) -> SystemAccess {
+    fn access(&self) -> SystemAccess<'_> {
         SystemAccess {
             name: "Rotating support drives",
             reads: &[
@@ -308,7 +308,7 @@ mod tests {
     fn spring_set_clamps_downward_velocity_at_travel_stop_without_accumulation() -> Result<()> {
         struct HeavyPress(Id);
         impl SimulationSystem for HeavyPress {
-            fn access(&self) -> SystemAccess {
+            fn access(&self) -> SystemAccess<'_> {
                 SystemAccess {
                     name: "spring_stop_test",
                     reads: &[

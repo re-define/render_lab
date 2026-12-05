@@ -163,7 +163,6 @@ fn backdrop(
     ids: Resource,
     color: Resource,
     (tables, uniform): (Resource, Resource),
-    linear_hdr: bool,
 ) {
     use Access::{ComputeRead as R, ComputeReadWrite as RW};
     let [w, h] = g.extent;
@@ -172,11 +171,10 @@ fn backdrop(
         "Environment backdrop",
         Op::Compute {
             program: Dispatch {
-                shader: Shader::Compute(if linear_hdr {
-                    include_bytes!(concat!(env!("OUT_DIR"), "/ibl_sky_hdr.comp.spv"))
-                } else {
-                    include_bytes!(concat!(env!("OUT_DIR"), "/ibl_sky.comp.spv"))
-                }),
+                shader: Shader::Compute(include_bytes!(concat!(
+                    env!("OUT_DIR"),
+                    "/ibl_sky.comp.spv"
+                ))),
                 bindings: vec![
                     (ids, Access::ComputeSample),
                     (color, RW),
@@ -286,7 +284,6 @@ mod tests {
                     &view,
                     surfaces,
                     layer,
-                    true,
                     ibl.uses_shadow_rays(),
                     |_, _, _, _| Ok(()),
                 )?

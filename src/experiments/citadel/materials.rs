@@ -1,6 +1,6 @@
 //! Materials spanning all 6 shading models in the Citadel flagship scene.
 use crate::{
-    assets::citadel::spawn_surface_palette,
+    experiments::citadel::assets::spawn_surface_palette,
     scene::{Entity, GiHitMaterial, GiHitModel, GiTexture, Id, Material, PbrMap, Shading, World},
 };
 use anyhow::Result;

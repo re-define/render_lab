@@ -168,9 +168,6 @@ impl SkinBatches {
                 .context("skinned vertex pool overflow")?;
             (pool, start, first)
         };
-        if first_pool_alloc {
-            g.retain_buffer_capacity(pool);
-        }
         let key = (input.vertices, previous, page);
         let max_instances = 65_535;
         let index = match self.active.get(&key).copied() {
@@ -403,7 +400,6 @@ mod tests {
             .filter(|(n, _)| n == "GPU-skinned vertices" || n == "Previous GPU-skinned positions")
             .collect();
         assert_eq!(skin_pools.len(), 2);
-        assert_eq!(plan.graph.retained_capacity.len(), 2);
         let producers: Vec<_> = plan
             .graph
             .passes
@@ -426,7 +422,6 @@ mod tests {
                 .collect();
             assert_eq!(writes.len(), 1);
             for &(out, _) in writes {
-                assert!(plan.graph.retained_capacity.contains_key(&out));
                 let consumer = plan
                     .steps
                     .iter()

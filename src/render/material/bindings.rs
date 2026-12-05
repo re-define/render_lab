@@ -85,7 +85,7 @@ impl MaterialBindings {
                     .as_ref()
                     .filter(|c| c.rows.bytes() == ids.len() * size_of::<[u32; 20]>())
                     .map_or_else(
-                        || Rows::new(&vec![[0u32; 20]; ids.len()]),
+                        || Rows::with_page_size(&vec![[0u32; 20]; ids.len()], 512),
                         |c| c.rows.clone(),
                     );
                 let fallback = Material::default();
@@ -187,7 +187,7 @@ impl MaterialBindings {
             return Ok(tables);
         }
         let stage = FrameGraph::profile_start();
-        let materials = g.table("Shared material slots", self.material_rows(s)?);
+        let materials = g.paged_table("Shared material slots", self.material_rows(s)?);
         let models = g.table("Current instance slots", &s.scene.models);
         g.profile_end("material_model_tables", stage);
         self.tables = Some((models, materials));

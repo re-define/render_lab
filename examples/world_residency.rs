@@ -200,7 +200,7 @@ fn main() -> Result<()> {
             p.tile_atlas_binding_bytes,
             p.pipeline_creations,
             p.pipeline_create_ms,
-            p.rhi_prepare_ms,
+            p.preparation.rhi_prepare_ms,
             p.compile_ms,
             k("coarse ground pixels"),
             k("fine ground pixels"),

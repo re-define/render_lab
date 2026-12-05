@@ -29,7 +29,7 @@ impl World {
         let Some(index) = &self.regions else {
             return Ok(None);
         };
-        if self.region_live.contains_key(&id) {
+        if self.partition.live.contains_key(&id) {
             return Ok(Some(if self.entities.contains_key(&id) {
                 PlacementState::Active {
                     contact_ready: self.region_contact_ready(id),
@@ -81,7 +81,7 @@ impl World {
         // Finish fallible initialization with the full hierarchy present. On failure discard every row.
         if shift != Vec3::ZERO {
             let restored = (|| -> Result<()> {
-                if actor || has_spring || !self.region_rebase_hooks.is_empty() {
+                if actor || has_spring || !self.partition.rebase_hooks.is_empty() {
                     self.rebase_root_components(id, shift)?;
                 }
                 let player = crate::animation::playback::rebase_placement_player(self, id, shift)?;
@@ -128,7 +128,7 @@ impl World {
         }
         self.invalidate_region_bindings(id);
         static NEXT_BIRTH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        self.region_live.insert(
+        self.partition.live.insert(
             id,
             LiveRow {
                 birth: NEXT_BIRTH.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -146,7 +146,8 @@ impl World {
             return self.destroy_placement(id);
         }
         let live = self
-            .region_live
+            .partition
+            .live
             .get(&id)
             .context("missing live placement")?;
         // A serializer can reject a game component. Keep the live incarnation available for recovery.
@@ -160,7 +161,7 @@ impl World {
     }
 
     fn retire_placement(&mut self, id: Id) {
-        if let Some(row) = self.region_live.remove(&id) {
+        if let Some(row) = self.partition.live.remove(&id) {
             // A gameplay edit may already have removed the entity row.
             if !self.entities.contains_key(&id) {
                 self.entities.touch_proxy(id);
@@ -174,7 +175,7 @@ impl World {
     fn retire_row(&mut self, id: Id) {
         self.invalidate_region_bindings(id);
         self.set_actor_cell(id, None);
-        self.region_blocked.remove(&id);
+        self.partition.blocked.remove(&id);
         if self.substep_history.contains_key(&id) {
             Arc::make_mut(&mut self.substep_history).remove(&id);
         }
@@ -203,5 +204,179 @@ impl World {
         self.retire_placement(id);
         Arc::make_mut(&mut self.region_changes).insert(id, None);
         Ok(())
+    }
+}
+
+pub(super) struct Candidates {
+    pub required: Vec<(Id, [f32; 4])>,
+    pub departing: Vec<Id>,
+    pub spawn: Vec<Activation>,
+    pub requested_activations: usize,
+}
+impl Residency {
+    pub(super) fn activation_candidates(
+        &self,
+        world: &World,
+        actors: &[Vec3],
+        focus: &[Vec3],
+        npc_pages: BTreeSet<usize>,
+    ) -> Result<Candidates> {
+        let near = |model: Mat4, shape, r: f32| {
+            let b = footprint(shape, model);
+            actors.iter().any(|&a| intersects(b, a, r))
+        };
+        let keep = |model: Mat4, proto: u32, shape, r: f32| {
+            if self.index.is_actor(proto) {
+                let radius = self.policy.actor_radius + r - self.policy.activate_radius;
+                focus
+                    .iter()
+                    .any(|&p| distance2(model.w_axis.truncate(), p) <= radius * radius)
+            } else {
+                near(model, shape, r)
+            }
+        };
+        let mut required = Vec::new();
+        let spawn_cap = self.policy.rows_per_tick;
+        let mut departing = Vec::new();
+        for (&id, live) in &world.partition.live {
+            if world.entities.get(&id).is_none_or(|e| {
+                !keep(
+                    e.local,
+                    live.prototype,
+                    live.shape,
+                    self.policy.retain_radius,
+                )
+            }) {
+                departing.push(id);
+            }
+        }
+        let mut spawn = Vec::new();
+        let mut requested_activations = 0;
+        let mut close = self.contact_pages(actors, self.policy.activate_radius);
+        close.extend(npc_pages);
+        for i in close {
+            let Some(rows) = self.pages.get(&i) else {
+                continue;
+            };
+            for row in rows.iter() {
+                let id = row.id();
+                let model = row.model(self.origin);
+                let local = self.catalog.descriptors[&i]
+                    .local_templates
+                    .get(&row.prototype);
+                let prototype = self
+                    .index
+                    .shared(row.prototype)
+                    .or_else(|| local.map(|p| &p.template))
+                    .context("missing placement template")?;
+                let shape = local
+                    .map(|p| p.shape)
+                    .or_else(|| self.shapes.get(&row.prototype).copied())
+                    .flatten();
+                if !prototype.interactive
+                    || world.region_changes.records.contains_key(&id)
+                    || !keep(model, row.prototype, shape, self.policy.activate_radius)
+                {
+                    continue;
+                }
+                if !regional_actor(prototype) || near(model, shape, self.policy.activate_radius) {
+                    required.push((id, footprint(shape, model)));
+                }
+                if !world.partition.live.contains_key(&id) {
+                    requested_activations += 1;
+                    if spawn.len() == spawn_cap {
+                        continue;
+                    }
+                    let mut e = prototype.entity.clone();
+                    if let Some(field) = rows.fields.get(&row.prototype) {
+                        e.components.insert(
+                            crate::physics::HEIGHTFIELD.into(),
+                            serde_json::to_value(field)?,
+                        );
+                    }
+                    let shift = e.local.w_axis.truncate() - model.w_axis.truncate();
+                    e.local = model;
+                    spawn.push(Activation {
+                        id,
+                        prototype: row.prototype,
+                        entity: e.clone(),
+                        original: e,
+                        shift,
+                        fresh: true,
+                    });
+                }
+            }
+        }
+        let mut nearby =
+            world
+                .region_changes
+                .near(actors, self.policy.activate_radius, self.origin);
+        nearby.extend(
+            world
+                .region_changes
+                .near(focus, self.policy.actor_radius, self.origin)
+                .into_iter()
+                .filter(|id| {
+                    world.region_changes.records[id]
+                        .as_ref()
+                        .is_some_and(|d| self.index.is_actor(d.prototype))
+                }),
+        );
+        for id in nearby {
+            let Some(d) = &world.region_changes.records[&id] else {
+                continue;
+            };
+            let shift = cell_offset(self.origin, d.origin);
+            let rebase = Mat4::from_translation(-shift);
+            let model = rebase * d.entity.local;
+            let bounds = footprint(
+                world.region_changes.shapes.get(&id).copied().flatten(),
+                model,
+            );
+            let interactive = actors
+                .iter()
+                .any(|&a| intersects(bounds, a, self.policy.activate_radius));
+            let wanted = if self.index.is_actor(d.prototype) {
+                keep(
+                    model,
+                    d.prototype,
+                    world.region_changes.shapes.get(&id).copied().flatten(),
+                    self.policy.activate_radius,
+                )
+            } else {
+                interactive
+            };
+            if world.partition.live.contains_key(&id) || !wanted {
+                continue;
+            }
+            required.push((id, bounds));
+            requested_activations += 1;
+            if spawn.len() < spawn_cap {
+                let mut original = d
+                    .contact_original
+                    .as_ref()
+                    .or_else(|| self.index.shared(d.prototype).map(|p| &p.entity))
+                    .context("missing original contact prototype")?
+                    .clone();
+                original.local = rebase * d.authored;
+                let mut entity = d.entity.clone();
+                entity.local = model;
+                spawn.push(Activation {
+                    id,
+                    prototype: d.prototype,
+                    entity,
+                    original,
+                    shift,
+                    fresh: false,
+                });
+            }
+        }
+
+        Ok(Candidates {
+            required,
+            departing,
+            spawn,
+            requested_activations,
+        })
     }
 }

@@ -66,15 +66,7 @@ pub fn camera(progress: f32) -> Camera {
     if target.y < target_floor + 0.6 {
         target.y = target_floor + 0.6;
     }
-    let arm = eye - target;
-    let dist = arm.length().max(0.5);
-    Camera {
-        target,
-        distance: dist,
-        pitch: (arm.y / dist).clamp(-0.99, 0.99).asin(),
-        yaw: arm.x.atan2(arm.z),
-        near_floor: 0.14,
-    }
+    Camera::look_at(eye, target, 0.14)
 }
 
 #[cfg(test)]

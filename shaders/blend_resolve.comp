@@ -21,11 +21,7 @@ layout(binding=7,std430) readonly buffer Atlas { uint texels[]; };
 #include "pbr_diffuse.glsl"
 #include "virtual_material.glsl"
 #include "physical_surface.glsl"
-#ifdef HDR_OUTPUT
 layout(binding=9,std430) buffer Output { vec4 pixels[]; };
-#else
-layout(binding=9,std430) buffer Output { uint pixels[]; };
-#endif
 #ifdef MOTION_OUTPUT
 #include "motion.glsl"
 layout(binding=10,std430) buffer Motion { MotionSample samples[]; };
@@ -41,7 +37,11 @@ bool covers(ProjectedTriangle t,vec2 ndc,out float z) {
     vec3 w = vec3(t.clip[0].w,t.clip[1].w,t.clip[2].w);
     vec3 x = vec3(t.clip[0].x,t.clip[1].x,t.clip[2].x)-ndc.x*w;
     vec3 y = vec3(t.clip[0].y,t.clip[1].y,t.clip[2].y)-ndc.y*w;
-    vec3 e = cross(x,y);
+    // Adjacent triangles must compute opposite signed edge functions exactly.
+    // A contracted multiply-subtract can round both evaluations outside at a shared diagonal.
+    precise vec3 left = x.yzx*y.zxy;
+    precise vec3 right = x.zxy*y.yzx;
+    precise vec3 e = left-right;
     float det = e.x+e.y+e.z;
     if (det==0.0) return false;
     vec3 b = e/det;
@@ -132,11 +132,5 @@ void main() {
     // Tag 1 is reserved: entity tokens begin at 4, and sky uses 0.
     samples[destination]=MotionSample(vec2(0),-1.0,0u,1u,MOTION_REACTIVE);
 #endif
-#ifdef HDR_OUTPUT
     pixels[destination]=vec4(radiance+through*pixels[destination].rgb,1);
-#else
-    vec3 background=pow(unpackUnorm4x8(pixels[destination]).bgr,vec3(2.2));
-    vec3 linear=radiance+through*background;
-    pixels[destination]=packUnorm4x8(vec4(pow(max(linear,0.0),vec3(1./2.2)).bgr,1));
-#endif
 }

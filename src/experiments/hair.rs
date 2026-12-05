@@ -141,7 +141,7 @@ fn install(w: &World, schedule: &mut Schedule) -> Result<()> {
     )
 }
 impl SimulationSystem for Simulate {
-    fn access(&self) -> SystemAccess {
+    fn access(&self) -> SystemAccess<'_> {
         use SimulationData::{Component, LocalTransformsById};
         SystemAccess {
             name: "Groom fixed clock and head mount",

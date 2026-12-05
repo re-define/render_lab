@@ -113,7 +113,6 @@ struct ClusterScene {
     stats: Resource,
     instance_count: u32,
     persistent_count: u32,
-    offscreen_clusters: u64,
     capacity: u32,
     voxel_capacity: u32,
     brick_draw_capacity: u32,
@@ -162,16 +161,6 @@ fn upload_streams(
 }
 
 impl ClusterScene {
-    fn work(&self, g: &mut FrameGraph, name: &str, capacity: u32, commands: u32) -> Work {
-        let work = Work::new(g, name, capacity, commands);
-        let reserve = u64::from(capacity).saturating_add(self.offscreen_clusters);
-        g.reserve_buffer_capacity(
-            work.items,
-            16u64.saturating_add(8u64.saturating_mul(reserve)),
-        );
-        work
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn upload(
         g: &mut FrameGraph,
@@ -247,19 +236,9 @@ impl ClusterScene {
 
         g.profile_end("cluster_page_bindings", stage);
 
-        // Visible spans drive submissions. Nearby offscreen spans contribute only
-        // an optional allocation hint so turning in place can reuse the same storage.
-        let offscreen_clusters = if !g.accel.request_ray_proxies && !view.mega {
-            regions::cull_to_view(
-                region_objects,
-                cache,
-                &frame_paging,
-                s,
-                view.min_error_per_meter,
-            )
-        } else {
-            0
-        };
+        if !g.accel.request_ray_proxies && !view.mega {
+            regions::cull_to_view(region_objects, cache, s);
+        }
 
         fn count_palettes(
             s: &Snapshot,
@@ -285,13 +264,8 @@ impl ClusterScene {
         let palette_matrices = persistent_palette_matrices
             .checked_add(region_palette_matrices)
             .context("plant palette capacity overflow")?;
-        let create_palette = |g: &mut FrameGraph, name| {
-            let buffer = g.local_buffer(name, 64 * palette_matrices as usize);
-            // Cluster residency changes the joint count every frame. The compute pass rewrites the
-            // live prefix, so each retired frame slot can reuse its allocation as the count shrinks.
-            g.retain_buffer_capacity(buffer);
-            buffer
-        };
+        let create_palette =
+            |g: &mut FrameGraph, name| g.local_buffer(name, 64 * palette_matrices as usize);
         let palette = (palette_matrices != 0).then(|| {
             if settings.wind > 0. {
                 create_palette(g, "Wind joint palettes")
@@ -611,7 +585,6 @@ impl ClusterScene {
                 assets,
                 instance_count,
                 persistent_count,
-                offscreen_clusters,
                 instances,
                 stats,
                 capacity,
@@ -642,7 +615,6 @@ impl ClusterScene {
             .checked_add(widths[1])
             .ok_or_else(|| anyhow::anyhow!("global BVH node list exceeds 32-bit indexing"))?;
         let nodes = g.local_buffer("Global BVH node list", 8 * slots as usize);
-        g.retain_buffer_capacity(nodes);
         let levels = self.level_widths.len();
         let counts = g.input("BVH frontier counts", vec![0; 4 * levels]);
         g.prefer_local_buffer(counts);
@@ -670,7 +642,7 @@ impl ClusterScene {
                 groups: [root_groups.min(32768), root_groups.div_ceil(32768), 1],
             },
         );
-        let clusters = self.work(g, "Global cluster candidates", self.capacity, 1);
+        let clusters = Work::new(g, "Global cluster candidates", self.capacity, 1);
         let bases = [0, widths[0]];
         for (level, &args) in dispatches.iter().enumerate() {
             let next = dispatches.get(level + 1);
@@ -703,7 +675,7 @@ impl ClusterScene {
                 },
             );
         }
-        let selected = self.work(g, "LOD selected clusters", self.capacity, 1);
+        let selected = Work::new(g, "LOD selected clusters", self.capacity, 1);
         g.pass_in(
             PassPhase::Culling,
             "GPU cluster cull",
@@ -902,7 +874,6 @@ impl ClusterLod {
             self.history,
             (pyramid.header as usize + 17) * 4,
         );
-        g.prefer_local_buffer(history);
         let hints = g.accel.ray_shadow_hints;
         let want_mega =
             plants.is_none_or(|v| v.mega_shadows || (v.prefer_mega_shadows && !v.coarse_shadows));
@@ -1019,9 +990,9 @@ impl ClusterLod {
         }
         let triangle_capacity = scene.capacity - scene.voxel_capacity;
         let pages = triangle_capacity.div_ceil(DRAW_PAGE_SIZE);
-        let main = scene.work(g, "Main visible clusters", triangle_capacity, pages);
-        let deferred = scene.work(g, "Deferred clusters", scene.capacity, 1);
-        let post = scene.work(g, "Recovered clusters", triangle_capacity, pages);
+        let main = Work::new(g, "Main visible clusters", triangle_capacity, pages);
+        let deferred = Work::new(g, "Deferred clusters", scene.capacity, 1);
+        let post = Work::new(g, "Recovered clusters", triangle_capacity, pages);
         let compare = plants.is_some_and(|p| p.raster == BrickRaster::Compare);
         let bricks = bricks::BrickJobs::new(g, scene.brick_draw_capacity);
         scene.visibility(
@@ -1148,7 +1119,6 @@ impl Technique for ClusterLod {
             Shader::Compute(spirv!("plants.comp")),
             Shader::Compute(spirv!("plants_previous.comp")),
             Shader::Compute(spirv!("vegetation_sky.comp")),
-            Shader::Compute(spirv!("vegetation_sky_hdr.comp")),
             Shader::Compute(spirv!("shadow_cut_cost.comp")),
             Shader::Compute(spirv!("shadow_cut_priority.comp")),
             Shader::Compute(spirv!("shadow_cut_admit.comp")),
@@ -1244,47 +1214,6 @@ mod region_tests {
             }
         }
         assert!(shifted && inserted);
-        Ok(())
-    }
-
-    #[test]
-    fn visibility_lists_and_shading_rows_retain_physical_capacity() -> Result<()> {
-        let mut world = World::demo();
-        crate::render::clusters::prepare(&mut world)?;
-        let s = Snapshot::new(&world, Camera::default(), [96, 96], Default::default())?;
-        let mut frame = ClusterLod::default().build(&s)?;
-        let other = Work::new(&mut frame, "other cluster work", 4, 1);
-        assert!(!frame.retained_capacity.contains_key(&other.items));
-        assert!(!frame.retained_capacity.contains_key(&other.args));
-        let plan = frame.compile()?;
-        let graph = plan.graph();
-        let mut retained = Vec::new();
-        for &resource in graph.retained_capacity.keys() {
-            assert!(graph.local_buffers.contains(&resource));
-            let (name, storage) = &graph.resources[resource.0];
-            if graph.append_lists.contains(&resource) {
-                assert!(
-                    matches!(storage, Storage::Buffer { initial: Some(header), .. } if header.as_ref() == [0; 16])
-                );
-            } else {
-                assert!(matches!(storage, Storage::Buffer { initial: None, .. }));
-            }
-            retained.push(name.as_str());
-        }
-        retained.sort_unstable();
-        assert_eq!(
-            retained,
-            [
-                "Cluster and ordinary surfaces",
-                "Cluster instances",
-                "Deferred clusters",
-                "Global BVH node list",
-                "Global cluster candidates",
-                "LOD selected clusters",
-                "Main visible clusters",
-                "Recovered clusters"
-            ]
-        );
         Ok(())
     }
 

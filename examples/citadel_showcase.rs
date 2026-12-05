@@ -243,9 +243,9 @@ fn main() -> Result<()> {
         };
 
         if let Some(sys_map) = engine.schedule.system_profile() {
-            for (&name, &dur) in sys_map {
+            for (name, &dur) in sys_map {
                 sys_series
-                    .entry(name.to_owned())
+                    .entry(name.to_string())
                     .or_default()
                     .push(dur.as_secs_f64() * 1e6);
             }
@@ -305,7 +305,7 @@ fn main() -> Result<()> {
             p.extract_ms,
             p.build_ms,
             p.compile_ms,
-            p.rhi_prepare_ms,
+            p.preparation.rhi_prepare_ms,
             p.record_ms,
             gpu_ms,
             p.extracted_entities,
@@ -593,7 +593,7 @@ fn profile(
             .system_profile()
             .unwrap()
             .iter()
-            .map(|(&name, t)| (name, t.as_secs_f64() * 1000.))
+            .map(|(name, t)| (name.as_ref(), t.as_secs_f64() * 1000.))
             .collect();
         let mut passes = BTreeMap::<&str, f64>::new();
         for pass in &f.passes {
@@ -605,13 +605,15 @@ fn profile(
             .purposes
             .iter()
             .filter(|p| {
-                f.profile
-                    .rhi_buffer_preparation
-                    .contains_key(p.name.as_ref())
-                    && (!p.frame_driver.is_empty() || !p.frame_bindings.is_empty())
+                !p.frame_driver.is_empty()
+                    || (!p.frame_bindings.is_empty()
+                        && f.profile
+                            .preparation
+                            .rhi_buffer_preparation
+                            .contains_key(p.name.as_ref()))
             })
             .map(|p| {
-                json!({"name":p.name, "slot":p.slot, "heap":p.heap_index,
+                json!({"name":p.name, "slot":p.slot, "heap":p.heap_index,"class":p.class,
                 "capacity_bytes":p.capacity_bytes, "used_bytes":p.used_bytes,
                 "driver":p.frame_driver, "bindings":p.frame_bindings})
             })
@@ -624,6 +626,10 @@ fn profile(
             "pose_bytes": schedule.counts.pose_bytes,
             "device_local_bytes": f.memory.device_local_bytes,
             "nonlocal_bytes": f.memory.nonlocal_bytes, "buffer_memory_activity": purposes,
+            "driver_memory_activity": f.memory.managed.activity,
+            "device_local_committed_bytes": f.memory.managed.device_local.total(),
+            "driver_heap_budget_bytes": f.memory.managed.driver_heap_budget_bytes,
+            "driver_heap_usage_bytes": f.memory.managed.driver_heap_usage_bytes,
         }));
         last_gpu = f.gpu;
         if save_images && [WARM, WARM + SAMPLES / 2, WARM + SAMPLES - 1].contains(&i) {

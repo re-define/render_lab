@@ -153,6 +153,7 @@ enum Children {
 #[derive(Clone, Default)]
 pub(crate) struct BoxIndex {
     nodes: Vec<(Bounds, Children)>,
+    built_cost: f32,
 }
 impl BoxIndex {
     pub fn build(bounds: &[Bounds]) -> Self {
@@ -197,7 +198,27 @@ impl BoxIndex {
                 &mut (0..bounds.len()).collect::<Vec<_>>(),
             );
         }
-        Self { nodes }
+        let mut tree = Self {
+            nodes,
+            built_cost: 0.,
+        };
+        tree.built_cost = tree.cost();
+        tree
+    }
+    fn cost(&self) -> f32 {
+        let area = |b: Bounds| {
+            let d = b.hi - b.lo;
+            d.x * d.y + d.y * d.z + d.x * d.z
+        };
+        let root = self.nodes.last().map_or(0., |(bounds, _)| area(*bounds));
+        if root <= f32::EPSILON {
+            return 0.;
+        }
+        self.nodes
+            .iter()
+            .filter(|(_, children)| matches!(children, Children::Pair(..)))
+            .map(|(b, _)| area(*b) / root)
+            .sum()
     }
     pub fn refit(&mut self, bounds: &[Bounds]) {
         for i in 0..self.nodes.len() {
@@ -205,6 +226,10 @@ impl BoxIndex {
                 Children::Leaf(k) => bounds[k],
                 Children::Pair(a, b) => self.nodes[a].0.union(self.nodes[b].0),
             };
+        }
+        // A translation preserves cost. Interleaving formerly disjoint leaves increases it.
+        if bounds.len() > 2 && self.cost() > self.built_cost * 1.5 {
+            *self = Self::build(bounds);
         }
     }
     pub fn translate(&mut self, delta: Vec3) {

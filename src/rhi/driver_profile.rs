@@ -4,6 +4,8 @@ use std::{cell::Cell, time::Instant};
 #[derive(Clone, Copy, Default)]
 pub(super) struct Calls {
     pub create_buffer_ms: f64,
+    pub buffers_created: usize,
+    pub buffers_destroyed: usize,
     pub allocate_memory_ms: f64,
     pub bind_memory_ms: f64,
     pub destroy_buffer_ms: f64,

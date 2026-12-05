@@ -20,7 +20,6 @@ pub(crate) use frame_graph::FrameStamp;
 pub(crate) use geometry::Geometry;
 pub use geometry::clusters;
 use geometry::draw_list;
-use geometry::vertex_matrix;
 pub use geometry::{AllTriangles, GeometrySelection};
 pub(crate) use geometry::{MeshCache, PosedSurface, rigid_triangles, visibility_mesh};
 pub use geometry::{SkinnedLodSettings, SurfaceBuffers};

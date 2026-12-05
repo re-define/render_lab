@@ -6,7 +6,13 @@ layout(set=0,binding=2,std430) buffer Shaded { uint pixels[]; };
 #include "cluster.glsl"
 struct Item { Instance obj; uvec4 refs; uvec4 appearance; };
 layout(set=0,binding=3,std430) readonly buffer Objects { Item items[]; };
-layout(push_constant) uniform Params { layout(offset=16) uvec2 size; float width; float relativeDepthStep; uvec2 selection; uint selectMode; } p;
+#ifdef OCCLUDING_DEPTH
+#define PARAM_OFFSET 24
+layout(binding=4) uniform texture2D occludingDepth;
+#else
+#define PARAM_OFFSET 16
+#endif
+layout(push_constant) uniform Params { layout(offset=PARAM_OFFSET) uvec2 size; float width; float relativeDepthStep; uvec2 selection; uint selectMode; } p;
 const ivec2 offsets[8] = ivec2[](ivec2(-1,0),ivec2(1,0),ivec2(0,-1),ivec2(0,1),
                                   ivec2(-1,-1),ivec2(1,-1),ivec2(-1,1),ivec2(1,1));
 ivec2 renderPixel(ivec2 xy) {
@@ -43,6 +49,11 @@ void main() {
             // depth so moving the camera does not require a new threshold.
             bool silhouette = current == 0u && neighbor != 0u;
             float nearDepth=texelFetch(sceneDepth,renderPixel(q),0).x;
+#ifdef OCCLUDING_DEPTH
+            // The source edge and the target pixel must both lie in front of the landscape.
+            if (nearDepth <= max(texelFetch(occludingDepth,renderPixel(q),0).x,
+                                 texelFetch(occludingDepth,renderPixel(xy),0).x)) continue;
+#endif
             bool depthEdge=current != 0u && neighbor != 0u &&
                 nearDepth-depth > p.relativeDepthStep * max(1e-6, nearDepth);
             if ((silhouette || depthEdge || (p.selectMode == 1u && current != neighbor && nearDepth >= depth)) && enabled(neighbor) && (p.selectMode != 1u || !enabled(current)))

@@ -3,11 +3,7 @@
 #define IBL_CONFIG 3
 #include "ibl.glsl"
 #include "visibility_image.glsl"
-#ifdef HDR
 layout(set=0,binding=1,std430) buffer Color { vec4 pixels[]; };
-#else
-layout(set=0,binding=1,std430) buffer Color { uint pixels[]; };
-#endif
 layout(local_size_x=8,local_size_y=8) in;
 
 void main() {
@@ -19,10 +15,5 @@ void main() {
     vec4 world=inverseVP*vec4(ndc,0.01,1.0);
     vec3 direction=normalize(world.xyz/world.w-cameraEye.xyz);
     vec3 hdr=iblSample(4u,direction);
-#ifdef HDR
     pixels[index]=vec4(hdr*controls.x,1.0);
-#else
-    vec3 color=pow(iblToneMap(hdr),vec3(1.0/2.2));
-    pixels[index]=packUnorm4x8(vec4(color.bgr,1.0));
-#endif
 }

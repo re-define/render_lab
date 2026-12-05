@@ -1,5 +1,5 @@
 use crate::experiments::effects::river as channel;
-use crate::{assets::foliage, physics::HeightField, scene::Mesh};
+use crate::{physics::HeightField, scene::Mesh};
 use glam::{Vec2, Vec3};
 
 pub(super) const DISTRICT: i32 = 256;
@@ -36,7 +36,7 @@ pub(super) fn height(x: f32, z: f32) -> f32 {
 }
 pub(super) fn ground(x: i32, z: i32) -> (Mesh, HeightField) {
     let n = (DISTRICT / GRID + 1) as u32;
-    let mut m = foliage::empty();
+    let mut m = Mesh::default();
     let mut heights = Vec::with_capacity((n * n) as usize);
     for j in 0..n {
         for i in 0..n {
@@ -73,7 +73,7 @@ pub(super) fn ground(x: i32, z: i32) -> (Mesh, HeightField) {
     )
 }
 pub(super) fn water(x: i32, z: i32) -> Option<Mesh> {
-    let mut mesh = foliage::empty();
+    let mut mesh = Mesh::default();
     let mut cuts: Vec<_> = (0..=DISTRICT / GRID)
         .map(|i| (z + i * GRID) as f32)
         .collect();

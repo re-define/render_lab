@@ -14,7 +14,7 @@ impl Graph {
             ensure!(
                 matches!(
                     (&p.op, d.shader),
-                    (Op::Draw { .. }, Shader::Mesh(..) | Shader::MeshRaster(..))
+                    (Op::Draw { .. }, Shader::Mesh(..))
                         | (
                             Op::Compute { .. } | Op::ComputeIndirect { .. } | Op::RayQuery { .. },
                             Shader::Compute(_)
@@ -42,9 +42,6 @@ impl Graph {
                             | Access::ComputeWrite
                             | Access::ComputeWriteThenRead
                             | Access::ComputeReadWrite
-                            | Access::ImageRead
-                            | Access::ImageWrite
-                            | Access::ImageReadWrite
                     ),
                 }),
                 "invalid shader binding access"
@@ -85,22 +82,11 @@ impl Graph {
                 preserve,
                 ..
             } => {
-                ensure!(
-                    !matches!(
-                        self.resources.get(image.0),
-                        Some((_, Storage::ImageView { .. }))
-                    ),
-                    "atlas destination must be a root image"
-                );
                 let d = self
                     .image_desc(image)
                     .context("atlas destination needs an image")?;
                 ensure!(
-                    !preserve
-                        && d.format == ImageFormat::Rgba8
-                        && d.mip_levels == 1
-                        && d.array_layers == 1
-                        && !spans.is_empty(),
+                    !preserve && d.format == ImageFormat::Rgba8 && !spans.is_empty(),
                     "invalid atlas format or spans"
                 );
                 for span in spans.iter() {
@@ -293,7 +279,7 @@ impl Graph {
             );
         }
         if let Op::Draw {
-            ref program,
+            program: _,
             color,
             depth,
             ..
@@ -301,18 +287,10 @@ impl Graph {
         {
             let color = self.image_desc(color).context("draw needs a color image")?;
             let depth = self.image_desc(depth).context("draw needs a depth image")?;
-            let format = match program.shader {
-                Shader::MeshRaster(_, _, state) => ImageFormat::from(state.color),
-                _ => ImageFormat::Visibility,
-            };
             ensure!(
                 color.extent == depth.extent
-                    && color.mip_levels == 1
-                    && color.array_layers == 1
-                    && depth.mip_levels == 1
-                    && depth.array_layers == 1
                     && color.extent.iter().all(|&n| n > 0)
-                    && color.format == format
+                    && color.format == ImageFormat::Visibility
                     && depth.format == ImageFormat::Depth,
                 "incompatible draw attachments"
             );
@@ -338,10 +316,6 @@ impl Graph {
             let image = self
                 .image_desc(image)
                 .context("pixel copy needs an image")?;
-            ensure!(
-                image.mip_levels == 1 && image.array_layers == 1,
-                "pixel copy requires a single-mip single-layer image or image view"
-            );
             let pixels = u64::from(image.extent[0]) * u64::from(image.extent[1]);
             ensure!(
                 matches!(self.resources.get(buffer.0),Some((_,Storage::Buffer{bytes:n,..})) if *n as u64 / image.format.bytes_per_pixel() >= pixels),
@@ -366,9 +340,6 @@ impl Storage {
                     | Access::CopySrc
                     | Access::CopyDst
                     | Access::ComputeSample
-                    | Access::ImageRead
-                    | Access::ImageWrite
-                    | Access::ImageReadWrite
                     | Access::SdkImageRead
             ),
             Storage::Depth
@@ -379,7 +350,6 @@ impl Storage {
                 a,
                 Access::DepthClear
                     | Access::DepthLoad
-                    | Access::DepthRead
                     | Access::CopySrc
                     | Access::CopyDst
                     | Access::ComputeSample
@@ -395,30 +365,22 @@ impl Storage {
             }) => matches!(
                 a,
                 Access::ComputeSample
-                    | Access::ImageRead
-                    | Access::ImageWrite
-                    | Access::ImageReadWrite
                     | Access::SdkImageRead
                     | Access::SdkImageWrite
                     | Access::CopySrc
                     | Access::CopyDst
             ),
-            Storage::ImageView { .. } => false,
             Storage::Buffer { .. } => !matches!(
                 a,
                 Access::ColorLoad
                     | Access::ColorClear
                     | Access::DepthLoad
-                    | Access::DepthRead
                     | Access::DepthClear
                     | Access::AccelerationWrite
                     | Access::AccelerationRead
                     | Access::ComputeAcceleration
                     | Access::RayAcceleration
                     | Access::ComputeSample
-                    | Access::ImageRead
-                    | Access::ImageWrite
-                    | Access::ImageReadWrite
                     | Access::SdkImageRead
                     | Access::SdkImageWrite
             ),

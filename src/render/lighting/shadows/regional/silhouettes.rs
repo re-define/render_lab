@@ -57,7 +57,7 @@ impl Streamed {
         id: MeshId,
         asset: &Arc<MeshAsset>,
         target: usize,
-        prefix: &[u8],
+        prefix: &Rows,
     ) -> Result<&Shape> {
         if let std::collections::btree_map::Entry::Vacant(entry) = self.shapes.entry(id) {
             let mut vertices = Vec::new();
@@ -71,12 +71,7 @@ impl Streamed {
                 &mut vertices,
                 &mut Workspace::default(),
             )?;
-            let rows = self.rows.get_or_insert_with(|| {
-                let mut rows = Rows::words();
-                rows.resize_words(prefix.len() / 4);
-                rows.write_words(0, prefix);
-                rows
-            });
+            let rows = self.rows.get_or_insert_with(|| prefix.clone());
             let len = vertices.len();
             let start = if let Some(i) = self.free.iter().position(|r| r.len() >= len) {
                 let start = self.free[i].start;
@@ -97,12 +92,11 @@ impl Streamed {
         Ok(&self.shapes[&id].1)
     }
 
-    pub(super) fn bind(&self, graph: &mut FrameGraph, prefix: &Arc<[u8]>) -> Resource {
-        const NAME: &str = "Regional shadow silhouette library";
-        match &self.rows {
-            Some(rows) => graph.table(NAME, rows),
-            None => graph.resident_input(NAME, prefix.clone()),
-        }
+    pub(super) fn bind(&self, graph: &mut FrameGraph, prefix: &Rows) -> Resource {
+        graph.paged_table(
+            "Regional shadow silhouette library",
+            self.rows.as_ref().unwrap_or(prefix),
+        )
     }
 }
 
@@ -128,7 +122,7 @@ mod tests {
         let first = MeshId(1);
         let second = MeshId(2);
         let mut catalog = Arc::new(Catalog::from([(first, asset(0.)), (second, asset(4.))]));
-        let prefix: Arc<[u8]> = Arc::from([0; 16]);
+        let prefix = Rows::with_page_size(&[0u32; 4], 16384);
         let mut stream = Streamed::default();
         stream.update_catalog(&catalog);
         let original = stream.resolve(first, &catalog[&first], 32, &prefix)?.range;
@@ -136,7 +130,19 @@ mod tests {
         let mut old_frame = FrameGraph::new([1, 1]);
         let old = stream.bind(&mut old_frame, &prefix);
         let row = original[0] as usize * 4;
-        let old_x = old_frame.tables[&old].record(row).to_vec();
+        let x = |frame: &FrameGraph, table: Resource| {
+            let page = frame.addresses[&table][row / 16384].resource;
+            let crate::rdg::Storage::Buffer {
+                initial: Some(bytes),
+                ..
+            } = &frame.resources[page.0].1
+            else {
+                panic!("missing paged silhouette")
+            };
+            let offset = (row % 16384) * 4;
+            bytes[offset..offset + 4].to_vec()
+        };
+        let old_x = x(&old_frame, old);
 
         Arc::make_mut(&mut catalog).insert(first, asset(12.));
         stream.update_catalog(&catalog);
@@ -146,12 +152,12 @@ mod tests {
         );
         let mut new_frame = FrameGraph::new([1, 1]);
         let new = stream.bind(&mut new_frame, &prefix);
-        assert_ne!(new_frame.tables[&new].record(row), old_x);
-        assert_eq!(old_frame.tables[&old].record(row), old_x);
+        assert_ne!(x(&new_frame, new), old_x);
+        assert_eq!(x(&old_frame, old), old_x);
 
         stream.update_catalog(&Arc::default());
         assert!(stream.rows.is_none());
-        assert_eq!(old_frame.tables[&old].record(row), old_x);
+        assert_eq!(x(&old_frame, old), old_x);
         Ok(())
     }
 }

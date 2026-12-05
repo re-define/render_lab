@@ -11,7 +11,7 @@ use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
 
-const BUILTIN: &str = include_str!("../../config/citadel.json");
+const BUILTIN: &str = include_str!("../../../config/citadel.json");
 pub(crate) const SUN_NAME: &str = "Citadel golden sun";
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -43,6 +43,7 @@ pub(crate) struct Settings {
     pub tour_seconds: f32,
     pub cluster_pixel_error: f32,
     pub actor_vsm_base_metres: f32,
+    pub receiver_height_m: Option<[f32; 2]>,
     pub visual_radius: f32,
     pub prefetch_margin: f32,
     pub cluster_pages: StreamBudgetConfig,
@@ -59,6 +60,7 @@ pub(crate) struct View {
     pub tour_seconds: f32,
     sun_toward_sky: Vec3,
     actor_vsm_base_metres: f32,
+    pub receiver_height_m: Option<[f32; 2]>,
 }
 impl View {
     /// Old saves lack the view metadata but already contain the authored key light.
@@ -70,17 +72,13 @@ impl View {
             return Ok(serde_json::from_value(raw.clone())?);
         }
         let mut view = serde_json::from_str::<Settings>(BUILTIN)?.view();
-        if let Some((&id, sun)) = world.entities.iter().find(|(_, entity)| {
+        if let Some((&id, _)) = world.entities.iter().find(|(_, entity)| {
             entity.name == SUN_NAME
                 && entity
                     .light
                     .is_some_and(|light| light.kind == LightKind::Directional)
         }) {
-            let model = if sun.parent.is_some() {
-                world.transforms()?[&id]
-            } else {
-                sun.local
-            };
+            let model = world.world_transform(id)?;
             view.sun_toward_sky = model.transform_vector3(Vec3::Z);
         }
         Ok(view)
@@ -90,6 +88,11 @@ impl View {
         ensure!(
             self.tour_seconds.is_finite() && self.tour_seconds > 0.,
             "invalid Citadel tour duration"
+        );
+        ensure!(
+            self.receiver_height_m
+                .is_none_or(|[lo, hi]| lo.is_finite() && hi.is_finite() && lo <= hi),
+            "invalid Citadel VSM receiver height band"
         );
         let sun = self.sun_toward_sky.normalize_or_zero();
         ensure!(
@@ -110,7 +113,7 @@ impl View {
 
 impl Settings {
     pub fn load() -> Result<Self> {
-        let value: Self = super::module("citadel.json", BUILTIN)?;
+        let value: Self = crate::config::module("citadel.json", BUILTIN)?;
         value.validate().context("citadel.json")?;
         Ok(value)
     }
@@ -119,6 +122,7 @@ impl Settings {
             tour_seconds: self.tour_seconds,
             sun_toward_sky: self.lighting.sun_toward_sky,
             actor_vsm_base_metres: self.actor_vsm_base_metres,
+            receiver_height_m: self.receiver_height_m,
         }
     }
     fn validate(&self) -> Result<()> {

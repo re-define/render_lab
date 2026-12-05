@@ -183,6 +183,18 @@ pub(super) fn compile_mask(
     channels: &[String],
     allow_empty_as_full: bool,
 ) -> Result<Vec<(usize, f32)>> {
+    let mut bound = Vec::new();
+    compile_mask_into(&mut bound, mask, weight, channels, allow_empty_as_full)?;
+    Ok(bound)
+}
+pub(super) fn compile_mask_into(
+    bound: &mut Vec<(usize, f32)>,
+    mask: &BTreeMap<String, f32>,
+    weight: f32,
+    channels: &[String],
+    allow_empty_as_full: bool,
+) -> Result<()> {
+    bound.clear();
     ensure!(
         (0.0..=1.).contains(&weight),
         "invalid layer weight {weight}"
@@ -190,11 +202,12 @@ pub(super) fn compile_mask(
     if mask.is_empty() {
         ensure!(allow_empty_as_full, "empty channel mask");
         if weight == 0. {
-            return Ok(Vec::new());
+            return Ok(());
         }
-        return Ok((0..channels.len()).map(|i| (i, weight)).collect());
+        bound.extend((0..channels.len()).map(|i| (i, weight)));
+        return Ok(());
     }
-    let mut bound = Vec::with_capacity(mask.len());
+    bound.reserve(mask.len());
     for (bone, w) in mask {
         ensure!((0.0..=1.).contains(w), "invalid mask weight for {bone}");
         let i = channels
@@ -205,7 +218,7 @@ pub(super) fn compile_mask(
             bound.push((i, weight * w));
         }
     }
-    Ok(bound)
+    Ok(())
 }
 
 fn validate_speed(speed: f32, label: &str) -> Result<()> {

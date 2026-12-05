@@ -75,31 +75,25 @@ impl WorldIndex {
             .ok()
     }
     pub(super) fn coarse_source(&self, tile: [i64; 2]) -> Option<CellSource> {
-        if let Some(i) = self.package(tile) {
-            self.packages[i]
+        if let Some(i) = self.package(tile)
+            && self.packages[i]
                 .cells
                 .binary_search(&code(tile, self.sector_cells()))
-                .ok()?;
+                .is_ok()
+        {
             return Some(CellSource::Package(i));
         }
         self.coarse.binary_search_by_key(&tile, |p| p.tile).ok()?;
         Some(CellSource::Inline)
     }
     pub(super) fn has_coarse(&self, tile: [i64; 2]) -> bool {
-        self.coarse.binary_search_by_key(&tile, |p| p.tile).is_ok()
-            || self.package(tile).is_some_and(|i| {
-                self.packages[i]
-                    .cells
-                    .binary_search(&code(tile, self.sector_cells()))
-                    .is_ok()
-            })
+        self.coarse_source(tile).is_some()
     }
     pub(super) fn check_packages(&self) -> Result<()> {
         let mut end = 0usize;
         for (i, p) in self.packages.iter().enumerate() {
             ensure!(
-                p.key.len() == 64
-                    && p.key.bytes().all(|c| c.is_ascii_hexdigit())
+                archive::valid_key(&p.key)
                     && p.count > 0
                     && !p.cells.is_empty()
                     && p.count >= p.cells.len()
@@ -174,37 +168,24 @@ fn cell_rows(rows: &[CellProxy], tile: [i64; 2]) -> (usize, &[CellProxy]) {
 }
 pub(super) struct CoarseStream {
     index: Arc<WorldIndex>,
-    worker: Option<mpsc::SyncSender<usize>>,
-    done: mpsc::Receiver<(usize, Result<Vec<CellProxy>>)>,
-    pub pending: BTreeMap<usize, usize>,
-    pub failures: BTreeMap<usize, (Instant, anyhow::Error)>,
+    worker: Option<io::Loader<usize, Vec<CellProxy>>>,
+    pub(super) requests: staging::Requests,
     ready: BTreeMap<usize, Vec<CellProxy>>,
 }
 impl CoarseStream {
-    pub fn open(index: Arc<WorldIndex>, limit: usize) -> Result<Self> {
-        let (send, recv) = mpsc::sync_channel(limit);
-        let (out, done) = mpsc::channel();
+    pub fn open(index: Arc<WorldIndex>) -> Result<Self> {
         let worker = if index.packages.is_empty() {
             None
         } else {
-            let index = index.clone();
-            std::thread::Builder::new()
-                .name("lab-coarse-sectors".into())
-                .spawn(move || {
-                    for i in recv {
-                        if out.send((i, index.read_package(i))).is_err() {
-                            break;
-                        }
-                    }
-                })?;
-            Some(send)
+            let files = index.clone();
+            Some(io::Loader::new(move |i, out| {
+                let _ = out.send((i, files.read_package(i)));
+            })?)
         };
         Ok(Self {
             index,
             worker,
-            done,
-            pending: Default::default(),
-            failures: Default::default(),
+            requests: Default::default(),
             ready: Default::default(),
         })
     }
@@ -212,11 +193,11 @@ impl CoarseStream {
         self.ready.values().map(Vec::len).sum()
     }
     pub fn failed(&self, tile: [i64; 2]) -> bool {
-        !self.failures.is_empty()
+        !self.requests.failures.is_empty()
             && self
                 .index
                 .package(tile)
-                .is_some_and(|i| self.failures.contains_key(&i))
+                .is_some_and(|i| self.requests.failures.contains_key(&i))
     }
     pub fn available(&self, source: Option<CellSource>) -> bool {
         match source {
@@ -278,17 +259,18 @@ impl CoarseStream {
             }
         }
         self.ready.retain(|i, _| wanted.contains_key(i));
-        self.failures.retain(|i, _| wanted.contains_key(i));
-        while let Ok((i, r)) = self.done.try_recv() {
-            budget.release(self.pending.remove(&i).unwrap());
+        self.requests.failures.retain(|i, _| wanted.contains_key(i));
+        while let Ok((i, r)) = worker.replies.try_recv() {
+            self.requests.complete(budget, i);
             if wanted.contains_key(&i) {
                 match r {
                     Ok(rows) => {
                         self.ready.insert(i, rows);
-                        self.failures.remove(&i);
+                        self.requests.failures.remove(&i);
                     }
                     Err(err) => {
-                        self.failures
+                        self.requests
+                            .failures
                             .insert(i, (now + Duration::from_millis(policy.retry_ms), err));
                     }
                 }
@@ -296,13 +278,17 @@ impl CoarseStream {
         }
         for priority in [true, false] {
             for (&i, &visible) in &wanted {
-                if self.pending.len() >= policy.visual_pending_sectors {
+                if self.requests.pending.len() >= policy.visual_pending_sectors {
                     return Ok(());
                 }
                 if visible != priority
-                    || self.pending.contains_key(&i)
+                    || self.requests.pending.contains_key(&i)
                     || self.ready.contains_key(&i)
-                    || self.failures.get(&i).is_some_and(|(at, _)| *at > now)
+                    || self
+                        .requests
+                        .failures
+                        .get(&i)
+                        .is_some_and(|(at, _)| *at > now)
                 {
                     continue;
                 }
@@ -310,19 +296,16 @@ impl CoarseStream {
                     .count
                     .checked_mul(ROW_BYTES * 2 + size_of::<CellProxy>())
                     .context("coarse staging size overflow")?;
-                match budget.reserve(bytes) {
-                    Ok(true) => {}
-                    Ok(false) => continue,
-                    Err(e) => {
-                        self.failures
-                            .insert(i, (now + Duration::from_millis(policy.retry_ms), e));
-                        continue;
-                    }
+                if self.requests.admit(budget, i, bytes, now, policy.retry_ms) {
+                    worker.submit(
+                        if visible {
+                            io::Priority::Visible
+                        } else {
+                            io::Priority::Prefetch
+                        },
+                        i,
+                    );
                 }
-                worker
-                    .try_send(i)
-                    .context("sending coarse sector request")?;
-                self.pending.insert(i, bytes);
             }
         }
         Ok(())

@@ -101,9 +101,10 @@ impl Compiler {
                 .addresses
                 .iter()
                 .find(|(k, v)| {
-                    prev.addresses
-                        .get(k)
-                        .is_none_or(|a| !a.iter().copied().eq(v.iter().map(|b| b.resource)))
+                    prev.addresses.get(k).is_none_or(|a| {
+                        a.follow_pointees != v.follow_pointees
+                            || !a.iter().copied().eq(v.iter().map(|b| b.resource))
+                    })
                 })
                 .map(|(r, _)| g.resources[r.0].0.as_str()),
             _ => None,
@@ -121,14 +122,14 @@ impl Compiler {
             || graph.resources.len() > 32768
             || graph.passes.iter().map(|p| p.after.len()).sum::<usize>() > 65536
             || graph.subranges.slice_count() > 65536
-            || plan.pass_uses.iter().map(Vec::len).sum::<usize>() > 65536
+            || plan.pass_uses.iter().map(|t| t.len()).sum::<usize>() > 65536
             || plan
                 .steps
                 .iter()
                 .map(|s| s.parents.len() + s.barriers.len())
                 .sum::<usize>()
                 > 131072
-            || graph.addresses.values().map(Vec::len).sum::<usize>() > 65536
+            || graph.addresses.values().map(|t| t.len()).sum::<usize>() > 65536
         {
             return;
         }
@@ -158,9 +159,16 @@ impl Compiler {
             addresses: graph
                 .addresses
                 .iter()
-                .map(|(&table, refs)| (table, refs.iter().map(|e| e.resource).collect()))
+                .map(|(&table, refs)| {
+                    (
+                        table,
+                        AddressTable {
+                            entries: refs.iter().map(|e| e.resource).collect(),
+                            follow_pointees: refs.follow_pointees,
+                        },
+                    )
+                })
                 .collect(),
-            address_overrides: graph.address_overrides.clone(),
             children: graph.cluster_children.clone(),
             ranges: graph.subranges.clone(),
             range_sizes: graph.range_sizes().collect(),
@@ -195,7 +203,6 @@ enum ResourceShape {
     Color,
     Depth,
     Image(ImageDesc),
-    ImageView(Resource, ImageRange),
     Acceleration(AccelerationShape),
 }
 impl From<&Storage> for ResourceShape {
@@ -205,7 +212,6 @@ impl From<&Storage> for ResourceShape {
             Storage::Color => Self::Color,
             Storage::Depth => Self::Depth,
             Storage::Image(desc) => Self::Image(*desc),
-            Storage::ImageView { parent, range } => Self::ImageView(*parent, *range),
             Storage::Acceleration(shape) => Self::Acceleration(*shape),
         }
     }
@@ -217,8 +223,7 @@ struct Entry {
     resources: Vec<ResourceShape>,
     passes: Vec<(Queue, Discriminant<Op>, Vec<usize>)>,
     bindings: Vec<Vec<(Resource, Access)>>,
-    addresses: BTreeMap<Resource, Vec<Resource>>,
-    address_overrides: BTreeMap<Resource, Option<Access>>,
+    addresses: BTreeMap<Resource, AddressTable<Resource>>,
     children: BTreeMap<Resource, Resource>,
     ranges: ranges::Declarations,
     range_sizes: Vec<[usize; 2]>,
@@ -259,13 +264,13 @@ impl Entry {
             .iter()
             .zip(&g.addresses)
             .all(|((ka, va), (kb, vb))| {
-                ka == kb && va.len() == vb.len() && va.iter().zip(vb).all(|(&a, b)| a == b.resource)
+                ka == kb
+                    && va.follow_pointees == vb.follow_pointees
+                    && va.len() == vb.len()
+                    && va.iter().zip(&vb.entries).all(|(&a, b)| a == b.resource)
             })
         {
             return Some("addresses");
-        }
-        if self.address_overrides != g.address_overrides {
-            return Some("address modes");
         }
         if self.children != g.cluster_children {
             return Some("cluster children");
@@ -320,7 +325,7 @@ impl Entry {
 /// Longest downstream dependency path in pass units. A reverse traversal also handles
 /// explicit forward references. The compiler's normal topological check rejects cycles.
 pub(super) fn heights(parents: &[BTreeSet<usize>], children: &[Vec<usize>]) -> Vec<usize> {
-    let mut count: Vec<_> = children.iter().map(Vec::len).collect();
+    let mut count: Vec<_> = children.iter().map(|t| t.len()).collect();
     let mut ends: Vec<_> = (0..count.len()).filter(|&i| count[i] == 0).collect();
     let mut height = vec![1; count.len()];
     while let Some(i) = ends.pop() {
@@ -373,53 +378,6 @@ mod tests {
             assert_eq!(plan.pass_uses, reference.pass_uses);
         }
         Ok(())
-    }
-
-    #[test]
-    fn retained_capacity_is_validated_on_each_graph_and_survives_template_hits() -> Result<()> {
-        let mut compiler = Compiler::new(Order::Local, true);
-        for (frame, hint) in [None, Some(0), Some(4096), Some(8192), None]
-            .into_iter()
-            .enumerate()
-        {
-            let mut graph = dispatch_graph(1, 0, 8, Queue::Compute)?;
-            if let Some(bytes) = hint {
-                graph.reserve_buffer_capacity(Resource(1), bytes);
-            }
-            let plan = graph.compile_with(Some(&mut compiler))?;
-            assert_eq!(plan.template_hit, frame > 0);
-            assert_eq!(
-                plan.graph.retained_capacity.get(&Resource(1)).copied(),
-                hint
-            );
-        }
-        let mut graph = dispatch_graph(1, 0, 8, Queue::Compute)?;
-        graph.retain_buffer_capacity(Resource(1));
-        graph.scratch_owners.insert(Resource(1), 123);
-        let error = graph.compile_with(Some(&mut compiler)).err().unwrap();
-        assert!(error.to_string().contains("ordinary frame buffer"));
-        Ok(())
-    }
-
-    #[test]
-    fn retained_capacity_rejects_resources_with_dedicated_ownership() {
-        let special: [fn(&mut Graph) -> Resource; 6] = [
-            |g| g.address_table(vec![]),
-            |g| g.resource("image", Storage::Color),
-            |g| g.history_buffer("history", 17, 16),
-            |g| g.resident_input("asset", vec![0; 16].into()),
-            |g| g.table("table", &Rows::new(&[1u32])),
-            |_| Resource(100),
-        ];
-        for declare in special {
-            let mut graph = Graph::new([1, 1]);
-            let output = graph.input("output", vec![0; 4]);
-            graph.pass("read output", Op::HostRead(output));
-            let resource = declare(&mut graph);
-            graph.retain_buffer_capacity(resource);
-            let error = graph.compile().err().unwrap();
-            assert!(error.to_string().contains("ordinary frame buffer"));
-        }
     }
 
     #[test]
@@ -513,7 +471,7 @@ mod tests {
         Ok(())
     }
 
-    fn branches() -> Graph {
+    fn branches(root: usize) -> Graph {
         let mut g = Graph::new([1, 1]);
         for name in ["side effect", "last", "first", "middle"] {
             g.pass(
@@ -530,23 +488,24 @@ mod tests {
         }
         g.passes[1].after.push(3);
         g.passes[3].after.push(2);
+        let output = g.input("exported value", vec![0; 4]);
+        let export = g.pass("export", Op::ExportBuffer(output));
+        g.passes[export].after.push(root);
         g
     }
 
     #[test]
     fn stable_schedule_rechecks_liveness_and_critical_order_supports_forward_edges() -> Result<()> {
         let mut compiler = Compiler::new(Order::Critical, true);
-        let plan = branches().compile_with(Some(&mut compiler))?;
+        let plan = branches(1).compile_with(Some(&mut compiler))?;
         let order = plan.steps.iter().map(|s| s.index).collect::<Vec<_>>();
         assert_eq!(&order[..2], &[2, 3]);
-        let mut g = branches();
-        g.mark_external_effect(1)?;
-        let live = g.compile_frame_with(Some(&mut compiler))?;
+        let live = branches(1).compile_frame_with(Some(&mut compiler))?;
         assert!(live.template_hit);
         assert_eq!(live.culled_passes, 1);
-        let mut g = branches();
-        g.mark_external_effect(0)?;
-        let live = g.compile_frame_with(Some(&mut compiler))?;
+        let changed = branches(0).compile_frame_with(Some(&mut compiler))?;
+        assert!(!changed.template_hit);
+        let live = branches(0).compile_frame_with(Some(&mut compiler))?;
         assert!(live.template_hit);
         assert_eq!(live.culled_passes, 3);
         assert_eq!(live.graph.passes[0].name, "side effect");

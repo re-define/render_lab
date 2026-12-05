@@ -72,13 +72,13 @@ pub const DRIVER: MovementDriver = MovementDriver {
 };
 struct Drive;
 impl SimulationSystem for Drive {
-    fn order(&self) -> SystemOrder {
+    fn order(&self) -> SystemOrder<'_> {
         SystemOrder {
             key: Some(CONTROL),
             after: &[],
         }
     }
-    fn access(&self) -> SystemAccess {
+    fn access(&self) -> SystemAccess<'_> {
         SystemAccess {
             name: "Planar character input",
             reads: &[

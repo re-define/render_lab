@@ -75,6 +75,9 @@ impl RootWriter {
         self.delegate = Some(component);
         self
     }
+    pub(crate) fn inputs(self) -> impl Iterator<Item = &'static str> {
+        std::iter::once(self.component).chain(self.delegate)
+    }
     pub(crate) fn active(self, entities: &Entities, id: Id) -> bool {
         entities.has_component(id, self.component)
             && !self

@@ -14,7 +14,8 @@ type CachedJson = OnceLock<std::result::Result<Box<Value>, String>>;
 pub(crate) struct TypedColumn<T> {
     dense_ids: Vec<Id>,
     dense_values: Vec<Arc<T>>,
-    sparse: HashMap<Id, usize>,
+    sparse: super::IdMap<usize>,
+    sorted_ids: OnceLock<Vec<Id>>,
     json_cache: OnceLock<Vec<CachedJson>>,
 }
 
@@ -23,7 +24,8 @@ impl<T> Default for TypedColumn<T> {
         Self {
             dense_ids: Vec::new(),
             dense_values: Vec::new(),
-            sparse: HashMap::new(),
+            sparse: Default::default(),
+            sorted_ids: OnceLock::new(),
             json_cache: OnceLock::new(),
         }
     }
@@ -35,6 +37,7 @@ impl<T> Clone for TypedColumn<T> {
             dense_ids: self.dense_ids.clone(),
             dense_values: self.dense_values.clone(),
             sparse: self.sparse.clone(),
+            sorted_ids: OnceLock::new(),
             json_cache: OnceLock::new(),
         }
     }
@@ -42,7 +45,11 @@ impl<T> Clone for TypedColumn<T> {
 
 impl<T> TypedColumn<T> {
     pub fn ids(&self) -> &[Id] {
-        &self.dense_ids
+        self.sorted_ids.get_or_init(|| {
+            let mut ids = self.dense_ids.clone();
+            ids.sort_unstable();
+            ids
+        })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -108,29 +115,27 @@ impl<T> TypedColumn<T> {
     }
 
     fn insert_arc_new(&mut self, id: Id, arc: Arc<T>) {
-        if self.dense_ids.last().is_none_or(|&last| id > last) {
-            let idx = self.dense_ids.len();
-            self.dense_ids.push(id);
-            self.dense_values.push(arc);
-            self.sparse.insert(id, idx);
-        } else if let Err(idx) = self.dense_ids.binary_search(&id) {
-            self.dense_ids.insert(idx, id);
-            self.dense_values.insert(idx, arc);
-            for (pos, &moved_id) in self.dense_ids[idx..].iter().enumerate() {
-                self.sparse.insert(moved_id, idx + pos);
-            }
+        let idx = self.dense_ids.len();
+        self.dense_ids.push(id);
+        self.dense_values.push(arc);
+        self.sparse.insert(id, idx);
+        if let Some(slots) = self.json_cache.get_mut() {
+            slots.push(OnceLock::new());
         }
-        self.json_cache.take();
+        self.sorted_ids.take();
     }
 
     pub(crate) fn remove(&mut self, id: Id) -> Option<Arc<T>> {
         let idx = self.sparse.remove(&id)?;
-        self.dense_ids.remove(idx);
-        let removed = self.dense_values.remove(idx);
-        for (pos, &moved_id) in self.dense_ids[idx..].iter().enumerate() {
-            self.sparse.insert(moved_id, idx + pos);
+        self.dense_ids.swap_remove(idx);
+        let removed = self.dense_values.swap_remove(idx);
+        if let Some(&moved) = self.dense_ids.get(idx) {
+            *self.sparse.get_mut(&moved).unwrap() = idx;
         }
-        self.json_cache.take();
+        if let Some(slots) = self.json_cache.get_mut() {
+            slots.swap_remove(idx);
+        }
+        self.sorted_ids.take();
         Some(removed)
     }
 }
@@ -156,7 +161,7 @@ impl<T: Serialize> TypedColumn<T> {
 }
 
 pub(crate) trait RestorableTyped: Send + Sync {
-    fn restore(self: Box<Self>, pool: &mut TypedPool, rows: &mut BTreeMap<Id, Entity>, id: Id);
+    fn restore(self: Box<Self>, pool: &mut TypedPool, rows: &mut super::EntityRows, id: Id);
 }
 
 struct RestorableEntry<T> {
@@ -165,7 +170,7 @@ struct RestorableEntry<T> {
 }
 
 impl<T: Clone + Serialize + Send + Sync + 'static> RestorableTyped for RestorableEntry<T> {
-    fn restore(self: Box<Self>, pool: &mut TypedPool, rows: &mut BTreeMap<Id, Entity>, id: Id) {
+    fn restore(self: Box<Self>, pool: &mut TypedPool, rows: &mut super::EntityRows, id: Id) {
         if let Some(row) = rows.get_mut(&id) {
             row.components.remove(self.key);
         }
@@ -183,9 +188,9 @@ trait ErasedColumn: Send + Sync {
     fn raw_json(&self, id: Id) -> Result<Option<&Value>>;
     fn export_json(&self, id: Id) -> Result<Option<Value>>;
     fn remove_id(&mut self, id: Id) -> bool;
-    fn remove_to_json(&mut self, id: Id) -> Option<Value>;
+    fn detach(&mut self, id: Id, key: &str, target: &mut ComponentSet) -> bool;
     fn take_restorable(&mut self, key: &'static str, id: Id) -> Option<Box<dyn RestorableTyped>>;
-    fn demote_all(&mut self, key: &'static str, rows: &mut BTreeMap<Id, Entity>);
+    fn demote_all(&mut self, key: &'static str, rows: &mut super::EntityRows);
 }
 
 struct ColumnHolder<T>(Arc<TypedColumn<T>>);
@@ -221,12 +226,12 @@ impl<T: Clone + Serialize + Send + Sync + 'static> ErasedColumn for ColumnHolder
         }
         Arc::make_mut(&mut self.0).remove(id).is_some()
     }
-    fn remove_to_json(&mut self, id: Id) -> Option<Value> {
+    fn detach(&mut self, id: Id, key: &str, target: &mut ComponentSet) -> bool {
         if !self.0.contains(id) {
-            return None;
+            return false;
         }
-        let arc = Arc::make_mut(&mut self.0).remove(id)?;
-        serde_json::to_value(arc.as_ref()).ok()
+        target.attach(key, Arc::make_mut(&mut self.0).remove(id).unwrap());
+        true
     }
     fn take_restorable(&mut self, key: &'static str, id: Id) -> Option<Box<dyn RestorableTyped>> {
         if !self.0.contains(id) {
@@ -235,16 +240,14 @@ impl<T: Clone + Serialize + Send + Sync + 'static> ErasedColumn for ColumnHolder
         let value = Arc::make_mut(&mut self.0).remove(id)?;
         Some(Box::new(RestorableEntry { key, value }))
     }
-    fn demote_all(&mut self, key: &'static str, rows: &mut BTreeMap<Id, Entity>) {
+    fn demote_all(&mut self, key: &'static str, rows: &mut super::EntityRows) {
         if self.0.is_empty() {
             return;
         }
         let col = std::mem::take(Arc::make_mut(&mut self.0));
         for (id, arc) in col.dense_ids.into_iter().zip(col.dense_values) {
-            if let Some(row) = rows.get_mut(&id)
-                && let Ok(val) = serde_json::to_value(arc.as_ref())
-            {
-                row.components.insert(key.to_owned(), val);
+            if let Some(row) = rows.get_mut(&id) {
+                row.components.attach(key, arc);
             }
         }
     }
@@ -278,11 +281,11 @@ impl TypedPool {
             return Ok(None);
         };
         let slot = &self.slots[slot_idx];
-        if !slot.col.contains(id) {
-            return Ok(None);
-        }
         if slot.type_id != TypeId::of::<T>() {
-            bail!("component type mismatch");
+            if slot.col.contains(id) {
+                bail!("component type mismatch");
+            }
+            return Ok(None);
         }
         let holder = slot.col.as_any().downcast_ref::<ColumnHolder<T>>().unwrap();
         Ok(holder.0.get_arc(id))
@@ -291,7 +294,7 @@ impl TypedPool {
     pub fn column_mut<T: Clone + Serialize + Send + Sync + 'static>(
         &mut self,
         key: &'static str,
-        rows: &mut BTreeMap<Id, Entity>,
+        rows: &mut super::EntityRows,
     ) -> &mut TypedColumn<T> {
         let tid = TypeId::of::<T>();
         if let Some(&slot_idx) = self.by_key.get(key) {
@@ -382,10 +385,7 @@ impl TypedPool {
     pub fn demote_entity(&mut self, id: Id, components: &mut ComponentSet) -> bool {
         let mut any = false;
         for slot in &mut self.slots {
-            if let Some(val) = slot.col.remove_to_json(id) {
-                components.insert(slot.key.to_owned(), val);
-                any = true;
-            }
+            any |= slot.col.detach(id, slot.key, components);
         }
         any
     }
@@ -399,7 +399,7 @@ impl TypedPool {
         Ok(())
     }
 
-    pub fn demote_all(&mut self, rows: &mut BTreeMap<Id, Entity>) {
+    pub fn demote_all(&mut self, rows: &mut super::EntityRows) {
         for slot in &mut self.slots {
             slot.col.demote_all(slot.key, rows);
         }

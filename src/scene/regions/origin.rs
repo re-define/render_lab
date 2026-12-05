@@ -6,17 +6,18 @@ pub type RebaseRoot = fn(&mut World, Id, Vec3) -> Result<()>;
 impl World {
     pub fn register_region_rebase(&mut self, hook: RebaseRoot) {
         if !self
-            .region_rebase_hooks
+            .partition
+            .rebase_hooks
             .iter()
             .any(|h| std::ptr::fn_addr_eq(*h, hook))
         {
-            self.region_rebase_hooks.push(hook);
+            self.partition.rebase_hooks.push(hook);
         }
     }
     pub(super) fn rebase_root_components(&mut self, id: Id, shift: Vec3) -> Result<()> {
         crate::movement::rebase_root_motion(self, id, shift)?;
         // Hooks may update components on this root. Take a stable snapshot of the registry.
-        for hook in self.region_rebase_hooks.clone() {
+        for hook in self.partition.rebase_hooks.clone() {
             hook(self, id, shift)?;
         }
         Ok(())
@@ -53,7 +54,7 @@ impl World {
             next.rebase_root_components(id, shift)?;
         }
         next.substep_history = history;
-        for row in next.region_live.values_mut() {
+        for row in next.partition.live.values_mut() {
             row.original.local = move_model(row.original.local);
         }
         // glTF cubic triplets contain in tangent, value, out tangent; translate only the value.

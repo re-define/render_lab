@@ -19,6 +19,7 @@ pub(super) struct StageReflection {
     pub entry_point: String,
     descriptor_bindings: BTreeMap<(u32, u32), Descriptor>,
     color_output: Option<ScalarKind>,
+    linear_material_output: bool,
     pub push_constant_range: Option<(u32, u32)>,
 }
 
@@ -93,6 +94,7 @@ pub(super) fn reflect_spirv(bytes: &[u8]) -> Result<StageReflection> {
     let mut matrix_strides = HashMap::new();
     let mut member_offsets = HashMap::new();
     let mut types = HashMap::new();
+    let mut runtime_arrays = HashMap::new();
     let mut consts = HashMap::new();
     let mut variables = Vec::new();
 
@@ -233,6 +235,10 @@ pub(super) fn reflect_spirv(bytes: &[u8]) -> Result<StageReflection> {
                     },
                 );
             }
+            // OpTypeRuntimeArray
+            29 if args.len() >= 2 => {
+                runtime_arrays.insert(args[0], args[1]);
+            }
             // OpTypeStruct
             30 if !args.is_empty() => {
                 types.insert(
@@ -275,6 +281,7 @@ pub(super) fn reflect_spirv(bytes: &[u8]) -> Result<StageReflection> {
     let mut descriptors = HashMap::new();
     let mut slots = HashMap::new();
     let mut color_output = None;
+    let mut linear_material_output = false;
     let mut push_constant_range: Option<(u32, u32)> = None;
 
     for (ptr_type, var_id, storage_class) in variables {
@@ -358,6 +365,24 @@ pub(super) fn reflect_spirv(bytes: &[u8]) -> Result<StageReflection> {
             let Some(SpvType::Pointer { pointee, .. }) = types.get(&ptr_type) else {
                 bail!("invalid SPIR-V descriptor pointer at binding {binding}");
             };
+            if (set, binding) == (0, 6)
+                && storage_class == STORAGE_STORAGE_BUFFER
+                && let Some(SpvType::Struct { members }) = types.get(pointee)
+                && let [array] = members.as_slice()
+                && member_offsets.get(&(*pointee, 0)) == Some(&0)
+                && array_strides.get(array) == Some(&16)
+                && let Some(SpvType::Vector { elem, count: 4 }) =
+                    runtime_arrays.get(array).and_then(|ty| types.get(ty))
+            {
+                linear_material_output = matches!(
+                    types.get(elem),
+                    Some(SpvType::Scalar {
+                        bytes: 4,
+                        kind: ScalarKind::Float
+                    })
+                );
+            }
+
             let kind = Kind::reflect(storage_class, *pointee, &types, &buffer_blocks)
                 .with_context(|| {
                     format!("unsupported descriptor at set {set} binding {binding}")
@@ -405,6 +430,7 @@ pub(super) fn reflect_spirv(bytes: &[u8]) -> Result<StageReflection> {
         entry_point,
         descriptor_bindings,
         color_output,
+        linear_material_output,
         push_constant_range,
     })
 }
@@ -500,6 +526,10 @@ pub(crate) fn validate_material_spirv(bytes: &[u8]) -> Result<()> {
         "material SPIR-V must be GLCompute with entry point main"
     );
     ensure!(
+        stage.linear_material_output,
+        "material binding 6 must hold a linear RGBA32F pixel array"
+    );
+    ensure!(
         stage.descriptor_bindings.keys().all(|&(set, _)| set == 0),
         "material SPIR-V must only use descriptor set 0"
     );
@@ -510,7 +540,7 @@ impl Shader {
     fn stages(self) -> Vec<(u32, &'static [u8])> {
         match self {
             Shader::Compute(cs) => vec![(5, cs)],
-            Shader::Mesh(ms, fs) | Shader::MeshRaster(ms, fs, _) => vec![(5365, ms), (4, fs)],
+            Shader::Mesh(ms, fs) => vec![(5365, ms), (4, fs)],
             Shader::ClusterShadows(rgen, rmiss, rahit) => {
                 vec![(5313, rgen), (5317, rmiss), (5315, rahit)]
             }
@@ -559,10 +589,10 @@ fn checked_stage(shader: Shader, model: u32, code: &'static [u8]) -> Result<Arc<
         info.descriptor_bindings.keys().all(|&(set, _)| set == 0),
         "SPIR-V uses a descriptor set other than set 0"
     );
-    if model == 4 && matches!(shader, Shader::MeshRaster(..)) {
+    if model == 4 && matches!(shader, Shader::Mesh(..)) {
         ensure!(
-            info.color_output == Some(ScalarKind::Float),
-            "RGBA mesh raster fragments require a floating-point output at location 0"
+            info.color_output == Some(ScalarKind::Unsigned),
+            "visibility raster fragments require an unsigned output at location 0"
         );
     }
     Ok(info)
@@ -747,12 +777,7 @@ mod tests {
         program.bindings = vec![(depth, S), (buffer, RW)];
         program.push.clear();
         validate_bindings(&program, 0, &graph)?;
-        for wrong in [
-            (ids, S),
-            (buffer, S),
-            (depth, Access::ImageRead),
-            (buffer, R),
-        ] {
+        for wrong in [(ids, S), (buffer, S), (buffer, R)] {
             program.bindings[0] = wrong;
             assert!(validate_bindings(&program, 0, &graph).is_err());
         }

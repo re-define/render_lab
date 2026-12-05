@@ -1,42 +1,53 @@
 //! Typed module defaults. Scene builders copy their resolved settings into the world.
-pub(crate) mod citadel;
-pub(crate) mod builtin_presets {
-    include!(concat!(env!("OUT_DIR"), "/builtin_presets.rs"));
-}
 pub(crate) mod simulation;
 use anyhow::{Context, Result, ensure};
 use serde::de::DeserializeOwned;
 use std::{fs, io::ErrorKind, path::Path};
 
+pub(crate) struct Checked<T> {
+    pub(crate) values: T,
+    pub(crate) error: Option<String>,
+}
+
+impl<T: DeserializeOwned> Checked<T> {
+    pub(crate) fn load(name: &str, embedded: &str, validate: fn(&T) -> Result<()>) -> Self {
+        let checked = module(name, embedded).and_then(|value| {
+            validate(&value).with_context(|| format!("invalid config/{name}"))?;
+            Ok(value)
+        });
+        match checked {
+            Ok(values) => Self {
+                values,
+                error: None,
+            },
+            Err(error) => Self {
+                // Infallible constructors can be called before engine startup (e.g. by asset tools).
+                // The fallible assembly boundary still reports the original configuration error.
+                values: serde_json::from_str(embedded)
+                    .expect("invalid embedded simulation defaults"),
+                error: Some(format!("{error:#}")),
+            },
+        }
+    }
+}
+
 #[derive(Clone, Copy, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Rhi {
-    /// Zero selects exact-size allocation for opted-in transient buffers.
-    pub(crate) transient_buffer_quantum_bytes: u64,
-    /// Growth reserve for opted-in dedicated buffers.
-    #[serde(default = "legacy_dedicated_growth_percent")]
-    pub(crate) dedicated_buffer_growth_percent: u8,
-    /// Maximum timeline-retired dedicated buffer memory awaiting driver release.
-    #[serde(default)]
-    pub(crate) retired_buffer_mib: u32,
+    pub persistent_heap_mib: u32,
+    pub transient_heap_mib: u32,
+    pub transient_image_heap_mib: u32,
+    pub standby_submissions: u64,
 }
-
-// Preserve the sizing policy of existing configuration overrides that omit this field.
-fn legacy_dedicated_growth_percent() -> u8 {
-    25
-}
-
 pub(crate) fn rhi() -> Result<Rhi> {
-    let config: Rhi = module("rhi.json", include_str!("../config/rhi.json"))?;
+    let cfg: Rhi = module("rhi.json", include_str!("../config/rhi.json"))?;
     ensure!(
-        config.transient_buffer_quantum_bytes <= u64::from(u32::MAX),
-        "config/rhi.json: transient_buffer_quantum_bytes exceeds the Vulkan storage buffer range"
+        (1..=4095).contains(&cfg.persistent_heap_mib)
+            && (1..=4095).contains(&cfg.transient_heap_mib)
+            && (1..=4095).contains(&cfg.transient_image_heap_mib),
+        "config/rhi.json: heap sizes must be 1..=4095 MiB"
     );
-    ensure!(
-        config.dedicated_buffer_growth_percent <= 100,
-        "config/rhi.json: dedicated_buffer_growth_percent must be at most 100"
-    );
-    Ok(config)
+    Ok(cfg)
 }
 
 /// Read on setup, never in a simulation substep or frame pass.

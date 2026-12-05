@@ -30,7 +30,7 @@ void main(){
         mapping[id]=0u;
         if((wanted[id/32u]&(1u<<(id%32u)))==0u)continue;
         requested++;
-        if(bins[id].y==0u){mapping[id]=VSM_LIT;empty++;continue;}
+        if((bins[id].y|bins[id].w)==0u){mapping[id]=VSM_LIT;empty++;continue;}
         uint old=oldSlot[id];
         bool valid=old!=0u && uint(tags[old-1u].w)==bins[id].z;
         if(admitted==capacity || (!valid && updates==light.limits.w)){miss++;continue;}

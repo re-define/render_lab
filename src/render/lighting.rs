@@ -42,7 +42,7 @@ pub struct Registration {
     pub validate_device: Option<DeviceCheck>,
 }
 
-pub type Backdrop = fn(&mut FrameGraph, Resource, Resource, (Resource, Resource), bool);
+pub type Backdrop = fn(&mut FrameGraph, Resource, Resource, (Resource, Resource));
 pub type ColorRevisionFn = fn(&RenderScene) -> u64;
 pub type OverlayFn = fn(&mut FrameGraph, &Snapshot, Resource, Resource) -> Result<()>;
 
@@ -67,7 +67,6 @@ pub trait Producer: Send + Sync {
 }
 pub struct LightStack {
     producers: Vec<Layer>,
-    pub hdr: bool,
     color_revision: ColorRevisionFn,
     overlay: OverlayFn,
 }
@@ -103,22 +102,15 @@ impl LightStack {
         tasks: &rayon::ThreadPool,
         registry: &'static [Registration],
     ) -> Result<Option<(Arc<dyn Technique>, Camera)>> {
-        Ok(Self::open_modules(
-            world,
-            programs,
-            tasks,
-            false,
-            registry,
-            |_| 0,
-            |_, _, _, _| Ok(()),
-        )?
-        .map(|(stack, camera)| (Arc::new(stack) as Arc<dyn Technique>, camera)))
+        Ok(
+            Self::open_modules(world, programs, tasks, registry, |_| 0, |_, _, _, _| Ok(()))?
+                .map(|(stack, camera)| (Arc::new(stack) as Arc<dyn Technique>, camera)),
+        )
     }
     pub fn open_modules(
         world: &World,
         programs: &mut MaterialPrograms,
         tasks: &rayon::ThreadPool,
-        mixed_geometry: bool,
         registry: &'static [Registration],
         color_revision: ColorRevisionFn,
         overlay: OverlayFn,
@@ -141,7 +133,6 @@ impl LightStack {
                 .is_some_and(|m| matches!(m.shading, Shading::Pbr | Shading::Toon))
                 || e.instance.as_ref().is_some_and(|i| i.material.is_none())
         });
-        let hdr = builtin_lighting || mixed_geometry || is_composed;
         for registration in registrations {
             let producer = Layer {
                 registration,
@@ -161,7 +152,6 @@ impl LightStack {
         Ok(Some((
             Self {
                 producers,
-                hdr,
                 color_revision,
                 overlay,
             },
@@ -171,20 +161,8 @@ impl LightStack {
 
     pub fn register_builtin(programs: &mut MaterialPrograms) {
         programs.replace_builtin(
-            crate::render::MaterialCode {
-                display: include_bytes!(concat!(env!("OUT_DIR"), "/mixed_material_ldr.comp.spv")),
-                linear: Some(include_bytes!(concat!(
-                    env!("OUT_DIR"),
-                    "/mixed_material.comp.spv"
-                ))),
-            },
-            crate::render::MaterialCode {
-                display: include_bytes!(concat!(env!("OUT_DIR"), "/mixed_toon_ldr.comp.spv")),
-                linear: Some(include_bytes!(concat!(
-                    env!("OUT_DIR"),
-                    "/mixed_toon.comp.spv"
-                ))),
-            },
+            super::spirv!("mixed_material.comp"),
+            super::spirv!("mixed_toon.comp"),
         );
     }
 }
@@ -220,7 +198,6 @@ impl Technique for LightStack {
             s,
             surfaces,
             layers,
-            self.hdr,
             self.uses_shadow_rays(s),
             self.overlay,
         )
@@ -249,7 +226,6 @@ pub(in crate::render) fn evaluate(
     inputs: ResolveInputs,
     s: &Snapshot,
     layers: Vec<AddLight<'_>>,
-    hdr: bool,
 ) -> Result<(FrameLighting, Option<Environment>)> {
     let mut materials = Vec::new();
     let mut signals = stages::Products::default();
@@ -279,45 +255,12 @@ pub(in crate::render) fn evaluate(
         }
         materials.push(MaterialInputs { bin, bindings });
     }
-    Ok((
-        FrameLighting {
-            materials,
-            linear_hdr: hdr,
-        },
-        signals.environment,
-    ))
+    Ok((FrameLighting { materials }, signals.environment))
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::render::pipeline::build_modules;
-
-    #[test]
-    fn rejects_a_display_only_material_in_a_linear_composition() -> Result<()> {
-        let world = World::demo();
-        let mut materials = MaterialPrograms::default();
-        materials.register(
-            "Packed-only shader",
-            include_bytes!(concat!(env!("OUT_DIR"), "/texture_grid.comp.spv")),
-        )?;
-        let view = Snapshot::new(&world, Camera::default(), [16, 16], Arc::new(materials))?;
-        let error = build_modules(
-            &view,
-            |_, _| Ok(()),
-            Vec::new(),
-            true,
-            |_, _| Ok(()),
-            |_, _| Ok(()),
-        )
-        .err()
-        .expect("incompatible output format");
-        assert!(
-            error
-                .to_string()
-                .contains("Packed-only shader has no linear HDR material kernel")
-        );
-        Ok(())
-    }
 
     #[test]
     fn custom_bin_uses_its_declared_resources_in_shader_order() -> Result<()> {
@@ -326,16 +269,8 @@ mod tests {
         let shader = include_bytes!(concat!(env!("OUT_DIR"), "/character_gi.comp.spv"));
         programs.register_lighting("Independent material", shader, LightingInput::INDIRECT)?;
         let view = Snapshot::new(&world, Camera::fit(&world)?, [32, 32], Arc::new(programs))?;
-        let build = |layers| {
-            build_modules(
-                &view,
-                |_, _| Ok(()),
-                layers,
-                false,
-                |_, _| Ok(()),
-                |_, _| Ok(()),
-            )
-        };
+        let build =
+            |layers| build_modules(&view, |_, _| Ok(()), layers, |_, _| Ok(()), |_, _| Ok(()));
         let error = build(Vec::new()).err().expect("missing producer");
         assert!(
             error
@@ -381,5 +316,4 @@ pub(crate) struct MaterialInputs {
 #[derive(Default)]
 pub(crate) struct FrameLighting {
     pub materials: Vec<MaterialInputs>,
-    pub linear_hdr: bool,
 }

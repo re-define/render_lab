@@ -7,9 +7,7 @@ pub(crate) mod crowd;
 pub(super) fn register_proxy_motion(w: &mut World) {
     crowd::register_proxy_motion(w);
 }
-pub use crowd::{CROWD, census, is_crowd_mesh};
-#[path = "worker_rig.rs"]
-pub(crate) mod worker_rig;
+use super::super::worker_rig;
 use crate::movement::character::control::{PLANAR_INTENT, PlanarIntent};
 use crate::{
     engine::{
@@ -30,6 +28,7 @@ use crate::{
     },
 };
 use anyhow::{Context, Result, ensure};
+pub use crowd::{CROWD, census};
 use glam::{Mat4, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -237,13 +236,13 @@ pub(super) fn install(schedule: &mut Schedule) -> Result<()> {
 
 struct Pose;
 impl SimulationSystem for Pose {
-    fn order(&self) -> SystemOrder {
+    fn order(&self) -> SystemOrder<'_> {
         SystemOrder {
             key: Some("lab.windward.patrol.pose"),
             after: &[CHARACTER_BODY],
         }
     }
-    fn access(&self) -> SystemAccess {
+    fn access(&self) -> SystemAccess<'_> {
         SystemAccess {
             name: "Causeway worker gait",
             reads: &[
@@ -298,9 +297,6 @@ impl SimulationSystem for Pose {
                 p.direction = 1.;
             }
             p.phase = (p.phase + dx.abs() / p.tuning.stride_m).fract();
-            let joints = cx
-                .component::<Vec<Id>>(p.palette, worker_rig::RIG)?
-                .context("missing worker bones")?;
             worker_rig::pose(
                 cx,
                 p.palette,

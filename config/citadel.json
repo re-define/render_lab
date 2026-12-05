@@ -3,6 +3,7 @@
   "tour_seconds": 30.0,
   "cluster_pixel_error": 0.35,
   "actor_vsm_base_metres": 1.4,
+  "receiver_height_m": [-3.0, 18.0],
   "visual_radius": 280.0,
   "prefetch_margin": 48.0,
   "cluster_pages": { "requests": 64, "upload_pages": 48, "in_flight": 64, "pool_pages": 1024, "cache_frames": 30 },

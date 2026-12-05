@@ -10,13 +10,8 @@ layout(set=0,binding=2,std430) readonly buffer TemporalView {
     vec4 jitter;
     uvec4 historyStamp; // color generation, initialized marker, reset on this frame
 };
-#ifdef HDR
 layout(set=0,binding=3,std430) readonly buffer Color { vec4 color[]; };
 vec3 readColor(uint i) { return color[i].rgb; }
-#else
-layout(set=0,binding=3,std430) readonly buffer Color { uint color[]; };
-vec3 readColor(uint i) { return unpackUnorm4x8(color[i]).bgr; }
-#endif
 
 uint pixelIndex(uvec2 p) { return p.y*flags.x + p.x; }
 
@@ -37,7 +32,7 @@ void main() {
 #else
 layout(set=0,binding=4,std430) readonly buffer History { uvec4 metadata; vec4 samples[]; };
 layout(set=0,binding=5,std430) readonly buffer HistoryTags { uint tags[]; };
-#if defined(HDR) && !defined(VISUALIZE)
+#ifndef VISUALIZE
 layout(set=0,binding=6,std430) writeonly buffer Result { vec4 result[]; };
 void writeColor(uint i, vec3 rgb) { result[i] = vec4(rgb,1.0); }
 #else

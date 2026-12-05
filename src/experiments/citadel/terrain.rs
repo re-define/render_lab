@@ -2,7 +2,8 @@
 //! GPU wave-simulated cascade waterfalls, and sun/sky/uplight rig.
 use super::{materials::CitadelMaterials, monuments::spawn_static_box};
 use crate::{
-    assets::{citadel::streaming_assets::estate_ground_height, primitives},
+    assets::primitives,
+    experiments::citadel::assets::streaming_assets::estate_ground_height,
     experiments::effects::water,
     scene::{Entity, Id, Instance, Light, Material, Mesh, ORDINARY, Shading, World},
 };
@@ -53,9 +54,12 @@ pub(super) fn spawn_terrain_and_water(
     spawn_cascade_waterfalls(w, mats.monument_pbr)
 }
 
-pub(super) fn spawn_lighting(w: &mut World, cfg: crate::config::citadel::Lights) -> Result<()> {
+pub(super) fn spawn_lighting(
+    w: &mut World,
+    cfg: crate::experiments::citadel::settings::Lights,
+) -> Result<()> {
     w.spawn(Entity {
-        name: crate::config::citadel::SUN_NAME.into(),
+        name: crate::experiments::citadel::settings::SUN_NAME.into(),
         local: Light::aiming(-cfg.sun_toward_sky.normalize())?,
         light: Some(cfg.sun),
         ..Default::default()

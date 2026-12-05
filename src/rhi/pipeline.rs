@@ -174,7 +174,7 @@ impl Pipeline {
             };
             let shaders = match shader {
                 Shader::Compute(cs) => vec![(vk::ShaderStageFlags::COMPUTE, cs)],
-                Shader::Mesh(m, f) | Shader::MeshRaster(m, f, _) => {
+                Shader::Mesh(m, f) => {
                     vec![
                         (vk::ShaderStageFlags::MESH_EXT, m),
                         (vk::ShaderStageFlags::FRAGMENT, f),
@@ -239,27 +239,7 @@ impl Pipeline {
                     g.pipeline_cache.record_compilation();
                     pipe
                 }
-                Shader::Mesh(..) | Shader::MeshRaster(..) => {
-                    let (color_format, blend_mode) = match shader {
-                        Shader::MeshRaster(_, _, state) => {
-                            let (format, _) = Image::format_aspect(state.color.into());
-                            let available = g
-                                .instance()
-                                .get_physical_device_format_properties(g.physical, format)
-                                .optimal_tiling_features;
-                            let mut needed = vk::FormatFeatureFlags::COLOR_ATTACHMENT;
-                            if state.blend != RasterBlend::Replace {
-                                needed |= vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND;
-                            }
-                            ensure!(
-                                available.contains(needed),
-                                "raster color format {format:?} does not support {blend:?}",
-                                blend = state.blend
-                            );
-                            (format, state.blend)
-                        }
-                        _ => (COLOR, RasterBlend::Replace),
-                    };
+                Shader::Mesh(..) => {
                     let viewport = vk::PipelineViewportStateCreateInfo::builder()
                         .viewport_count(1)
                         .scissor_count(1);
@@ -270,31 +250,16 @@ impl Pipeline {
                         .rasterization_samples(vk::SampleCountFlags::_1);
                     let depth = vk::PipelineDepthStencilStateCreateInfo::builder()
                         .depth_test_enable(true)
-                        .depth_write_enable(shader.depth_writes())
+                        .depth_write_enable(true)
                         .depth_compare_op(vk::CompareOp::GREATER_OR_EQUAL);
                     let attachment = vk::PipelineColorBlendAttachmentState::builder()
                         .color_write_mask(vk::ColorComponentFlags::all());
-                    let attachment = match blend_mode {
-                        RasterBlend::Replace => attachment,
-                        RasterBlend::SourceOver => attachment
-                            .blend_enable(true)
-                            .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
-                            .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
-                            .src_alpha_blend_factor(vk::BlendFactor::ONE)
-                            .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA),
-                        RasterBlend::Additive => attachment
-                            .blend_enable(true)
-                            .src_color_blend_factor(vk::BlendFactor::ONE)
-                            .dst_color_blend_factor(vk::BlendFactor::ONE)
-                            .src_alpha_blend_factor(vk::BlendFactor::ONE)
-                            .dst_alpha_blend_factor(vk::BlendFactor::ONE),
-                    };
                     let attachments = [attachment.build()];
                     let blend =
                         vk::PipelineColorBlendStateCreateInfo::builder().attachments(&attachments);
                     let dynamic = vk::PipelineDynamicStateCreateInfo::builder()
                         .dynamic_states(&[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR]);
-                    let colors = [color_format];
+                    let colors = [COLOR];
                     let mut rendering = vk::PipelineRenderingCreateInfo::builder()
                         .color_attachment_formats(&colors)
                         .depth_attachment_format(DEPTH);

@@ -19,8 +19,8 @@ Citadel 从同一套 Silver Wolf 骨骼、蒙皮网格和动作库生成角色�
 
 | 优先处理的问题 | 可观察的结果 | 验证方式 |
 | --- | --- | --- |
-| 混合场景的弹簧归属 | `CHARACTER_COLLISION` 有角色时，普通刚体把弹簧视为运动学支撑，刚体撞击不会给踏板增加反冲。角色和落体同踩一块板时，跨时钟载荷不会合计。 | 记录同一弹簧在零 NPC、存在远处 NPC 两种条件下接住同一落体的位移和冲量。实现统一归约时应保留单次积分。[普通刚体积分](../../src/movement/linear/integrate.rs) · [刚体接触](../../src/movement/linear/collide.rs) |
-| 落体之间与接触转动 | 滑道上的球和箱使用竖直胶囊作自身碰撞代理，查询场景盒体。40 个落体没有相互建立刚体接触对。角动量通过独立积分或显式偏心冲量更新。 | 对照两个相向运动的落体、旋转方块的角点撞台。引入双体接触前，以这两种情况建立回归。[滑道构造](../../src/experiments/citadel/physics_arena.rs) · [线性接触](../../src/movement/linear/collide.rs) · [角动量积分](../../src/physics/angular.rs) |
+| 混合场景的弹簧归属 | `movement` 与 `character` 时钟通过 `claim_shared_integrator(SPRING)` 共享弹簧踏板积分，角色与普通刚体同踩一块踏板时各自施加的载荷均会作用于踏板，且每步保持单次积分归约。跨时钟顺序差异与不同步频下的反冲分配仍需按需压测。 | 记录同一弹簧在零 NPC、存在远处 NPC 及角色与落体同踩一块板时的位移和冲量。[普通刚体积分](../../src/movement/linear/integrate.rs) · [刚体接触](../../src/movement/linear/collide.rs) |
+| 落体之间与接触转动 | 滑道上的球和箱支持盒体 SAT 与胶囊双体接触对，接触冲量会按接触力臂自动施加偏心角冲量（角色与刚体接触同样如此）；但仍缺少多点接触流形与密集刚体堆叠求解，滑道道具的碰撞代理与视觉网格也存在简化差异。 | 对照两个相向运动的落体、旋转方块的角点撞台与多层堆叠回归，验证恢复系数、角动量守恒与稳定性。[滑道构造](../../src/experiments/citadel/physics_arena.rs) · [双体接触](../../src/movement/linear/pairs.rs) · [角色接触](../../src/movement/character/contact.rs) · [角动量积分](../../src/physics/angular.rs) |
 | 密集交叉口 | 水平网格加速邻居搜索，但每对只处理一次。在拥挤处，后来处理的角色可能把先前已分开的角色推回重叠位置。并行根求解也会逐人锁定结果队列，随后排序与串行提交。 | 分别记录最深重叠、候选对数、求解和提交耗时，再决定是否增加迭代或采用每个 worker 的结果缓冲。[人群分离](../../src/physics/crowd.rs) · [结果归约](../../src/movement/character/system.rs) |
 | 低档的基础姿态采样 | 开场镜头的 160 名角色每子步调用 `sample_pose_trs` 160 次，构造发布矩阵平均 80.5 次。粗档隔步发布已经生效；物理前的基础采样仍按角色子步执行。 | 先拆分根轨迹、动作事件与显示所需的骨骼采样；用升档首帧、起跳和踩板接触验证延后骨骼工作的误差。[显示姿态](../../src/experiments/motion/silver/contact/display_pose.rs) · [姿态事务](../../src/engine/schedule/context.rs) |
 

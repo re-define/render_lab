@@ -98,7 +98,7 @@ Ryzen 7 9700X、RTX 5070，Release。完整路线含 3,601 帧，下表只统计
 对相同路线另开 `RENDER_LAB_PROFILE_RESOURCES=1`。能复现长帧的一轮中，tick 363 的 `Deferred clusters` 和 `LOD selected clusters` 都申请 50,335,600 字节，仅比原先 48 MiB 容量多 3,952 字节，两次 `vkAllocateMemory` 分别用了 28.7 和 26.8 ms。tick 633 的 `Recovered clusters` 从 48 MiB 扩到 64 MiB，分配用了 26.4 ms。tick 645 的前后帧风骨骼调色板分别从 32 MiB 扩到 44 MiB，两次分配用了 19.6 和 3.8 ms。对应的三次命令提交还分别耗时 26.2、27.5、17.3 ms。三帧均未创建新的管线。这个定位使用 RHI 自身的计时，帧间退休间隔和所阻塞的下一帧按提交序号对齐。[RHI 准备计时](../src/rhi/prepare.rs) · [逐帧基准](../examples/render_throughput.rs)
 
 
-默认 RHI 配置把允许保留容量、且超过 8 MiB 池化上限的临时缓冲增长预留从 25% 提到 50%。页上限、逻辑绑定长度、计数器初始化和在途退休规则保持原语义，受设备范围或预算限制时仍可按请求大小分配。[容量分档与预算回退](../src/rhi/slot.rs) · [配置](../config/rhi.json) · [双帧槽 GPU 回归](../src/rhi/retained_buffer_tests.rs)
+这组历史对照把大缓冲增长预留从 25% 调到 50%。当前实现已迁移到跨帧槽堆。设备从堆中分出满足本帧要求的区间，在途引用负责阻止提前回收。[瞬态堆](../src/rhi/transient_heap.rs) · [配置](../config/rhi.json) · [双帧槽 GPU 回归](../src/rhi/transient_buffer_tests.rs)
 
 | 最终配置（720p，无交换链） | 完整巡游轮数 | 完成吞吐（帧/秒） | 退休间隔 P99（ms） | 全部轮次最坏间隔（ms） | 大于 16.67 ms | 渲染线程 / GPU 各自 P99（ms） |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

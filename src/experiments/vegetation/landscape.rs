@@ -20,7 +20,7 @@ impl Terrain {
 
     pub fn build(&self, crowns: &[(Mat4, usize)]) -> (Mesh, Texture) {
         let [columns, rows] = self.segments;
-        let mut mesh = super::generate::empty();
+        let mut mesh = Mesh::default();
         for row in 0..=rows {
             for col in 0..=columns {
                 let uv = Vec2::new(col as f32 / columns as f32, row as f32 / rows as f32);

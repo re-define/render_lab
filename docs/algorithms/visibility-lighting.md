@@ -22,7 +22,7 @@ glTF 导入器按材质选取主 UV，允许法线、金属粗糙度和自发光
 
 ## 角色描边在哪一步
 
-Citadel 建场时保留既有的角色风格策略。角色材质的 `ink` 指定默认参与资格，每个物体可以继承、启用或关闭，也可以指定 `edges`、`hull`、`quad` 或 `image`。画面选择轮廓独立于这些作者设置，主视图与离屏视图可以各自选择一个实体。选中加权 Cluster LOD 角色时，可见性结果已经包含其身份，选中本身不会触发几何换路。显式选择 `edges`、`hull` 或 `quad` 的物体走普通几何路径以取得相应的三角形或边拓扑。[角色装配](../../src/experiments/cartoon.rs) · [共享几何描边](../../src/render/outline.rs) · [屏幕描边](../../shaders/outline_image.comp)
+Citadel 建场时会调用 `cartoon::disable_image_outline` 关闭角色默认的屏幕空间 `image` 描边（将 `Outline::Image` 切换为 `Outline::Off`），同时保留其他角色风格策略。角色材质的 `ink` 指定默认参与资格，每个物体可以继承、启用或关闭，也可以指定 `edges`、`hull`、`quad` 或 `image`。画面选择轮廓独立于这些作者设置，每个渲染视图快照（`Snapshot::selected`）可独立指定选中实体。选中加权 Cluster LOD 角色时，可见性结果已经包含其身份，选中本身不会触发几何换路。显式选择 `edges`、`hull` 或 `quad` 的物体走普通几何路径以取得相应的三角形或边拓扑。[角色装配](../../src/experiments/cartoon.rs) · [Citadel 装配](../../src/experiments/citadel.rs) · [共享几何描边](../../src/render/outline.rs) · [屏幕描边](../../shaders/outline_image.comp)
 
 | 模式 | 写入时机与输入 |
 | --- | --- |
@@ -50,7 +50,7 @@ GI 和 DI 共享接收面数据，GI 不依赖 SVGF 输出。`restir gi direct` 
 
 - 两处瀑布按程序积分水粒子，重建水面顶点，把当前几何交给可见性与光线表面收集，历史可用时计算前一帧位置。其自定义像素着色使用固定光向、天空渐变、Fresnel 与泡沫。只有河流材质生成河面反射 pass。[流水求解](../../src/experiments/effects/water.rs) · [几何接入](../../src/experiments/effects.rs) · [实际水材质](../../shaders/effect_material.comp)
 - 角色 VSM 从蒙皮投影体生成虚拟页，解析时在指定高度和覆盖范围内将可见性乘入已着色颜色。没有蒙皮实例时跳过。接下来才执行透明合成和时域后处理。[角色阴影装配](../../src/render/pipeline/composition.rs) · [虚拟阴影页](virtual-shadow-maps.md)
-- CLI 的 `citadel` 和 showcase 默认选择 TAA。库直接打开世界时沿用引擎后处理设置。TAA 读取当前 HDR 颜色、深度、运动向量、历史颜色和表面标签，重投影后存回历史，再进行色调映射。同一视口与分辨率下，急转可复用颜色、深度和标签的 GPU 存储。历史头记录上次写入的颜色代次。重置帧或代次不匹配时采用当前帧颜色。DLSS/DLAA 需显式选择并具备可用的 NVIDIA NGX 后端。[CLI](../../src/main.rs) · [TAA](../../src/render/post/taa.rs) · [后处理接口](../../src/render/post.rs)
+- `citadel`、`highlands` 和 `mistwood` 在场景组件中声明 `"engine.post_mode": "taa"`，无论通过 CLI、showcase 还是库接口 `experiments::open` / `DefaultWorldLoader` 打开都会自动启用 TAA；未声明该组件的场景沿用引擎默认后处理设置。TAA 读取当前 HDR 颜色、深度、运动向量、历史颜色和表面标签，重投影后存回历史，再进行色调映射。同一视口与分辨率下，急转可复用颜色、深度和标签的 GPU 存储。历史头记录上次写入的颜色代次。重置帧或代次不匹配时采用当前帧颜色。DLSS/DLAA 需显式选择并具备可用的 NVIDIA NGX 后端。[CLI](../../src/main.rs) · [场景装配](../../src/experiments/assembly.rs) · [TAA](../../src/render/post/taa.rs) · [后处理接口](../../src/render/post.rs)
 
 场景装配、光源、IBL、ReSTIR、植被与 VSM 的预设在 [citadel.json](../../config/citadel.json)。资产写入场景的实际参数随世界保存。可见性格式、GI 探针数据结构、图像绑定和 shader push 布局与两侧代码共同演进；修改这些约定需要同时更新 Rust 和 GLSL。[GPU 探针布局](../../shaders/gi12_types.glsl) · [渲染图校验](../architecture/render-graph.md)
 

@@ -1,5 +1,5 @@
 //! Rest-pose tree prototypes. Every shoot starts on a woody branch and inherits its wind joint.
-use super::{Anchor, Mesh, PlantBone, Random, TAU, Vec3, bone, empty, tube};
+use super::{Anchor, Mesh, PlantBone, Random, TAU, Vec3, bone, tube};
 
 mod shoots;
 use shoots::{broad_leaves, feather, needles};
@@ -149,8 +149,8 @@ impl Tree {
 
 pub(crate) fn tree(seed: u32, species: Species) -> (Mesh, Mesh, Vec<PlantBone>) {
     let mut tree = Tree {
-        wood: empty(),
-        leaves: empty(),
+        wood: Mesh::default(),
+        leaves: Mesh::default(),
         bones: vec![],
         rng: Random::new(seed),
         species,

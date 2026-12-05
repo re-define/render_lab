@@ -77,7 +77,10 @@ impl SceneConfiguration {
     }
     pub fn restore(world: &mut World) -> Result<()> {
         world.install_motion_providers(&ROOT_PROVIDERS)?;
-        crate::engine::assembly::restore(world)?;
+        crate::engine::assembly::restore_with(world, |uri| {
+            uri.starts_with("assets/citadel/")
+                .then(|| super::citadel::assets::load_or_cook(uri))
+        })?;
         for m in MODULES {
             if let Some(restore) = m.restore
                 && world.first_raw_component(m.key).is_some()
@@ -169,7 +172,11 @@ impl SceneConfiguration {
             let settings: crate::render::lighting::shadows::RegionalVsmSettings =
                 serde_json::from_value(raw.clone())?;
             let casters =
-                crate::render::lighting::shadows::RegionalCasters::from_world(world, settings)?;
+                crate::render::lighting::shadows::ShadowCasters::from_world(world, settings)?;
+            a.visibility
+                .layers
+                .skinned_shadow_views
+                .push(casters.coverage());
             a.visibility.layers.scene.push((
                 composition::SceneStage::Shadows,
                 Box::new(move |g, s, layers, _| casters.draw(g, s, layers)),

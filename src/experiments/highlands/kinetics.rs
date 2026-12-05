@@ -2,23 +2,21 @@
 //! plus automatic crest recycler), 871k-tri Cluster-LOD Stanford Dragon Guardians, 11-bone
 //! GPU-skinned Shrine Wardens, and 24 keyframe-animated highland windmills.
 use super::{Settings, terrain};
+use crate::experiments::citadel::assets::build_stepped_pedestal;
 use crate::{
-    assets::{
-        citadel::build_stepped_pedestal,
-        primitives::{self, model, spawn_dragon_clod, spawn_material, spawn_mesh, taper},
-    },
+    assets::primitives::{self, model, spawn_dragon_clod, spawn_material, spawn_mesh, taper},
     engine::{
         Schedule,
         SimulationData::{Component, LocalTransformsById},
         SimulationSystem, SystemAccess, SystemContext, SystemOrder, TransformBindings,
         TransformTargets,
     },
-    experiments::windward::residents::worker_rig,
+    experiments::worker_rig,
     movement::linear::{CLOCK as LINEAR_CLOCK, LINEAR_BODY, LinearBody},
     physics::{ANGULAR_BODY, AngularBody, BoxCollider, Capsule, Spring},
     scene::{
-        Entity, GiHitMaterial, GiTexture, Id, Instance, Interpolation, Light, LightKind, Material,
-        MotionPolicy, ORDINARY, Shading, Track, TrackValues, World,
+        Entity, Id, Instance, Interpolation, Light, LightKind, MotionPolicy, ORDINARY, Shading,
+        Track, TrackValues, World,
         regions::{CELL, LOCAL_SIMULATION},
     },
 };
@@ -78,13 +76,13 @@ pub(super) fn install(schedule: &mut Schedule) -> Result<()> {
 
 struct CascadeRecycler;
 impl SimulationSystem for CascadeRecycler {
-    fn order(&self) -> SystemOrder {
+    fn order(&self) -> SystemOrder<'_> {
         SystemOrder {
             key: Some(CASCADE_SPAWN),
             after: &[LINEAR_BODY],
         }
     }
-    fn access(&self) -> SystemAccess {
+    fn access(&self) -> SystemAccess<'_> {
         SystemAccess {
             name: "Recycle highland kinetic cascades",
             reads: &[
@@ -156,13 +154,13 @@ impl SimulationSystem for CascadeRecycler {
 
 struct WardenGait;
 impl SimulationSystem for WardenGait {
-    fn order(&self) -> SystemOrder {
+    fn order(&self) -> SystemOrder<'_> {
         SystemOrder {
             key: Some(WARDEN),
             after: &[],
         }
     }
-    fn access(&self) -> SystemAccess {
+    fn access(&self) -> SystemAccess<'_> {
         SystemAccess {
             name: "Highland shrine warden gait",
             reads: &[
@@ -241,23 +239,8 @@ struct KineticMats {
 }
 
 fn spawn_kinetic_materials(w: &mut World) -> KineticMats {
-    let mut make = |name: &str, shading: Shading, rgb: [f32; 3], metallic: f32, roughness: f32| {
-        w.spawn(Entity {
-            name: name.into(),
-            material: Some(Material {
-                shading,
-                base_color: [rgb[0], rgb[1], rgb[2], 1.],
-                metallic,
-                roughness,
-                gi_hit: GiHitMaterial {
-                    reflectance: Some(rgb),
-                    texture: GiTexture::Constant,
-                    ..Default::default()
-                },
-                ..Default::default()
-            }),
-            ..Default::default()
-        })
+    let mut make = |name, shading, rgb, metallic, roughness| {
+        primitives::spawn_solid_material(w, name, shading, rgb, metallic, roughness)
     };
     KineticMats {
         gold: make(

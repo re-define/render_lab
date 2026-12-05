@@ -166,17 +166,11 @@ pub(in crate::experiments) fn reflections(
         "Reflect visible banks in river",
         Op::Compute {
             program: Dispatch {
-                shader: Shader::Compute(
-                    if inputs.color.encoding == crate::render::post::ColorEncoding::LinearRgba32 {
-                        spv!("river_reflections_hdr.comp")
-                    } else {
-                        spv!("river_reflections.comp")
-                    },
-                ),
+                shader: Shader::Compute(spv!("river_reflections.comp")),
                 bindings: vec![
                     (inputs.ids, Access::ComputeSample),
                     (inputs.depth, Access::ComputeSample),
-                    (inputs.color.resource, Access::ComputeReadWrite),
+                    (inputs.color, Access::ComputeReadWrite),
                     (params, Access::ComputeRead),
                     (streams, Access::ComputeRead),
                 ],

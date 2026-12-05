@@ -39,9 +39,6 @@ impl World {
         id: Id,
         key: &'static str,
     ) -> Result<Option<Cow<'_, T>>> {
-        if !self.entities.contains_key(&id) {
-            return Ok(None);
-        }
         if let Some(arc) = self.entities.pool.get_arc::<T>(key, id)? {
             return Ok(Some(Cow::Borrowed(arc.as_ref())));
         }
@@ -91,7 +88,7 @@ impl World {
             .is_some_and(|r| r.components.contains_key(key))
             && let Some(row) = Arc::make_mut(&mut self.entities.rows).get_mut(&id)
         {
-            had_raw = row.components.remove(key).is_some();
+            had_raw = row.components.discard(key);
         }
         if had_raw {
             self.entities.clear_raw_owners();
@@ -130,10 +127,16 @@ impl World {
             .copied()
             .filter(|&id| !self.entities.pool.contains(key, id))
             .map(|id| {
-                serde_json::from_value::<T>(self.entities[&id].components[key].clone())
-                    .map(|value| (id, value))
+                Ok((
+                    id,
+                    self.entities[&id]
+                        .components
+                        .read_raw::<T>(key)?
+                        .context("missing extension owner")?
+                        .into_owned(),
+                ))
             })
-            .collect::<serde_json::Result<Vec<_>>>()?;
+            .collect::<Result<Vec<_>>>()?;
         for (id, value) in decoded {
             self.set_typed_component(id, key, value);
         }
@@ -167,7 +170,7 @@ impl World {
                         .filter(|(id, _)| {
                             **id < super::regions::FIRST
                                 || (!self.0.region_owned_row(**id)
-                                    && !self.0.visual_rows.contains(id))
+                                    && !self.0.partition.visual_rows.contains(id))
                         })
                         .map(|(&id, entity)| (id, EntityWithPool { id, entity, pool })),
                 )

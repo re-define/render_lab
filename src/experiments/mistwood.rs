@@ -267,14 +267,7 @@ pub fn camera(t: f32) -> Camera {
     };
     let eye = position(z, 0.);
     let target = position(z + 16. + 45. * flight, 17.);
-    let arm = eye - target;
-    Camera {
-        target,
-        distance: arm.length(),
-        yaw: arm.x.atan2(arm.z),
-        pitch: (arm.y / arm.length()).asin(),
-        near_floor: 0.,
-    }
+    Camera::look_at(eye, target, 0.)
 }
 
 #[cfg(test)]
@@ -377,7 +370,7 @@ mod tests {
             {
                 let origin: [i64; 2] = serde_json::from_value(sector["cell"].clone())?;
                 let bytes = std::fs::read(dir.path().join(key.as_str().unwrap()))?;
-                let parts: Vec<VisualPart> = serde_json::from_slice(&bytes)?;
+                let parts: Vec<VisualPart> = rmp_serde::from_slice(&bytes)?;
                 for part in &parts {
                     if part.name == "Forest floor" {
                         let p = crate::scene::regions::cell_offset(origin, [0; 2])

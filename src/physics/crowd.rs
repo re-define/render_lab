@@ -136,10 +136,6 @@ impl CrowdSnapshot {
         }
     }
 
-    pub fn proxies(&self) -> &[CharacterProxy] {
-        &self.proxies
-    }
-
     pub(crate) fn rebased(&self, shift: Vec3) -> Self {
         Self::new(
             self.proxies
@@ -153,18 +149,18 @@ impl CrowdSnapshot {
     }
 
     /// Characters within `max_dist` (XZ) and a similar height band, in ascending snapshot order.
-    pub fn neighbors(
-        &self,
+    pub fn neighbors<'a>(
+        &'a self,
         self_id: Id,
         world_pos: Vec3,
         max_dist: f32,
-    ) -> impl Iterator<Item = &CharacterProxy> {
-        let mut candidates = Vec::new();
-        self.grid.query_into(world_pos, max_dist, &mut candidates);
+        candidates: &'a mut Vec<u32>,
+    ) -> impl Iterator<Item = &'a CharacterProxy> {
+        self.grid.query_into(world_pos, max_dist, candidates);
         let max_sq = max_dist * max_dist;
         candidates
-            .into_iter()
-            .map(|i| &self.proxies[i as usize])
+            .iter()
+            .map(|&i| &self.proxies[i as usize])
             .filter(move |other| {
                 other.id != self_id
                     && other.crowd_separation
@@ -196,9 +192,10 @@ mod tests {
             })
             .collect();
         let snapshot = CrowdSnapshot::new(proxies.clone());
+        let mut candidates = Vec::new();
         for p in &proxies {
             let fast: Vec<_> = snapshot
-                .neighbors(p.id, p.world_pos, 2.6)
+                .neighbors(p.id, p.world_pos, 2.6, &mut candidates)
                 .map(|o| o.id)
                 .collect();
             let slow: Vec<_> = proxies

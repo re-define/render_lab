@@ -8,7 +8,7 @@ use gpui::{prelude::*, *};
 use render_lab::{
     console::Console,
     engine::Engine,
-    experiments::motion,
+    experiments::inspect,
     rdg::Queue,
     rhi::{FrameProfile, PassReport},
 };
@@ -417,16 +417,13 @@ impl Render for Studio {
                 status.target, status.phase, status.elapsed_ms
             ));
         }
-        if let Ok(Some(p)) = motion::silver::status_for(
+        if let Ok(lines) = inspect::details(
             &self.engine.world,
             self.engine.movement.target(&self.engine.world),
         ) {
-            details = details
-                .child(format!(
-                    "Motion · {} · sample {} · cost {:.3}",
-                    p.clip, p.sample, p.cost
-                ))
-                .child(format!("{} · {} poses scored", p.search, p.evaluated));
+            for line in lines {
+                details = details.child(line);
+            }
         }
         for (name, n) in self.counters.iter() {
             if *n > 0 {
@@ -443,40 +440,17 @@ impl Render for Studio {
                 == Some(true)
         });
         let mut legend = div().flex().gap_2();
-        let cartoon = self
-            .engine
-            .world
-            .first_raw_component(render_lab::experiments::cartoon::SETTING);
-        if let Some((_, settings)) = cartoon {
-            let mode = settings["outline"].as_str().unwrap_or("off");
-            let angle = settings["azimuth"].as_f64().unwrap_or_default();
-            let sdf = settings["face_shadow"].as_bool() == Some(true);
-            let mut buttons = Vec::new();
-            for (label, choice) in [
-                ("Off", "off"),
-                ("Image", "image"),
-                ("Hull", "hull"),
-                ("Edge quads", "quad"),
-            ] {
-                buttons.push((label, format!("outline {choice}"), mode == choice));
-            }
-            buttons.extend([
-                ("−15°", format!("light {}", angle - 15.), false),
-                ("+15°", format!("light {}", angle + 15.), false),
-                (
-                    "Face SDF",
-                    format!("sdf {}", if sdf { "off" } else { "on" }),
-                    sdf,
-                ),
-            ]);
-            legend = legend.child("Outline");
-            for (index, (label, command, selected)) in buttons.into_iter().enumerate() {
-                if index == 4 {
-                    legend = legend.child(format!("Light {angle:.0}°"));
-                }
+        let controls = inspect::controls(&self.engine.world);
+        let has_controls = !controls.is_empty();
+        let mut control_index = 0usize;
+        for group in controls {
+            legend = legend.child(group.label);
+            for (label, command, selected) in group.buttons {
+                let index = control_index;
+                control_index += 1;
                 legend = legend.child(
                     div()
-                        .id(("toon-control", index))
+                        .id(("scene-control", index))
                         .cursor_pointer()
                         .rounded_md()
                         .px_2()
@@ -484,11 +458,10 @@ impl Render for Studio {
                         .bg(rgb(if selected { 0x365563 } else { 0x23333d }))
                         .child(label)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.message = render_lab::experiments::cartoon::command(
-                                &mut this.engine,
-                                &command,
-                            )
-                            .unwrap_or_else(|e| e.to_string());
+                            this.message = this
+                                .console
+                                .execute(&mut this.engine, &this.passes, &command)
+                                .unwrap_or_else(|e| e.to_string());
                             cx.notify();
                         })),
                 );
@@ -582,7 +555,7 @@ impl Render for Studio {
                         .child(div().truncate().text_xs().text_color(rgb(0x9db0c8)).child(self.gpu.clone())))
                     .child(tools),
             )
-            .when(visualize || cartoon.is_some(), |root| {
+            .when(visualize || has_controls, |root| {
                 root.child(div().px_3().py_1().text_xs().child(legend.items_center().flex_wrap()))
             })
             .child(div().flex().flex_1().min_h_0().child(viewport).when(

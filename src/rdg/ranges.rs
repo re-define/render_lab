@@ -30,9 +30,7 @@ impl Graph {
             .iter()
             .map(|r| match self.resources[r.0].1 {
                 Storage::Buffer { bytes, .. } => [bytes, 0],
-                ref s => s
-                    .image(self.extent)
-                    .map_or([0, 0], |d| [d.mip_levels as usize, d.array_layers as usize]),
+                _ => unreachable!(),
             })
     }
 
@@ -102,25 +100,12 @@ impl Graph {
         matches!(self.resources.get(r.0), Some((_, Storage::Buffer { .. })))
             && self.subranges.split.contains(&r)
     }
-
-    pub(crate) fn split_image(&self, r: Resource) -> bool {
-        self.resources
-            .get(r.0)
-            .is_some_and(|(_, s)| s.image(self.extent).is_some())
-            && self.subranges.split.contains(&r)
-    }
-}
-
-struct ImageGrid {
-    cells: Vec<(ImageRange, Resource)>,
 }
 
 pub(super) struct Tracks {
     // Each interval begins at this byte and has an independent hazard tracker.
     intervals: BTreeMap<Resource, Vec<(usize, Resource)>>,
-    image_grids: BTreeMap<Resource, ImageGrid>,
     pub physical: Vec<Resource>,
-    pub track_ranges: Vec<Option<ImageRange>>,
 }
 impl Tracks {
     pub fn new(g: &Graph) -> Self {
@@ -138,40 +123,7 @@ impl Tracks {
                 }
             }
         }
-        let mut image_cuts = BTreeMap::<Resource, (BTreeSet<u32>, BTreeSet<u32>)>::new();
-        for &r in &g.subranges.split {
-            if let Some(desc) = g.resources[r.0].1.image(g.extent) {
-                let (mips, layers) = image_cuts.entry(r).or_default();
-                mips.insert(0);
-                layers.insert(0);
-                let _ = desc;
-            }
-        }
-        for (_, s) in &g.resources {
-            if let Storage::ImageView { parent, range } = s
-                && let Some(desc) = g.resources[parent.0].1.image(g.extent)
-            {
-                let (mips, layers) = image_cuts.entry(*parent).or_default();
-                mips.insert(0);
-                layers.insert(0);
-                mips.insert(range.base_mip);
-                let mip_end = range.base_mip.saturating_add(range.mip_count);
-                if mip_end < desc.mip_levels {
-                    mips.insert(mip_end);
-                }
-                layers.insert(range.base_layer);
-                let layer_end = range.base_layer.saturating_add(range.layer_count);
-                if layer_end < desc.array_layers {
-                    layers.insert(layer_end);
-                }
-            }
-        }
-
-        let mut physical: Vec<_> = (0..g.resources.len())
-            .map(|idx| g.root_resource(Resource(idx)))
-            .collect();
-        let mut track_ranges = vec![None; g.resources.len()];
-
+        let mut physical: Vec<_> = (0..g.resources.len()).map(Resource).collect();
         let intervals = cuts
             .into_iter()
             .map(|(r, cuts)| {
@@ -183,7 +135,6 @@ impl Tracks {
                         } else {
                             let t = Resource(physical.len());
                             physical.push(r);
-                            track_ranges.push(None);
                             t
                         };
                         (begin, track)
@@ -193,45 +144,9 @@ impl Tracks {
             })
             .collect();
 
-        let image_grids = image_cuts
-            .into_iter()
-            .map(|(r, (mip_set, layer_set))| {
-                let desc = g.resources[r.0].1.image(g.extent).unwrap();
-                let mips: Vec<u32> = mip_set.into_iter().collect();
-                let layers: Vec<u32> = layer_set.into_iter().collect();
-                let single_cell = mips.len() == 1 && layers.len() == 1;
-                let mut cells = Vec::with_capacity(mips.len() * layers.len());
-                for (mi, &bm) in mips.iter().enumerate() {
-                    let next_m = mips.get(mi + 1).copied().unwrap_or(desc.mip_levels);
-                    for (li, &bl) in layers.iter().enumerate() {
-                        let next_l = layers.get(li + 1).copied().unwrap_or(desc.array_layers);
-                        let cell_range = ImageRange {
-                            base_mip: bm,
-                            mip_count: next_m - bm,
-                            base_layer: bl,
-                            layer_count: next_l - bl,
-                        };
-                        let track = if mi == 0 && li == 0 {
-                            track_ranges[r.0] = (!single_cell).then_some(cell_range);
-                            r
-                        } else {
-                            let t = Resource(physical.len());
-                            physical.push(r);
-                            track_ranges.push(Some(cell_range));
-                            t
-                        };
-                        cells.push((cell_range, track));
-                    }
-                }
-                (r, ImageGrid { cells })
-            })
-            .collect();
-
         Self {
             intervals,
-            image_grids,
             physical,
-            track_ranges,
         }
     }
 
@@ -243,16 +158,7 @@ impl Tracks {
     ) -> Vec<(Resource, Access)> {
         let mut out = Vec::with_capacity(inputs.len());
         for &(r, access) in inputs {
-            if let Storage::ImageView { parent, range } = g.resources[r.0].1 {
-                let grid = &self.image_grids[&parent];
-                for &(cell, track) in &grid.cells {
-                    if cell.overlaps(range) {
-                        out.push((track, access));
-                    }
-                }
-            } else if let Some(grid) = self.image_grids.get(&r) {
-                out.extend(grid.cells.iter().map(|&(_, track)| (track, access)));
-            } else if let Some(parts) = self.intervals.get(&r) {
+            if let Some(parts) = self.intervals.get(&r) {
                 if let Some(slices) = g.subranges.passes.get(&(pass, r)) {
                     for (range, a) in slices {
                         let first = parts.partition_point(|(start, _)| *start < range.start);
@@ -267,5 +173,27 @@ impl Tracks {
             }
         }
         out
+    }
+}
+
+type Bindings = Vec<(Resource, Access)>;
+
+pub(super) struct Expansion {
+    pub physical: Vec<Resource>,
+    pub uses: Vec<Bindings>,
+}
+
+impl Expansion {
+    pub(super) fn build(graph: &Graph, raw: &[Bindings]) -> Self {
+        let tracks = ranges::Tracks::new(graph);
+        let uses = raw
+            .iter()
+            .enumerate()
+            .map(|(pass, bindings)| tracks.uses(graph, pass, bindings))
+            .collect();
+        Self {
+            physical: tracks.physical,
+            uses,
+        }
     }
 }

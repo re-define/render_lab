@@ -360,7 +360,7 @@ pub(super) fn horizon(
         surface.normals.clear();
         surface.uv.clear();
         surface.indices.clear();
-        let mut scenery = buildings::Builder::new().0;
+        let mut scenery = crate::experiments::landmarks::Builder::new();
         let mut placements = Vec::new();
         for x in start..end {
             for z in -cfg.half_width_cells..=cfg.half_width_cells {
@@ -375,24 +375,9 @@ pub(super) fn horizon(
                 let cell = v_origin(x - start, z);
                 for &(tag, xf, _) in &tile.proxy {
                     if let Some(asset) = &silhouettes[tag as usize - 1] {
-                        let first = scenery.positions.len() as u32;
-                        let normal = glam::Mat3::from_mat4(xf).inverse().transpose();
                         let key =
                             crate::scene::regions::pack_hlod_cell((x - start) as i32, z as i32);
-                        for ((p, n), uv) in
-                            asset.positions.iter().zip(&asset.normals).zip(&asset.uv)
-                        {
-                            scenery
-                                .positions
-                                .push((cell + xf.transform_point3((*p).into())).into());
-                            scenery
-                                .normals
-                                .push((normal * Vec3::from(*n)).normalize_or_zero().into());
-                            scenery.uv.push([uv[0], key]);
-                        }
-                        scenery
-                            .indices
-                            .extend(asset.indices.iter().map(|&i| i + first));
+                        scenery.instance(asset, xf, cell, key);
                     }
                 }
                 if z.abs() < 2 {
@@ -412,7 +397,7 @@ pub(super) fn horizon(
             }
         }
         let heightfield = spawn_mesh(w, "Coast horizon land", surface);
-        let distant_props = spawn_mesh(w, "Coast horizon silhouette geometry", scenery);
+        let distant_props = spawn_mesh(w, "Coast horizon silhouette geometry", scenery.0);
         for (name, m, material, transform, is_hlod) in [
             (
                 "Coast horizon hills",

@@ -280,8 +280,9 @@ fn same_wave(phases: &[Phase], plans: &[Vec<plan::Segment>], next: usize) -> boo
             .is_some_and(|k| entry.order.after.contains(&k))
             && prior
                 .access
+                .view()
                 .hazards(
-                    entry.access,
+                    entry.access.view(),
                     plans[i][0].bindings.get(&0).map(Arc::as_ref),
                     target,
                 )
@@ -308,9 +309,9 @@ pub(super) fn bind_frame_wave(
         }
         let entry = &phase.entries[0];
         if i > 0
-            && entry.access.scoped()
+            && entry.access.view().scoped()
             && entry.bound.is_none()
-            && plan::binding_input(&written, entry.access).is_some()
+            && plan::binding_input(&written, entry.access.view()).is_some()
         {
             return Ok(i);
         }
@@ -318,7 +319,7 @@ pub(super) fn bind_frame_wave(
         if !same_wave(phases, plans, i) {
             return Ok(i);
         }
-        written.extend(entry.access.writes);
+        written.extend(entry.access.writes.iter().copied());
     }
     Ok(phases.len())
 }

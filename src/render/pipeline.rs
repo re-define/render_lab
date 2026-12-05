@@ -108,7 +108,7 @@ impl Technique for VisibilityRenderer {
 pub(crate) struct SceneLayers {
     pub ids: Resource,
     pub depth: Resource,
-    pub color: post::ColorInput,
+    pub color: Resource,
     pub has_backdrop: bool,
 }
 /// Display-space effects operate on packed output after reconstruction and tone mapping.
@@ -142,6 +142,29 @@ impl DisplayLayers {
             InkFilter::Explicit => (2, 0),
             InkFilter::Authored => (3, 0),
         };
+        let mut bindings = vec![
+            (self.ids, Access::ComputeSample),
+            (self.depth, Access::ComputeSample),
+            (self.color, Access::ComputeReadWrite),
+            (self.objects, Access::ComputeRead),
+        ];
+        let mut params = Vec::<u32>::with_capacity(8);
+        let shader: &'static [u8] = if let Some(depth) = g.products.occluding_depth {
+            bindings.push((depth, Access::ComputeSample));
+            params.push(0); // Align the uvec2 extent after five descriptor indices.
+            crate::render::spirv!("outline_occluded.comp")
+        } else {
+            crate::render::spirv!("outline_image.comp")
+        };
+        params.extend([
+            w,
+            h,
+            width.to_bits(),
+            relative_depth.to_bits(),
+            id as u32,
+            (id >> 32) as u32,
+            mode,
+        ]);
         g.pass_in(
             PassPhase::Overlay,
             if mode == 1 {
@@ -151,23 +174,9 @@ impl DisplayLayers {
             },
             Op::Compute {
                 program: Dispatch {
-                    shader: Shader::Compute(crate::render::spirv!("outline_image.comp")),
-                    bindings: vec![
-                        (self.ids, Access::ComputeSample),
-                        (self.depth, Access::ComputeSample),
-                        (self.color, Access::ComputeReadWrite),
-                        (self.objects, Access::ComputeRead),
-                    ],
-                    push: bytemuck::bytes_of(&[
-                        w,
-                        h,
-                        width.to_bits(),
-                        relative_depth.to_bits(),
-                        id as u32,
-                        (id >> 32) as u32,
-                        mode,
-                    ])
-                    .to_vec(),
+                    shader: Shader::Compute(shader),
+                    bindings,
+                    push: bytemuck::cast_slice(&params).to_vec(),
                 },
                 groups: [w.div_ceil(8), h.div_ceil(8), 1],
             },
@@ -252,14 +261,6 @@ pub(crate) fn build_frame_with_lighting(
     }
     g.products.depth = Some(depth);
     g.products.motion = inputs.motion;
-    let mut color = post::ColorInput {
-        resource: color,
-        encoding: if lighting.linear_hdr {
-            post::ColorEncoding::LinearRgba32
-        } else {
-            post::ColorEncoding::Bgra8
-        },
-    };
     scene(
         &mut g,
         SceneLayers {
@@ -270,12 +271,12 @@ pub(crate) fn build_frame_with_lighting(
         },
     )?;
     transparency::composite(&mut g, s, inputs, color, atlas, &blended)?;
-    if let Some((motion, frame)) = inputs
+    let reconstructed = if let Some((motion, frame)) = inputs
         .motion
         .zip(s.temporal.as_ref())
         .filter(|(_, f)| f.has_post())
     {
-        color = post::resolve(
+        post::resolve(
             &mut g,
             frame,
             post::Inputs {
@@ -283,12 +284,13 @@ pub(crate) fn build_frame_with_lighting(
                 depth,
                 motion,
             },
-        )?;
-    }
-    let color = if color.encoding == post::ColorEncoding::LinearRgba32 {
-        post::tone_map(&mut g, color.resource)
+        )?
     } else {
-        color.resource
+        post::Output::SceneRadiance(color)
+    };
+    let color = match reconstructed {
+        post::Output::SceneRadiance(radiance) => post::tone_map(&mut g, radiance),
+        post::Output::DisplayDebug(packed) => packed,
     };
     let output = DisplayLayers {
         ids: inputs.ids,
@@ -329,7 +331,6 @@ pub(crate) fn build_lit_surfaces(
     s: &Snapshot,
     surfaces: Vec<PosedSurface<'_>>,
     layers: Vec<AddLight<'_>>,
-    hdr: bool,
     shadow_rays: bool,
     overlay: OverlayFn,
 ) -> Result<FrameGraph> {
@@ -341,7 +342,6 @@ pub(crate) fn build_lit_surfaces(
             geometry::draw_surfaces(g, t, s, surfaces)
         },
         layers,
-        hdr,
         |_, _| Ok(()),
         |g, view| overlay(g, s, view.ids, view.color),
     )
@@ -350,7 +350,6 @@ pub(crate) fn build_modules(
     s: &Snapshot,
     geometry: impl FnOnce(&mut FrameGraph, &mut crate::render::DrawContext) -> Result<()>,
     layers: Vec<AddLight<'_>>,
-    hdr: bool,
     scene: impl FnOnce(&mut FrameGraph, crate::render::SceneLayers) -> Result<()>,
     display: impl FnOnce(&mut FrameGraph, crate::render::DisplayLayers) -> Result<()>,
 ) -> Result<FrameGraph> {
@@ -361,7 +360,7 @@ pub(crate) fn build_modules(
         Atlas::cached(&s.scene)?,
         geometry,
         |g, inputs| {
-            let (light, environment) = lighting::evaluate(g, inputs, s, layers, hdr)?;
+            let (light, environment) = lighting::evaluate(g, inputs, s, layers)?;
             if let Some((resources, Some(draw))) = environment {
                 sky.set(Some((draw, resources)));
             }
@@ -369,7 +368,7 @@ pub(crate) fn build_modules(
         },
         |g, mut inputs| {
             if let Some((draw, resources)) = sky.get() {
-                draw(g, inputs.ids, inputs.color.resource, resources, hdr);
+                draw(g, inputs.ids, inputs.color, resources);
                 inputs.has_backdrop = true;
             }
             scene(g, inputs)

@@ -59,7 +59,7 @@ impl WorldIndex {
                     }
                 }
             }
-            let data = serde_json::to_vec(&Manifest {
+            let data = rmp_serde::to_vec_named(&Manifest {
                 pages: pages.to_vec(),
                 contact_templates,
             })?;
@@ -101,8 +101,7 @@ pub(super) fn validate_index(index: &WorldIndex) -> Result<()> {
                 && s.cells <= s.pages
                 && s.placements >= s.pages
                 && (1..=64 << 20).contains(&s.bytes)
-                && s.key.len() == 64
-                && s.key.bytes().all(|c| c.is_ascii_hexdigit())
+                && archive::valid_key(&s.key)
                 && s.bounds.iter().all(|p| p.is_finite())
                 && s.bounds[0] <= s.bounds[2]
                 && s.bounds[1] <= s.bounds[3],
@@ -129,23 +128,24 @@ fn read(index: &WorldIndex, s: &Shard) -> Result<Manifest> {
         "corrupt page sector {}",
         s.key
     );
-    let m: Manifest = serde_json::from_slice(&data)?;
+    let m: Manifest = if data.first() == Some(&b'{') {
+        serde_json::from_slice(&data)?
+    } else {
+        rmp_serde::from_slice(&data)?
+    };
     ensure!(
         m.pages.len() == s.pages
             && m.pages
                 .iter()
                 .all(|r| index.sector_of(r.tile) == index.sector_of(s.origin)
                     && (1..=PAGE_ROWS).contains(&r.count)
-                    && r.pack.len() == 64
-                    && r.pack.bytes().all(|c| c.is_ascii_hexdigit())
-                    && r.digest.len() == 64
-                    && r.digest.bytes().all(|c| c.is_ascii_hexdigit())
+                    && (r.stored_bytes == 0 || super::pack::valid_len(r.count, r.stored_bytes))
+                    && archive::valid_key(&r.pack)
+                    && archive::valid_key(&r.digest)
                     && r.bounds.iter().all(|v| v.is_finite())
                     && r.bounds[0] <= r.bounds[2]
                     && r.bounds[1] <= r.bounds[3]
-                    && r.offset
-                        .checked_add((r.count * size_of::<Placement>()) as u64)
-                        .is_some()),
+                    && r.offset.checked_add(r.file_bytes() as u64).is_some()),
         "invalid page sector payload"
     );
     Ok(m)
@@ -222,7 +222,6 @@ fn request_rank(
 pub(super) struct ViewCell {
     pub tile: [i64; 2],
     pub pages: std::ops::Range<usize>,
-    pub has_coarse: bool,
     pub coarse: Option<coarse::CellSource>,
 }
 pub(super) struct Catalog {
@@ -236,29 +235,17 @@ pub(super) struct Catalog {
     pub broad: BTreeSet<usize>,
     bins: BTreeMap<[i64; 2], Vec<usize>>,
     wide: Vec<usize>,
-    jobs: mpsc::Sender<usize>,
-    replies: mpsc::Receiver<(usize, Result<Vec<Arc<Region>>>)>,
-    pub pending: BTreeMap<usize, usize>,
-    pub errors: BTreeMap<usize, (Instant, anyhow::Error)>,
+    jobs: io::Loader<usize, Vec<Arc<Region>>>,
+    pub(super) requests: staging::Requests,
     active: BTreeSet<usize>,
     pub missing: Vec<usize>,
 }
 impl Catalog {
     pub fn open(index: Arc<WorldIndex>) -> Result<Self> {
-        let (jobs, input) = mpsc::channel();
-        let (done, replies) = mpsc::channel();
         let files = index.clone();
-        if !index.shards.is_empty() {
-            std::thread::Builder::new()
-                .name("lab-page-directories".into())
-                .spawn(move || {
-                    for i in input {
-                        if done.send((i, load(&files, i))).is_err() {
-                            break;
-                        }
-                    }
-                })?;
-        }
+        let jobs = io::Loader::new(move |i, out| {
+            let _ = out.send((i, load(&files, i)));
+        })?;
         let mut c = Self {
             view_ranges: vec![],
             view_pages: vec![],
@@ -271,9 +258,7 @@ impl Catalog {
             bins: Default::default(),
             wide: vec![],
             jobs,
-            replies,
-            pending: Default::default(),
-            errors: Default::default(),
+            requests: Default::default(),
             active: Default::default(),
             missing: vec![],
         };
@@ -363,7 +348,6 @@ impl Catalog {
             self.view_cells.push(ViewCell {
                 tile,
                 pages: start..self.view_pages.len(),
-                has_coarse: index.has_coarse(tile),
                 coarse: index.coarse_source(tile),
             });
         }
@@ -418,9 +402,9 @@ impl Catalog {
             }
             self.active.remove(&i);
         }
-        self.errors.retain(|i, _| wanted.contains(i));
-        for (i, result) in self.replies.try_iter().collect::<Vec<_>>() {
-            budget.release(self.pending.remove(&i).unwrap());
+        self.requests.failures.retain(|i, _| wanted.contains(i));
+        for (i, result) in self.jobs.replies.try_iter().collect::<Vec<_>>() {
+            self.requests.complete(budget, i);
             if !wanted.contains(&i) {
                 continue;
             }
@@ -430,10 +414,11 @@ impl Catalog {
                         self.install(index.shards[i].base + n, r);
                     }
                     self.active.insert(i);
-                    self.errors.remove(&i);
+                    self.requests.failures.remove(&i);
                 }
                 Err(e) => {
-                    self.errors
+                    self.requests
+                        .failures
                         .insert(i, (now + Duration::from_millis(policy.retry_ms), e));
                 }
             }
@@ -451,26 +436,29 @@ impl Catalog {
             )
         });
         for &i in &self.missing {
-            if self.pending.len() >= policy.visual_pending_sectors
-                || self.pending.contains_key(&i)
-                || self.errors.get(&i).is_some_and(|(t, _)| *t > now)
+            if self.requests.pending.len() >= policy.visual_pending_sectors
+                || self.requests.pending.contains_key(&i)
+                || self
+                    .requests
+                    .failures
+                    .get(&i)
+                    .is_some_and(|(t, _)| *t > now)
             {
                 continue;
             }
             let bytes = index.shards[i].bytes * 4;
-            match budget.reserve(bytes) {
-                Ok(true) => {
-                    if let Err(error) = self.jobs.send(i) {
-                        budget.release(bytes);
-                        return Err(error.into());
-                    }
-                    self.pending.insert(i, bytes);
-                }
-                Ok(false) => {}
-                Err(e) => {
-                    self.errors
-                        .insert(i, (now + Duration::from_millis(policy.retry_ms), e));
-                }
+            if self.requests.admit(budget, i, bytes, now, policy.retry_ms) {
+                let shard = &index.shards[i];
+                let priority = match request_rank(
+                    shard.bounds,
+                    cell_offset(shard.origin, origin),
+                    interests,
+                ) {
+                    Some((Interest::Contact, _)) => io::Priority::Contact,
+                    Some((Interest::Visible, _)) => io::Priority::Visible,
+                    _ => io::Priority::Fine,
+                };
+                self.jobs.submit(priority, i);
             }
         }
         Ok(())

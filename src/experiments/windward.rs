@@ -2,13 +2,11 @@
 pub(crate) mod coast;
 pub mod residents;
 use super::assembly::{Primary, Registration};
+use crate::experiments::citadel::assets as heritage;
 use crate::{
-    assets::{
-        citadel as heritage,
-        primitives::{
-            self, BASALT_ARCHIVE_URI, load_or_cook_basalt_ridge, model, spawn_material, spawn_mesh,
-            stone_pattern, surface_texture, taper,
-        },
+    assets::primitives::{
+        self, BASALT_ARCHIVE_URI, load_or_cook_basalt_ridge, model, spawn_material, spawn_mesh,
+        stone_pattern, surface_texture, taper,
     },
     movement::character::CharacterBody,
     physics::BoxCollider,
@@ -118,14 +116,7 @@ pub fn camera(progress: f32) -> Camera {
             -4.4 - launch * 2.5 - village * 10.,
             heading.sin() * 42.,
         );
-    let arm = eye - target;
-    Camera {
-        target,
-        distance: arm.length(),
-        pitch: (arm.y / arm.length()).asin(),
-        yaw: arm.x.atan2(arm.z),
-        near_floor: 0.12,
-    }
+    Camera::look_at(eye, target, 0.12)
 }
 
 fn sea_height(x: f32, z: f32) -> f32 {

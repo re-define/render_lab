@@ -76,12 +76,21 @@ impl Heap {
 
     pub(super) fn write(&mut self, g: &Gpu, r: usize, buf: &Buffer, bytes: u64) -> Result<()> {
         debug_assert!(bytes <= buf.size);
-        let binding = HeapBinding::Buffer(buf.address, bytes);
+        self.write_address_range(g, r, buf.address, bytes)
+    }
+    pub(super) fn write_address_range(
+        &mut self,
+        g: &Gpu,
+        r: usize,
+        address: u64,
+        bytes: u64,
+    ) -> Result<()> {
+        let binding = HeapBinding::Buffer(address, bytes);
         if self.slots[r] == Some(binding) {
             return Ok(());
         }
         let range = vk::DeviceAddressRangeEXT {
-            address: buf.address,
+            address,
             size: bytes,
         };
         let desc = vk::ResourceDescriptorInfoEXT {

@@ -32,14 +32,14 @@ impl EngineSettings {
         Ok(cfg)
     }
 }
-pub use crate::movement::{MoveIntent, MovementControls, MovementDriver};
+pub use crate::movement::{MoveIntent, MovementControls};
 use pipeline::Pipeline;
 mod schedule;
 pub mod transition;
 pub use schedule::{
     BindingCheck, BoundSystems, Edit, FixedDomain, Schedule, SimulationData, SimulationSystem,
-    System, SystemAccess, SystemContext, SystemOrder, SystemProfile, TickProfile, TickRate,
-    TransformBindings, TransformTargets,
+    System, SystemAccess, SystemAccessReport, SystemContext, SystemOrder, SystemProfile,
+    TickProfile, TickRate, TransformBindings, TransformTargets,
 };
 pub use transition::{
     ConfiguredWorld, MAP_PORTAL, MapPortal, TransitionContext, TransitionDestination,
@@ -47,26 +47,9 @@ pub use transition::{
 };
 
 pub type FrameResult = Result<Frame, String>;
-/// Stable across regional promotion. Ordinary rows also check the incarnation captured on selection.
-#[derive(Clone, Copy, Debug)]
-pub struct ViewSelection {
-    id: crate::scene::Id,
-    epoch: u64,
-    incarnation: Option<u64>,
-}
-impl ViewSelection {
-    fn current(self, engine: &Engine) -> bool {
-        self.epoch == engine.world_epoch
-            && self.incarnation.is_none_or(|n| {
-                engine.world.entities.contains_key(&self.id)
-                    && engine.world.entities.incarnation(self.id) == n
-            })
-    }
-}
 /// Optional readback camera evaluated at the same simulation tick as the main view.
 #[derive(Clone, Copy)]
 pub struct OffscreenView {
-    pub selected: Option<ViewSelection>,
     pub camera: Camera,
     pub extent: [u32; 2],
     pub post: post::Settings,
@@ -107,6 +90,14 @@ pub struct WorldStepTimings {
     pub portals_rebase: u64,
 }
 
+struct EngineTiming {
+    origin: Instant,
+    tick_id: u64,
+    world_step_us: WorldStepTimings,
+    snapshot_id: u64,
+    skipped: u64,
+}
+
 pub struct Engine {
     pub initial_view: Option<InitialView>,
     opening_settled: bool,
@@ -124,7 +115,6 @@ pub struct Engine {
     pub world: Arc<World>,
     pub residency: Option<crate::scene::regions::Residency>,
     pub camera: Camera,
-    pub selected: Option<ViewSelection>,
     pub camera_control: crate::render::CameraControl,
     pub camera_route: Option<crate::render::CameraRoute>,
     route_origin: [i64; 2],
@@ -137,11 +127,7 @@ pub struct Engine {
     pub sim_lod: crate::animation::SimLodConfig,
     pub technique: Arc<dyn Technique>,
     pub tasks: Arc<ThreadPool>,
-    origin: Instant,
-    tick_id: u64,
-    world_step_us: WorldStepTimings,
-    snapshot_id: u64,
-    skipped: u64,
+    timing: EngineTiming,
     pub(crate) extraction: SceneExtractor,
 }
 impl Engine {
@@ -191,7 +177,6 @@ impl Engine {
             route_origin: world.region_origin,
             world: Arc::new(world),
             camera: Camera::default(),
-            selected: None,
             camera_control: Default::default(),
             camera_route: None,
             post: Default::default(),
@@ -206,18 +191,19 @@ impl Engine {
             pipeline,
             pipelines: device.pipelines,
             cluster_pager,
-            origin: Instant::now(),
-            tick_id: 0,
-            world_step_us: Default::default(),
-            snapshot_id: 0,
-            skipped: 0,
+            timing: EngineTiming {
+                origin: Instant::now(),
+                tick_id: 0,
+                world_step_us: Default::default(),
+                snapshot_id: 0,
+                skipped: 0,
+            },
             extraction,
         })
     }
     pub(crate) fn reset_for_new_world(&mut self) {
         self.extraction.reset();
         self.post.reset();
-        self.selected = None;
         self.sim_lod = Default::default();
         self.camera_control = Default::default();
         self.initial_view = None;
@@ -315,17 +301,6 @@ impl Engine {
         }
         Ok(shift)
     }
-    pub fn selection(&self, id: crate::scene::Id) -> Option<ViewSelection> {
-        let local = id < crate::scene::regions::FIRST || self.world.regions.is_none();
-        if local && !self.world.entities.contains_key(&id) {
-            return None;
-        }
-        Some(ViewSelection {
-            id,
-            epoch: self.world_epoch,
-            incarnation: local.then(|| self.world.entities.incarnation(id)),
-        })
-    }
     pub fn set_camera_route(&mut self, route: Option<crate::render::CameraRoute>) {
         self.route_origin = self.world.region_origin;
         self.camera_route = route;
@@ -344,11 +319,11 @@ impl Engine {
 
     /// Latest simulation tick and admitted snapshot, for delimiting live telemetry.
     pub fn frame_ids(&self) -> (u64, u64) {
-        (self.tick_id, self.snapshot_id)
+        (self.timing.tick_id, self.timing.snapshot_id)
     }
 
     pub fn world_step_us(&self) -> WorldStepTimings {
-        self.world_step_us
+        self.timing.world_step_us
     }
     fn advance_world_step(
         &mut self,
@@ -407,7 +382,7 @@ impl Engine {
             rt.complete_actor_step(Arc::make_mut(&mut self.world));
         }
         let portals_start = Instant::now();
-        self.tick_id += 1;
+        self.timing.tick_id += 1;
         if !transition::step_portals(self)?
             && self.auto_rebase_cells > 0
             && self.world.regions.is_some()
@@ -430,7 +405,7 @@ impl Engine {
             }
         }
         let us = |end: Instant, begin: Instant| (end - begin).as_micros() as u64;
-        self.world_step_us = WorldStepTimings {
+        self.timing.world_step_us = WorldStepTimings {
             transition_audio: us(residency_start, started),
             residency: us(simulation_start, residency_start),
             simulation: us(ownership_start, simulation_start),
@@ -594,7 +569,7 @@ impl Engine {
         } else if let Some(slot) = self.pipeline.admit(secondary.is_some()) {
             Some(slot)
         } else {
-            self.skipped += 1;
+            self.timing.skipped += 1;
             return Ok(false);
         };
         let extraction_started = Instant::now();
@@ -604,16 +579,11 @@ impl Engine {
         let mut snapshot =
             self.extraction
                 .snapshot(&self.world, self.camera, extent, self.materials.clone())?;
-        self.selected = self.selected.filter(|v| v.current(self));
-        snapshot.selected = self.selected.map(|v| v.id);
-        if let Some(view) = &mut secondary {
-            view.selected = view.selected.filter(|v| v.current(self));
-        }
         if let Some(residency) = &self.residency {
             snapshot.region_proxies = residency.proxies();
             snapshot.region_holes = Some(residency.coverage_holes());
         }
-        self.snapshot_id += 1;
+        self.timing.snapshot_id += 1;
         let ready = Instant::now();
         let frame = Input {
             world_epoch: self.world_epoch,
@@ -621,10 +591,10 @@ impl Engine {
             secondary,
             admission,
             stamp: crate::render::FrameStamp {
-                origin: Some(self.origin),
-                tick_id: self.tick_id,
-                snapshot_id: self.snapshot_id,
-                skipped_ticks: self.skipped,
+                origin: Some(self.timing.origin),
+                tick_id: self.timing.tick_id,
+                snapshot_id: self.timing.snapshot_id,
+                skipped_ticks: self.timing.skipped,
                 has_secondary: secondary.is_some(),
                 tick_started: Some(started),
                 snapshot_ready: Some(ready),

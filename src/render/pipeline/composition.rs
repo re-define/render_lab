@@ -17,7 +17,6 @@ type OrdinaryDraw = dyn Fn(&mut FrameGraph, &mut DrawContext, &Snapshot, Vec<Pos
     + Send
     + Sync;
 
-pub(crate) type RenderLayer = Box<dyn FnOnce(Arc<dyn Technique>) -> Arc<dyn Technique>>;
 #[derive(Default)]
 pub(crate) struct GeometryModules<O> {
     shared_pager: Option<clusters::SharedPagePool>,
@@ -26,7 +25,8 @@ pub(crate) struct GeometryModules<O> {
     ordinary: Option<Box<OrdinaryDraw>>,
     providers: Vec<Arc<dyn Technique>>,
     pub layers: Contributors<O>,
-    pub wrapper: Option<RenderLayer>,
+    pub scene_shaders: Vec<crate::rdg::Shader>,
+    pub lacks_temporal_inputs: bool,
 }
 impl<O: Default> GeometryModules<O> {
     pub(crate) fn with_pager(shared_pager: Option<clusters::SharedPagePool>) -> Self {
@@ -66,6 +66,7 @@ impl<O: Default> GeometryModules<O> {
 }
 #[derive(Clone, Copy, PartialOrd, Ord, PartialEq, Eq)]
 pub(crate) enum SceneStage {
+    Backdrop,
     Shadows,
     Reflections,
     Atmosphere,
@@ -78,7 +79,7 @@ type SupplementalGeometry =
     dyn Fn(&mut FrameGraph, &mut DrawContext, &Snapshot) -> Result<()> + Send + Sync;
 #[derive(Default)]
 pub(crate) struct Contributors<O> {
-    skinned_shadow_views: Vec<crate::render::geometry::CasterCoverage>,
+    pub(crate) skinned_shadow_views: Vec<crate::render::geometry::CasterCoverage>,
     pub geometry: Vec<Box<SupplementalGeometry>>,
     pub scene: Vec<(SceneStage, ScenePass<O>)>,
     pub display: Vec<DisplayPass>,
@@ -91,10 +92,6 @@ pub(crate) struct RenderHooks {
 }
 
 impl<O: Default + 'static> GeometryModules<O> {
-    pub(crate) fn has_providers(&self) -> bool {
-        !self.providers.is_empty()
-    }
-
     pub(crate) fn finish(
         self,
         lights: Option<LightStack>,
@@ -106,18 +103,19 @@ impl<O: Default + 'static> GeometryModules<O> {
             ordinary,
             mut layers,
             mut providers,
-            wrapper,
+            scene_shaders,
+            lacks_temporal_inputs,
             shared_pager: _,
         } = self;
         layers.scene.sort_by_key(|(stage, _)| *stage);
         let has_contributors =
             !layers.geometry.is_empty() || !layers.scene.is_empty() || !layers.display.is_empty();
-        let technique: Arc<dyn Technique> = match (providers.len(), lights) {
+        match (providers.len(), lights) {
             (0, Some(lights)) if !has_contributors => Arc::new(lights),
             (0, None) if !has_contributors => Arc::new(Forward::default()),
             (1, None) if !has_contributors => providers.pop().unwrap(),
             (_, lights) => {
-                let mut shaders = Vec::new();
+                let mut shaders = scene_shaders;
                 Forward::prewarm_visibility_shaders(&mut shaders);
                 for provider in &providers {
                     provider.prewarm_shaders(&mut shaders);
@@ -127,6 +125,7 @@ impl<O: Default + 'static> GeometryModules<O> {
                 }
                 Arc::new(SceneRenderer {
                     hooks,
+                    lacks_temporal_inputs,
                     cluster,
                     routes,
                     ordinary,
@@ -135,14 +134,11 @@ impl<O: Default + 'static> GeometryModules<O> {
                     shaders,
                 })
             }
-        };
-        match wrapper {
-            Some(wrap) => wrap(technique),
-            None => technique,
         }
     }
 }
 struct SceneRenderer<O> {
+    lacks_temporal_inputs: bool,
     hooks: RenderHooks,
     shaders: Vec<crate::rdg::Shader>,
     cluster: Option<Arc<clusters::ClusterLod>>,
@@ -168,6 +164,9 @@ impl<O: Default + 'static> Technique for SceneRenderer<O> {
             stack.prepare_feature(feature, world, tasks)?;
         }
         Ok(())
+    }
+    fn accepts_temporal_inputs(&self, _: &Snapshot) -> bool {
+        !self.lacks_temporal_inputs
     }
     fn needs_surface_motion(&self, s: &Snapshot) -> bool {
         self.lights
@@ -244,7 +243,6 @@ impl<O: Default + 'static> Technique for SceneRenderer<O> {
                 }
             },
             layers,
-            self.lights.as_ref().is_none_or(|lights| lights.hdr),
             |g, inputs| {
                 let products = outputs.borrow();
                 for (_, draw) in &self.layers.scene {
@@ -262,12 +260,14 @@ impl<O: Default + 'static> Technique for SceneRenderer<O> {
     }
 }
 impl<O: 'static> GeometryModules<O> {
-    pub(crate) fn install_skinned_vsm(&mut self, cfg: crate::render::lighting::shadows::VsmConfig) {
+    pub(crate) fn install_skinned_vsm(
+        &mut self,
+        cfg: crate::render::lighting::shadows::VsmConfig,
+        height_range: Option<[f32; 2]>,
+    ) -> Result<()> {
         use crate::render::lighting::shadows;
-        static NEXT_SKINNED_VSM: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(1);
-        let generation = NEXT_SKINNED_VSM.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let casters = std::sync::Mutex::new(shadows::TriangleCasters::new(cfg));
+        let casters =
+            shadows::ShadowCasters::new(cfg, Default::default(), Default::default(), 256)?;
         self.layers.skinned_shadow_views.push(cfg.caster_coverage());
         self.layers.scene.push((
             SceneStage::Shadows,
@@ -275,17 +275,24 @@ impl<O: 'static> GeometryModules<O> {
                 if !s.scene.instances.iter().any(|inst| inst.is_skinned()) {
                     return Ok(());
                 }
-                let map = casters.lock().unwrap().install(
+                let map = casters.project_map(
                     g,
                     s,
-                    generation,
-                    |inst| inst.is_skinned(),
                     (layers.depth, None),
                     None,
+                    shadows::Casters::Skinned,
                 )?;
-                map.resolve(g, s, layers, shadows::SunReceivers::Skinned);
+                map.resolve(
+                    g,
+                    s,
+                    layers,
+                    shadows::SunReceivers::Skinned {
+                        height_range: height_range.unwrap_or([f32::MIN, f32::MAX]),
+                    },
+                );
                 Ok(())
             }),
         ));
+        Ok(())
     }
 }

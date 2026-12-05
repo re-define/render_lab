@@ -11,9 +11,61 @@ use std::{
         mpsc,
     },
 };
+#[repr(align(64))]
+struct Block([u8; super::PAGE_BYTES]);
+
+/// Admission already owns one Permit per page. A host payload holds that same
+/// permit through its last frame reference, including failed or cancelled reads.
+#[derive(Default)]
+pub(super) struct PageSlabPool {
+    free: std::sync::Mutex<Vec<Box<Block>>>,
+}
+pub(crate) struct PooledPage {
+    block: Option<Box<Block>>,
+    len: usize,
+    permit: Arc<super::Permit>,
+}
+impl std::ops::Deref for PooledPage {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.block.as_ref().unwrap().0[..self.len]
+    }
+}
+impl Drop for PooledPage {
+    fn drop(&mut self) {
+        self.permit
+            .owner
+            .free
+            .lock()
+            .unwrap()
+            .push(self.block.take().unwrap());
+    }
+}
+impl PooledPage {
+    fn read(file: &mut File, permit: Arc<super::Permit>, len: usize) -> Result<Arc<Self>> {
+        anyhow::ensure!(
+            len <= super::PAGE_BYTES,
+            "stream range exceeds a physical page"
+        );
+        let block = permit
+            .owner
+            .free
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap_or_else(|| Box::new(Block([0; super::PAGE_BYTES])));
+        let mut page = Self {
+            block: Some(block),
+            len,
+            permit,
+        };
+        file.read_exact(&mut page.block.as_mut().unwrap().0[..len])?;
+        Ok(Arc::new(page))
+    }
+}
 #[derive(Clone)]
 pub(crate) enum Upload {
-    Host(Arc<[u8]>),
+    Host(Arc<PooledPage>),
     #[cfg(lab_directstorage)]
     Direct(Arc<super::directstorage::Page>),
 }
@@ -38,42 +90,25 @@ type Output = mpsc::Sender<(Key, Result<Staged, String>)>;
 
 impl Reader {
     fn read_file(&mut self, path: &Path, jobs: Vec<ReadJob>, send: &Output) {
-        let mut work = jobs.into_iter().peekable();
-        while let Some(first) = work.next() {
-            let offset = first.1.offset;
-            let mut total = first.1.bytes;
-            let mut run = vec![first];
-            while work
-                .peek()
-                .is_some_and(|next| offset.checked_add(total as u64) == Some(next.1.offset))
-            {
-                let next = work.next().unwrap();
-                total += next.1.bytes;
-                run.push(next);
-            }
-            let read = (|| -> Result<Vec<u8>> {
+        let mut cursor = None;
+        for (key, range, _, permit) in jobs {
+            let result = (|| -> Result<Staged> {
                 if self.file.is_none() {
                     self.file = Some(File::open(path).context("open streaming package")?);
                 }
                 let file = self.file.as_mut().unwrap();
-                file.seek(SeekFrom::Start(offset))?;
-                let mut data = vec![0; total];
-                file.read_exact(&mut data)?;
-                Ok(data)
+                if cursor != Some(range.offset) {
+                    file.seek(SeekFrom::Start(range.offset))?;
+                }
+                let upload = Upload::Host(PooledPage::read(file, permit.clone(), range.bytes)?);
+                Ok(Staged { upload, permit })
             })();
-            let mut start = 0;
-            for (key, r, _, permit) in run {
-                let end = start + r.bytes;
-                let result = read
-                    .as_ref()
-                    .map(|v| Staged {
-                        upload: Upload::Host(Arc::from(&v[start..end])),
-                        permit,
-                    })
-                    .map_err(|e| format!("{e:#}"));
-                let _ = send.send((key, result));
-                start = end;
-            }
+            cursor = if result.is_ok() {
+                range.offset.checked_add(range.bytes as u64)
+            } else {
+                None
+            };
+            let _ = send.send((key, result.map_err(|e| format!("{e:#}"))));
         }
     }
 }

@@ -6,7 +6,7 @@
 
 Unreal Engine 的 `AllocatePooledBuffer` 可尝试继续使用调用者持有的缓冲，对齐方式可选精确尺寸、向上对齐到页或到 2 的幂。RDG 另有瞬态别名机制，让同一帧中生命周期不重叠的资源使用同一段内存。Filament 的共享材质 UBO 在计算需求后留出增长空间，以提交序号和 fence 决定旧范围何时可回收。这些设计解决的约束分别是容量变化、帧内存量与 GPU 仍在读取旧值。[Unreal 缓冲池接口](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/RenderCore/AllocatePooledBuffer) · [Unreal 对齐选项](https://dev.epicgames.com/documentation/en-us/unreal-engine/API/Runtime/RenderCore/ERDGPooledBufferAlignment) · [Filament 的 UBO 实现](https://github.com/google/filament/blob/main/filament/src/details/UboManager.cpp)
 
-Citadel 已让两个蒙皮池和五个簇工作列表显式声明可保留容量，按已退役的帧槽分别持有，描述符长度随当帧数据更新。4 MiB 是本项目测出的最大分档步长。后续扩到风动矩阵之前，先看驱动分配和释放时间、每槽闲置字节，以及峰值显存。设备本地预算紧张时，额外的预留空间应先让给当前逻辑请求。[RHI 实现](../src/rhi/slot.rs) · [项目配置](../config/rhi.json)
+Citadel 已让两个蒙皮池、五个簇工作列表、当帧/前帧风动关节调色板、全局 BVH 节点列表、砖块作业列表及簇对象表显式声明可保留或预留容量，按已退役的帧槽分别持有，描述符长度随当帧数据更新。4 MiB 是本项目测出的最大分档步长。设备本地预算紧张时，额外的预留空间会先让给当前逻辑请求并在必要时按精确尺寸重试。[RHI 实现](../src/rhi/slot.rs) · [项目配置](../config/rhi.json)
 
 ## 光追几何：先保证粗层覆盖，再按误差细化
 

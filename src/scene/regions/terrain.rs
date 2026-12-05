@@ -20,8 +20,7 @@ impl FieldSource {
     }
     pub(super) fn extent(&self) -> Result<Vec2> {
         ensure!(
-            self.digest.len() == 64
-                && self.digest.bytes().all(|b| b.is_ascii_hexdigit())
+            super::archive::valid_key(&self.digest)
                 && self.size.iter().all(|&n| n >= 2)
                 && u64::from(self.size[0]) * u64::from(self.size[1]) <= 1 << 20
                 && self.spacing.is_finite()

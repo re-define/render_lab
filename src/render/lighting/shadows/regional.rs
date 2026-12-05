@@ -4,7 +4,7 @@ use super::*;
 mod cache;
 mod silhouettes;
 use crate::{
-    render::{MeshId, SceneLayers, clusters, vertex_matrix},
+    render::{MeshId, SceneLayers, clusters},
     scene::{Entity, Id, LightKind, Mesh, World},
 };
 use anyhow::ensure;
@@ -45,20 +45,19 @@ pub(crate) fn receiver_only(entity: &Entity) -> bool {
 struct Shape {
     range: [u32; 2],
     bounds: (Vec3, Vec3),
-    indices: Vec<u32>,
     mesh: Arc<Mesh>,
     signature: u32,
 }
 
-pub(crate) struct RegionalCasters {
+pub(crate) struct ShadowCasters {
     cfg: VsmConfig,
     triangle_target: usize,
     generation: u64,
     views: [std::sync::Mutex<ShadowView>; 2],
-    anchor: std::sync::Mutex<Option<[i64; 2]>>,
+    anchor: std::sync::Mutex<super::VsmAnchor>,
     tags: BTreeMap<Id, MeshId>,
     shapes: BTreeMap<MeshId, Shape>,
-    vertices: Arc<[u8]>,
+    vertices: crate::rdg::rows::Rows,
 }
 
 #[repr(C)]
@@ -240,9 +239,6 @@ impl Shape {
             }
             if reduced.len() >= 24 && reduced.len() <= triangle_target * 24 {
                 reduced
-            } else if !mesh.joints.is_empty() {
-                // Posed silhouettes need original vertex indices to look up skin weights.
-                source.to_vec()
             } else {
                 append_foliage_crown_hull(&mesh, lo, hi, vertices);
                 Vec::new()
@@ -260,7 +256,6 @@ impl Shape {
         Ok(Self {
             range: [start_vertex, tri_count],
             bounds: (lo, hi),
-            indices: kept_indices,
             mesh,
             signature,
         })
@@ -290,7 +285,7 @@ impl Shape {
         }
     }
 }
-impl RegionalCasters {
+impl ShadowCasters {
     pub fn from_world(w: &World, settings: RegionalVsmSettings) -> Result<Self> {
         settings.validate()?;
         let (&id, sun) = w
@@ -384,7 +379,10 @@ impl RegionalCasters {
             views: Default::default(),
             tags,
             shapes,
-            vertices: bytemuck::cast_slice(&vertices).into(),
+            vertices: crate::rdg::rows::Rows::with_page_size(
+                bytemuck::cast_slice::<_, u32>(&vertices),
+                16384,
+            ),
         })
     }
 
@@ -406,20 +404,22 @@ impl RegionalCasters {
         depth: Resource,
         stats: Resource,
     ) -> Result<VirtualShadowMap> {
+        self.project_map(g, s, (depth, None), Some(stats), Casters::All)
+    }
+
+    pub(crate) fn coverage(&self) -> crate::render::geometry::CasterCoverage {
+        self.cfg.caster_coverage()
+    }
+    pub(crate) fn project_map(
+        &self,
+        g: &mut FrameGraph,
+        s: &Snapshot,
+        depths: (Resource, Option<Resource>),
+        stats: Option<Resource>,
+        selection: Casters,
+    ) -> Result<VirtualShadowMap> {
         let stage = FrameGraph::profile_start();
-        let anchor = {
-            let mut slot = self.anchor.lock().unwrap();
-            match *slot {
-                Some(a)
-                    if (s.region_origin[0] - a[0]).abs() <= 512
-                        && (s.region_origin[1] - a[1]).abs() <= 512 =>
-                {
-                    a
-                }
-                _ => *slot.insert(s.region_origin),
-            }
-        };
-        let world_offset = crate::scene::regions::cell_offset(s.region_origin, anchor);
+        let (anchor, world_offset, _) = self.anchor.lock().unwrap().resolve(s.region_origin);
         let basis = self.cfg.light_space();
         let center = basis
             .transform_point3(s.camera.eye() + world_offset)
@@ -434,10 +434,14 @@ impl RegionalCasters {
         let bins = bins.get_or_insert_with(|| PageBins::new(self.cfg, center));
         bins.reset(self.cfg, center);
         // A promoted live instance and its proxy must never both cast a shadow.
-        g.shadows.shadow_proxy_pages = proxies.append(self, s, anchor, basis, bins);
-        let mut posed = Vec::<[f32; 4]>::new();
+        g.shadows.shadow_proxy_pages =
+            proxies.append(self, s, anchor, basis, bins, selection != Casters::Proxies);
+        let mut skinned = super::skinned::SkinnedJobs::default();
         for inst in s.scene.instances.iter() {
-            if inst.receiver_only {
+            if selection == Casters::Proxies {
+                break;
+            }
+            if inst.receiver_only || (selection == Casters::Skinned && !inst.is_skinned()) {
                 continue;
             }
             let Some(mesh) = s.scene.shadow_mesh(inst) else {
@@ -445,6 +449,13 @@ impl RegionalCasters {
             };
             let asset = &s.scene.meshes[&mesh];
             if asset.mesh.indices.is_empty() {
+                continue;
+            }
+            if mesh == inst.mesh && g.geometry.culled_skinned.contains(&inst.id) {
+                continue;
+            }
+            if let Some(surface) = crate::render::geometry::shadow_surface(g, s, inst, mesh)? {
+                skinned.push(inst, mesh, surface);
                 continue;
             }
             let shape = match self
@@ -455,51 +466,9 @@ impl RegionalCasters {
                 Some(shape) => shape,
                 None => streamed.resolve(mesh, asset, self.triangle_target, &self.vertices)?,
             };
-            let Some(palette) = inst
-                .palette
-                .as_ref()
-                .filter(|_| !shape.mesh.joints.is_empty())
-            else {
-                shape
-                    .project(inst.model, world_offset, basis)
-                    .bin(bins, self.cfg);
-                continue;
-            };
-            let anchored_root = Mat4::from_translation(world_offset) * inst.palette_root;
-            let anchored_model = Mat4::from_translation(world_offset) * inst.model;
-            let palette = palette
-                .iter()
-                .map(|m| anchored_root * *m)
-                .collect::<Vec<_>>();
-            let start = posed.len();
-            let mut lo = Vec2::splat(f32::INFINITY);
-            let mut hi = Vec2::splat(f32::NEG_INFINITY);
-            let mut sig = 2166136261;
-            for &v in &shape.indices {
-                let i = v as usize;
-                let m = vertex_matrix(&shape.mesh, i, anchored_model, Some(&palette))?;
-                let p = (basis * m).transform_point3(shape.mesh.positions[i].into());
-                for x in p.to_array() {
-                    sig = mix(sig, x.to_bits());
-                }
-                lo = lo.min(p.truncate());
-                hi = hi.max(p.truncate());
-                posed.push(p.extend(1.).to_array());
-            }
-            bins.push(
-                self.cfg,
-                Caster {
-                    to_sun: Mat4::IDENTITY.to_cols_array(),
-                    range: [
-                        start.try_into()?,
-                        (shape.indices.len() / 3).try_into()?,
-                        1,
-                        0,
-                    ],
-                },
-                (lo, hi),
-                sig,
-            );
+            shape
+                .project(inst.model, world_offset, basis)
+                .bin(bins, self.cfg);
         }
         let mut rows = Vec::with_capacity(PAGES);
         let mut members = Vec::with_capacity(bins.pages.iter().map(|bin| bin.members.len()).sum());
@@ -512,20 +481,16 @@ impl RegionalCasters {
             ]);
             members.extend_from_slice(&bin.members);
         }
-        let core = VsmCore::prepare_anchored(
-            g,
-            s,
-            self.cfg,
-            self.generation,
-            Some(stats),
-            world_offset,
-            |_, _| {},
-        );
+        // Page coordinates can repeat after a distant rebase. A different anchor must
+        // address a different history even when the caster signatures match.
+        let generation = self.generation
+            ^ (anchor[0] as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ (anchor[1] as u64)
+                .wrapping_mul(0xbf58_476d_1ce4_e5b9)
+                .rotate_left(31);
+        let core = VsmCore::prepare_anchored(g, s, self.cfg, generation, stats, world_offset);
         if members.is_empty() {
             members.push(0);
-        }
-        if posed.is_empty() {
-            posed.push([0.; 4]);
         }
         if bins.casters.is_empty() {
             bins.casters.push(Caster {
@@ -546,19 +511,15 @@ impl RegionalCasters {
             "Regional shadow instance poses",
             bytemuck::cast_slice(&bins.casters).into(),
         );
-        let posed = g.frame_input(
-            "Regional shadow posed silhouettes",
-            bytemuck::cast_slice(&posed).into(),
-        );
         drop(view);
-        core.mark_receivers(g, s, (depth, None));
-        core.allocate_and_clear(g, directory);
+        core.mark_receivers(g, s, depths);
+        skinned.raster(g, &core, directory);
         g.pass_in(
             PassPhase::Lighting,
             "VSM rasterize stable regional silhouettes",
             Op::ComputeIndirect {
                 program: Dispatch {
-                    shader: Shader::Compute(spv!("vsm_raster_region.comp")),
+                    shader: Shader::Compute(spv!("vsm_raster.comp")),
                     bindings: vec![
                         (core.frame, R),
                         (core.dirty, R),
@@ -567,7 +528,6 @@ impl RegionalCasters {
                         (shapes, R),
                         (core.pool, RW),
                         (instances, R),
-                        (posed, R),
                     ],
                     push: vec![],
                 },

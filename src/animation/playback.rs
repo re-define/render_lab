@@ -1,7 +1,10 @@
 //! Scene-bound clip playback. Targets can be ordinary entities or joints of any hierarchy.
 use super::TransformTRS;
 use crate::{
-    engine::{Schedule, SimulationData, SimulationSystem, SystemAccess, SystemContext},
+    engine::{
+        Schedule, SimulationData, SimulationSystem, SystemAccess, SystemContext, TransformBindings,
+        TransformTargets,
+    },
     scene::{Entity, Id, Interpolation, Track, TrackValues, World},
 };
 use anyhow::{Context, Result, ensure};
@@ -450,7 +453,13 @@ pub fn switch_synced(w: &mut World, id: Id, clip: Id, fade_seconds: f32) -> Resu
     start(w, id, clip, fade_seconds, start_time)
 }
 
-fn advance(b: &Binding, s: &mut Player, tracks: &[Track], dt: f32) -> Result<Pose> {
+fn advance(
+    b: &Binding,
+    s: &mut Player,
+    tracks: &[Track],
+    dt: f32,
+    pose: &mut Vec<(Id, NodePose)>,
+) -> Result<()> {
     ensure!(
         dt.is_finite()
             && dt >= 0.
@@ -489,19 +498,27 @@ fn advance(b: &Binding, s: &mut Player, tracks: &[Track], dt: f32) -> Result<Pos
     } else {
         next.min(end)
     };
-    let mut pose = b.rest.clone();
+    pose.truncate(b.rest.len());
+    for (i, (&id, rest)) in b.rest.iter().enumerate() {
+        if let Some((target, node)) = pose.get_mut(i) {
+            *target = id;
+            node.local = rest.local;
+            node.weights.clone_from(&rest.weights);
+        } else {
+            pose.push((id, rest.clone()));
+        }
+    }
     for track in tracks {
-        sampler::sample(
-            track,
-            s.time as f32,
-            pose.get_mut(&track.target)
-                .context("animation target missing from binding")?,
-        )?;
+        let index = pose
+            .binary_search_by_key(&track.target, |(id, _)| *id)
+            .ok()
+            .context("animation target missing from binding")?;
+        sampler::sample(track, s.time as f32, &mut pose[index].1)?;
     }
     if let Some(fade) = &mut s.fade {
         fade.elapsed = (fade.elapsed + dt).min(fade.duration);
         let alpha = fade.elapsed / fade.duration;
-        for (target, dest) in &mut pose {
+        for (target, dest) in pose.iter_mut() {
             let from = fade.from.get(target).context("missing fade target")?;
             dest.local = from.local.blend(dest.local, alpha);
             for (v, &initial) in dest.weights.iter_mut().zip(&from.weights) {
@@ -512,17 +529,19 @@ fn advance(b: &Binding, s: &mut Player, tracks: &[Track], dt: f32) -> Result<Pos
             s.fade = None;
         }
     }
-    Ok(pose)
+    Ok(())
 }
 
-struct Players;
+struct Players {
+    reads: Vec<SimulationData>,
+}
 impl SimulationSystem for Players {
-    fn access(&self) -> SystemAccess {
+    fn access(&self) -> SystemAccess<'_> {
         SystemAccess {
             name: "Scene clip playback",
-            reads: &[SimulationData::World],
+            reads: &self.reads,
             writes: &[
-                SimulationData::LocalTransform,
+                SimulationData::LocalTransformsById,
                 SimulationData::Component(PLAYER),
                 SimulationData::Component(WEIGHTS),
                 SimulationData::Component(SINGULAR_TRS),
@@ -530,13 +549,25 @@ impl SimulationSystem for Players {
             ],
         }
     }
+    fn transform_targets(&self, bindings: &TransformBindings<'_>) -> Result<TransformTargets> {
+        let mut targets = TransformTargets::default();
+        for &id in bindings.component_owners(PLAYER)? {
+            if let Some(binding) = bindings.component::<Binding>(id, BINDING)? {
+                targets.writes.extend(binding.rest.keys().copied());
+            }
+            ragdoll::targets(bindings, id, &mut targets)?;
+        }
+        Ok(targets)
+    }
     fn run(&self, cx: &mut SystemContext<'_>, dt: f32) -> Result<()> {
-        let w = cx.world()?;
-        cx.for_each_parallel(w.entities.component_owners(PLAYER), |&id, cx| {
-            if ragdoll::advance(w, cx, id, dt)? {
+        cx.for_each_parallel_init(cx.component_owners(PLAYER)?, Vec::new, |pose, &id, cx| {
+            if ragdoll::advance(cx, id, dt)? {
                 return Ok(());
             }
-            let mut s = state(w, id)?;
+            let mut s = cx
+                .component::<Player>(id, PLAYER)?
+                .context("missing animation player")?
+                .into_owned();
             if s.paused {
                 if !s.events.is_empty() {
                     s.events.clear();
@@ -544,27 +575,28 @@ impl SimulationSystem for Players {
                 }
                 return Ok(());
             }
-            let b = w
-                .typed_component::<Binding>(id, BINDING)?
+            let b = cx
+                .component::<Binding>(id, BINDING)?
                 .context("missing animation binding")?;
-            let clip = tracks(w, s.clip)?;
-            let pose = advance(&b, &mut s, clip, dt)?;
-            cx.set_pose(
-                pose.iter()
-                    .filter(|(id, _)| w.root_provider(**id).is_none())
-                    .map(|(&id, p)| (id, p.local.to_mat4())),
-            )?;
-            for (target, p) in pose {
-                if p.local.scale.to_array().contains(&0.) && w.root_provider(target).is_none() {
+            let clip = cx.clip_tracks(s.clip)?;
+            advance(&b, &mut s, clip, dt, pose)?;
+            let mut locals = Vec::with_capacity(pose.len());
+            for (target, p) in pose.iter() {
+                let target = *target;
+                let driven = cx.root_driven(target)?;
+                if !driven {
+                    locals.push((target, p.local.to_mat4()));
+                }
+                if !driven && p.local.scale.to_array().contains(&0.) {
                     cx.set_bound_state(target, SINGULAR_TRS, p.local)?;
                 }
                 if !p.weights.is_empty()
-                    && w.typed_component::<Vec<f32>>(target, WEIGHTS)?.as_deref()
-                        != Some(&p.weights)
+                    && cx.component::<Vec<f32>>(target, WEIGHTS)?.as_deref() != Some(&p.weights)
                 {
-                    cx.set_bound_state(target, WEIGHTS, p.weights)?;
+                    cx.set_bound_state(target, WEIGHTS, p.weights.clone())?;
                 }
             }
+            cx.set_pose(locals)?;
             cx.set_bound_state(id, PLAYER, s)
         })
     }
@@ -572,7 +604,26 @@ impl SimulationSystem for Players {
 
 pub(crate) fn register(w: &World, schedule: &mut Schedule) -> Result<()> {
     if w.can_spawn_component(PLAYER) {
-        schedule.add_frame_system(PLAYER, Arc::new(Players))?;
+        use SimulationData::{ClipTracks, Component, Hierarchy, LocalTransformsById};
+        let mut reads = vec![
+            ClipTracks,
+            Hierarchy,
+            LocalTransformsById,
+            Component(PLAYER),
+            Component(BINDING),
+            Component(WEIGHTS),
+            Component(ragdoll::OWNER),
+            Component(ragdoll::SIMULATION),
+            Component(crate::physics::COLLIDER),
+        ];
+        reads.extend(
+            w.motion_writers
+                .iter()
+                .flat_map(|writer| writer.inputs().map(Component)),
+        );
+        reads.sort_unstable();
+        reads.dedup();
+        schedule.add_frame_system(PLAYER, Arc::new(Players { reads }))?;
     }
     morph::register(w, schedule)
 }

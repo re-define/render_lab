@@ -1,4 +1,5 @@
 #version 460
+#include "paged_table.glsl"
 #include "cluster.glsl"
 #include "scene_slots.glsl"
 #include "regional_handoff.glsl"
@@ -13,9 +14,13 @@ layout(set=0,binding=0,std430) readonly buffer Layout { RegionSpan spans[]; };
 #else
 layout(set=0,binding=0,std430) readonly buffer Layout { uvec4 slots[]; };
 #endif
+#ifdef REGIONAL_SLOTS
+PAGED_TABLE(1, SceneModel, ModelPage, ModelRoot, modelAt, 9)
+#else
 layout(set=0,binding=1,std430) readonly buffer Transforms { SceneModel current[]; };
+#endif
 layout(set=0,binding=2,std430) readonly buffer OldTransforms { SceneModel previous[]; };
-layout(set=0,binding=3,std430) readonly buffer Materials { SceneMaterial materials[]; };
+PAGED_TABLE(3, SceneMaterial, MaterialPage, MaterialRoot, materialAt, 9)
 layout(set=0,binding=4,std430) readonly buffer Assets { Asset assets[]; };
 layout(set=0,binding=5,std430) writeonly buffer Cull { Instance instances[]; };
 layout(set=0,binding=6,std430) writeonly buffer Shading { Item items[]; };
@@ -40,7 +45,7 @@ void main() {
     uint i = span.range.y + lane;
     uvec4 slot = uvec4(span.range.x + lane, span.range.w, span.materialAndBones.x,
                        span.materialAndBones.y + lane * span.materialAndBones.z);
-    SceneModel now = current[slot.x];
+    SceneModel now = modelAt(slot.x);
     now.model[3].xz += uintBitsToFloat(span.history.zw);
     SceneModel old = now;
     uint token = span.materialAndBones.w + 4u * now.data.y;
@@ -69,7 +74,7 @@ void main() {
     }
 #endif
     Asset asset = assets[slot.y];
-    SceneMaterial m = materials[slot.z];
+    SceneMaterial m = materialAt(slot.z);
 
     Instance obj;
     obj.model = now.model;

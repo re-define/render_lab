@@ -1,5 +1,6 @@
 {
-  "transient_buffer_quantum_bytes": 4194304,
-  "dedicated_buffer_growth_percent": 50,
-  "retired_buffer_mib": 256
+  "persistent_heap_mib": 128,
+  "transient_heap_mib": 128,
+  "transient_image_heap_mib": 16,
+  "standby_submissions": 120
 }

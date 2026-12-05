@@ -41,14 +41,14 @@ pub(super) fn local_mat(cx: &SystemContext<'_>, id: Id) -> Result<Mat4> {
 }
 
 impl SimulationSystem for Prepare {
-    fn order(&self) -> SystemOrder {
+    fn order(&self) -> SystemOrder<'_> {
         SystemOrder {
             key: Some(PLAYER),
             after: &[],
         }
     }
 
-    fn access(&self) -> SystemAccess {
+    fn access(&self) -> SystemAccess<'_> {
         SystemAccess {
             name: "Locomotion and traversal intent",
             reads: &[

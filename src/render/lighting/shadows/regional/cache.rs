@@ -27,7 +27,7 @@ struct CachedPage {
 impl CachedPage {
     fn project(
         owner: &Arc<ProxyBlock>,
-        source: &RegionalCasters,
+        source: &ShadowCasters,
         world_offset: Vec3,
         basis: Mat4,
     ) -> Self {
@@ -117,7 +117,7 @@ impl ProxyCache {
     fn sync_pages(
         &mut self,
         owners: &ProxySet,
-        source: &RegionalCasters,
+        source: &ShadowCasters,
         anchor: [i64; 2],
         basis: Mat4,
     ) {
@@ -162,11 +162,12 @@ impl ProxyCache {
 
     pub(super) fn append(
         &mut self,
-        source: &RegionalCasters,
+        source: &ShadowCasters,
         s: &Snapshot,
         anchor: [i64; 2],
         basis: Mat4,
         bins: &mut PageBins,
+        suppress_live: bool,
     ) -> usize {
         if self.anchor.replace(anchor) != Some(anchor) {
             self.pages.clear();
@@ -194,7 +195,9 @@ impl ProxyCache {
                     .shapes
                     .iter()
                     .enumerate()
-                    .filter_map(|(i, (id, _))| self.live.contains_key(id).then_some(i))
+                    .filter_map(|(i, (id, _))| {
+                        (suppress_live && self.live.contains_key(id)).then_some(i)
+                    })
                     .collect();
                 if excluded != page.excluded {
                     page.excluded = excluded;
@@ -231,7 +234,7 @@ mod tests {
             ..Default::default()
         };
         let mesh = MeshId(7);
-        let source = RegionalCasters::new(
+        let source = ShadowCasters::new(
             cfg,
             [(1, mesh)].into(),
             [(mesh, Arc::new(crate::assets::primitives::cube()))].into(),
@@ -263,7 +266,7 @@ mod tests {
         let mut cached = PageBins::new(cfg, Vec2::ZERO);
         let mut check = |s: &Snapshot, center: Vec2| {
             cached.reset(cfg, center);
-            let rebuilt = cache.append(&source, s, [0; 2], basis, &mut cached);
+            let rebuilt = cache.append(&source, s, [0; 2], basis, &mut cached, true);
             let mut direct = PageBins::new(cfg, center);
             for placement in s.region_proxies.iter().flat_map(|page| page.iter()) {
                 source

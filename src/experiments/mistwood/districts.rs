@@ -2,10 +2,10 @@
 use super::crowns::Crown;
 use super::{Settings, flora::*, terrain::*};
 use crate::{
-    assets::foliage::{self, Random},
+    assets::foliage::Random,
     physics::{BoxCollider, COLLIDER},
     scene::{
-        Entity, Id, World,
+        Entity, Id, Mesh, World,
         regions::{
             CELL, Placement, Prototype, REGIONAL_HLOD, RegionalHlod, VisualAsset, VisualPart,
             VisualSector, WorldIndex, cell_offset, pack_hlod_cell,
@@ -116,7 +116,7 @@ pub(super) fn cook(w: &World, cfg: &Settings, p: &Palette, dir: &Path) -> Result
                 anchor,
                 Mat4::IDENTITY,
             ));
-            let mut far = foliage::empty();
+            let mut far = Mesh::default();
             for cz in 0..CELLS {
                 for cx in 0..CELLS {
                     let cell = [anchor[0] + i64::from(cx), anchor[1] + i64::from(cz)];

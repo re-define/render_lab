@@ -73,13 +73,7 @@ pub fn camera(progress: f32) -> Camera {
     let aerial = (Vec3::new(-53., 20., -52.) - eye).normalize();
     let w = ((eye.y - 2.1) / 65.).clamp(0., 1.);
     let ahead = near.lerp(aerial, w * w * (3. - 2. * w)).normalize();
-    Camera {
-        target: eye + ahead * 24.,
-        distance: 24.,
-        yaw: (-ahead.x).atan2(-ahead.z),
-        pitch: (-ahead.y).asin(),
-        near_floor: 0.4,
-    }
+    Camera::look_at(eye, eye + ahead * 24., 0.4)
 }
 
 #[cfg(test)]

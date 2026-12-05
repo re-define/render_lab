@@ -114,8 +114,6 @@ fn windward_streaming_acceptance() -> Result<()> {
             systems.technique.residency_views(camera, &mut views);
             let dt = 1. / hz as f32;
             rt.advance_drivers(Arc::make_mut(&mut w), &views, &systems.movement, dt)?;
-            systems.schedule.tick(&mut w, dt, &pool)?;
-            rt.complete_actor_step(Arc::make_mut(&mut w));
             let c = rt.counts();
             let mut terrain = BTreeSet::new();
             let mut unbound = 0;
@@ -243,6 +241,10 @@ fn windward_streaming_acceptance() -> Result<()> {
                 }
                 actors.push(current);
             }
+            // Observe activation before the newly awake actor gets its first fixed step.
+            // Sleeping rows and restored rows must agree at this lifecycle boundary.
+            systems.schedule.tick(&mut w, dt, &pool)?;
+            rt.complete_actor_step(Arc::make_mut(&mut w));
             written_actors.extend(live);
             let population = windward::residents::census(&w, &rt, camera, [1920, 1080]);
             stats.peak_pedestrians = stats.peak_pedestrians.max(population.active);
@@ -274,7 +276,7 @@ fn windward_streaming_acceptance() -> Result<()> {
             stats.max_detail = stats.max_detail.max(c.detailed_cells);
             stats.coldest_frame_missing_pages =
                 stats.coldest_frame_missing_pages.max(c.missing_visual);
-            stats.actor_migrations += c.actor_migrations;
+            stats.actor_migrations += rt.counts().actor_migrations;
             stats.peak_actors = stats.peak_actors.max(w.active_region_actors().count());
             std::thread::yield_now();
         }

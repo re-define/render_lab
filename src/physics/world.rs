@@ -230,16 +230,6 @@ impl CollisionWorld {
         Some((inv * parent, inv * self.transforms[node]))
     }
 
-    pub fn walkable_shape(&self, id: Id) -> Option<BoxCollider> {
-        let i = self
-            .binding
-            .boxes
-            .binary_search_by_key(&id, |row| row.id)
-            .ok()?;
-        let shape = self.binding.boxes[i].collider;
-        (self.boxes[i].active && shape.surface.physical()).then_some(shape)
-    }
-
     /// Evaluate a spring plate's `SupportFace` expressed in `actor`'s parent frame.
     pub fn spring_face_for(
         &self,
@@ -460,8 +450,38 @@ impl CollisionWorld {
     }
 }
 
-pub(super) fn publish_snapshot(
+/// Bounds are compared in leaf order: independent fixed clocks can share broad phase
+/// storage while retaining their own swept bounds, owner mappings and previous poses.
+#[derive(Default)]
+struct SharedIndexes {
+    boxes: IndexCache,
+    terrain: IndexCache,
+}
+#[derive(Default)]
+struct IndexCache(std::sync::Mutex<Option<(Vec<Bounds>, std::sync::Weak<BoxIndex>)>>);
+impl IndexCache {
+    fn resolve(&self, bounds: Vec<Bounds>, prior: Option<&BoxIndex>) -> Arc<BoxIndex> {
+        let mut last = self.0.lock().unwrap();
+        if let Some((keys, tree)) = last.as_ref()
+            && keys == &bounds
+            && let Some(tree) = tree.upgrade()
+        {
+            return tree;
+        }
+        let tree = Arc::new(if let Some(mut tree) = prior.cloned() {
+            tree.refit(&bounds);
+            tree
+        } else {
+            BoxIndex::build(&bounds)
+        });
+        *last = Some((bounds, Arc::downgrade(&tree)));
+        tree
+    }
+}
+
+fn publish_snapshot(
     binding: &Arc<CollisionBinding>,
+    indexes: &SharedIndexes,
     resource_key: &'static str,
     cx: &mut SystemContext<'_>,
 ) -> Result<()> {
@@ -596,7 +616,7 @@ pub(super) fn publish_snapshot(
             .iter()
             .map(|t| t.local_bounds.transformed(transforms[t.node]))
             .collect();
-        Arc::new(BoxIndex::build(&bounds))
+        indexes.terrain.resolve(bounds, None)
     };
     let same_box_slots = last.or_else(|| {
         snapshot.filter(|q| {
@@ -608,13 +628,9 @@ pub(super) fn publish_snapshot(
         })
     });
     let hierarchy = match same_box_slots {
-        None => Arc::new(BoxIndex::build(&bounds)),
+        None => indexes.boxes.resolve(bounds, None),
         Some(q) if !moved && !q.swept => q.hierarchy.clone(),
-        Some(q) => {
-            let mut tree = (*q.hierarchy).clone();
-            tree.refit(&bounds);
-            Arc::new(tree)
-        }
+        Some(q) => indexes.boxes.resolve(bounds, Some(&q.hierarchy)),
     };
     cx.set_resource(
         resource_key,

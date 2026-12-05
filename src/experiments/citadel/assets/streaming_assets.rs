@@ -33,7 +33,7 @@ pub fn estate_ground_height(x: f32, z: f32) -> f32 {
 
 /// Open or deterministically cook the `640m × 640m` regional `WorldIndex` in `assets/citadel/regions/`.
 pub fn open_or_cook_regions(dir: &Path) -> Result<WorldIndex> {
-    let cfg = crate::config::citadel::Settings::load()?;
+    let cfg = crate::experiments::citadel::settings::Settings::load()?;
     regions_with_range(dir, cfg.visual_radius, cfg.prefetch_margin)
 }
 

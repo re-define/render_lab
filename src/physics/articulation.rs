@@ -58,39 +58,52 @@ impl Default for LimbEnv<'_> {
     }
 }
 
-pub(crate) fn push_out_of_box(point: &mut Vec3, box_world: Mat4, joint_radius: f32) {
-    if !box_world.is_finite() || box_world.determinant().abs() <= 1e-12 {
-        return;
+#[derive(Clone, Copy)]
+pub(crate) struct ContactBox {
+    world: Mat4,
+    inverse: Mat4,
+}
+impl ContactBox {
+    pub(crate) fn new(world: Mat4) -> Option<Self> {
+        (world.is_finite() && world.determinant().abs() > 1e-12).then(|| Self {
+            world,
+            inverse: world.inverse(),
+        })
     }
-    let inv = box_world.inverse();
-    let local = inv.transform_point3(*point);
-    let clamped = local.clamp(Vec3::splat(-0.5), Vec3::splat(0.5));
-    let world_closest = box_world.transform_point3(clamped);
-    let delta = *point - world_closest;
-    let dist_sq = delta.length_squared();
-    if dist_sq > 1e-10 && dist_sq < joint_radius * joint_radius {
-        let dist = dist_sq.sqrt();
-        *point = world_closest + (delta / dist) * joint_radius;
-    } else if dist_sq <= 1e-10 {
-        let to_face = Vec3::splat(0.5) - local.abs();
-        let (local_n, local_edge) = if to_face.x <= to_face.y && to_face.x <= to_face.z {
-            let s = if local.x >= 0. { 1. } else { -1. };
-            (Vec3::X * s, Vec3::new(0.5 * s, local.y, local.z))
-        } else if to_face.z <= to_face.y {
-            let s = if local.z >= 0. { 1. } else { -1. };
-            (Vec3::Z * s, Vec3::new(local.x, local.y, 0.5 * s))
-        } else {
-            let s = if local.y >= 0. { 1. } else { -1. };
-            (Vec3::Y * s, Vec3::new(local.x, 0.5 * s, local.z))
-        };
-        let mut world_n = inv
-            .transpose()
-            .transform_vector3(local_n)
-            .normalize_or_zero();
-        if world_n.dot(box_world.transform_vector3(local_n)) < 0. {
-            world_n = -world_n;
+    pub(crate) fn push(self, point: &mut Vec3, joint_radius: f32) {
+        let Self {
+            world: box_world,
+            inverse: inv,
+        } = self;
+        let local = inv.transform_point3(*point);
+        let clamped = local.clamp(Vec3::splat(-0.5), Vec3::splat(0.5));
+        let world_closest = box_world.transform_point3(clamped);
+        let delta = *point - world_closest;
+        let dist_sq = delta.length_squared();
+        if dist_sq > 1e-10 && dist_sq < joint_radius * joint_radius {
+            let dist = dist_sq.sqrt();
+            *point = world_closest + (delta / dist) * joint_radius;
+        } else if dist_sq <= 1e-10 {
+            let to_face = Vec3::splat(0.5) - local.abs();
+            let (local_n, local_edge) = if to_face.x <= to_face.y && to_face.x <= to_face.z {
+                let s = if local.x >= 0. { 1. } else { -1. };
+                (Vec3::X * s, Vec3::new(0.5 * s, local.y, local.z))
+            } else if to_face.z <= to_face.y {
+                let s = if local.z >= 0. { 1. } else { -1. };
+                (Vec3::Z * s, Vec3::new(local.x, local.y, 0.5 * s))
+            } else {
+                let s = if local.y >= 0. { 1. } else { -1. };
+                (Vec3::Y * s, Vec3::new(local.x, 0.5 * s, local.z))
+            };
+            let mut world_n = inv
+                .transpose()
+                .transform_vector3(local_n)
+                .normalize_or_zero();
+            if world_n.dot(box_world.transform_vector3(local_n)) < 0. {
+                world_n = -world_n;
+            }
+            *point = box_world.transform_point3(local_edge) + world_n * joint_radius;
         }
-        *point = box_world.transform_point3(local_edge) + world_n * joint_radius;
     }
 }
 
@@ -163,6 +176,12 @@ impl LimbIsland {
             drive.compliance / (h * h)
         };
         let drag = (-drive.damping * h).exp();
+        let boxes: Vec<_> = env
+            .solid_boxes
+            .iter()
+            .copied()
+            .filter_map(ContactBox::new)
+            .collect();
         for step in 1..=steps {
             let t = step as f32 / steps as f32;
             let goals = std::array::from_fn::<_, 3, _>(|i| self.last_target[i].lerp(targets[i], t));
@@ -187,8 +206,8 @@ impl LimbIsland {
                     if let Some(torso) = env.torso {
                         torso.push_out(&mut self.position[i], 0.025);
                     }
-                    for &solid in env.solid_boxes {
-                        push_out_of_box(&mut self.position[i], solid, 0.025);
+                    for solid in &boxes {
+                        solid.push(&mut self.position[i], 0.025);
                     }
                     let link = self.position[i] - self.position[i - 1];
                     if let Some(axis) = link.try_normalize() {

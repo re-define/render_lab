@@ -9,7 +9,7 @@ mod taa;
 mod tone_map;
 use ngx::Nvidia;
 use taa::Taa;
-pub(super) use tone_map::tone_map;
+pub(crate) use tone_map::tone_map;
 
 pub const POST_MODE: &str = "engine.post_mode";
 
@@ -94,20 +94,14 @@ impl Settings {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ColorEncoding {
-    Bgra8,
-    LinearRgba32,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct ColorInput {
-    pub resource: Resource,
-    pub encoding: ColorEncoding,
+pub(crate) enum Output {
+    SceneRadiance(Resource),
+    DisplayDebug(Resource),
 }
 
 pub(crate) struct Inputs {
-    pub color: ColorInput,
+    /// Linear RGBA32F at render resolution.
+    pub color: Resource,
     pub depth: Resource,
     /// See motion.glsl. Vectors are current to previous in unjittered render pixels.
     pub motion: Resource,
@@ -119,14 +113,14 @@ trait Backend {
         graph: &mut FrameGraph,
         frame: &TemporalFrame,
         inputs: Inputs,
-    ) -> Result<ColorInput>;
+    ) -> Result<Output>;
 }
 
 pub(crate) fn resolve(
     graph: &mut FrameGraph,
     frame: &TemporalFrame,
     inputs: Inputs,
-) -> Result<ColorInput> {
+) -> Result<Output> {
     if frame.mode.uses_ngx() {
         Nvidia.resolve(graph, frame, inputs)
     } else {
@@ -617,12 +611,8 @@ pub(in crate::render) fn prewarm(shaders: &mut Vec<crate::rdg::Shader>) {
     shaders.extend([
         Shader::Compute(spirv!("tone_map.comp")),
         Shader::Compute(spirv!("taa.comp")),
-        Shader::Compute(spirv!("taa_hdr.comp")),
         Shader::Compute(spirv!("taa_store.comp")),
-        Shader::Compute(spirv!("taa_store_hdr.comp")),
         Shader::Compute(spirv!("dlss_input.comp")),
-        Shader::Compute(spirv!("dlss_input_hdr.comp")),
-        Shader::Compute(spirv!("dlss_output.comp")),
     ]);
 }
 
@@ -723,8 +713,17 @@ mod tests {
                 .iter()
                 .find(|step| matches!(plan.graph().passes[step.index].op, Op::Present(_)))
                 .unwrap();
-            assert!(present.parents.contains(&resolve));
-            assert_eq!(plan.graph().resources[output.0].0, "Temporal AA color");
+            let tone_map = plan
+                .steps()
+                .iter()
+                .find(|s| plan.graph().passes[s.index].name == "Tone map linear scene color")
+                .unwrap();
+            assert!(tone_map.parents.contains(&resolve));
+            assert!(present.parents.contains(&tone_map.index));
+            assert_eq!(
+                plan.graph().resources[output.0].0,
+                "Tone-mapped BGRA pixels"
+            );
             let history = plan.graph().passes[resolve].op.program().unwrap().bindings[4].0;
             Ok((frame.key, frame.jitter, plan.graph().histories[&history]))
         };
@@ -776,7 +775,8 @@ mod tests {
                 .unwrap();
             let before = raw.passes[resolve].op.program().unwrap().bindings[3].0;
             raw.passes.truncate(resolve);
-            raw.set_output(before);
+            let display = tone_map(&mut raw, before);
+            raw.set_output(display);
             let filtered = gpu.execute(graph.compile()?, &pool)?.pixels;
             let baseline = raw_gpu.execute(raw.compile()?, &pool)?.pixels;
             if i >= 8 {
@@ -948,7 +948,6 @@ mod tests {
                 graph.passes.truncate(index);
                 graph.resources.truncate(output.0);
                 graph.local_buffers.retain(|r| r.0 < output.0);
-                graph.retained_capacity.retain(|r, _| r.0 < output.0);
                 let readback = graph.resource(
                     "NGX motion image readback",
                     crate::rdg::Storage::Buffer {
@@ -1061,7 +1060,15 @@ mod tests {
                 .parents
                 .contains(&eval.index)
         );
-        assert_eq!(plan.graph().resources[output.0].0, "DLSS resolved color");
+        assert!(
+            pass("Tone map linear scene color")
+                .parents
+                .contains(&pass("Copy DLSS output to frame color").index)
+        );
+        assert_eq!(
+            plan.graph().resources[output.0].0,
+            "Tone-mapped BGRA pixels"
+        );
         Ok(())
     }
 

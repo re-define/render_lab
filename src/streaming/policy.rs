@@ -202,8 +202,6 @@ pub struct StreamStats {
     pub requested_bytes: u64,
     /// Wall time from the first observed request for a unit/level to a binding selecting it.
     pub first_use_p95_ms: f64,
-    pub latency_samples: u64,
-    pub feedback_overflows: u64,
     pub deferred_units: usize,
 }
 #[derive(Default)]
@@ -235,7 +233,6 @@ impl Metrics {
         }
         self.samples
             .push_back(start.elapsed().as_secs_f64() * 1000.);
-        self.stats.latency_samples += 1;
         self.changed = true;
     }
     pub fn finish(&mut self) {

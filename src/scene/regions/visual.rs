@@ -1,11 +1,12 @@
 //! Immutable visual sectors have their own camera interest, independent of simulation activation.
 use super::*;
+use crate::assets::registry::{AssetHandle, AssetRegistry};
 use crate::scene::{Instance, Mesh};
+const ASSET_BASE: Id = 0xb000_0000_0000_0000;
 use crate::streaming::settings::Regions;
-use std::sync::mpsc::{Receiver, SyncSender};
 const VISUAL_BASE: Id = 0xa000_0000_0000_0000;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum VisualAsset {
     Shared(Id),
     Mesh(String),
@@ -184,13 +185,13 @@ impl WorldIndex {
         };
         directory.validate()?;
         for s in &mut directory.sectors {
-            let data = serde_json::to_vec(&s.parts)?;
+            let data = rmp_serde::to_vec_named(&s.parts)?;
             let key = archive::digest(&data);
             archive::publish(&self.directory, &key, &data)?;
             let mut bytes = data.len() * 4;
-            for part in &s.parts {
+            for asset in s.parts.iter().map(|p| &p.asset).collect::<BTreeSet<_>>() {
                 bytes = bytes
-                    .checked_add(part.asset.staging_bytes(&self.directory)?)
+                    .checked_add(asset.staging_bytes(&self.directory)?)
                     .context("visual staging size overflow")?;
             }
             directory.staging_bytes.push(bytes);
@@ -216,10 +217,7 @@ impl VisualDirectory {
         ensure!(
             self.manifests.is_empty()
                 || self.manifests.len() == self.sectors.len()
-                    && self
-                        .manifests
-                        .iter()
-                        .all(|k| k.len() == 64 && k.bytes().all(|c| c.is_ascii_hexdigit())),
+                    && self.manifests.iter().all(|k| super::archive::valid_key(k)),
             "invalid visual sector manifest table"
         );
         ensure!(
@@ -250,10 +248,7 @@ impl VisualDirectory {
         for part in parts {
             ensure!(part.local.is_finite(), "invalid visual transform");
             if let VisualAsset::Mesh(k) | VisualAsset::Cluster(k) = &part.asset {
-                ensure!(
-                    k.len() == 64 && k.bytes().all(|c| c.is_ascii_hexdigit()),
-                    "invalid visual asset key"
-                );
+                ensure!(super::archive::valid_key(k), "invalid visual asset key");
             }
         }
         Ok(())
@@ -267,7 +262,11 @@ impl VisualDirectory {
             archive::digest(&data) == *key,
             "corrupt visual sector manifest {key}"
         );
-        let parts: Vec<_> = serde_json::from_slice(&data)?;
+        let parts: Vec<_> = if data.first() == Some(&b'[') {
+            serde_json::from_slice(&data)?
+        } else {
+            rmp_serde::from_slice(&data)?
+        };
         Self::check_parts(&parts)?;
         Ok(parts)
     }
@@ -303,13 +302,16 @@ impl VisualDirectory {
 }
 struct Loaded {
     parts: Vec<VisualPart>,
-    assets: Vec<Option<Entity>>,
-    bytes: usize,
+    assets: BTreeMap<VisualAsset, Arc<Entity>>,
 }
 impl Loaded {
-    fn read(index: &WorldIndex, i: usize, allowance: usize) -> Result<Self> {
-        let mut bytes = 0;
-        let mut assets = Vec::new();
+    fn read(
+        index: &WorldIndex,
+        i: usize,
+        allowance: usize,
+        cache: &crate::assets::SharedAssets<VisualAsset, Entity>,
+    ) -> Result<Self> {
+        let mut assets = BTreeMap::new();
         let manifest_cost = if let Some(key) = index.scenery.manifests.get(i) {
             usize::try_from(fs::metadata(index.directory.join(key))?.len())?
                 .checked_mul(4)
@@ -322,29 +324,35 @@ impl Loaded {
             .context("visual manifest exceeds its staging reservation")?;
         let parts = index.scenery.parts(&index.directory, i)?;
         for p in &parts {
+            if matches!(p.asset, VisualAsset::Shared(_)) || assets.contains_key(&p.asset) {
+                continue;
+            }
             let cost = p.asset.staging_bytes(&index.directory)?;
             remaining = remaining
                 .checked_sub(cost)
                 .context("visual asset exceeds its cooked staging reservation")?;
-            let asset = p.asset.load(&index.directory, &p.name)?;
-            if let Some(mesh) = asset.as_ref().and_then(|e| e.mesh.as_ref()) {
-                bytes += mesh.positions.len() * 32 + mesh.indices.len() * 4;
-            }
-            assets.push(asset);
+            let value = cache.acquire(&p.asset, || {
+                p.asset
+                    .load(&index.directory, &p.name)?
+                    .map(Arc::new)
+                    .context("missing visual asset data")
+            })?;
+            assets.insert(p.asset.clone(), value);
         }
-        Ok(Self {
-            parts,
-            assets,
-            bytes,
-        })
+        Ok(Self { parts, assets })
     }
-}
-impl Loaded {
-    fn publish(self, world: &mut World, sector: usize, cell: [i64; 2]) -> Result<(usize, usize)> {
+
+    fn publish(
+        self,
+        world: &mut World,
+        registry: &mut AssetRegistry<VisualAsset, Entity>,
+        sector: usize,
+        cell: [i64; 2],
+    ) -> Result<(ActiveSector, usize)> {
         for (n, p) in self.parts.iter().enumerate() {
             let id = visual_id(sector, n);
             ensure!(
-                !world.entities.contains_key(&id) && !world.entities.contains_key(&(id + 1)),
+                !world.entities.contains_key(&(id + 1)),
                 "visual sector ID collision"
             );
             ensure!(
@@ -362,17 +370,37 @@ impl Loaded {
                 );
             }
         }
+        // Acquire each distinct content key once for this sector. Check every handle before
+        // publishing any world rows so a bad directory can never leave a partial sector.
+        let mut handles = BTreeMap::new();
+        let mut added = Vec::new();
+        for (key, asset) in &self.assets {
+            let (h, fresh) = registry.acquire(key, asset);
+            handles.insert(key.clone(), h);
+            if fresh {
+                if world.entities.contains_key(&(ASSET_BASE | h.bits())) {
+                    for h in handles.into_values() {
+                        registry.release(h);
+                    }
+                    anyhow::bail!("visual asset handle collides with an existing entity");
+                }
+                added.push(h);
+            }
+        }
+        let mut added_bytes = 0;
+        for h in added {
+            let id = ASSET_BASE | h.bits();
+            let asset = registry.get(h).unwrap();
+            added_bytes += mesh_bytes(asset);
+            world.entities.insert(id, asset.clone());
+            world.partition.visual_rows.insert(id);
+        }
         let parts = self.parts.len();
-        for (n, (p, asset)) in self.parts.into_iter().zip(self.assets).enumerate() {
+        for (n, p) in self.parts.into_iter().enumerate() {
             let id = visual_id(sector, n);
-            let mesh = if let Some(asset) = asset {
-                world.entities.insert(id, asset);
-                world.visual_rows.insert(id);
-                id
-            } else if let VisualAsset::Shared(mesh) = p.asset {
-                mesh
-            } else {
-                unreachable!()
+            let mesh = match &p.asset {
+                VisualAsset::Shared(id) => *id,
+                key => ASSET_BASE | handles[key].bits(),
             };
             world.entities.insert(
                 id + 1,
@@ -384,19 +412,35 @@ impl Loaded {
                     ..Default::default()
                 },
             );
-            world.visual_rows.insert(id + 1);
+            world.partition.visual_rows.insert(id + 1);
         }
-        Ok((self.bytes, parts))
+        Ok((
+            ActiveSector {
+                parts,
+                handles: handles.into_values().collect(),
+            },
+            added_bytes,
+        ))
     }
 }
+fn mesh_bytes(asset: &Entity) -> usize {
+    asset
+        .mesh
+        .as_ref()
+        .map_or(0, |m| m.positions.len() * 32 + m.indices.len() * 4)
+}
+struct ActiveSector {
+    parts: usize,
+    handles: Vec<AssetHandle<Entity>>,
+}
 pub(super) struct VisualStream {
+    registry: AssetRegistry<VisualAsset, Entity>,
+    resident_bytes: usize,
     index: Arc<WorldIndex>,
     bins: BTreeMap<[i64; 2], Vec<usize>>,
-    jobs: Option<SyncSender<(usize, usize)>>,
-    replies: Receiver<(usize, Result<Loaded>)>,
-    pending: BTreeMap<usize, usize>,
-    failures: BTreeMap<usize, (Instant, anyhow::Error)>,
-    active: BTreeMap<usize, (usize, usize)>,
+    jobs: Option<io::Loader<(usize, usize), Loaded>>,
+    pub(super) requests: staging::Requests,
+    active: BTreeMap<usize, ActiveSector>,
 }
 pub(super) struct Stats {
     pub pending: usize,
@@ -409,9 +453,7 @@ fn visual_id(sector: usize, part: usize) -> Id {
     VISUAL_BASE | (sector as u64) << 9 | (part as u64) << 1
 }
 impl VisualStream {
-    pub(super) fn open(index: Arc<WorldIndex>, pending_limit: usize) -> Result<Self> {
-        let (jobs, input) = mpsc::sync_channel(pending_limit);
-        let (out, replies) = mpsc::channel();
+    pub(super) fn open(index: Arc<WorldIndex>) -> Result<Self> {
         let mut bins = BTreeMap::<_, Vec<_>>::new();
         for (i, s) in index.scenery.sectors.iter().enumerate() {
             let lo = absolute(s.cell, tile(Vec3::new(s.bounds[0], 0., s.bounds[1])));
@@ -428,29 +470,23 @@ impl VisualStream {
             None
         } else {
             let files = index.clone();
-            std::thread::Builder::new()
-                .name("lab-visual-sectors".into())
-                .spawn(move || {
-                    for (i, allowance) in input {
-                        if out.send((i, Loaded::read(&files, i, allowance))).is_err() {
-                            break;
-                        }
-                    }
-                })?;
-            Some(jobs)
+            let cache = crate::assets::SharedAssets::default();
+            Some(io::Loader::new(move |(i, allowance), out| {
+                let _ = out.send((i, Loaded::read(&files, i, allowance, &cache)));
+            })?)
         };
         Ok(Self {
             index,
             bins,
             jobs,
-            replies,
-            pending: Default::default(),
-            failures: Default::default(),
+            requests: Default::default(),
             active: Default::default(),
+            registry: Default::default(),
+            resident_bytes: 0,
         })
     }
     pub(super) fn errors(&self) -> impl Iterator<Item = (&str, &anyhow::Error)> {
-        self.failures.iter().map(|(i, (_, e))| {
+        self.requests.failures.iter().map(|(i, (_, e))| {
             (
                 self.index
                     .scenery
@@ -509,36 +545,48 @@ impl VisualStream {
                 }
             }
         }
-        self.failures.retain(|i, _| wanted.contains_key(i));
-        self.active.retain(|&i, (_, parts)| {
+        self.requests.failures.retain(|i, _| wanted.contains_key(i));
+        self.active.retain(|&i, active| {
             if wanted.contains_key(&i) {
                 return true;
             }
-            for n in 0..*parts {
-                let id = visual_id(i, n);
-                for key in [id + 1, id] {
-                    if world.visual_rows.remove(&key) {
-                        world.entities.remove(&key);
-                    }
+            for n in 0..active.parts {
+                let id = visual_id(i, n) + 1;
+                world.partition.visual_rows.remove(&id);
+                world.entities.remove(&id);
+            }
+            for &h in &active.handles {
+                if self.registry.release(h) {
+                    let id = ASSET_BASE | h.bits();
+                    world.partition.visual_rows.remove(&id);
+                    self.resident_bytes -= mesh_bytes(&world.entities[&id]);
+                    world.entities.remove(&id);
                 }
             }
             false
         });
         let start = Instant::now();
-        while let Ok((i, result)) = self.replies.try_recv() {
-            budget.release(self.pending.remove(&i).unwrap());
+        while let Ok((i, result)) = jobs.replies.try_recv() {
+            self.requests.complete(budget, i);
             if !wanted.contains_key(&i) {
                 continue;
             }
-            match result
-                .and_then(|loaded| loaded.publish(world, i, self.index.scenery.sectors[i].cell))
-            {
-                Ok(active) => {
+            match result.and_then(|loaded| {
+                loaded.publish(
+                    world,
+                    &mut self.registry,
+                    i,
+                    self.index.scenery.sectors[i].cell,
+                )
+            }) {
+                Ok((active, added_bytes)) => {
+                    self.resident_bytes += added_bytes;
                     self.active.insert(i, active);
-                    self.failures.remove(&i);
+                    self.requests.failures.remove(&i);
                 }
                 Err(e) => {
-                    self.failures
+                    self.requests
+                        .failures
                         .insert(i, (now + Duration::from_millis(policy.retry_ms), e));
                 }
             }
@@ -550,15 +598,19 @@ impl VisualStream {
             .iter()
             .filter(|(i, _)| {
                 !self.active.contains_key(i)
-                    && !self.pending.contains_key(i)
-                    && self.failures.get(i).is_none_or(|(retry, _)| *retry <= now)
+                    && !self.requests.pending.contains_key(i)
+                    && self
+                        .requests
+                        .failures
+                        .get(i)
+                        .is_none_or(|(retry, _)| *retry <= now)
             })
             .collect();
         requests.sort_by(|a, b| a.1.total_cmp(b.1));
         for (&i, _) in requests.into_iter().take(
             policy
                 .visual_pending_sectors
-                .saturating_sub(self.pending.len()),
+                .saturating_sub(self.requests.pending.len()),
         ) {
             let bytes = self
                 .index
@@ -567,35 +619,19 @@ impl VisualStream {
                 .get(i)
                 .copied()
                 .unwrap_or(budget.limit);
-            match budget.reserve(bytes) {
-                Ok(false) => continue,
-                Err(e) => {
-                    self.failures
-                        .insert(i, (now + Duration::from_millis(policy.retry_ms), e));
-                    continue;
-                }
-                Ok(true) => {}
-            }
-            match jobs.try_send((i, bytes)) {
-                Ok(()) => {
-                    self.pending.insert(i, bytes);
-                }
-                Err(mpsc::TrySendError::Full(_)) => {
-                    budget.release(bytes);
-                    break;
-                }
-                Err(mpsc::TrySendError::Disconnected(_)) => anyhow::bail!("visual worker stopped"),
+            if self.requests.admit(budget, i, bytes, now, policy.retry_ms) {
+                jobs.submit(io::Priority::Visible, (i, bytes));
             }
         }
         Ok(Stats {
-            pending: self.pending.len(),
-            failures: self.failures.len(),
+            pending: self.requests.pending.len(),
+            failures: self.requests.failures.len(),
             resident: self.active.len(),
             missing: wanted
                 .iter()
                 .filter(|(i, d)| **d <= r && !self.active.contains_key(i))
                 .count(),
-            bytes: self.active.values().map(|(bytes, _)| bytes).sum(),
+            bytes: self.resident_bytes,
         })
     }
 }

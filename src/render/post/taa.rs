@@ -20,7 +20,7 @@ impl Backend for Taa {
         graph: &mut FrameGraph,
         frame: &TemporalFrame,
         inputs: Inputs,
-    ) -> Result<ColorInput> {
+    ) -> Result<Output> {
         use Access::{ComputeRead as R, ComputeSample as S, ComputeWrite as W};
         let [width, height] = graph.extent;
         let count = width
@@ -28,9 +28,8 @@ impl Backend for Taa {
             .ok_or_else(|| anyhow::anyhow!("TAA viewport overflow"))? as usize;
         ensure!(count != 0, "empty TAA viewport");
 
-        let hdr = inputs.color.encoding == ColorEncoding::LinearRgba32;
         let debug = frame.debug;
-        let output_hdr = hdr && debug == DebugView::Off;
+        let output_hdr = debug == DebugView::Off;
         let output = graph.local_buffer(
             if debug == DebugView::Off {
                 "Temporal AA color"
@@ -39,9 +38,6 @@ impl Backend for Taa {
             },
             count * if output_hdr { 16 } else { 4 },
         );
-        if output_hdr {
-            graph.prefer_local_buffer(output);
-        }
         let groups = [width.div_ceil(8), height.div_ceil(8), 1];
         if debug == DebugView::Motion {
             let extent = graph.extent;
@@ -60,10 +56,7 @@ impl Backend for Taa {
                     groups,
                 },
             );
-            return Ok(ColorInput {
-                resource: output,
-                encoding: ColorEncoding::Bgra8,
-            });
+            return Ok(Output::DisplayDebug(output));
         }
         // Storage identity is per viewport and extent. Content validity travels with
         // the GPU samples so an unsubmitted reset frame cannot resurrect old history.
@@ -77,8 +70,6 @@ impl Backend for Taa {
             u64::from_be_bytes(*b"TAAtags "),
             count * 4,
         );
-        graph.prefer_local_buffer(history);
-        graph.prefer_local_buffer(tags);
         let view = View {
             flags: [
                 width,
@@ -98,10 +89,10 @@ impl Backend for Taa {
             "Temporal resolve settings",
             bytemuck::bytes_of(&view).to_vec(),
         );
-        let shader: &'static [u8] = match (hdr, output_hdr) {
-            (true, true) => include_bytes!(concat!(env!("OUT_DIR"), "/taa_hdr.comp.spv")),
-            (true, false) => include_bytes!(concat!(env!("OUT_DIR"), "/taa_debug_hdr.comp.spv")),
-            _ => include_bytes!(concat!(env!("OUT_DIR"), "/taa.comp.spv")),
+        let shader: &'static [u8] = if output_hdr {
+            super::super::spirv!("taa.comp")
+        } else {
+            super::super::spirv!("taa_debug.comp")
         };
         graph.pass_in(
             PassPhase::Post,
@@ -117,7 +108,7 @@ impl Backend for Taa {
                         (inputs.motion, R),
                         (inputs.depth, S),
                         (view, R),
-                        (inputs.color.resource, R),
+                        (inputs.color, R),
                         (history, R),
                         (tags, R),
                         (output, W),
@@ -132,18 +123,17 @@ impl Backend for Taa {
             "Store temporal AA history",
             Op::Compute {
                 program: Dispatch {
-                    shader: Shader::Compute(if hdr {
-                        include_bytes!(concat!(env!("OUT_DIR"), "/taa_store_hdr.comp.spv"))
-                    } else {
-                        include_bytes!(concat!(env!("OUT_DIR"), "/taa_store.comp.spv"))
-                    }),
+                    shader: Shader::Compute(include_bytes!(concat!(
+                        env!("OUT_DIR"),
+                        "/taa_store.comp.spv"
+                    ))),
                     bindings: vec![
                         (inputs.motion, R),
                         (inputs.depth, S),
                         (view, R),
                         (
                             if debug == DebugView::Reprojection {
-                                inputs.color.resource
+                                inputs.color
                             } else {
                                 output
                             },
@@ -157,13 +147,10 @@ impl Backend for Taa {
                 groups,
             },
         );
-        Ok(ColorInput {
-            resource: output,
-            encoding: if output_hdr {
-                ColorEncoding::LinearRgba32
-            } else {
-                ColorEncoding::Bgra8
-            },
+        Ok(if output_hdr {
+            Output::SceneRadiance(output)
+        } else {
+            Output::DisplayDebug(output)
         })
     }
 }

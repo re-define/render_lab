@@ -19,9 +19,9 @@ use std::{
     time::Duration,
 };
 
-struct Declared(SystemAccess);
+struct Declared(SystemAccess<'static>);
 impl SimulationSystem for Declared {
-    fn access(&self) -> SystemAccess {
+    fn access(&self) -> SystemAccess<'_> {
         self.0
     }
     fn run(&self, _: &mut SystemContext, _: f32) -> Result<()> {
@@ -47,7 +47,7 @@ struct Nudge {
     delta: f32,
 }
 impl SimulationSystem for Nudge {
-    fn access(&self) -> SystemAccess {
+    fn access(&self) -> SystemAccess<'_> {
         SystemAccess {
             name: "Nudge",
             reads: &[LocalTransform],
@@ -64,18 +64,18 @@ type Job = dyn Fn(&mut SystemContext<'_>, f32) -> Result<()> + Send + Sync;
 type Selector = dyn Fn(&TransformBindings<'_>) -> Result<TransformTargets> + Send + Sync;
 struct Task {
     targets: Box<Selector>,
-    access: SystemAccess,
-    order: SystemOrder,
+    access: SystemAccess<'static>,
+    order: SystemOrder<'static>,
     job: Box<Job>,
 }
 impl SimulationSystem for Task {
     fn transform_targets(&self, bindings: &TransformBindings<'_>) -> Result<TransformTargets> {
         (self.targets)(bindings)
     }
-    fn access(&self) -> SystemAccess {
+    fn access(&self) -> SystemAccess<'_> {
         self.access
     }
-    fn order(&self) -> SystemOrder {
+    fn order(&self) -> SystemOrder<'_> {
         self.order
     }
     fn run(&self, cx: &mut SystemContext<'_>, dt: f32) -> Result<()> {
@@ -204,7 +204,7 @@ fn automatic_groups_and_opaque_plugins_preserve_order_and_cap_catch_up() -> Resu
     // Opaque plugin with empty access list still receives exclusive World write barrier.
     struct EmptyAccessOpaque;
     impl System for EmptyAccessOpaque {
-        fn access(&self) -> SystemAccess {
+        fn access(&self) -> SystemAccess<'_> {
             SystemAccess {
                 name: "legacy",
                 reads: &[],
@@ -221,7 +221,7 @@ fn automatic_groups_and_opaque_plugins_preserve_order_and_cap_catch_up() -> Resu
     s.add_system(task("after", &[], &[], &[], |_, _| Ok(())));
     let stages = s.stages().map(|(a, _)| a.to_vec()).collect::<Vec<_>>();
     assert_eq!(stages.len(), 3);
-    assert_eq!(stages[1][0].writes, [SimulationData::World]);
+    assert_eq!(stages[1][0].writes.as_ref(), [SimulationData::World]);
     Ok(())
 }
 
@@ -719,7 +719,7 @@ fn scoped_transform_sets_rebind_dynamically_and_cache_immutable_bindings() -> Re
         evaluations: Arc<AtomicUsize>,
     }
     impl SimulationSystem for BoundWrite {
-        fn access(&self) -> SystemAccess {
+        fn access(&self) -> SystemAccess<'_> {
             SystemAccess {
                 name: "bound writer",
                 reads: &[],

@@ -3,7 +3,7 @@ use crate::{
     render::{FrameGraph, spirv},
 };
 use Access::{ComputeRead as R, ComputeWrite as W};
-pub(in crate::render) fn tone_map(g: &mut FrameGraph, output: Resource) -> Resource {
+pub(crate) fn tone_map(g: &mut FrameGraph, output: Resource) -> Resource {
     let [w, h] = g.output_extent();
     let ldr = g.resource(
         "Tone-mapped BGRA pixels",

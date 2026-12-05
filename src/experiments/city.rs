@@ -47,13 +47,15 @@ pub(super) const MODULE: Registration = Registration {
         } else {
             a.materials.register(PROGRAM, material_code!("city.comp"))?;
         }
-        a.visibility
-            .install_skinned_vsm(crate::render::lighting::shadows::VsmConfig {
+        a.visibility.install_skinned_vsm(
+            crate::render::lighting::shadows::VsmConfig {
                 sun_direction: Vec3::new(-0.68, 1.0, 0.41).normalize(),
                 base_metres: 1.5,
                 history_seed: 0x5653_4d43_4954_5900,
                 max_updates: crate::streaming::settings::Settings::load()?.vsm_updates,
-            });
+            },
+            None,
+        )?;
         a.camera = Some(camera(0.));
         a.camera_route = Some(CameraRoute {
             seconds: DURATION,

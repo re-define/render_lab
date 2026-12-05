@@ -113,13 +113,28 @@ impl CookedAsset {
 /// Rehydrate all entities carrying `engine.clusters.archive` (or legacy archive markers) whose
 /// cooked Cluster-LOD geometry was stripped during scene serialization.
 pub fn restore_world(world: &mut World) -> Result<()> {
-    let ids: Vec<Id> = world.entities.keys().copied().collect();
+    restore_with(world, |_| None)
+}
+pub(crate) fn restore_with(
+    world: &mut World,
+    resolve: impl Fn(&str) -> Option<Result<CookedAsset>>,
+) -> Result<()> {
+    let ids: Vec<Id> = world
+        .entities
+        .iter()
+        .filter(|(_, e)| {
+            (e.hierarchy.is_none() || e.mesh.is_none())
+                && (e.components.contains_key(ARCHIVE)
+                    || e.components.contains_key(LEGACY_BASALT)
+                    || LEGACY_ARCHIVES
+                        .iter()
+                        .any(|key| e.components.contains_key(key)))
+        })
+        .map(|(&id, _)| id)
+        .collect();
     for id in ids {
         let uri_opt = {
             let ent = &mut world.entities.get_mut(&id).unwrap();
-            if ent.hierarchy.is_some() && ent.mesh.is_some() {
-                continue;
-            }
             if ent.components.remove(LEGACY_BASALT).is_some() {
                 ent.components.insert(
                     ARCHIVE.into(),
@@ -149,8 +164,8 @@ pub fn restore_world(world: &mut World) -> Result<()> {
             crate::assets::primitives::load_or_cook_dragon()?
         } else if uri == crate::assets::primitives::BASALT_ARCHIVE_URI {
             crate::assets::primitives::load_or_cook_basalt_ridge()?
-        } else if uri.starts_with("assets/citadel/") {
-            crate::assets::citadel::load_or_cook(&uri)?
+        } else if let Some(asset) = resolve(&uri) {
+            asset?
         } else {
             load(Path::new(&uri))?
         };

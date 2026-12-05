@@ -1,5 +1,5 @@
 //! Short woodland blades, seed-bearing meadow grasses and arching bank sedges.
-use super::{Mesh, PlantBone, Random, TAU, Vec3, bone, empty, vertex};
+use super::{Mesh, PlantBone, Random, TAU, Vec3, bone, vertex};
 
 fn direction(angle: f32) -> Vec3 {
     Vec3::new(angle.cos(), 0., angle.sin())
@@ -101,7 +101,7 @@ fn seedhead(mesh: &mut Mesh, stem: Vec3, height: f32, rng: &mut Random) {
 
 pub(crate) fn river_grass(seed: u32, kind: usize) -> (Mesh, Vec<PlantBone>) {
     let mut rng = Random::new(seed);
-    let mut mesh = empty();
+    let mut mesh = Mesh::default();
     let mut bones = Vec::new();
     bone(&mut bones, None, Vec3::ZERO, 0.);
     for j in 1..4 {

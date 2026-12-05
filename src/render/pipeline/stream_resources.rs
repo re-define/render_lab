@@ -129,12 +129,6 @@ impl FrameResidency {
                 "upload size differs from its backing"
             );
         }
-        ensure!(
-            self.feedback
-                .keys()
-                .all(|r| !graph.retained_capacity.contains_key(r)),
-            "feedback requires exact buffer capacity"
-        );
         Ok(())
     }
 

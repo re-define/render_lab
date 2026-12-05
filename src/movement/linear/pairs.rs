@@ -287,8 +287,9 @@ pub(super) fn resolve(
             continue;
         }
         let o = &mut outcomes[b.index];
-        o.body_after.momentum = b.frame.inverse().transform_vector3(b.velocity) * o.body_after.mass;
-        o.simulated.as_mut().unwrap().position += b.frame.inverse().transform_vector3(b.correction);
+        let inverse = b.frame.inverse();
+        o.body_after.momentum = inverse.transform_vector3(b.velocity) * o.body_after.mass;
+        o.simulated.as_mut().unwrap().position += inverse.transform_vector3(b.correction);
         if b.spin_changed {
             o.angular_after = b.angular
         }

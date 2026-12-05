@@ -1,6 +1,34 @@
 use glam::Vec2;
 use serde::{Deserialize, Serialize};
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rates {
+    drive_rate_per_s: f32,
+    brake_rate_per_s: f32,
+    turn_rate_per_s: f32,
+}
+static RATES: std::sync::LazyLock<crate::config::Checked<Rates>> = std::sync::LazyLock::new(|| {
+    crate::config::Checked::load(
+        "silver-motion.json",
+        include_str!("../../../../config/silver-motion.json"),
+        |r: &Rates| {
+            anyhow::ensure!(
+                [r.drive_rate_per_s, r.brake_rate_per_s, r.turn_rate_per_s]
+                    .into_iter()
+                    .all(|v| v.is_finite() && v > 0.),
+                "trajectory rates must be positive and finite"
+            );
+            Ok(())
+        },
+    )
+});
+pub(super) fn validate() -> anyhow::Result<()> {
+    if let Some(error) = &RATES.error {
+        anyhow::bail!("{error}");
+    }
+    Ok(())
+}
 /// Measurements expressed in the character facing frame, in the bank's metres and seconds.
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(super) struct Observed {
@@ -55,13 +83,13 @@ pub(super) fn travel(
     target_turn: f32,
     time: f32,
 ) -> Travel {
-    let animation = crate::config::simulation::animation();
+    let animation = &RATES.values;
     let rate = if target == Vec2::ZERO {
-        animation.silver_brake_rate_per_s
+        animation.brake_rate_per_s
     } else {
-        animation.silver_drive_rate_per_s
+        animation.drive_rate_per_s
     };
-    let turn_rate = animation.silver_turn_rate_per_s;
+    let turn_rate = animation.turn_rate_per_s;
     let (distance, velocity_end, acceleration_end) =
         integrate(velocity, acceleration, target, time, rate);
     let yaw_at = |t: f32| {

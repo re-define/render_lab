@@ -18,6 +18,8 @@ struct Page {
     #[serde(alias = "terrain_ids")]
     contact_ids: Vec<u32>,
     count: usize,
+    #[serde(default)]
+    stored_bytes: usize,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     contact_only: bool,
     contact: bool,
@@ -47,6 +49,7 @@ impl Serialize for Packed<'_> {
                             .map(|r| Page {
                                 contact_ids: r.contact_ids.clone(),
                                 count: r.count,
+                                stored_bytes: r.stored_bytes,
                                 contact_only: r.contact_only,
                                 contact: r.contact,
                                 actors: r.actors,
@@ -90,6 +93,7 @@ impl Directory {
                     contact_ids: page.contact_ids,
                     local_templates: Default::default(),
                     count: page.count,
+                    stored_bytes: page.stored_bytes,
                     contact_only: page.contact_only,
                     contact: page.contact,
                     actors: page.actors,

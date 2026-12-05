@@ -6,8 +6,14 @@ use std::sync::Arc;
 
 /// Hydrate built-in components before a loader binds runtime systems.
 pub(crate) fn restore(world: &mut World) -> Result<()> {
+    restore_with(world, |_| None)
+}
+pub(crate) fn restore_with(
+    world: &mut World,
+    resolve: impl Fn(&str) -> Option<Result<crate::render::clusters::archive::CookedAsset>>,
+) -> Result<()> {
     crate::animation::playback::restore(world)?;
-    crate::render::clusters::archive::restore_world(world)?;
+    crate::render::clusters::archive::restore_with(world, resolve)?;
     super::transition::hydrate_portals(world)
 }
 

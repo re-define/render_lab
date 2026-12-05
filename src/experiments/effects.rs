@@ -158,13 +158,13 @@ struct Playback {
     pieces: Vec<fracture::Piece>,
 }
 impl SimulationSystem for Playback {
-    fn order(&self) -> SystemOrder {
+    fn order(&self) -> SystemOrder<'_> {
         SystemOrder {
             key: Some(SETTING),
             after: &[],
         }
     }
-    fn access(&self) -> SystemAccess {
+    fn access(&self) -> SystemAccess<'_> {
         use SimulationData::{Component, LocalTransformsById};
         SystemAccess {
             name: "Effect playback",

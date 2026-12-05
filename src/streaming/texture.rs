@@ -27,27 +27,37 @@ impl TexturePages {
             .map(|[w, h]| (w.div_ceil(TILE) * h.div_ceil(TILE)) as usize)
             .sum()
     }
+    pub fn tail_extent(&self) -> [u32; 2] {
+        self.levels()
+            .last()
+            .map_or(self.extent, |e| e.map(|v| (v / 2).max(1)))
+    }
+    fn mip_chain_bytes(base: [u32; 2], skip_base: bool) -> usize {
+        std::iter::successors(Some(base), |&[w, h]| {
+            (w != 1 || h != 1).then(|| [(w / 2).max(1), (h / 2).max(1)])
+        })
+        .skip(usize::from(skip_base))
+        .map(|[w, h]| (w * h * 4) as usize)
+        .sum()
+    }
     pub(crate) fn validate_tail(&self, tail: &Texture) -> Result<()> {
         ensure!(
             self.extent.iter().all(|v| *v > 0 && *v <= 16384),
             "invalid virtual extent"
         );
-        let [w, h] = self
-            .levels()
-            .last()
-            .context("virtual texture has no detail levels")?
-            .map(|v| (v / 2).max(1));
+        ensure!(
+            self.levels().next().is_some(),
+            "virtual texture has no detail levels"
+        );
+        let [w, h] = self.tail_extent();
         ensure!(
             [w, h] == [tail.width, tail.height],
             "invalid resident tail extent"
         );
-        let bytes = std::iter::successors(Some([w, h]), |&[w, h]| {
-            (w != 1 || h != 1).then(|| [(w / 2).max(1), (h / 2).max(1)])
-        })
-        .skip(1)
-        .map(|[w, h]| (w * h * 4) as usize)
-        .sum::<usize>();
-        ensure!(bytes == self.tail_mips.len(), "invalid resident mip chain");
+        ensure!(
+            Self::mip_chain_bytes([w, h], true) == self.tail_mips.len(),
+            "invalid resident mip chain"
+        );
         tail.validate()
     }
     pub(crate) fn validate_package(&self, package: &super::Package) -> Result<()> {
@@ -138,11 +148,7 @@ impl TexturePages {
             (1..=TAIL).contains(&w) && (1..=TAIL).contains(&h),
             "invalid texture tail extent"
         );
-        let length = std::iter::successors(Some([w, h]), |&[w, h]| {
-            (w != 1 || h != 1).then(|| [(w / 2).max(1), (h / 2).max(1)])
-        })
-        .map(|[w, h]| (w * h * 4) as usize)
-        .sum::<usize>();
+        let length = Self::mip_chain_bytes([w, h], false);
         ensure!(bytes.len() == 16 + length, "truncated texture mip tail");
         let end = 16 + (w * h * 4) as usize;
         let tex = Texture {
@@ -160,12 +166,8 @@ impl TexturePages {
             spec.extent.iter().all(|v| *v > 0 && *v <= 16384),
             "invalid virtual texture size"
         );
-        let tail = spec
-            .levels()
-            .last()
-            .map_or(spec.extent, |e| e.map(|v| (v / 2).max(1)));
         ensure!(
-            tail == [tex.width, tex.height],
+            spec.tail_extent() == [tex.width, tex.height],
             "texture tail extent mismatch"
         );
         Ok((tex, (spec.tile_count() > 0).then_some(spec)))

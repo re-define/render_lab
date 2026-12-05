@@ -12,6 +12,7 @@ pub mod physical;
 pub mod playback;
 pub mod pose;
 pub mod rig;
+mod sampling;
 pub mod sync;
 pub mod traits;
 pub mod vm;

@@ -27,10 +27,6 @@ pub struct LinearControl {
 }
 
 impl LinearControl {
-    pub fn is_engaged(self) -> bool {
-        self.engaged
-    }
-
     /// Traction authority in `[0, 1]` for a body with the given support and constant acceleration.
     pub(super) fn authority(self, body: &super::LinearBody) -> f32 {
         if body.support.is_some() || body.acceleration == glam::Vec3::ZERO {

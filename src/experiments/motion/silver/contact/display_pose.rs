@@ -35,14 +35,14 @@ struct EvalEnv<'a> {
 }
 
 impl SimulationSystem for DisplayPose {
-    fn order(&self) -> SystemOrder {
+    fn order(&self) -> SystemOrder<'_> {
         SystemOrder {
             key: Some(SETTING),
             after: &[CHARACTER_BODY],
         }
     }
 
-    fn access(&self) -> SystemAccess {
+    fn access(&self) -> SystemAccess<'_> {
         SystemAccess {
             name: "Character display pose graph",
             reads: &[

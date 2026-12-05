@@ -1,4 +1,4 @@
-use super::{Phase, SimulationData, SystemAccess, TransformTargets};
+use super::{Phase, SimulationData, SystemAccess, SystemAccessReport, TransformTargets};
 use crate::scene::World;
 use anyhow::{Result, bail, ensure};
 use std::{
@@ -9,7 +9,7 @@ use std::{
 #[derive(Default)]
 pub(super) struct Batch {
     pub ids: Vec<usize>,
-    pub access: Vec<SystemAccess>,
+    pub access: Vec<SystemAccessReport>,
     pub hazards: Vec<String>,
 }
 
@@ -19,7 +19,7 @@ pub(super) struct Plan {
 }
 
 pub(super) struct Reports {
-    pub groups: Vec<(Vec<SystemAccess>, usize)>,
+    pub groups: Vec<(Vec<SystemAccessReport>, usize)>,
     pub clock_hazards: Vec<String>,
 }
 
@@ -40,7 +40,7 @@ impl Plan {
         for (p, phase) in phases.iter().enumerate() {
             let mut parents = vec![BTreeSet::new(); phase.entries.len()];
             for (i, entry) in phase.entries.iter().enumerate() {
-                for &key in entry.order.after {
+                for &key in entry.order.after.iter() {
                     let Some(&(source, producer)) = keys.get(key) else {
                         bail!(
                             "{} depends on unknown simulation system '{key}'",
@@ -86,7 +86,7 @@ impl Plan {
             let mut writes = BTreeSet::new();
             let mut boundary = None;
             for id in ordered {
-                let access = phase.entries[id].access;
+                let access = phase.entries[id].access.view();
                 if access.scoped()
                     && let Some(input) = binding_input(&writes, access)
                 {
@@ -128,7 +128,7 @@ impl Plan {
                 groups.push((
                     phases[first..first + n]
                         .iter()
-                        .map(|p| p.entries[0].access)
+                        .map(|p| p.entries[0].access.clone())
                         .collect(),
                     first,
                 ));
@@ -143,8 +143,8 @@ impl Plan {
                 let target = self.phases[next][0].bindings.get(&0).map(Arc::as_ref);
                 for (i, left) in phases.iter().enumerate().take(next).skip(first) {
                     let left = &left.entries[0];
-                    for ((data, entity), hazard) in left.access.hazards(
-                        right.access,
+                    for ((data, entity), hazard) in left.access.view().hazards(
+                        right.access.view(),
                         self.phases[i][0].bindings.get(&0).map(Arc::as_ref),
                         target,
                     ) {
@@ -214,7 +214,7 @@ impl Segment {
         let scoped = ids
             .iter()
             .copied()
-            .filter(|&i| phase.entries[i].access.scoped())
+            .filter(|&i| phase.entries[i].access.view().scoped())
             .collect();
         let nodes = ids
             .into_iter()
@@ -244,7 +244,9 @@ impl Segment {
         for &id in &self.scoped {
             let entry = &phase.entries[id];
             // During preview a producer can still be responsible for creating the binding.
-            if pending_writes.is_some_and(|writes| binding_input(writes, entry.access).is_some()) {
+            if pending_writes
+                .is_some_and(|writes| binding_input(writes, entry.access.view()).is_some())
+            {
                 continue;
             }
             if let Some(targets) = entry.targets(world)? {
@@ -262,11 +264,11 @@ impl Segment {
         let mut levels = vec![0; phase.entries.len()];
         let mut groups = vec![Batch::default()];
         for (rank, (id, parents)) in self.nodes.iter().enumerate() {
-            let access = phase.entries[*id].access;
+            let access = phase.entries[*id].access.view();
             let mut level = parents.iter().map(|&j| levels[j] + 1).max().unwrap_or(0);
             let mut reasons = Vec::new();
             for (j, _) in &self.nodes[..rank] {
-                let prior = phase.entries[*j].access;
+                let prior = phase.entries[*j].access.view();
                 for ((data, entity), hazard) in prior.hazards(
                     access,
                     self.bindings.get(j).map(Arc::as_ref),
@@ -290,7 +292,11 @@ impl Segment {
         }
         for g in &mut groups {
             g.ids.sort_unstable();
-            g.access = g.ids.iter().map(|&i| phase.entries[i].access).collect();
+            g.access = g
+                .ids
+                .iter()
+                .map(|&i| phase.entries[i].access.clone())
+                .collect();
         }
         self.batches = groups;
     }

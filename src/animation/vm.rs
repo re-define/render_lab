@@ -1,7 +1,7 @@
 //! Two-phase UAF virtual machine (`IUpdate` -> `EvaluationPlan` -> `IEvaluate`) and TRS pose kernels.
 use super::{
     data_interface::{InjectedPose, MoverDataInterface, ParamValue, ParameterBag, SimLod},
-    graph::{LayerSource, Operation, PoseProgram, RotationLayer, compile_mask, find_clip},
+    graph::{LayerSource, Operation, PoseProgram, RotationLayer, compile_mask_into, find_clip},
     pose::TransformTRS,
     rig::{RigMap, RigPose},
     sync::SyncGroupTable,
@@ -11,35 +11,7 @@ use glam::Quat;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
-/// Sampled clip interpolation request emitted during `IUpdate`.
-#[derive(Clone, Copy, Debug)]
-pub struct SamplePair {
-    pub frame_a: usize,
-    pub frame_b: usize,
-    pub fraction: f32,
-}
-
-impl SamplePair {
-    pub fn from_frames(
-        frames: &Range<usize>,
-        seconds: f64,
-        hz: f32,
-        speed: f32,
-        sync_phase: Option<f32>,
-    ) -> Self {
-        let len = frames.len();
-        let phase = match sync_phase {
-            Some(norm) => f64::from(norm.rem_euclid(1.0)) * len as f64,
-            None => (seconds * f64::from(hz) * f64::from(speed)).rem_euclid(len as f64),
-        };
-        let i = (phase.floor() as usize).min(len - 1);
-        Self {
-            frame_a: frames.start + i,
-            frame_b: frames.start + (i + 1) % len,
-            fraction: phase.fract() as f32,
-        }
-    }
-}
+pub use super::sampling::SamplePair;
 
 #[derive(Clone, Debug)]
 pub enum ResolvedSource {
@@ -128,6 +100,8 @@ impl LayerPhases {
 #[derive(Default)]
 pub struct EvaluationPlan {
     pub tasks: Vec<EvalTask>,
+    masks: Vec<Vec<(usize, f32)>>,
+    blends: Vec<Vec<(ResolvedSource, usize, f32)>>,
 }
 
 /// Context passed to custom [`PoseOperator`] implementations during UAF `IEvaluate`.
@@ -294,7 +268,20 @@ impl PoseProgram {
     ) -> Result<()> {
         #[cfg(test)]
         let _timer = crate::cpu_probe::time("Display build evaluation plan");
-        plan.tasks.clear();
+        for task in plan.tasks.drain(..) {
+            match task {
+                EvalTask::MaskedOverlay { mut channels, .. }
+                | EvalTask::Additive(AdditiveTask { mut channels, .. }) => {
+                    channels.clear();
+                    plan.masks.push(channels);
+                }
+                EvalTask::BlendRun { mut layers, .. } => {
+                    layers.clear();
+                    plan.blends.push(layers);
+                }
+                _ => (),
+            }
+        }
         if phases.slots.len() > self.phase_slots {
             phases.slots.truncate(self.phase_slots);
         }
@@ -307,9 +294,11 @@ impl PoseProgram {
                     let w =
                         layer.resolve_weight(ctx.seconds, ctx.params, &self.defaults, ctx.mover);
                     if w > 0. {
+                        let mut channels = plan.masks.pop().unwrap_or_default();
+                        channels.extend(layer.channels.iter().map(|&(c, cw)| (c, cw * w)));
                         plan.tasks.push(EvalTask::MaskedOverlay {
                             source: self.resolve_layer_source(layer, phases, ctx),
-                            channels: layer.channels.iter().map(|&(c, cw)| (c, cw * w)).collect(),
+                            channels,
                         });
                     }
                 }
@@ -319,7 +308,7 @@ impl PoseProgram {
                     if lod == SimLod::Coarse {
                         continue;
                     }
-                    let mut active = Vec::with_capacity(layers.len());
+                    let mut active = plan.blends.pop().unwrap_or_default();
                     for (layer_idx, layer) in layers.iter().enumerate() {
                         let w = layer.resolve_weight(
                             ctx.seconds,
@@ -340,6 +329,8 @@ impl PoseProgram {
                             blend_slot: current_slot,
                             layers: active,
                         });
+                    } else {
+                        plan.blends.push(active);
                     }
                 }
                 Operation::Additive(add) => {
@@ -361,6 +352,8 @@ impl PoseProgram {
                             .sync_group
                             .as_deref()
                             .and_then(|g| ctx.sync_groups.phase(g));
+                        let mut channels = plan.masks.pop().unwrap_or_default();
+                        channels.extend_from_slice(&add.channels);
                         plan.tasks.push(EvalTask::Additive(AdditiveTask {
                             source: SamplePair::from_frames(
                                 &add.frames,
@@ -371,7 +364,7 @@ impl PoseProgram {
                             ),
                             reference_pose: add.frames.start + add.reference_frame,
                             scale,
-                            channels: add.channels.clone(),
+                            channels,
                         }));
                     }
                 }
@@ -379,7 +372,7 @@ impl PoseProgram {
                     if lod != SimLod::Coarse
                         && let Some(injected) = ctx.injections.get(slot)
                     {
-                        push_injection_task(&mut plan.tasks, injected, ctx)?;
+                        push_injection_task(plan, injected, ctx)?;
                     }
                 }
                 Operation::Inertialize => plan.tasks.push(EvalTask::Inertialize),
@@ -395,7 +388,7 @@ impl PoseProgram {
 }
 
 fn push_injection_task(
-    tasks: &mut Vec<EvalTask>,
+    plan: &mut EvaluationPlan,
     injected: &InjectedPose,
     ctx: &UpdateContext<'_>,
 ) -> Result<()> {
@@ -408,10 +401,11 @@ fn push_injection_task(
             sync_group,
         } => {
             let frames = find_clip(ctx.clips, clip)?;
-            let channels = compile_mask(mask, *weight, ctx.channels, false)?;
+            let mut channels = plan.masks.pop().unwrap_or_default();
+            compile_mask_into(&mut channels, mask, *weight, ctx.channels, false)?;
             if !channels.is_empty() {
                 let sync_phase = sync_group.as_deref().and_then(|g| ctx.sync_groups.phase(g));
-                tasks.push(EvalTask::MaskedOverlay {
+                plan.tasks.push(EvalTask::MaskedOverlay {
                     source: ResolvedSource::Single(SamplePair::from_frames(
                         &frames,
                         ctx.seconds,
@@ -421,6 +415,8 @@ fn push_injection_task(
                     )),
                     channels,
                 });
+            } else {
+                plan.masks.push(channels);
             }
         }
         InjectedPose::AdditiveClip {
@@ -435,14 +431,17 @@ fn push_injection_task(
                 *reference_frame < frames.len(),
                 "injected additive reference_frame out of bounds"
             );
-            let channels = compile_mask(mask, 1.0, ctx.channels, true)?;
+            let mut channels = plan.masks.pop().unwrap_or_default();
+            compile_mask_into(&mut channels, mask, 1.0, ctx.channels, true)?;
             if *weight > 0. && !channels.is_empty() {
-                tasks.push(EvalTask::Additive(AdditiveTask {
+                plan.tasks.push(EvalTask::Additive(AdditiveTask {
                     source: SamplePair::from_frames(&frames, ctx.seconds, ctx.hz, *speed, None),
                     reference_pose: frames.start + *reference_frame,
                     scale: (*weight).clamp(0., 1.),
                     channels,
                 }));
+            } else {
+                plan.masks.push(channels);
             }
         }
     }
@@ -485,7 +484,7 @@ pub fn sample_resolved_rotation(
     mut sample_rot: impl FnMut(usize, usize) -> Quat,
 ) -> Quat {
     let pair = |p: SamplePair, f: &mut dyn FnMut(usize, usize) -> Quat| {
-        f(p.frame_a, channel).slerp(f(p.frame_b, channel), p.fraction)
+        p.rotation(|frame| f(frame, channel))
     };
     match *source {
         ResolvedSource::Single(p) => pair(p, &mut sample_rot),
@@ -552,10 +551,8 @@ pub fn blend_rotation_layers(
                 );
                 for &(channel, weight) in &layer.channels {
                     let bone = rig.corrected[rig.source_slots[channel]];
-                    let q = *sampled[channel].get_or_insert_with(|| {
-                        sample_rot(pair.frame_a, channel)
-                            .slerp(sample_rot(pair.frame_b, channel), pair.fraction)
-                    });
+                    let q = *sampled[channel]
+                        .get_or_insert_with(|| pair.rotation(|frame| sample_rot(frame, channel)));
                     pose.local[bone].rotation = pose.local[bone]
                         .rotation
                         .slerp(map.rotation(channel, q), weight * *scale)
@@ -597,10 +594,7 @@ pub fn apply_additive_rotations(
         let bone = rig.corrected[rig.source_slots[channel]];
         let anim_q = map.rotation(
             channel,
-            sample_rot(task.source.frame_a, channel).slerp(
-                sample_rot(task.source.frame_b, channel),
-                task.source.fraction,
-            ),
+            task.source.rotation(|frame| sample_rot(frame, channel)),
         );
         let ref_q = map.rotation(channel, sample_rot(task.reference_pose, channel));
         let base = pose.local[bone];

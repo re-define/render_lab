@@ -208,6 +208,49 @@ impl SurfaceBuffers {
     }
 }
 
+/// Reuse visibility skinning, or pose the actual occlusion mesh for a shadow-only draw.
+pub(super) fn shadow_surface(
+    g: &mut FrameGraph,
+    s: &Snapshot,
+    inst: &RenderInstance,
+    id: MeshId,
+) -> Result<Option<SurfaceBuffers>> {
+    if id == inst.mesh
+        && let Some(surface) = g.geometry.skinned_surfaces.get(&inst.id)
+    {
+        return Ok(Some(*surface));
+    }
+    let mesh = &s.scene.meshes[&id].mesh;
+    let Some(palette) = inst.palette.as_ref().filter(|_| !mesh.joints.is_empty()) else {
+        return Ok(None);
+    };
+    let source = *g
+        .geometry
+        .meshes
+        .entry((id, 0))
+        .or_insert_with(|| s.scene.mesh_cache.import((id, 0), mesh, &mut g.graph));
+    let geometry = SurfaceGeometry {
+        instance_id: inst.id,
+        mesh_id: id,
+        mesh,
+        model: inst.model,
+        palette: Some(palette),
+        palette_root: inst.palette_root,
+        selected: None,
+        edges: None,
+        source_topology: true,
+    };
+    let (vertices, model) = geometry.current(g, source)?;
+    Ok(Some(SurfaceBuffers {
+        vertices: vertices.buffer,
+        faces: source.faces,
+        vertex_offset: vertices.vertex_offset,
+        vertex_count: vertices.vertex_count,
+        count: (mesh.indices.len() / 3).try_into()?,
+        model,
+    }))
+}
+
 impl VisibilityRenderer {
     pub(crate) fn posed_surfaces<'a>(
         &self,

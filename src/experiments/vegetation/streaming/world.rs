@@ -1,8 +1,8 @@
 use super::*;
-pub use crate::streaming::settings::MAX_WOODLAND_NPCS as MAX_NPCS;
+pub const MAX_NPCS: usize = 128;
 /// Resolved (pixel error, NPC count) for UI and headless launchers.
 pub fn woodland_defaults() -> Result<(f32, usize)> {
-    let forest = crate::streaming::settings::Settings::load()?.woodland;
+    let forest = Woodland::load()?;
     Ok((forest.pixel_error, forest.default_npcs))
 }
 
@@ -39,7 +39,7 @@ fn patrol_frame(i: usize) -> Mat4 {
 }
 
 fn build_woodland(mut w: World, pixel_error: f32) -> Result<World> {
-    let policy = crate::streaming::settings::Settings::load()?.woodland;
+    let policy = Woodland::load()?;
     let oak = 1;
     w.spawn(Entity {
         name: "Forest residency".into(),

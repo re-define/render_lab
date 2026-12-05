@@ -24,17 +24,6 @@ impl Random {
     }
 }
 
-pub(crate) fn empty() -> Mesh {
-    Mesh {
-        positions: vec![],
-        indices: vec![],
-        normals: vec![],
-        uv: vec![],
-        joints: vec![],
-        weights: vec![],
-    }
-}
-
 pub(crate) fn bone(bones: &mut Vec<PlantBone>, parent: Option<u16>, pivot: Vec3, bend: f32) -> u16 {
     let id = bones.len() as u16;
     bones.push(PlantBone {
@@ -93,7 +82,7 @@ pub(crate) fn tube(mesh: &mut Mesh, a: Anchor, b: Anchor, radius: [f32; 2], side
 
 pub(crate) fn grass(seed: u32) -> (Mesh, Vec<PlantBone>) {
     let mut rng = Random::new(seed);
-    let mut mesh = empty();
+    let mut mesh = Mesh::default();
     let mut bones = vec![];
     bone(&mut bones, None, Vec3::ZERO, 0.);
     for joint in 1..4 {

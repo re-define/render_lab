@@ -33,35 +33,8 @@ pub struct MaterialPrograms {
     pub(super) kernels: Vec<MaterialKernel>,
 }
 
-/// A material explicitly declares the color buffers its SPIR-V can write.
-#[derive(Clone, Copy)]
-pub struct MaterialCode {
-    pub display: &'static [u8],
-    pub linear: Option<&'static [u8]>,
-}
-impl MaterialCode {
-    pub(super) fn select(self, linear: bool, label: &str) -> Result<&'static [u8]> {
-        if linear {
-            self.linear
-                .ok_or_else(|| anyhow::anyhow!("{label} has no linear HDR material kernel"))
-        } else {
-            Ok(self.display)
-        }
-    }
-}
-impl From<&'static [u8]> for MaterialCode {
-    fn from(display: &'static [u8]) -> Self {
-        Self {
-            display,
-            linear: None,
-        }
-    }
-}
-impl<const N: usize> From<&'static [u8; N]> for MaterialCode {
-    fn from(bytes: &'static [u8; N]) -> Self {
-        bytes.as_slice().into()
-    }
-}
+/// A visibility-resolve compute kernel writing linear RGBA32F at binding 6.
+pub type MaterialCode = &'static [u8];
 macro_rules! spirv {
     ($name:literal) => {
         include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".spv"))
@@ -69,20 +42,7 @@ macro_rules! spirv {
 }
 pub(crate) use spirv;
 
-macro_rules! material_code {
-    ($name:literal) => {
-        $crate::render::MaterialCode {
-            display: $crate::render::spirv!($name),
-            linear: Some(include_bytes!(concat!(
-                env!("OUT_DIR"),
-                "/",
-                $name,
-                ".linear.spv"
-            ))),
-        }
-    };
-}
-pub(crate) use material_code;
+pub(crate) use spirv as material_code;
 
 #[derive(Clone)]
 pub(super) struct MaterialKernel {
@@ -118,8 +78,7 @@ impl MaterialPrograms {
     pub(crate) fn prewarm_shaders(&self, shaders: &mut Vec<Shader>) {
         for kernel in &self.kernels {
             for code in std::iter::once(kernel.shader).chain(kernel.scene_lit) {
-                shaders.push(Shader::Compute(code.display));
-                shaders.extend(code.linear.map(Shader::Compute));
+                shaders.push(Shader::Compute(code));
             }
         }
     }
@@ -132,12 +91,8 @@ impl MaterialPrograms {
     }
     /// Returns the stable identifier to store in Material::shading. The GPU bin number
     /// belongs to this registry and is never serialized into the scene.
-    pub fn register(
-        &mut self,
-        name: &'static str,
-        spirv: impl Into<MaterialCode>,
-    ) -> Result<Shading> {
-        self.register_kernel(name, spirv.into(), None, &[])
+    pub fn register(&mut self, name: &'static str, spirv: MaterialCode) -> Result<Shading> {
+        self.register_kernel(name, spirv, None, &[])
     }
 
     pub(crate) fn register_scene_lit(
@@ -152,7 +107,7 @@ impl MaterialPrograms {
     pub fn register_lighting(
         &mut self,
         name: &'static str,
-        shader: impl Into<MaterialCode>,
+        shader: MaterialCode,
         inputs: &'static [LightingInput],
     ) -> Result<Shading> {
         ensure!(
@@ -162,7 +117,7 @@ impl MaterialPrograms {
                 .all(|(i, input)| !inputs[..i].contains(input)),
             "duplicate lighting input for {name}"
         );
-        self.register_kernel(name, shader.into(), None, inputs)
+        self.register_kernel(name, shader, None, inputs)
     }
 
     pub(crate) fn lighting(&self) -> impl Iterator<Item = (u32, &str, &[LightingInput], bool)> {
@@ -191,10 +146,7 @@ impl MaterialPrograms {
             !name.trim().is_empty() && !self.kernels.iter().any(|k| k.label == name),
             "duplicate or empty shading program name"
         );
-        for spirv in std::iter::once(shader)
-            .chain(scene_lit)
-            .flat_map(|s| std::iter::once(s.display).chain(s.linear))
-        {
+        for spirv in std::iter::once(shader).chain(scene_lit) {
             crate::rdg::validate_material_spirv(spirv)?;
         }
         let id = Shading::Custom(name.into());
@@ -228,6 +180,5 @@ pub(in crate::render) fn prewarm(shaders: &mut Vec<crate::rdg::Shader>) {
         Shader::Compute(spirv!("allocate.comp")),
         Shader::Compute(spirv!("scatter.comp")),
         Shader::Compute(spirv!("classify.comp")),
-        Shader::Compute(spirv!("classify_hdr.comp")),
     ]);
 }

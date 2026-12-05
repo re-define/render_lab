@@ -4,7 +4,7 @@
 
 Silver Wolf 把目标前进、侧移与转向转换为角色朝向坐标系中的速度。平移响应使用临界阻尼解，同时得到位移、速度和加速度；转弯轨迹将短步局部位移转进当前朝向。构造查询时预测未来 3 个时间点，数据库内的特征是 24 维。树索引使用 6 维投影下界剪枝，保留的候选仍按完整特征代价打分。可用扫描模式作为对照。动作素材采用 30 Hz 采样，模拟时钟默认 60 Hz。[轨迹预测](../../src/experiments/motion/silver/locomotion.rs) · [匹配与剪枝](../../src/experiments/motion/silver/search.rs) · [采样定义](../../src/experiments/motion/silver.rs)
 
-控制器与预测器共用这套速度响应。项目配置中 `silver_drive_rate_per_s`、`silver_brake_rate_per_s`、`silver_turn_rate_per_s` 分别控制移动、制动与偏航收敛速度。改变素材帧率、特征定义或预测时点会改变数据库的含义，需要重新准备匹配数据。每个动作的起跳、落地与手掌接触窗口由角色动作档描述。[动画配置](../../config/animation.json) · [素材档](../../assets/motion/character-profile.json)
+控制器与预测器共用这套速度响应。项目配置中 `drive_rate_per_s`、`brake_rate_per_s`、`turn_rate_per_s` 分别控制移动、制动与偏航收敛速度。改变素材帧率、特征定义或预测时点会改变数据库的含义，需要重新准备匹配数据。每个动作的起跳、落地与手掌接触窗口由角色动作档描述。[Silver 运动配置](../../config/silver-motion.json) · [素材档](../../assets/motion/character-profile.json)
 
 惯性化的 `inertial_decay_per_s` 以 1/s 控制姿态差和速度差衰减，`inertial_horizon_s` 以秒指定停止应用过渡的时刻。可走坡度的 `walkable_normal_y` 是表面法线在竖直方向的分量，等于最大坡角的余弦。普通刚体的 `linear_wall_friction` 和 `linear_support_friction` 均为无量纲库仑系数。角色另有自身的牵引、墙面和着地摩擦。[动画参数](../../config/animation.json) · [运动参数](../../config/movement.json)
 
@@ -16,7 +16,7 @@ Silver Wolf 把目标前进、侧移与转向转换为角色朝向坐标系中�
 | --- | --- | --- |
 | 碰撞候选 | `CollisionWorld` 以盒体当前和上步的包围盒并集构建或更新 BVH。在角色父坐标系中查询附近候选，按实体 ID 返回。支撑面在盒子的六个面中选择最朝上的一面，再应用可走坡度。 | 支撑与胶囊使用父坐标系的 Y 轴。经过倾斜父级、缩放或移动支撑时，应测试该坐标系下的重力、阈值与载体速度。[世界查询](../../src/physics/world.rs) · [支撑面](../../src/physics/support.rs) |
 | 根动力学 | 角色将冲量写入线动量，起跳由质量和起跳冲量决定；求解器处理重力、载体速度、墙面滑移和着地响应。胶囊扫掠会处理旋转盒和初始重叠。 | 在平地、初速为零且无其他约束时，跃起高度可用 `(J/m)²/(2g)` 验算。当前默认数值约为 0.42 m。改变质量后，如需同样的跳高，起跳冲量也要按比例改变。[根求解](../../src/movement/character/solve.rs) · [胶囊扫掠](../../src/physics/sweep.rs) |
-| 线性与角运动 | 平动以动量积分，可在支撑面加入恢复系数；角运动用当前姿态把惯性矩从局部变换到世界，并用旋转中点估计更新姿态。显式偏心冲量可以同时改变线动量与角动量。 | 时间积分有数值误差。滑道可见方块的视觉外形与胶囊碰撞代理存在差异，接触不能自动产生完整刚体堆叠。[线性接触](../../src/movement/linear/collide.rs) · [角运动](../../src/physics/angular.rs) |
+| 线性与角运动 | 平动以动量积分，可在支撑面加入恢复系数；角运动用当前姿态把惯性矩从局部变换到世界，并用旋转中点估计更新姿态。动态刚体双体接触与角色-刚体盒体碰撞均按接触力臂自动施加偏心角冲量，也支持显式偏心冲量。 | 时间积分有数值误差；滑道道具的碰撞代理与视觉网格存在简化，目前仍缺少多点接触流形与密集刚体堆叠求解。[线性接触](../../src/movement/linear/collide.rs) · [双体接触](../../src/movement/linear/pairs.rs) · [角运动](../../src/physics/angular.rs) |
 | 人群 | 广场巡逻读取上一子步邻居快照，依据预计最近接近时间调整侧移与朝向；根求解后按稳定顺序推离竖直相交的胶囊，位移按双方质量分配。 | 稀疏分布能减少候选对数；大量角色聚集在同一网格时仍可能接近平方复杂度。单轮分离后可能残留重叠。[避让](../../src/experiments/motion/silver/contact/traversal/steering.rs) · [分离](../../src/physics/crowd.rs) |
 | 二连杆 XPBD | 根节点跟随已采样姿态，另两个节点使用质量和柔度向目标收敛；定长、屈曲范围、躯干、附近盒和支撑面参与投影。步末由位置差恢复速度，动画层将结果写回骨骼。 | 项目配置控制每秒子步频率与每子步迭代数。增加两者会提高 CPU 成本，影响只在节点启用时发生。肢体层不会向角色根回传等量反冲。[约束求解](../../src/physics/articulation.rs) · [骨骼回写](../../src/animation/physical.rs) · [物理配置](../../config/physics.json) |
 
@@ -59,10 +59,15 @@ cargo test --locked --lib walks_loads_plate_and_touches_with_the_skinned_vertex
 
 - **角色碰撞查询随场景密度上升。** 人数扩大十倍时，每步收集的候选盒从 55.25 增至 3,279.48，`CollisionWorld::near` 所占根求解函数时间从约 38% 升至 64%。这个函数包括 BVH 查询、过滤、将候选盒变换到角色父坐标系、上步支撑面追踪和按 ID 排序。本轮未分别计时 BVH 遍历、候选坐标转换、结果 Vec 分配与排序，0.630 worker-ms 只能归给整个查询。要定位下一步，可记录访问节点数、跨父级候选数、Vec 容量增长次数并分别计时。[根查询](../../src/movement/character/solve.rs) · [候选转换](../../src/physics/world.rs)
 - **粗档降低显示成本，保留根求解和基础采样。** 全精度改为全粗档后，显示系统墙钟下降 53%，整个子步下降 17%。全精度足部 IK 每步累计 0.311 worker-ms；开场相机只有 1 次，约 0.002 worker-ms。开场基础姿态采样为 0.134 worker-ms，其中动作近邻搜索仅 3.88 次、约 0.015 worker-ms。下一步可验证粗档是否能延后未发布子步的部分骨骼采样，同时保持接触事件、根轨迹和升档速度连续。[动作采样](../../src/experiments/motion/silver/playback.rs) · [显示求值与半速发布](../../src/experiments/motion/silver/contact/display_pose.rs)
-- **整帧轨迹提供另一种口径。** 已有 `target/citadel-benchmark/bindings/160/profile.json` 的索引 32–127、共 96 帧，在 1280×720、外层 `dt=1/30 s` 下，每帧 Mover、显示和意图分别为 0.879、0.420 和 0.374 ms。该记录含模拟与渲染并行时的调度开销；对照这里的结果时还需考虑一个外层更新通常覆盖两个固定子步。[整帧记录复现](../citadel-benchmark.md)
+- **整帧轨迹提供另一种口径。** 已有 `target/citadel-benchmark/bindings/profile.json` 的索引 32–127、共 96 帧，在 1280×720、外层 `dt=1/30 s` 下，每帧 Mover、显示和意图分别为 0.879、0.420 和 0.374 ms。该记录含模拟与渲染并行时的调度开销；对照这里的结果时还需考虑一个外层更新通常覆盖两个固定子步。[整帧记录复现](../citadel-benchmark.md)
 
 ```powershell
 $env:CITADEL_CPU_DETAIL = '1'
 cargo test --release --locked --lib citadel_cpu_simulation_profile -- --ignored --nocapture --test-threads=1
 Remove-Item Env:CITADEL_CPU_DETAIL
 ```
+
+场景动画轨道与角色姿态图共用关键帧区间和四元数插值。glTF 轨道按时间戳定位，角色动作库按采样频率和同步相位定位。轨道播放器分批复用关节姿态暂存区，可写关节由调度绑定声明；变形权重、片段事件、状态机和姿态图的程序节点各按自身语义执行。[采样](../../src/animation/sampling.rs) · [轨道播放](../../src/animation/playback.rs) · [姿态图](../../src/animation/vm.rs)
+
+
+角色移动、线性刚体和通用查询各自保留时间步与运动历史。多个发布者得到相同包围盒序列时共用空间索引。包围盒发生变化时，索引先 refit，再按包围盒面积增长决定是否重建。人群邻居查询可复用调用方的结果缓冲，XPBD 与布娃娃在接触迭代中复用碰撞盒的世界变换及逆矩阵。[碰撞发布](../../src/physics/world.rs) · [包围盒索引](../../src/physics/collision.rs) · [人群查询](../../src/physics/crowd.rs) · [接触盒](../../src/physics/articulation.rs)

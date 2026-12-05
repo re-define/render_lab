@@ -251,7 +251,7 @@ pub(super) fn add_limestone(world: &mut World) -> Result<()> {
     install_limestone(world, &rocks, Shading::Pbr)
 }
 fn install_limestone(world: &mut World, rocks: &[Pillar], shader: Shading) -> Result<()> {
-    let mut stone = generate::empty();
+    let mut stone = Mesh::default();
     for rock in rocks {
         rock.append(&mut stone);
     }

@@ -36,7 +36,6 @@ pub(super) fn build(s: &Snapshot, technique: &Restir, cfg: Settings) -> Result<F
         s,
         surfaces,
         layer,
-        false,
         technique.uses_shadow_rays(),
         |_, _, _, _| Ok(()),
     )
@@ -236,7 +235,6 @@ pub(super) fn receivers(
             0
         },
     );
-    g.prefer_local_buffer(history);
     let indices = if let Some(samples) = motion {
         let indices = pixel_buffer(g, "Validated previous pixel indices", 4);
         let mut bindings = vec![

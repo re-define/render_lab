@@ -2,9 +2,6 @@
 #extension GL_EXT_buffer_reference2 : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 #define LIGHTING_MATERIAL
-#ifndef LDR_OUTPUT
-#define HDR_OUTPUT
-#endif
 #define RESOLVE_BINDING_BYTES 56
 #include "resolve.glsl"
 #include "restir_types.glsl"

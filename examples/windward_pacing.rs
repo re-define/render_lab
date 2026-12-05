@@ -164,11 +164,11 @@ fn main() -> Result<()> {
         let mut record = serde_json::json!({"kind":"frame","tick":p.tick_id,"snapshot":p.snapshot_id,"submission":p.submission_id,
             "retired_ms":f.completed.duration_since(origin).as_secs_f64()*1000.,"gpu_ms":p.gpu_span_ms,
             "extract_ms":p.extract_ms,"latency_ms":p.tick_to_completion_ms,"build_ms":p.build_ms,"compile_ms":p.compile_ms,"plan_hit":p.rdg_template_hit,"main_ms":p.main_ms,
-            "render_queue_ms":p.render_queue_ms,"rhi_queue_ms":p.rhi_queue_ms,"rhi_prepare_ms":p.rhi_prepare_ms,
+            "render_queue_ms":p.render_queue_ms,"rhi_queue_ms":p.rhi_queue_ms,"rhi_prepare_ms":p.preparation.rhi_prepare_ms,
             "rhi_detail_ms":{
-                "queue_plan":p.rhi_queue_plan_ms, "transient_plan":p.rhi_transient_plan_ms,
-                "resources":p.rhi_resources_ms, "slot_setup":p.rhi_slot_setup_ms,
-                "materialize":p.rhi_materialize_ms, "addresses":p.rhi_addresses_ms, "pass_setup":p.rhi_pass_setup_ms
+                "queue_plan":p.preparation.rhi_queue_plan_ms, "transient_plan":p.preparation.rhi_transient_plan_ms,
+                "resources":p.preparation.rhi_resources_ms, "slot_setup":p.preparation.rhi_slot_setup_ms,
+                "materialize":p.preparation.rhi_materialize_ms, "addresses":p.preparation.rhi_addresses_ms, "pass_setup":p.preparation.rhi_pass_setup_ms
             },
             "physical_queues":p.physical_queues, "queue_limit":p.physical_queue_limit,
             "acquire_ms":p.acquire_ms,"record_ms":p.record_ms,"submit_ms":p.submit_ms,"present_ms":p.present_ms,
@@ -190,8 +190,8 @@ fn main() -> Result<()> {
         record["surface_create_ms"] = serde_json::json!(p.surface_create_ms);
         record["pipeline_creations"] = serde_json::json!(p.pipeline_creations);
         record["pipeline_create_ms"] = serde_json::json!(p.pipeline_create_ms);
-        if !p.rhi_buffer_preparation.is_empty() {
-            record["rhi_buffers"] = serde_json::json!(p.rhi_buffer_preparation);
+        if !p.preparation.rhi_buffer_preparation.is_empty() {
+            record["rhi_buffers"] = serde_json::json!(p.preparation.rhi_buffer_preparation);
         }
         if profile_passes {
             let mut timings = std::collections::BTreeMap::<&str, f64>::new();
@@ -201,8 +201,9 @@ fn main() -> Result<()> {
             record["gpu_pass_ms"] = serde_json::json!(timings);
             record["counters"] = serde_json::json!(f.counters);
         }
-        if !p.rhi_slow_resources_ms.is_empty() {
-            record["rhi_slow_resources_ms"] = serde_json::json!(p.rhi_slow_resources_ms);
+        if !p.preparation.rhi_slow_resources_ms.is_empty() {
+            record["rhi_slow_resources_ms"] =
+                serde_json::json!(p.preparation.rhi_slow_resources_ms);
         }
         records.push(record);
     };
@@ -263,7 +264,7 @@ fn main() -> Result<()> {
         if submitted {
             let simulation=engine.schedule.tick_profile().zip(engine.schedule.system_profile()).map(|(tick,systems)|{
                 let ms=|d:Duration|d.as_secs_f64()*1000.;
-                let per_system:std::collections::BTreeMap<_,_>=systems.iter().map(|(&name,&d)|(name,ms(d))).collect();
+                let per_system:std::collections::BTreeMap<_,_>=systems.iter().map(|(name,&d)|(name.clone(),ms(d))).collect();
                 (per_system,serde_json::json!({"binding":ms(tick.binding),"evaluate":ms(tick.evaluate),
                     "commit":ms(tick.commit),"capture_undo":ms(tick.capture_undo),"rollback":ms(tick.rollback)}))
             });

@@ -16,7 +16,6 @@ impl AccessHistory {
         access: Access,
         queue: Queue,
         image: bool,
-        range: Option<ImageRange>,
     ) -> Option<Barrier> {
         let current = (access, Some(queue));
         let seen = self.uses.contains(&current);
@@ -35,7 +34,6 @@ impl AccessHistory {
                 resource,
                 from,
                 to: access,
-                range,
                 discard: false,
             }
         });
@@ -47,36 +45,6 @@ impl AccessHistory {
         }
         barrier
     }
-}
-
-fn push_coalesced_image_barrier(
-    barriers: &mut Vec<Barrier>,
-    mut incoming: Barrier,
-    full_desc: Option<ImageDesc>,
-) {
-    loop {
-        let merged = barriers.iter().position(|b| {
-            b.resource == incoming.resource
-                && b.from == incoming.from
-                && b.to == incoming.to
-                && b.discard == incoming.discard
-                && b.range
-                    .zip(incoming.range)
-                    .and_then(|(x, y)| x.coalesce(y))
-                    .is_some()
-        });
-        let Some(idx) = merged else {
-            break;
-        };
-        let prev = barriers.remove(idx);
-        incoming.range = prev.range.unwrap().coalesce(incoming.range.unwrap());
-    }
-    if let (Some(r), Some(desc)) = (incoming.range, full_desc)
-        && r == ImageRange::full(desc)
-    {
-        incoming.range = None;
-    }
-    barriers.push(incoming);
 }
 
 pub struct Plan {
@@ -102,7 +70,6 @@ pub(crate) struct ImageUsage {
     pub copy_destination: bool,
     pub storage: bool,
     pub descriptor_sampled: bool,
-    pub descriptor_storage: bool,
 }
 
 impl Plan {
@@ -120,22 +87,7 @@ impl Graph {
         self.compile_with(None)
     }
 
-    pub(super) fn compile_with(self, compiler: Option<&mut Compiler>) -> Result<Plan> {
-        let use_cache = !self.subranges.split.is_empty()
-            && std::env::var_os("RENDER_LAB_RDG_RANGE_CACHE").is_some_and(|v| v == "1");
-        self.compile_plan(use_cache.then_some(&range_cache::CACHE), compiler)
-    }
-
-    #[cfg(test)]
-    pub(super) fn compile_with_ranges(self, cache: Option<&range_cache::Cache>) -> Result<Plan> {
-        self.compile_plan(cache, None)
-    }
-
-    fn compile_plan(
-        self,
-        cache: Option<&range_cache::Cache>,
-        mut compiler: Option<&mut Compiler>,
-    ) -> Result<Plan> {
+    pub(super) fn compile_with(self, mut compiler: Option<&mut Compiler>) -> Result<Plan> {
         let started = std::time::Instant::now();
         ensure!(
             self.extent
@@ -174,13 +126,6 @@ impl Graph {
                 "missing imported buffer copy"
             );
         }
-        for &r in self.retained_capacity.keys() {
-            ensure!(
-                self.host_readable_buffer(r) && !self.addresses.contains_key(&r),
-                "retained capacity requires an ordinary frame buffer (resource {})",
-                r.0
-            );
-        }
         let mut defined = self
             .resources
             .iter()
@@ -198,7 +143,7 @@ impl Graph {
             defined[r.0] = true;
         }
         for refs in self.addresses.values() {
-            for e in refs {
+            for e in &refs.entries {
                 ensure!(
                     matches!(
                         self.resources.get(e.resource.0),
@@ -209,7 +154,7 @@ impl Graph {
                 );
             }
         }
-        for (idx, (_, s)) in self.resources.iter().enumerate() {
+        for (_, s) in &self.resources {
             match s {
                 Storage::Buffer { bytes, initial } => {
                     ensure!(
@@ -219,26 +164,8 @@ impl Graph {
                 }
                 Storage::Image(desc) => {
                     ensure!(
-                        desc.extent.iter().all(|&d| d > 0)
-                            && desc.mip_levels > 0
-                            && desc.mip_levels <= desc.max_mips()
-                            && desc.array_layers > 0,
-                        "invalid image dimensions or mip/layer count"
-                    );
-                }
-                Storage::ImageView { parent, range } => {
-                    ensure!(
-                        parent.0 < idx,
-                        "image view must reference an earlier parent image"
-                    );
-                    let parent_desc = self
-                        .resources
-                        .get(parent.0)
-                        .and_then(|(_, ps)| ps.image(self.extent))
-                        .context("image view parent must be a root image")?;
-                    ensure!(
-                        range.in_bounds(parent_desc),
-                        "image view subresource range out of bounds"
+                        desc.extent.iter().all(|&d| d > 0),
+                        "invalid image dimensions"
                     );
                 }
                 _ => {}
@@ -252,9 +179,7 @@ impl Graph {
                 self.validate_pass(p, uses, &defined, &mut tlas)?;
                 for &(r, a) in uses {
                     if a.writes() {
-                        let root = self.root_resource(r);
                         defined[r.0] = true;
-                        defined[root.0] = true;
                     }
                 }
             }
@@ -278,47 +203,27 @@ impl Graph {
         let mut image_usage = vec![ImageUsage::default(); self.resources.len()];
         for uses in &pass_uses {
             for &(handle, a) in uses {
-                if let Some(desc) = self.image_desc(handle) {
-                    let root = self.root_resource(handle);
-                    let is_storage_desc = matches!(
-                        a,
-                        Access::ImageRead | Access::ImageWrite | Access::ImageReadWrite
-                    );
-                    if is_storage_desc {
-                        ensure!(
-                            desc.mip_levels == 1,
-                            "storage image binding '{}' requires a single mip level; use Graph::image_view",
-                            self.resources[handle.0].0
-                        );
-                    }
+                if self.image_desc(handle).is_some() {
                     image_usage[handle.0].descriptor_sampled |= a == Access::ComputeSample;
-                    image_usage[handle.0].descriptor_storage |= is_storage_desc;
-                    ensure!(
-                        !(image_usage[handle.0].descriptor_sampled
-                            && image_usage[handle.0].descriptor_storage),
-                        "image handle '{}' cannot be bound as both sampled and storage descriptor; use separate image_views",
-                        self.resources[handle.0].0
-                    );
-                    image_usage[root.0].sampled |=
+                    image_usage[handle.0].sampled |=
                         matches!(a, Access::ComputeSample | Access::SdkImageRead);
-                    image_usage[root.0].copy_source |= a == Access::CopySrc;
-                    image_usage[root.0].color_attachment |=
+                    image_usage[handle.0].copy_source |= a == Access::CopySrc;
+                    image_usage[handle.0].color_attachment |=
                         matches!(a, Access::ColorClear | Access::ColorLoad);
-                    image_usage[root.0].copy_destination |=
+                    image_usage[handle.0].copy_destination |=
                         matches!(a, Access::CopyDst | Access::SdkImageWrite);
-                    image_usage[root.0].storage |= a == Access::SdkImageWrite || is_storage_desc;
+                    image_usage[handle.0].storage |= a == Access::SdkImageWrite;
                 }
             }
         }
-        let expanded = range_cache::expand(&self, &pass_uses, cache);
+        let expanded =
+            (!self.subranges.split.is_empty()).then(|| ranges::Expansion::build(&self, &pass_uses));
         let unpartitioned;
-        let no_ranges;
-        let (physical, track_ranges, track_uses) = match expanded.as_deref() {
-            Some(ranges) => (&ranges.physical, &ranges.track_ranges, &ranges.uses),
+        let (physical, track_uses) = match expanded.as_ref() {
+            Some(ranges) => (&ranges.physical, &ranges.uses),
             None => {
                 unpartitioned = (0..self.resources.len()).map(Resource).collect();
-                no_ranges = vec![None; self.resources.len()];
-                (&unpartitioned, &no_ranges, &pass_uses)
+                (&unpartitioned, &pass_uses)
             }
         };
         let mut deps = vec![BTreeSet::new(); self.passes.len()];
@@ -471,26 +376,20 @@ impl Graph {
                         _ => layout_owner[track.0] = Some((a, i)),
                     }
                 }
-                if let Some(barrier) = history[track.0].dependency(
-                    r,
-                    a,
-                    self.passes[i].queue,
-                    image,
-                    track_ranges[track.0],
-                ) {
+                if let Some(barrier) =
+                    history[track.0].dependency(r, a, self.passes[i].queue, image)
+                {
                     if !image
                         && self.split_buffer(r)
-                        && let Some(same) = barriers.iter_mut().find(|b: &&mut Barrier| {
-                            b.resource == r && b.to == a && b.range.is_none()
-                        })
+                        && let Some(same) = barriers
+                            .iter_mut()
+                            .find(|b: &&mut Barrier| b.resource == r && b.to == a)
                     {
                         for prior in barrier.from {
                             if !same.from.contains(&prior) {
                                 same.from.push(prior);
                             }
                         }
-                    } else if image && barrier.range.is_some() {
-                        push_coalesced_image_barrier(&mut barriers, barrier, self.image_desc(r));
                     } else {
                         barriers.push(barrier);
                     }

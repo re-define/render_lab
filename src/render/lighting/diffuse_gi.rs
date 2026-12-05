@@ -139,9 +139,7 @@ fn build(
     let mut history = |name: &str, bytes: usize| {
         let mut hash = DefaultHasher::new();
         (name, key, signature, mode).hash(&mut hash);
-        let id = g.history_buffer(name, hash.finish(), bytes);
-        g.prefer_local_buffer(id);
-        id
+        g.history_buffer(name, hash.finish(), bytes)
     };
     let cache = history("GI-1.2 world radiance cells", CELLS as usize * 112);
     let old = history("GI-1.2 reprojected probes", probes as usize * 48);

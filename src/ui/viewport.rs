@@ -102,7 +102,7 @@ impl Viewport {
                 1,
                 owner as _,
                 std::ptr::null_mut(),
-                GetModuleHandleW(std::ptr::null()),
+                module,
                 std::ptr::null(),
             );
             ensure!(

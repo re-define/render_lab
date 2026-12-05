@@ -39,7 +39,7 @@ impl Residency {
                 .regions
                 .as_ref()
                 .is_some_and(|i| Arc::ptr_eq(i, &self.index))
-                && world.region_live.contains_key(&root)
+                && world.partition.live.contains_key(&root)
                 && world.entities.contains_key(&id),
             "placement is not active"
         );
@@ -60,7 +60,7 @@ pub struct WeakPlacement {
 }
 impl WeakPlacement {
     pub fn resolve(self, world: &World) -> Option<Id> {
-        (world.region_live.get(&self.root)?.birth == self.birth
+        (world.partition.live.get(&self.root)?.birth == self.birth
             && world.entities.contains_key(&self.id))
         .then_some(self.id)
     }
@@ -68,29 +68,31 @@ impl WeakPlacement {
 impl World {
     pub fn register_prefab_references(&mut self, hook: PrefabReferences) {
         if !self
+            .partition
             .prefab_references
             .iter()
             .any(|h| std::ptr::fn_addr_eq(*h, hook))
         {
-            self.prefab_references.push(hook);
+            self.partition.prefab_references.push(hook);
         }
     }
     /// Currently active members in authored slot order, excluding the root.
     pub fn placement_members(&self, root: Id) -> impl Iterator<Item = Id> + '_ {
-        self.region_live
+        self.partition
+            .live
             .get(&root)
             .into_iter()
             .flat_map(|row| row.members.iter().map(|(id, _)| *id))
     }
     pub fn weak_placement(&self, id: Id) -> Option<WeakPlacement> {
         let root = owner(id).unwrap_or(id);
-        let birth = self.region_live.get(&root)?.birth;
+        let birth = self.partition.live.get(&root)?.birth;
         self.entities
             .contains_key(&id)
             .then_some(WeakPlacement { id, root, birth })
     }
     pub(in crate::scene) fn region_owned_row(&self, id: Id) -> bool {
-        self.region_live.contains_key(&owner(id).unwrap_or(id))
+        self.partition.live.contains_key(&owner(id).unwrap_or(id))
     }
 }
 
@@ -222,12 +224,17 @@ impl WorldIndex {
         let Some(templates) = self.prefabs.get(&prototype) else {
             return Ok((entity, original, Vec::new()));
         };
-        resolve(&mut entity, root, templates.len(), &world.prefab_references)?;
+        resolve(
+            &mut entity,
+            root,
+            templates.len(),
+            &world.partition.prefab_references,
+        )?;
         resolve(
             &mut original,
             root,
             templates.len(),
-            &world.prefab_references,
+            &world.partition.prefab_references,
         )?;
         let delta = world
             .region_changes
@@ -264,7 +271,7 @@ impl WorldIndex {
                 &mut baseline,
                 root,
                 templates.len(),
-                &world.prefab_references,
+                &world.partition.prefab_references,
             )?;
             baseline.parent.get_or_insert(root);
             origin::shift_track_keys(&mut baseline, template_shift, |id| id == root);

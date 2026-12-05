@@ -44,6 +44,7 @@ pub(super) struct Gpu {
     pub name: String,
     pub stream_adapter: Option<[u8; 8]>,
     pub checkpoints: bool,
+    pub memory_budget: bool,
     pub display_timing: bool,
     pub explicit_queue_count: bool,
     pub memory: vk::PhysicalDeviceMemoryProperties,
@@ -65,6 +66,7 @@ pub(super) struct Gpu {
 
 impl Drop for Gpu {
     fn drop(&mut self) {
+        self.allocator.get_mut().unwrap().trim_standby(&self.dev, 0);
         self.pipeline_cache.flush_and_destroy(&self.dev);
     }
 }
@@ -94,10 +96,6 @@ impl Gpu {
             .extent
             .iter()
             .any(|&d| d == 0 || d > self.limits.max_image_dimension_2d)
-            || desc.array_layers == 0
-            || desc.array_layers > self.limits.max_image_array_layers
-            || desc.mip_levels == 0
-            || desc.mip_levels > desc.max_mips()
         {
             return None;
         }
@@ -105,7 +103,8 @@ impl Gpu {
         if let Some(&cached) = self.image_req_cache.lock().unwrap().get(&key) {
             return cached;
         }
-        let create = Image::create_info(desc, usage);
+        let mut create = Image::create_info(desc, usage);
+        create.flags |= vk::ImageCreateFlags::ALIAS;
         let mut dedicated = vk::MemoryDedicatedRequirements::default();
         let mut out = vk::MemoryRequirements2::builder().push_next(&mut dedicated);
         unsafe {
@@ -134,7 +133,7 @@ impl Gpu {
         self.image_req_cache.lock().unwrap().insert(key, resolved);
         resolved
     }
-    pub fn open(request_display_timing: bool) -> Result<Arc<Self>> {
+    pub fn open(request_display_timing: bool, config: crate::config::Rhi) -> Result<Arc<Self>> {
         let direct_storage = match std::env::var("RENDER_LAB_STREAM_IO").as_deref() {
             Err(std::env::VarError::NotPresent) | Ok("portable") => false,
             Ok("directstorage") => true,
@@ -393,6 +392,10 @@ impl Gpu {
                         }
                     }
                 }
+                let memory_budget = supported(vk::EXT_MEMORY_BUDGET_EXTENSION.name);
+                if memory_budget {
+                    exts.push(vk::EXT_MEMORY_BUDGET_EXTENSION.name.as_ptr());
+                }
                 let clock = [
                     vk::KHR_CALIBRATED_TIMESTAMPS_EXTENSION.name,
                     vk::EXT_CALIBRATED_TIMESTAMPS_EXTENSION.name,
@@ -503,11 +506,12 @@ impl Gpu {
                 return Ok(Arc::new(Self {
                     dev,
                     queues,
-                    allocator: Default::default(),
+                    allocator: std::sync::Mutex::new(Allocator::new(config)),
                     image_req_cache: Default::default(),
                     physical: pd,
                     family: family as u32,
                     stream_adapter,
+                    memory_budget,
                     checkpoints,
                     display_timing,
                     name: props.device_name.to_string(),
@@ -546,7 +550,6 @@ pub(super) struct Buffer {
     pub(super) class: Class,
     pub prefer_local: bool,
     pub prefer_host_cached: bool,
-    pub(super) retain_on_gap: bool,
     pub address: u64,
     pub table: Option<crate::rdg::rows::Rows>,
     // An unchanged source can be reused only if it initialized the entire visible range.
@@ -555,6 +558,31 @@ pub(super) struct Buffer {
 impl Buffer {
     pub(super) fn memory_block(&self) -> vk::DeviceMemory {
         self.backing.memory
+    }
+    pub(super) fn map_staging(&self) -> Result<std::ptr::NonNull<u8>> {
+        if self.allocation.pooled {
+            return self
+                .backing
+                .host_ptr(self.allocation.offset)
+                .context("buffer block is not host visible");
+        }
+        unsafe {
+            let ptr = self.gpu.dev.map_memory(
+                self.backing.memory,
+                0,
+                self.size,
+                vk::MemoryMapFlags::empty(),
+            )?;
+            std::ptr::NonNull::new(ptr.cast()).context("null Vulkan staging mapping")
+        }
+    }
+    pub(super) fn unmap_staging(&self) {
+        if self.allocation.pooled {
+            return;
+        }
+        unsafe {
+            self.gpu.dev.unmap_memory(self.backing.memory);
+        }
     }
     pub fn new(
         gpu: &Arc<Gpu>,
@@ -600,42 +628,6 @@ impl Buffer {
         )
     }
 
-    /// A speculative size increase may use only the preferred placement. An exact-size
-    /// retry keeps the existing mapped nonlocal fallback if the preferred heap is tight.
-    pub(super) fn try_padded(
-        gpu: &Arc<Gpu>,
-        bytes: u64,
-        usage: vk::BufferUsageFlags,
-        prefer_local: bool,
-        prefer_host_cached: bool,
-        tag: Purpose<'_>,
-    ) -> Result<Self> {
-        if !prefer_local && !prefer_host_cached {
-            return Self::new(gpu, bytes, usage, false, tag);
-        }
-        let flags = vk::MemoryPropertyFlags::HOST_VISIBLE
-            | vk::MemoryPropertyFlags::HOST_COHERENT
-            | if prefer_host_cached {
-                vk::MemoryPropertyFlags::HOST_CACHED
-            } else {
-                vk::MemoryPropertyFlags::DEVICE_LOCAL
-            };
-        if !gpu.memory.memory_types[..gpu.memory.memory_type_count as usize]
-            .iter()
-            .any(|ty| ty.property_flags.contains(flags))
-        {
-            return Err(allocator::NoCompatibleMemoryType.into());
-        }
-        Self::allocate(
-            gpu,
-            bytes,
-            usage,
-            prefer_local,
-            tag,
-            flags,
-            prefer_host_cached,
-        )
-    }
     fn allocate(
         gpu: &Arc<Gpu>,
         bytes: u64,
@@ -654,7 +646,10 @@ impl Buffer {
             }
             let d = &gpu.dev;
             let raw = driver_profile::measure(
-                |t| &mut t.create_buffer_ms,
+                |t| {
+                    t.buffers_created += 1;
+                    &mut t.create_buffer_ms
+                },
                 || {
                     d.create_buffer(
                         &vk::BufferCreateInfo::builder()
@@ -673,7 +668,6 @@ impl Buffer {
                 allocation: Default::default(),
                 prefer_local,
                 prefer_host_cached,
-                retain_on_gap: false,
                 class: tag.class,
                 address: 0,
                 table: None,
@@ -716,9 +710,6 @@ impl Buffer {
                 .use_bytes(&mut self.backing, bytes);
         }
     }
-    pub(super) fn used_bytes(&self) -> u64 {
-        self.backing.used
-    }
     pub fn mapped<T>(&mut self, f: impl FnOnce(&mut [u8]) -> Result<T>) -> Result<T> {
         self.mapped_prefix(self.size as usize, f)
     }
@@ -757,7 +748,10 @@ impl Drop for Buffer {
     fn drop(&mut self) {
         unsafe {
             driver_profile::measure(
-                |t| &mut t.destroy_buffer_ms,
+                |t| {
+                    t.buffers_destroyed += 1;
+                    &mut t.destroy_buffer_ms
+                },
                 || self.gpu.dev.destroy_buffer(self.raw, None),
             );
             if !self.allocation.pooled && !self.backing.memory.is_null() {
@@ -785,13 +779,13 @@ impl Drop for Buffer {
 pub(super) const COLOR: vk::Format = vk::Format::R32G32_UINT;
 pub(super) const DEPTH: vk::Format = vk::Format::D32_SFLOAT;
 
-pub(super) struct ImageArena {
+pub(super) struct ImageBlock {
     gpu: Arc<Gpu>,
     pub backing: Backing,
     pub allocation: AllocationInfo,
 }
 
-impl ImageArena {
+impl ImageBlock {
     pub fn new(gpu: &Arc<Gpu>, memory_type: u32, bytes: u64, tag: Purpose<'_>) -> Result<Self> {
         let (backing, allocation) =
             gpu.allocator
@@ -806,13 +800,28 @@ impl ImageArena {
     }
 }
 
-impl Drop for ImageArena {
+impl Drop for ImageBlock {
     fn drop(&mut self) {
         self.gpu
             .allocator
             .lock()
             .unwrap()
             .release(&self.gpu, self.backing, &self.allocation);
+    }
+}
+
+pub(super) struct ImageArena {
+    pub block: Arc<ImageBlock>,
+    pub offset: u64,
+    pub bytes: u64,
+    pub free: Arc<std::sync::Mutex<allocator::FreeRanges>>,
+}
+impl Drop for ImageArena {
+    fn drop(&mut self) {
+        self.free
+            .lock()
+            .unwrap()
+            .release(self.offset..self.offset + self.bytes);
     }
 }
 
@@ -853,8 +862,8 @@ impl Image {
                 height: desc.extent[1],
                 depth: 1,
             })
-            .mip_levels(desc.mip_levels)
-            .array_layers(desc.array_layers)
+            .mip_levels(1)
+            .array_layers(1)
             .samples(vk::SampleCountFlags::_1)
             .usage(usage)
             .build()
@@ -899,6 +908,57 @@ impl Image {
         Ok(())
     }
 
+    fn create_uninitialized(
+        gpu: &Arc<Gpu>,
+        desc: ImageDesc,
+        usage: vk::ImageUsageFlags,
+        arena: Option<(Arc<ImageArena>, u64)>,
+    ) -> Result<Self> {
+        unsafe {
+            let (format, aspect) = Self::format_aspect(desc.format);
+            let mut create = Self::create_info(desc, usage);
+            if arena.is_some() {
+                create.flags |= vk::ImageCreateFlags::ALIAS;
+            }
+            let raw = gpu.dev.create_image(&create, None)?;
+            let range = vk::ImageSubresourceRange::builder()
+                .aspect_mask(aspect)
+                .level_count(1)
+                .layer_count(1)
+                .build();
+            let view_type = vk::ImageViewType::_2D;
+            let (arena, alias_offset, backing, allocation) = match arena {
+                Some((arena, offset)) => {
+                    let allocation = AllocationInfo {
+                        allocated_bytes: arena.bytes,
+                        offset: arena.offset + offset,
+                        memory_type: arena.block.allocation.memory_type,
+                        heap_index: arena.block.allocation.heap_index,
+                        device_local: arena.block.allocation.device_local,
+                        pooled: false,
+                    };
+                    let backing = arena.block.backing;
+                    (Some(arena), offset, backing, allocation)
+                }
+                None => (None, 0, Default::default(), Default::default()),
+            };
+            Ok(Self {
+                atlas_version: None,
+                gpu: gpu.clone(),
+                raw,
+                format,
+                usage,
+                arena,
+                alias_offset,
+                view: vk::ImageView::null(),
+                view_type,
+                backing,
+                range,
+                allocation,
+            })
+        }
+    }
+
     pub fn new(
         gpu: &Arc<Gpu>,
         desc: ImageDesc,
@@ -906,42 +966,16 @@ impl Image {
         tag: Purpose<'_>,
     ) -> Result<Self> {
         unsafe {
-            let d = &gpu.dev;
-            let (format, aspect) = Self::format_aspect(desc.format);
-            let create = Self::create_info(desc, usage);
-            let raw = d.create_image(&create, None)?;
-            let range = vk::ImageSubresourceRange::builder()
-                .aspect_mask(aspect)
-                .level_count(desc.mip_levels)
-                .layer_count(desc.array_layers)
-                .build();
-            let view_type = if desc.array_layers > 1 {
-                vk::ImageViewType::_2D_ARRAY
-            } else {
-                vk::ImageViewType::_2D
-            };
-            let mut img = Self {
-                atlas_version: None,
-                gpu: gpu.clone(),
-                raw,
-                format,
-                usage,
-                arena: None,
-                alias_offset: 0,
-                view: vk::ImageView::null(),
-                view_type,
-                backing: Default::default(),
-                range,
-                allocation: Default::default(),
-            };
+            let mut img = Self::create_uninitialized(gpu, desc, usage, None)?;
             (img.backing, img.allocation) = gpu.allocator.lock().unwrap().allocate(
                 gpu,
-                Target::Image(raw),
+                Target::Image(img.raw),
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
                 false,
                 tag,
             )?;
-            d.bind_image_memory(raw, img.backing.memory, img.allocation.offset)?;
+            gpu.dev
+                .bind_image_memory(img.raw, img.backing.memory, img.allocation.offset)?;
             img.create_default_view()?;
             Ok(img)
         }
@@ -955,43 +989,9 @@ impl Image {
         offset: u64,
     ) -> Result<Self> {
         unsafe {
-            let d = &gpu.dev;
-            let (format, aspect) = Self::format_aspect(desc.format);
-            let create = Self::create_info(desc, usage);
-            let raw = d.create_image(&create, None)?;
-            let range = vk::ImageSubresourceRange::builder()
-                .aspect_mask(aspect)
-                .level_count(desc.mip_levels)
-                .layer_count(desc.array_layers)
-                .build();
-            let view_type = if desc.array_layers > 1 {
-                vk::ImageViewType::_2D_ARRAY
-            } else {
-                vk::ImageViewType::_2D
-            };
-            let allocation = AllocationInfo {
-                allocated_bytes: arena.allocation.allocated_bytes,
-                offset,
-                memory_type: arena.allocation.memory_type,
-                heap_index: arena.allocation.heap_index,
-                device_local: arena.allocation.device_local,
-                pooled: false,
-            };
-            let mut img = Self {
-                atlas_version: None,
-                gpu: gpu.clone(),
-                raw,
-                format,
-                usage,
-                arena: Some(arena.clone()),
-                alias_offset: offset,
-                view: vk::ImageView::null(),
-                view_type,
-                backing: arena.backing,
-                range,
-                allocation,
-            };
-            d.bind_image_memory(raw, arena.backing.memory, offset)?;
+            let mut img = Self::create_uninitialized(gpu, desc, usage, Some((arena, offset)))?;
+            gpu.dev
+                .bind_image_memory(img.raw, img.backing.memory, img.allocation.offset)?;
             img.create_default_view()?;
             Ok(img)
         }
@@ -1011,69 +1011,6 @@ impl Drop for Image {
                     self.backing,
                     &self.allocation,
                 );
-            }
-        }
-    }
-}
-
-pub(super) struct ImageSubView {
-    gpu: Arc<Gpu>,
-    pub parent_raw: vk::Image,
-    pub view: vk::ImageView,
-    pub view_type: vk::ImageViewType,
-    pub range: vk::ImageSubresourceRange,
-    pub format: vk::Format,
-}
-
-impl ImageSubView {
-    pub fn new(gpu: &Arc<Gpu>, parent: &Image, sub: ImageRange) -> Result<Self> {
-        let range = vk::ImageSubresourceRange::builder()
-            .aspect_mask(parent.range.aspect_mask)
-            .base_mip_level(sub.base_mip)
-            .level_count(sub.mip_count)
-            .base_array_layer(sub.base_layer)
-            .layer_count(sub.layer_count)
-            .build();
-        let view_type = if sub.layer_count > 1 {
-            vk::ImageViewType::_2D_ARRAY
-        } else {
-            vk::ImageViewType::_2D
-        };
-        let view = if parent.usage.intersects(
-            vk::ImageUsageFlags::COLOR_ATTACHMENT
-                | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
-                | vk::ImageUsageFlags::SAMPLED
-                | vk::ImageUsageFlags::STORAGE,
-        ) {
-            unsafe {
-                gpu.dev.create_image_view(
-                    &vk::ImageViewCreateInfo::builder()
-                        .image(parent.raw)
-                        .view_type(view_type)
-                        .format(parent.format)
-                        .subresource_range(range),
-                    None,
-                )?
-            }
-        } else {
-            vk::ImageView::null()
-        };
-        Ok(Self {
-            gpu: gpu.clone(),
-            parent_raw: parent.raw,
-            view,
-            view_type,
-            range,
-            format: parent.format,
-        })
-    }
-}
-
-impl Drop for ImageSubView {
-    fn drop(&mut self) {
-        if !self.view.is_null() {
-            unsafe {
-                self.gpu.dev.destroy_image_view(self.view, None);
             }
         }
     }

@@ -70,7 +70,6 @@ pub(super) fn assemble(
         world,
         materials,
         tasks,
-        geometry.has_providers(),
         LIGHT_REGISTRY,
         color_revision,
         super::draw_visibility_overlays,
@@ -412,7 +411,29 @@ mod tests {
                         .and_then(|i| g.histories.get(&crate::rdg::Resource(i)).copied())
                 };
                 let name = "Temporal history color and depth";
-                assert_ne!(history(&old, name), history(&graph, name));
+                assert_eq!(history(&old, name), history(&graph, name));
+                let stamp = |g: &FrameGraph| {
+                    let (
+                        _,
+                        crate::rdg::Storage::Buffer {
+                            initial: Some(bytes),
+                            ..
+                        },
+                    ) = g
+                        .resources
+                        .iter()
+                        .find(|(n, _)| n == "Temporal resolve settings")
+                        .unwrap()
+                    else {
+                        unreachable!()
+                    };
+                    bytes[32..48].to_vec()
+                };
+                assert_ne!(
+                    stamp(&old),
+                    stamp(&graph),
+                    "changed lighting must invalidate stored color"
+                );
                 if cmd.starts_with("ibl ") {
                     assert_eq!(
                         light_revision(&view.scene, "restir"),

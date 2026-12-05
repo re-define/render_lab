@@ -42,7 +42,6 @@ pub struct CpuFrameTimes {
 pub struct BufferPreparation {
     pub requests: usize,
     pub requested_bytes: u64,
-    pub reserve_hint_bytes: u64,
     pub bound_capacity_bytes: u64,
     pub local_bound_bytes: u64,
     pub allocations: usize,
@@ -52,7 +51,6 @@ pub struct BufferPreparation {
     pub reuses: usize,
     pub releases: usize,
     pub released_bytes: u64,
-    pub deferred_release_bytes: u64,
     pub release_ms: f64,
     pub uploaded_bytes: u64,
     pub zeroed_bytes: u64,
@@ -127,22 +125,8 @@ pub struct FrameProfile {
     pub rdg_template_miss: Option<serde_json::Value>,
     pub surface_create_ms: f64,
     pub swapchain_recreate_ms: f64,
-    pub rhi_prepare_ms: f64,
-    /// CPU subsets of RHI preparation; exclude GPU execution and command recording.
-    pub rhi_queue_plan_ms: f64,
-    pub rhi_transient_plan_ms: f64,
-    pub rhi_resources_ms: f64,
-    pub rhi_slot_setup_ms: f64,
-    pub rhi_materialize_ms: f64,
-    pub rhi_addresses_ms: f64,
-    pub rhi_pass_setup_ms: f64,
-    /// Top named resource binding costs, collected only with RENDER_LAB_PROFILE_RESOURCES.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub rhi_slow_resources_ms: Vec<(String, f64)>,
-    /// Dedicated and aliased transient buffers of at least 1 MiB. Persistent assets and images
-    /// are excluded. Timed uploads include host mapping and any zeroed tail bytes.
-    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub rhi_buffer_preparation: std::collections::BTreeMap<String, BufferPreparation>,
+    #[serde(flatten)]
+    pub preparation: ResourcePreparationProfile,
     pub acquire_ms: f64,
     pub record_ms: f64,
     pub submit_ms: f64,
@@ -173,6 +157,25 @@ pub struct FrameProfile {
     pub physical_queue_limit: usize,
     pub wsi_transitions: usize,
     pub wsi_binary_pairs: usize,
+}
+#[derive(Default, Clone, serde::Serialize)]
+pub struct ResourcePreparationProfile {
+    pub rhi_prepare_ms: f64,
+    /// CPU subsets of RHI preparation; exclude GPU execution and command recording.
+    pub rhi_queue_plan_ms: f64,
+    pub rhi_transient_plan_ms: f64,
+    pub rhi_resources_ms: f64,
+    pub rhi_slot_setup_ms: f64,
+    pub rhi_materialize_ms: f64,
+    pub rhi_addresses_ms: f64,
+    pub rhi_pass_setup_ms: f64,
+    /// Top named resource binding costs, collected only with RENDER_LAB_PROFILE_RESOURCES.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rhi_slow_resources_ms: Vec<(String, f64)>,
+    /// Dedicated and aliased transient buffers of at least 1 MiB. Persistent assets and images
+    /// are excluded. Timed uploads include host mapping and any zeroed tail bytes.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub rhi_buffer_preparation: std::collections::BTreeMap<String, BufferPreparation>,
 }
 pub type FrameCounters = Arc<std::collections::BTreeMap<&'static str, u64>>;
 

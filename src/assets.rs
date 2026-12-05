@@ -2,7 +2,7 @@
 use anyhow::{Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::BTreeMap,
     fs::File,
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -10,10 +10,10 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
-pub mod citadel;
 pub(crate) mod foliage;
 pub mod library;
 pub(crate) mod primitives;
+pub(crate) mod registry;
 pub(crate) mod scans;
 
 pub struct SharedAsset<T: ?Sized>(Mutex<Option<Weak<T>>>);
@@ -67,8 +67,49 @@ pub(crate) fn spawn_image_texture(
         ..Default::default()
     }))
 }
-type Slots = HashMap<[u8; 32], Arc<SharedAsset<[u8]>>>;
-static BLOBS: LazyLock<Mutex<Slots>> = LazyLock::new(Default::default);
+struct AssetDirectory<K, T: ?Sized> {
+    entries: BTreeMap<K, Arc<SharedAsset<T>>>,
+    sweep_at: usize,
+}
+/// Decode each content key once while unrelated reads proceed independently.
+pub(crate) struct SharedAssets<K, T: ?Sized>(Mutex<AssetDirectory<K, T>>);
+impl<K, T: ?Sized> Default for SharedAssets<K, T> {
+    fn default() -> Self {
+        Self(Mutex::new(AssetDirectory {
+            entries: BTreeMap::new(),
+            sweep_at: 64,
+        }))
+    }
+}
+impl<K: Ord + Clone, T: ?Sized> SharedAssets<K, T> {
+    pub(crate) fn acquire(
+        &self,
+        key: &K,
+        build: impl FnOnce() -> Result<Arc<T>>,
+    ) -> Result<Arc<T>> {
+        let slot = {
+            let mut all = self.0.lock().unwrap();
+            if let Some(slot) = all.entries.get(key) {
+                slot.clone()
+            } else {
+                if all.entries.len() >= all.sweep_at {
+                    all.entries.retain(|_, slot| {
+                        Arc::strong_count(slot) > 1
+                            || slot
+                                .0
+                                .try_lock()
+                                .map_or(true, |w| w.as_ref().is_some_and(|w| w.strong_count() > 0))
+                    });
+                    // Bound stale keys without scanning every live asset on each sector arrival.
+                    all.sweep_at = all.entries.len().saturating_mul(2).max(64);
+                }
+                all.entries.entry(key.clone()).or_default().clone()
+            }
+        };
+        slot.acquire(build)
+    }
+}
+static BLOBS: LazyLock<SharedAssets<[u8; 32], [u8]>> = LazyLock::new(Default::default);
 pub fn cooked_bytes(
     kind: &str,
     version: u32,
@@ -76,18 +117,7 @@ pub fn cooked_bytes(
     build: impl FnOnce() -> Result<Arc<[u8]>>,
 ) -> Result<Arc<[u8]>> {
     let key = content_key(kind, version, source);
-    let slot = {
-        let mut all = BLOBS.lock().unwrap();
-        all.retain(|_, slot| {
-            Arc::strong_count(slot) > 1
-                || slot
-                    .0
-                    .try_lock()
-                    .map_or(true, |w| w.as_ref().is_some_and(|w| w.strong_count() > 0))
-        });
-        all.entry(key).or_default().clone()
-    };
-    slot.acquire(|| {
+    BLOBS.acquire(&key, || {
         let dir = cache_dir();
         let path = dir.join(format!("{}.blob", key_name(&key)));
         if let Ok(data) = load_blob(&path, &key) {

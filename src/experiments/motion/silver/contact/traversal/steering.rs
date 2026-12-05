@@ -33,35 +33,38 @@ fn apply_rvo_avoidance(p: &mut State, ctx: &SteerContext<'_>) {
     let mut speed_scale = 1.0f32;
 
     let radius = crate::config::simulation::movement().crowd_neighbor_radius_m;
-    for other in snapshot.neighbors(ctx.actor_id, world_pos, radius) {
-        let rel_p = Vec2::new(
-            other.world_pos.x - world_pos.x,
-            other.world_pos.z - world_pos.z,
-        );
-        let other_v = Vec2::new(other.world_vel.x, other.world_vel.z);
-        let rel_v = my_vel - other_v;
-        let combined_r = 2.0 * other.radius + 0.24;
-        if rel_v.dot(rel_p) <= 0.02 {
-            continue;
-        }
-        let t_cpa = (rel_p.dot(rel_v) / rel_v.length_squared().max(1e-5)).clamp(0., 2.0);
-        let miss = rel_p - rel_v * t_cpa;
-        let miss_len = miss.length();
-        if miss_len < combined_r {
-            let urgency =
-                ((combined_r - miss_len) / combined_r) * (1.0 - t_cpa / 2.2).clamp(0.15, 1.0);
-            let steer_sign = if rel_p.dot(right_2d) <= 0.04 {
-                1.0
-            } else {
-                -1.0
-            };
-            turn_delta += steer_sign * 1.5 * urgency;
-            side_delta += steer_sign * 0.35 * urgency;
-            if rel_p.length() < combined_r * 1.25 && rel_p.dot(fwd_2d) > 0. {
-                speed_scale = speed_scale.min(1.0 - 0.35 * urgency);
+    thread_local! { static NEARBY: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) }; }
+    NEARBY.with_borrow_mut(|nearby| {
+        for other in snapshot.neighbors(ctx.actor_id, world_pos, radius, nearby) {
+            let rel_p = Vec2::new(
+                other.world_pos.x - world_pos.x,
+                other.world_pos.z - world_pos.z,
+            );
+            let other_v = Vec2::new(other.world_vel.x, other.world_vel.z);
+            let rel_v = my_vel - other_v;
+            let combined_r = 2.0 * other.radius + 0.24;
+            if rel_v.dot(rel_p) <= 0.02 {
+                continue;
+            }
+            let t_cpa = (rel_p.dot(rel_v) / rel_v.length_squared().max(1e-5)).clamp(0., 2.0);
+            let miss = rel_p - rel_v * t_cpa;
+            let miss_len = miss.length();
+            if miss_len < combined_r {
+                let urgency =
+                    ((combined_r - miss_len) / combined_r) * (1.0 - t_cpa / 2.2).clamp(0.15, 1.0);
+                let steer_sign = if rel_p.dot(right_2d) <= 0.04 {
+                    1.0
+                } else {
+                    -1.0
+                };
+                turn_delta += steer_sign * 1.5 * urgency;
+                side_delta += steer_sign * 0.35 * urgency;
+                if rel_p.length() < combined_r * 1.25 && rel_p.dot(fwd_2d) > 0. {
+                    speed_scale = speed_scale.min(1.0 - 0.35 * urgency);
+                }
             }
         }
-    }
+    });
 
     if turn_delta != 0. || side_delta != 0. || speed_scale < 1. {
         p.turn = (p.turn + turn_delta).clamp(-2.6, 2.6);

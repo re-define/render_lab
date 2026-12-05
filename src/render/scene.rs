@@ -357,15 +357,6 @@ impl RenderScene {
         &self.materials
     }
 
-    /// Visit changes to active lights between snapshots of the same world.
-    pub fn light_changes_since(
-        &self,
-        previous: &Self,
-        visit: impl FnMut(Id, super::lights::LightChange),
-    ) {
-        self.lights.changes_since(&previous.lights, visit);
-    }
-
     pub fn lights(&self) -> &[RenderLight] {
         &self.lights.entries
     }
@@ -482,7 +473,11 @@ impl SceneExtractor {
             region_holes: Default::default(),
             region_visual_radius: world.regions.as_ref().map(|index| index.visual_radius),
             buffer_atomic64: false,
-            reference_draws: std::env::var_os("RENDER_LAB_REFERENCE_DRAWS").is_some(),
+            reference_draws: {
+                static REFERENCE_DRAWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *REFERENCE_DRAWS
+                    .get_or_init(|| std::env::var_os("RENDER_LAB_REFERENCE_DRAWS").is_some())
+            },
             ray_caps: Default::default(),
             scene,
             materials,

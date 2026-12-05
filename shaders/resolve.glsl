@@ -2,11 +2,7 @@
 layout(local_size_x=64) in;
 layout(set=0,binding=2,std430) readonly buffer Work {uint work[];};
 layout(set=0,binding=5,std430) readonly buffer Atlas {uint texels[];};
-#ifdef HDR_OUTPUT
 layout(set=0,binding=6,std430) writeonly buffer Output {vec4 pixels[];};
-#else
-layout(set=0,binding=6,std430) writeonly buffer Output {uint pixels[];};
-#endif
 layout(set=0,binding=7,std430) readonly buffer Bins{uvec4 bins[];};
 #define PBR_TEXELS texels
 #include "pbr_diffuse.glsl"
@@ -18,13 +14,8 @@ layout(set=0,binding=7,std430) readonly buffer Bins{uvec4 bins[];};
 #endif
 layout(push_constant) uniform Params{layout(offset=RESOLVE_BINDING_BYTES)uint materialBin;}p;
 const vec3 palette[10]=vec3[](vec3(57,212,155),vec3(78,165,255),vec3(255,206,75),vec3(250,118,69),vec3(204,111,246),vec3(32,207,217),vec3(244,110,165),vec3(138,210,74),vec3(170,145,250),vec3(249,238,213));
-uint bgra(vec3 rgb){return packUnorm4x8(vec4(rgb.bgr,1));}
 void storeColor(uint pixel,vec3 linear) {
-#ifdef HDR_OUTPUT
     pixels[pixel]=vec4(max(linear,0.0),1.0);
-#else
-    pixels[pixel]=bgra(pow(max(linear,0.0),vec3(1./2.2)));
-#endif
 }
 #ifdef NEURAL_BASE_COLOR
 #include "materials/texture_grid.glsl"
@@ -65,11 +56,7 @@ void main(){
     if(item.refs.w!=0 && (obj.tex.w&32u)!=0u){
         Cluster c=Meshlets(addr[item.refs.z]).v[vis.y>>6];
         vec3 color=palette[min(c.meta.z&0xffu,9u)]/255.;
-#ifdef HDR_OUTPUT
         storeColor(pixel,pow(color,vec3(2.2)));
-#else
-        pixels[pixel]=bgra(color);
-#endif
         return;
     }
     mat3x4 clip;mat3 pos,norms;mat3x2 uv;uint mask;

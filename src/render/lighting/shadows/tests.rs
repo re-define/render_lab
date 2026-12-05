@@ -2,7 +2,10 @@ use super::*;
 use crate::{
     rdg::Storage,
     render::Camera,
-    scene::{Entity, Instance, World, regions::Proxy},
+    scene::{
+        Entity, Instance, World,
+        regions::{Proxy, ProxySet},
+    },
 };
 
 fn compute(
@@ -106,33 +109,6 @@ fn probe_filter(
 }
 
 #[test]
-fn absolute_page_versions_follow_caster_footprints() -> Result<()> {
-    let mut c = ProxyCasters::default();
-    let cfg = c.cfg;
-    let far = Vec3::X * 40.;
-    c.refresh(&trees(&[(1, Vec3::ZERO), (2, far)]), 1, [0; 2])?;
-    let initial = c.revision;
-    c.refresh(&trees(&[(2, far), (1, Vec3::ZERO)]), 1, [0; 2])?;
-    assert_eq!(c.revision, initial);
-    let key = |w| {
-        let xy = cfg.page_xy(
-            cfg.light_space()
-                .transform_point3(w + 4. * Vec3::Y)
-                .truncate(),
-            0,
-        );
-        (0, xy.x, xy.y)
-    };
-    c.refresh(&trees(&[(1, Vec3::X * 0.1), (2, far)]), 1, [0; 2])?;
-    assert_ne!(c.bins[&key(Vec3::ZERO)].revision, initial);
-    assert_eq!(c.bins[&key(far)].revision, initial);
-    c.refresh(&trees(&[(2, far)]), 1, [0; 2])?;
-    assert!(!c.bins.contains_key(&key(Vec3::ZERO)));
-    assert_eq!(c.bins[&key(far)].revision, initial);
-    Ok(())
-}
-
-#[test]
 #[ignore = "requires Vulkan descriptor heaps"]
 fn shadow_allocator_preserves_coarse_coverage_under_pressure() -> Result<()> {
     let mut gpu = crate::rhi::Backend::open()?;
@@ -202,7 +178,17 @@ fn shadow_allocator_preserves_coarse_coverage_under_pressure() -> Result<()> {
 #[test]
 #[ignore = "requires Vulkan descriptor heaps"]
 fn virtual_shadow_pages_survive_camera_motion_and_invalidate_changed_casters() -> Result<()> {
-    let mut cache = ProxyCasters::default();
+    let tag = crate::render::MeshId(1);
+    let mut canopy = crate::assets::primitives::cube();
+    for p in &mut canopy.positions {
+        *p = (Vec3::from(*p) * Vec3::new(3., 5., 3.) + 4. * Vec3::Y).to_array();
+    }
+    let cache = ShadowCasters::new(
+        Default::default(),
+        [(1, tag)].into(),
+        [(tag, Arc::new(canopy))].into(),
+        32,
+    )?;
     let gpu = &mut crate::rhi::Backend::open()?;
     let workers = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
     let sun = Vec3::new(-0.35, 0.82, 0.51);
@@ -223,7 +209,7 @@ fn virtual_shadow_pages_survive_camera_motion_and_invalidate_changed_casters() -
         )?;
         snap.region_proxies = trees;
         probe_receiver_visibility(gpu, &workers, point, |g, depth, stats| {
-            cache.install(g, &snap, 1, 7, (depth, None), Some(stats))
+            cache.project_map(g, &snap, (depth, None), Some(stats), Casters::Proxies)
         })
     };
     let occluder = trees(&[(1, Vec3::ZERO)]);
@@ -249,7 +235,7 @@ fn virtual_shadow_pages_survive_camera_motion_and_invalidate_changed_casters() -
 #[ignore = "requires Vulkan descriptor heaps"]
 fn triangle_vsm_casters_occlude_receivers_and_cache_unchanged_poses() -> Result<()> {
     let cfg = VsmConfig::default();
-    let mut casters = TriangleCasters::new(cfg);
+    let casters = ShadowCasters::new(cfg, Default::default(), Default::default(), 32)?;
     let gpu = &mut crate::rhi::Backend::open()?;
     let workers = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
     let sun = cfg.sun_direction;
@@ -283,7 +269,7 @@ fn triangle_vsm_casters_occlude_receivers_and_cache_unchanged_poses() -> Result<
     let mut probe = |world: &World| -> Result<(u32, u64, u64)> {
         let snap = extractor.snapshot(world, camera, [33, 33], programs.clone())?;
         probe_receiver_visibility(gpu, &workers, receiver, |g, depth, stats| {
-            casters.install(g, &snap, 99, |_| true, (depth, None), Some(stats))
+            casters.project_map(g, &snap, (depth, None), Some(stats), Casters::All)
         })
     };
 
@@ -320,7 +306,7 @@ fn triangle_vsm_casters_occlude_receivers_and_cache_unchanged_poses() -> Result<
 #[ignore = "requires Vulkan descriptor heaps"]
 fn gpu_skinned_vsm_casters_occlude_receivers_cache_poses_and_invalidate_on_motion() -> Result<()> {
     let cfg = VsmConfig::default();
-    let mut casters = TriangleCasters::new(cfg);
+    let casters = ShadowCasters::new(cfg, Default::default(), Default::default(), 32)?;
     let gpu = &mut crate::rhi::Backend::open()?;
     let workers = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
     let sun = cfg.sun_direction;
@@ -377,7 +363,7 @@ fn gpu_skinned_vsm_casters_occlude_receivers_cache_poses_and_invalidate_on_motio
                     )
                 },
             );
-            casters.install(g, &snap, 101, |_| true, (depth, None), Some(stats))
+            casters.project_map(g, &snap, (depth, None), Some(stats), Casters::All)
         })
     };
 
@@ -397,7 +383,7 @@ fn gpu_skinned_vsm_casters_occlude_receivers_cache_poses_and_invalidate_on_motio
 #[ignore = "requires Vulkan descriptor heaps"]
 fn streamed_regional_caster_appears_reloads_moves_and_retires() -> Result<()> {
     use crate::scene::{Entity, Instance};
-    let cache = RegionalCasters::new(
+    let cache = ShadowCasters::new(
         VsmConfig {
             base_metres: 1.,
             sun_direction: Vec3::Y,
@@ -538,7 +524,7 @@ fn regional_sun_survives_identity_handoffs_and_fades_at_clip_boundary() -> Resul
         ..Default::default()
     };
     let id = MeshId(7);
-    let cache = RegionalCasters::new(
+    let cache = ShadowCasters::new(
         cfg,
         [(1, id)].into(),
         [(id, Arc::new(crate::assets::primitives::cube()))].into(),
@@ -609,7 +595,7 @@ fn regional_vsm_preserves_cached_pages_with_zero_dirty_across_floating_origin_re
         ..Default::default()
     };
     let id = MeshId(11);
-    let cache = RegionalCasters::new(
+    let cache = ShadowCasters::new(
         cfg,
         [(1, id)].into(),
         [(id, Arc::new(crate::assets::primitives::cube()))].into(),

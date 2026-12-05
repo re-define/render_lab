@@ -22,9 +22,9 @@ use super::{
         residents::{cargo, crowd},
     },
 };
+use crate::experiments::citadel::assets as heritage;
 use crate::{
     assets::{
-        citadel as heritage,
         primitives::{
             self, BASALT_ARCHIVE_URI, load_or_cook_basalt_ridge, spawn_material, spawn_mesh,
             stone_pattern, surface_texture, taper,
@@ -661,7 +661,7 @@ fn build(cfg: Settings, dir: &Path) -> Result<World> {
 
     // Controllable Pilgrim Explorer character on the roadside promenade near the tour start.
     let spawn_at = Vec3::new(552., 0.05, 9.2);
-    let explorer_rig = windward::residents::worker_rig::build(&mut w)?;
+    let explorer_rig = crate::experiments::worker_rig::build(&mut w)?;
     let explorer = w.spawn(Entity {
         name: "Highland explorer".into(),
         local: Mat4::from_translation(spawn_at),

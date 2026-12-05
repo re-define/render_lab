@@ -114,7 +114,6 @@ pub struct ManagedMemory {
     pub stream_pool_bytes: u64,
     /// Device-wide allowance across stream owners. Pins have priority over refinements.
     pub stream_budget_bytes: Option<u64>,
-    pub stream_dedicated_bytes: u64,
     pub stream_root_bytes: u64,
     /// Bound fine pages detached from the manager but held by plans or native frame slots.
     pub stream_retiring_bytes: u64,
@@ -124,6 +123,13 @@ pub struct ManagedMemory {
     /// Reserved part of the allowance for asynchronous D3D12 slabs; zero on portable devices.
     pub stream_native_reserve_bytes: u64,
     pub stream_eviction_requests: u64,
+    /// Logical bytes held by stream leases, including pending retirement.
+    pub stream_live_page_bytes: u64,
+    /// Successful GPU page relocation submissions, counted in 64 KiB pages.
+    pub stream_page_moves: u64,
+    pub driver_pressure: bool,
+    pub driver_heap_budget_bytes: u64,
+    pub driver_heap_usage_bytes: u64,
     /// Snapshot sequence, including submissions without a presented image.
     pub submission: u64,
     pub purposes: std::sync::Arc<[super::PurposeMemory]>,
@@ -148,7 +154,6 @@ impl ManagedMemory {
         let resident = self
             .stream_pool_bytes
             .saturating_add(self.texture_pool_bytes())
-            .saturating_add(self.stream_dedicated_bytes)
             .saturating_add(self.stream_root_bytes)
             .saturating_add(
                 self.stream_staging_bytes

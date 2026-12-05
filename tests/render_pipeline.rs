@@ -628,7 +628,6 @@ fn run_camera_sequence(
     for step in 0..FRAMES {
         engine.camera = offscreen_camera(primary_is_second_camera, step);
         let secondary = paired.then_some(OffscreenView {
-            selected: None,
             camera: offscreen_camera(true, step),
             extent: SIZE,
             post: engine.post,

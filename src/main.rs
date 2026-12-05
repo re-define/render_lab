@@ -3,11 +3,7 @@ mod record_trace;
 mod ui;
 use anyhow::Result;
 use cli::{Options, Output, WindowMode};
-use render_lab::{
-    experiments::{self, motion},
-    presets,
-    recording::save_capture,
-};
+use render_lab::{experiments, presets, recording::save_capture};
 use std::time::{Duration, Instant};
 
 fn main() -> Result<()> {
@@ -76,7 +72,7 @@ fn main() -> Result<()> {
                 .transpose()?;
             let mut events = events.into_iter().peekable();
             let n = (duration * fps as f64).ceil() as u64;
-            let mut previous_clip = String::new();
+            let mut previous_activity = String::new();
             for i in 0..n {
                 let time = i as f64 / fps as f64;
                 while events.peek().is_some_and(|(t, _)| *t <= time) {
@@ -109,14 +105,11 @@ fn main() -> Result<()> {
                 for encoder in &mut encoders {
                     encoder.write(&frame)?;
                 }
-                if let Some(state) = motion::silver::status(&engine.world)?
-                    && state.clip != previous_clip
+                if let Some((key, text)) = experiments::inspect::activity(&engine.world)?
+                    && key != previous_activity
                 {
-                    println!(
-                        "{time:.2}s matched {} at sample {}",
-                        state.clip, state.sample
-                    );
-                    previous_clip = state.clip;
+                    println!("{time:.2}s {text}");
+                    previous_activity = key;
                 }
             }
             for encoder in encoders.into_iter().chain(second_encoder) {
@@ -191,7 +184,6 @@ fn read_views(
         let mut post = render_lab::render::post::Settings::default();
         post.select(render_lab::render::post::Mode::Taa);
         render_lab::engine::OffscreenView {
-            selected: None,
             camera,
             extent: size,
             post,

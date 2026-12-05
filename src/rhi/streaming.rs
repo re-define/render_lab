@@ -22,7 +22,7 @@ impl Backend {
             let mut sampled = false;
             let valid = plan.commands.steps.iter().all(|s| {
                 for &(r, access) in &plan.commands.pass_uses[s.index] {
-                    if plan.commands.graph.root_resource(r) != image {
+                    if r != image {
                         continue;
                     }
                     if !seen && s.index == step.index {
@@ -94,11 +94,71 @@ impl Backend {
         self.gpu.allocator.lock().unwrap().stats.stream_budget_bytes = Some(bytes);
     }
 
-    pub(super) fn update_stream_pressure(&self, plan: &FramePlan) {
+    pub(super) fn trim_idle_allocations(&mut self, standby: u64) {
+        self.stream_pool.trim(self.submitted_frames, standby);
+        self.transient_heaps.trim(self.submitted_frames, standby);
+        self.gpu
+            .allocator
+            .lock()
+            .unwrap()
+            .trim_standby(&self.gpu.dev, standby);
+    }
+
+    pub(super) fn update_stream_pressure(&mut self, plan: &FramePlan) {
         let graph = &plan.graph;
         let page_size = crate::streaming::PAGE_BYTES as u64;
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        if self.gpu.memory_budget {
+            unsafe {
+                self.gpu.instance().get_physical_device_memory_properties2(
+                    self.gpu.physical,
+                    &mut vk::PhysicalDeviceMemoryProperties2::builder().push_next(&mut budget),
+                );
+            }
+        }
+        let pressure = {
+            let mut a = self.gpu.allocator.lock().unwrap();
+            let stats = &mut a.stats;
+            let threshold = if stats.driver_pressure { 70 } else { 85 };
+            let mut pressure = false;
+            let mut capacity = 0u64;
+            let mut usage = 0u64;
+            for (i, heap) in self.gpu.memory.memory_heaps
+                [..self.gpu.memory.memory_heap_count as usize]
+                .iter()
+                .enumerate()
+            {
+                if !heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
+                    continue;
+                }
+                if self.gpu.memory_budget {
+                    capacity = capacity.saturating_add(budget.heap_budget[i]);
+                    usage = usage.saturating_add(budget.heap_usage[i]);
+                    pressure |= budget.heap_usage[i] >= budget.heap_budget[i] / 100 * threshold;
+                } else {
+                    capacity = capacity.saturating_add(heap.size);
+                }
+            }
+            if !self.gpu.memory_budget {
+                usage = stats.device_local.total();
+                pressure = capacity != 0 && usage >= capacity / 100 * threshold;
+            }
+            stats.driver_heap_budget_bytes = capacity;
+            stats.driver_heap_usage_bytes = usage;
+            stats.driver_pressure = pressure;
+            a.stats
+                .stream_budget_bytes
+                .is_some_and(|cap| a.stats.stream_available() < cap / 4)
+                || a.stats.driver_pressure
+        };
+        self.trim_idle_allocations(if pressure {
+            0
+        } else {
+            self.standby_submissions
+        });
         let mut alloc = self.gpu.allocator.lock().unwrap();
         let stats = &mut alloc.stats;
+        stats.stream_live_page_bytes = self.stream_pages.len() as u64 * page_size;
         let cap = stats.stream_budget_bytes.unwrap_or(u64::MAX);
         #[cfg(lab_directstorage)]
         if let Some(adapter) = self.gpu.stream_adapter {
@@ -157,8 +217,7 @@ impl Backend {
             }
         }
         let usage = stats
-            .device_local
-            .stream_page
+            .stream_live_page_bytes
             .saturating_add(stats.texture_pool_bytes())
             .saturating_add(stats.stream_root_bytes)
             .saturating_add(
@@ -173,13 +232,14 @@ impl Backend {
             )
             .saturating_add(page_size.saturating_mul(plan.residency.upload_sources.len() as u64));
         let stream_pressure = usage >= cap - cap / 10;
-        let device_pressure = stats.budget_bytes.is_some_and(|limit| {
-            stats
-                .device_local
-                .total()
-                .saturating_add(stats.stream_native_staging_bytes)
-                >= limit - limit / 10
-        });
+        let device_pressure = stats.driver_pressure
+            || stats.budget_bytes.is_some_and(|limit| {
+                stats
+                    .device_local
+                    .total()
+                    .saturating_add(stats.stream_native_staging_bytes)
+                    >= limit - limit / 10
+            });
         let mut blocks = std::collections::BTreeMap::<_, (usize, Vec<_>)>::new();
         stats.stream_retiring_bytes = 0;
         for (lease, buffer) in self.stream_pages.values() {
@@ -192,7 +252,9 @@ impl Backend {
                 continue;
             }
             if stream_pressure || device_pressure {
-                let (hot, cold) = blocks.entry(buffer.memory_block().as_raw()).or_default();
+                let (hot, cold) = blocks
+                    .entry(buffer.buffer.memory_block().as_raw())
+                    .or_default();
                 if lease.eviction_candidate() {
                     cold.push(lease);
                 } else {
@@ -337,8 +399,17 @@ mod tests {
     }
     #[test]
     #[ignore = "requires Vulkan 1.4 descriptor heaps"]
-    fn one_streamed_page_reaches_an_atlas_pixel() -> Result<()> {
+    fn streamed_atlas_texel_survives_online_slab_compaction() -> Result<()> {
         let mut backend = Backend::open()?;
+        let usage = vk::BufferUsageFlags::STORAGE_BUFFER
+            | vk::BufferUsageFlags::TRANSFER_SRC
+            | vk::BufferUsageFlags::TRANSFER_DST
+            | vk::BufferUsageFlags::INDIRECT_BUFFER;
+        let mut reserved = (0..512)
+            .map(|_| backend.stream_pool.allocate(&backend.gpu, usage, 0))
+            .collect::<Result<Vec<_>>>()?;
+        let first_slab = reserved[0].buffer.raw;
+        let mut prior = None;
         let dir = tempfile::tempdir()?;
         let mut manager = Streamer::new(
             Package::cook(
@@ -398,7 +469,19 @@ mod tests {
             let f = backend.execute(graph.compile()?, &tasks)?;
             assert_eq!(f.pixels, vec![if part.level == 0 { 0 } else { 91 }; 4]);
             if part.level == 1 {
-                break;
+                let range = &backend.stream_pages.values().next().unwrap().1;
+                if let Some(old) = &prior {
+                    if range.buffer.raw == first_slab {
+                        assert!(!Arc::ptr_eq(old, range));
+                        assert_eq!(f.memory.managed.stream_page_moves, 1);
+                        break;
+                    }
+                } else {
+                    assert_ne!(range.buffer.raw, first_slab);
+                    prior = Some(range.clone());
+                    // One unrelated live page keeps the destination slab committed.
+                    reserved.truncate(1);
+                }
             }
             ensure!(Instant::now() < deadline, "single page was not published");
             std::thread::sleep(std::time::Duration::from_millis(2));
@@ -517,14 +600,14 @@ mod tests {
             PAGE_BYTES as u64
         );
         assert_eq!(
-            pressured.memory.managed.device_local.stream_page,
+            pressured.memory.managed.stream_live_page_bytes,
             (2 * PAGE_BYTES) as u64
         );
         drop(held);
         let (level, p) = bind(&mut owners[1])?;
         assert_eq!(level, 1, "pressure must preserve the hot owner");
         let f = gpu.execute(p, &workers)?;
-        assert_eq!(f.memory.managed.device_local.stream_page, PAGE_BYTES as u64);
+        assert_eq!(f.memory.managed.stream_live_page_bytes, PAGE_BYTES as u64);
         assert_eq!(f.memory.managed.stream_retiring_bytes, 0);
         assert!(f.memory.managed.stream_eviction_requests >= 1);
         Ok(())
@@ -535,8 +618,7 @@ mod tests {
         let mut memory = ManagedMemory {
             stream_budget_bytes: Some(4 << 20),
             stream_root_bytes: 64 << 10,
-            stream_pool_bytes: 2 << 20,
-            stream_dedicated_bytes: 64 << 10,
+            stream_pool_bytes: (2 << 20) + (64 << 10),
             stream_native_reserve_bytes: 1 << 20,
             stream_staging_bytes: 320 << 10,
             stream_native_staging_bytes: 256 << 10,

@@ -6,11 +6,13 @@
 //! - Full physics arena: 40 dynamic rigid bodies (`LinearBody` + `AngularBody`), 72 `Spring` plates, 6 `Turntable`s
 //! - Unified virtual geometry streaming: CPU `WorldIndex` + `Residency` (`640m × 640m` tiles) + GPU 64 KiB `ScenePagePool`
 //! - 6 simultaneous shading models lit by ReSTIR DI + SVGF + GI-1.2 radiance hash cache + Studio HDR IBL + GPU Skinned VSM
+pub mod assets;
 mod crowd;
 mod groves;
 mod materials;
 mod monuments;
 mod physics_arena;
+pub(crate) mod settings;
 mod terrain;
 pub mod tour;
 
@@ -23,17 +25,20 @@ use super::{
     restir, vegetation,
 };
 use crate::{
-    config::citadel::{Settings, View},
     render::{CameraRoute, clusters, ibl, post},
     scene::{Entity, World},
 };
 use anyhow::{Result, ensure};
+use settings::{Settings, View};
 
 use std::collections::BTreeSet;
 
 pub const SETTING: &str = "lab.citadel";
 /// Historical built-in preset. Use `default_npcs` for the active deployment.
-pub use crate::config::builtin_presets::CITADEL_NPCS as DEFAULT_NPCS;
+mod builtin_presets {
+    include!(concat!(env!("OUT_DIR"), "/builtin_presets.rs"));
+}
+pub use builtin_presets::CITADEL_NPCS as DEFAULT_NPCS;
 pub const MAX_NPCS: usize = 320;
 /// Active module default, including a deployment override.
 pub fn default_npcs() -> Result<usize> {
@@ -49,7 +54,8 @@ pub(super) const MODULE: Registration = Registration {
         let view = View::for_world(world)?;
         let mut shadows = view.shadow()?;
         shadows.max_updates = crate::streaming::settings::Settings::load()?.vsm_updates;
-        a.visibility.install_skinned_vsm(shadows);
+        a.visibility
+            .install_skinned_vsm(shadows, view.receiver_height_m)?;
         a.camera = Some(camera(0.0));
         a.camera_route = Some(CameraRoute {
             seconds: view.tour_seconds,
@@ -178,7 +184,7 @@ mod tests {
             ..Default::default()
         });
         w.spawn(Entity {
-            name: crate::config::citadel::SUN_NAME.into(),
+            name: crate::experiments::citadel::settings::SUN_NAME.into(),
             parent: Some(parent),
             local: Light::aiming(-Vec3::X)?,
             light: Some(Light::directional([1.; 3], 2.)),
@@ -320,15 +326,15 @@ mod tests {
                 cpu_probe::enable();
             }
             let mut wall = Vec::new();
-            let mut totals = BTreeMap::<&str, Duration>::new();
+            let mut totals = BTreeMap::<Arc<str>, Duration>::new();
             for _ in 0..120 {
                 let start = Instant::now();
                 schedule.tick(&mut world, 1. / 60., &pool)?;
                 wall.push(start.elapsed());
-                for (&name, &time) in schedule.system_profile().unwrap() {
-                    *totals.entry(name).or_default() += time;
+                for (name, &time) in schedule.system_profile().unwrap() {
+                    *totals.entry(name.clone()).or_default() += time;
                 }
-                *totals.entry("transaction commit").or_default() +=
+                *totals.entry(Arc::from("transaction commit")).or_default() +=
                     schedule.tick_profile().unwrap().commit;
             }
             wall.sort_unstable();

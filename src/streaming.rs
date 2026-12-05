@@ -173,7 +173,7 @@ impl Drop for Page {
 }
 /// One owner reference per admitted page, including evicted uploads still held by a GPU frame.
 struct Permit {
-    _owner: Arc<()>,
+    owner: Arc<disk::PageSlabPool>,
 }
 struct Staged {
     upload: Upload,
@@ -243,7 +243,7 @@ pub struct Streamer {
     waiting: BTreeMap<usize, (usize, u64, Instant)>,
     last_visible: Vec<usize>,
     minimum: BTreeMap<usize, u32>,
-    permits: Arc<()>,
+    permits: Arc<disk::PageSlabPool>,
     jobs: mpsc::SyncSender<disk::Batch>,
     results: mpsc::Receiver<(Key, Result<Staged, String>)>,
     host_only: bool,
@@ -482,7 +482,6 @@ impl Streamer {
         let mut demand = self.minimum.clone();
         let reports = self.feedback.lock().unwrap();
         reports.merge(&mut demand);
-        self.metrics.stats.feedback_overflows = reports.overflows;
         let slow = reports.gpu_ms.is_some_and(|ms| ms > self.frame_budget_ms);
         drop(reports);
         for (&unit, &word) in &demand {
@@ -678,7 +677,7 @@ impl Streamer {
                 range,
                 adapter,
                 Arc::new(Permit {
-                    _owner: self.permits.clone(),
+                    owner: self.permits.clone(),
                 }),
             ));
         }

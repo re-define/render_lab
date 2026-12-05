@@ -112,6 +112,7 @@ pub fn motion_clock() -> FixedDomain {
 }
 
 pub fn install(world: &World, schedule: &mut crate::engine::Schedule) -> Result<()> {
+    locomotion::validate()?;
     let bank = SilverMatcher::shared()?;
     schedule.add_fixed_system(motion_clock(), bank.clone())?;
     contact::register(world, schedule, bank)
@@ -287,7 +288,7 @@ pub struct SilverMatcher {
     clips: Vec<(std::ops::Range<usize>, String)>,
 }
 impl SimulationSystem for SilverMatcher {
-    fn access(&self) -> SystemAccess {
+    fn access(&self) -> SystemAccess<'_> {
         use SimulationData::{Component, LocalTransformsById};
         SystemAccess {
             name: "Silver Wolf motion matcher",

@@ -1,7 +1,7 @@
 //! Procedural high-detail botanical trees and ferns with wind skeletons (`<= 64` `PlantBone`s)
 //! and baked 3D sky-exposure ambient occlusion, designed for hybrid Cluster LOD + 4x4x4 voxelization.
 use crate::{
-    assets::foliage::{Anchor, Random, bone, empty, exposure, tube, vertex},
+    assets::foliage::{Anchor, Random, bone, exposure, tube, vertex},
     scene::{Mesh, PlantBone},
 };
 use glam::Vec3;
@@ -119,8 +119,8 @@ fn add_needle_fascicle(
 /// Ancient Sacred Banyan (~72k raw triangles: gnarled trunk + aerial prop roots + tiered canopy).
 pub(super) fn build_sacred_banyan(seed: u32) -> (Mesh, Mesh, Vec<PlantBone>) {
     let mut rng = Random::new(seed);
-    let mut wood = empty();
-    let mut leaves = empty();
+    let mut wood = Mesh::default();
+    let mut leaves = Mesh::default();
     let mut bones = Vec::with_capacity(56);
 
     // Trunk spine (4 bones: 0..4)
@@ -370,8 +370,8 @@ pub(super) fn build_sacred_banyan(seed: u32) -> (Mesh, Mesh, Vec<PlantBone>) {
 /// Windswept Imperial Tiered Pine (~66k raw triangles: S-curved trunk + layered needle cloud pads).
 pub(super) fn build_imperial_pine(seed: u32) -> (Mesh, Mesh, Vec<PlantBone>) {
     let mut rng = Random::new(seed);
-    let mut wood = empty();
-    let mut leaves = empty();
+    let mut wood = Mesh::default();
+    let mut leaves = Mesh::default();
     let mut bones = Vec::with_capacity(52);
 
     // Dramatic S-curved trunk (5 bones: 0..5, y = 0..7.8 m)
@@ -540,7 +540,7 @@ pub(super) fn build_imperial_pine(seed: u32) -> (Mesh, Mesh, Vec<PlantBone>) {
 /// Lush Multi-Pinnate Blossom Fern (~24k raw triangles, 25 wind bones, `0.24 m` voxelized undergrowth).
 pub(super) fn build_blossom_fern(seed: u32) -> (Mesh, Vec<PlantBone>) {
     let mut rng = Random::new(seed);
-    let mut mesh = empty();
+    let mut mesh = Mesh::default();
     let mut bones = Vec::with_capacity(25);
 
     let root_j = bone(&mut bones, None, Vec3::ZERO, 0.03);

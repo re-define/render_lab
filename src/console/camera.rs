@@ -5,6 +5,15 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use glam::Vec3;
 
+fn set_mode(engine: &mut Engine, mode: &str) -> Result<String> {
+    engine.camera_control.mode = match mode {
+        "orbit" => CameraMode::Orbit,
+        "fly" | "free" | "freefly" => CameraMode::FreeFly,
+        other => bail!("unknown camera mode '{other}'; expected orbit or fly"),
+    };
+    Ok(format!("Camera mode: {:?}", engine.camera_control.mode))
+}
+
 pub(super) fn command(engine: &mut Engine, arg: &str) -> Result<String> {
     let mut words = arg.split_whitespace();
     let Some(sub) = words.next() else {
@@ -15,29 +24,15 @@ pub(super) fn command(engine: &mut Engine, arg: &str) -> Result<String> {
             ensure!(words.next().is_none(), "camera status");
             Ok(status(engine))
         }
-        "orbit" => {
-            ensure!(words.next().is_none(), "camera orbit");
-            engine.camera_control.mode = CameraMode::Orbit;
-            Ok("Camera mode: Orbit".into())
+        "orbit" | "fly" | "free" | "freefly" => {
+            ensure!(words.next().is_none(), "camera {sub}");
+            set_mode(engine, sub)
         }
-        "fly" | "free" | "freefly" => {
-            ensure!(words.next().is_none(), "camera fly");
-            engine.camera_control.mode = CameraMode::FreeFly;
-            Ok("Camera mode: FreeFly".into())
+        "mode" => {
+            let mode = words.next().context("camera mode orbit|fly")?;
+            ensure!(words.next().is_none(), "camera mode orbit|fly");
+            set_mode(engine, mode)
         }
-        "mode" => match words.next().context("camera mode orbit|fly")? {
-            "orbit" => {
-                ensure!(words.next().is_none(), "camera mode orbit|fly");
-                engine.camera_control.mode = CameraMode::Orbit;
-                Ok("Camera mode: Orbit".into())
-            }
-            "fly" | "free" | "freefly" => {
-                ensure!(words.next().is_none(), "camera mode orbit|fly");
-                engine.camera_control.mode = CameraMode::FreeFly;
-                Ok("Camera mode: FreeFly".into())
-            }
-            other => bail!("unknown camera mode '{other}'; expected orbit or fly"),
-        },
         "toggle" => {
             ensure!(words.next().is_none(), "camera toggle");
             let mode = engine.camera_control.toggle_mode();

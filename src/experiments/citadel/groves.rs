@@ -1,13 +1,11 @@
 //! Voxelized botanical groves (Sacred Banyan, Imperial Pine, Blossom Fern, and Woodland Grass).
+use super::assets::streaming_assets::estate_ground_height;
 use super::{
     materials::{CitadelMaterials, gi_plant_material},
     monuments::CitadelPrototypes,
 };
 use crate::{
-    assets::{
-        citadel::streaming_assets::estate_ground_height,
-        foliage::{self, Random},
-    },
+    assets::foliage::{self, Random},
     scene::{Entity, Id, Instance, World},
 };
 use glam::{Mat4, Quat, Vec3};

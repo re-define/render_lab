@@ -8,8 +8,10 @@ use std::{
     sync::Arc,
 };
 mod changes;
+mod entity_rows;
 pub(crate) use changes::{Cursor as ChangeCursor, PublishedPose, Write as EntityWrite};
 pub use changes::{Entities, LocalPose, PoseLayout};
+pub use entity_rows::EntityRows;
 mod component_set;
 pub use component_set::ComponentSet;
 mod components;
@@ -67,7 +69,7 @@ pub struct SurfaceVertices {
     pub secondary_uv: Vec<[f32; 2]>,
     pub tangents: Vec<[f32; 4]>,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Mesh {
     pub positions: Vec<[f32; 3]>,
     pub indices: Vec<u32>,
@@ -166,7 +168,7 @@ impl Texture {
         Ok(())
     }
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Skin {
     pub joints: Vec<Id>,
     pub inverse_bind: Vec<Mat4>,
@@ -256,7 +258,7 @@ impl Appearance {
         *self == Self::default()
     }
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Instance {
     pub mesh: Id,
     /// Entity containing the shared geometry-derived products for this instance.
@@ -351,6 +353,19 @@ impl<'de> Deserialize<'de> for ControlTarget {
     }
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct RegionRuntime {
+    blocked: std::collections::BTreeSet<Id>,
+    actor_owners: BTreeMap<Id, [i64; 2]>,
+    actor_members: BTreeMap<[i64; 2], std::collections::BTreeSet<Id>>,
+    rebase_hooks: Vec<regions::RebaseRoot>,
+    prefab_references: Vec<regions::PrefabReferences>,
+    proxy_motion: Vec<regions::ProxyMotion>,
+    live: BTreeMap<Id, regions::LiveRow>,
+    visual_rows: std::collections::BTreeSet<Id>,
+    pub(crate) waiting: bool,
+}
+
 #[derive(Clone, Deserialize)]
 pub struct World {
     version: u32,
@@ -363,23 +378,7 @@ pub struct World {
     #[serde(default)]
     region_dirty_cells: std::collections::BTreeSet<[i64; 2]>,
     #[serde(skip)]
-    region_blocked: std::collections::BTreeSet<Id>,
-    #[serde(skip)]
-    region_actor_owners: BTreeMap<Id, [i64; 2]>,
-    #[serde(skip)]
-    region_actor_members: BTreeMap<[i64; 2], std::collections::BTreeSet<Id>>,
-    #[serde(skip)]
-    region_rebase_hooks: Vec<regions::RebaseRoot>,
-    #[serde(skip)]
-    prefab_references: Vec<regions::PrefabReferences>,
-    #[serde(skip)]
-    region_proxy_motion: Vec<regions::ProxyMotion>,
-    #[serde(skip)]
-    region_live: BTreeMap<Id, regions::LiveRow>,
-    #[serde(skip)]
-    visual_rows: std::collections::BTreeSet<Id>,
-    #[serde(skip)]
-    pub(crate) region_waiting: bool,
+    pub(crate) partition: RegionRuntime,
     /// Simulation seconds at the current dispatch, or the accepted boundary between ticks.
     #[serde(default)]
     pub(crate) time_seconds: f64,
@@ -406,17 +405,9 @@ impl Default for World {
             version: 1,
             regions: None,
             region_origin: [0; 2],
-            region_blocked: Default::default(),
-            region_actor_owners: Default::default(),
-            region_actor_members: Default::default(),
-            region_rebase_hooks: Vec::new(),
-            prefab_references: Vec::new(),
-            region_proxy_motion: Vec::new(),
+            partition: Default::default(),
             region_changes: Default::default(),
             region_dirty_cells: Default::default(),
-            region_live: Default::default(),
-            visual_rows: Default::default(),
-            region_waiting: false,
             time_seconds: 0.,
             motion_writers: &[],
             clocks: Default::default(),

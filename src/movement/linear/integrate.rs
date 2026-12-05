@@ -89,14 +89,14 @@ struct Integrate {
 }
 
 impl SimulationSystem for Integrate {
-    fn order(&self) -> SystemOrder {
+    fn order(&self) -> SystemOrder<'_> {
         SystemOrder {
             key: Some(LINEAR_BODY),
             after: &[LINEAR_COLLISION],
         }
     }
 
-    fn access(&self) -> SystemAccess {
+    fn access(&self) -> SystemAccess<'_> {
         SystemAccess {
             name: "Linear motion",
             reads: &[

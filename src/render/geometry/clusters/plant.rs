@@ -2,7 +2,7 @@
 use crate::{
     engine::{SimulationData, SimulationSystem, SystemAccess, SystemContext, SystemOrder},
     rdg::{Access, Dispatch, Op, PassPhase, Shader},
-    render::{FrameGraph, SceneLayers, Snapshot, post::ColorEncoding},
+    render::{FrameGraph, SceneLayers, Snapshot},
     scene::{Id, LightKind, World},
 };
 use anyhow::{Context, Result, ensure};
@@ -130,13 +130,13 @@ impl PlantSettings {
 pub struct WindSystem;
 
 impl SimulationSystem for WindSystem {
-    fn order(&self) -> SystemOrder {
+    fn order(&self) -> SystemOrder<'_> {
         SystemOrder {
             key: Some(PLANT_SETTING),
             after: &[],
         }
     }
-    fn access(&self) -> SystemAccess {
+    fn access(&self) -> SystemAccess<'_> {
         SystemAccess {
             name: "Vegetation wind",
             reads: &[SimulationData::Component(PLANT_SETTING)],
@@ -222,15 +222,14 @@ pub(crate) fn render_atmosphere(
         "Vegetation atmosphere",
         Op::Compute {
             program: Dispatch {
-                shader: Shader::Compute(if inputs.color.encoding == ColorEncoding::LinearRgba32 {
-                    include_bytes!(concat!(env!("OUT_DIR"), "/vegetation_sky_hdr.comp.spv"))
-                } else {
-                    include_bytes!(concat!(env!("OUT_DIR"), "/vegetation_sky.comp.spv"))
-                }),
+                shader: Shader::Compute(include_bytes!(concat!(
+                    env!("OUT_DIR"),
+                    "/vegetation_sky.comp.spv"
+                ))),
                 bindings: vec![
                     (inputs.ids, Access::ComputeSample),
                     (inputs.depth, Access::ComputeSample),
-                    (inputs.color.resource, Access::ComputeReadWrite),
+                    (inputs.color, Access::ComputeReadWrite),
                     (view, Access::ComputeRead),
                 ],
                 push: vec![],

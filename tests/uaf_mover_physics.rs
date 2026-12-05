@@ -693,13 +693,13 @@ fn standalone_character_mover_works_without_scene_specific_modules() -> Result<(
         desired_vx: f32,
     }
     impl SimulationSystem for CustomProducer {
-        fn order(&self) -> SystemOrder {
+        fn order(&self) -> SystemOrder<'_> {
             SystemOrder {
                 key: Some(PRODUCER),
                 after: &[],
             }
         }
-        fn access(&self) -> SystemAccess {
+        fn access(&self) -> SystemAccess<'_> {
             SystemAccess {
                 name: "Custom mover producer",
                 reads: &[Component(RESOLVED), LocalTransformsById],

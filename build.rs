@@ -163,27 +163,12 @@ fn main() {
             &["-DMATERIAL_INDIRECT"],
         ),
         ("ordinary_placed.comp", "ordinary_slots.comp", &["-DPLACED"]),
+        (
+            "outline_occluded.comp",
+            "outline_image.comp",
+            &["-DOCCLUDING_DEPTH"],
+        ),
         ("vsm_actor_mark.comp", "vsm_mark.comp", &["-DACTOR_DEPTH"]),
-        (
-            "vsm_raster_region.comp",
-            "vsm_raster.comp",
-            &["-DVSM_REGIONAL"],
-        ),
-        (
-            "regional_vsm_resolve_hdr.comp",
-            "regional_vsm_resolve.comp",
-            &["-DHDR"],
-        ),
-        (
-            "vsm_raster_triangles.comp",
-            "vsm_raster.comp",
-            &["-DVSM_TRIANGLES"],
-        ),
-        (
-            "city_vsm_resolve_hdr.comp",
-            "city_vsm_resolve.comp",
-            &["-DHDR"],
-        ),
         (
             "forest_actor_resolve.comp",
             "forest_stream_resolve.comp",
@@ -239,19 +224,9 @@ fn main() {
             &["-DDISTRICT_HLOD", "-DPARTIAL_COVERAGE"],
         ),
         (
-            "blend_resolve_hdr.comp",
-            "blend_resolve.comp",
-            &["-DHDR_OUTPUT"],
-        ),
-        (
             "blend_resolve_motion.comp",
             "blend_resolve.comp",
             &["-DMOTION_OUTPUT"],
-        ),
-        (
-            "blend_resolve_hdr_motion.comp",
-            "blend_resolve.comp",
-            &["-DHDR_OUTPUT", "-DMOTION_OUTPUT"],
         ),
         ("river_previous.comp", "river_surface.comp", &["-DPREVIOUS"]),
         (
@@ -279,37 +254,15 @@ fn main() {
             "brick_raster.comp",
             &["-DMEASURE"],
         ),
-        ("classify_hdr.comp", "classify.comp", &["-DHDR"]),
-        ("taa_hdr.comp", "taa.comp", &["-DHDR"]),
-        ("taa_debug_hdr.comp", "taa.comp", &["-DHDR", "-DVISUALIZE"]),
         ("taa_store.comp", "taa.comp", &["-DSTORE"]),
-        ("taa_store_hdr.comp", "taa.comp", &["-DSTORE", "-DHDR"]),
         ("dlss_input.comp", "dlss.comp", &[]),
-        ("dlss_input_hdr.comp", "dlss.comp", &["-DHDR"]),
-        ("dlss_output.comp", "dlss.comp", &["-DOUTPUT"]),
+        ("taa_debug.comp", "taa.comp", &["-DVISUALIZE"]),
         ("scatter.comp", "classify.comp", &["-DSCATTER"]),
         ("pbr_scene.comp", "pbr.comp", &["-DSCENE_LIGHTING"]),
-        ("ibl_sky_hdr.comp", "ibl_sky.comp", &["-DHDR"]),
-        ("vegetation_sky_hdr.comp", "vegetation_sky.comp", &["-DHDR"]),
-        (
-            "river_reflections_hdr.comp",
-            "river_reflections.comp",
-            &["-DHDR"],
-        ),
         (
             "restir_reproject_stats.comp",
             "restir_reproject.comp",
             &["-DREPROJECTION_STATS"],
-        ),
-        (
-            "mixed_material_ldr.comp",
-            "mixed_material.comp",
-            &["-DLDR_OUTPUT"],
-        ),
-        (
-            "mixed_toon_ldr.comp",
-            "mixed_material.comp",
-            &["-DCEL", "-DLDR_OUTPUT"],
         ),
         ("mixed_toon.comp", "mixed_material.comp", &["-DCEL"]),
         ("texture_grid.comp", "pbr.comp", &["-DNEURAL_BASE_COLOR"]),
@@ -443,30 +396,11 @@ fn main() {
         .map(|name| (name, name, &[][..]))
         .chain(variants.iter().copied())
     {
-        // Compile both frame color ABIs for geometry materials that participate in composition.
-        let dual_output = matches!(
+        jobs.push(ShaderJob {
+            out_name: format!("{file}.spv"),
             source,
-            "character.comp"
-                | "city.comp"
-                | "vegetation_material.comp"
-                | "effect_material.comp"
-                | "river_material.comp"
-        ) || matches!(
-            file,
-            "pbr.comp" | "pbr_scene.comp" | "toon.comp" | "toon_scene.comp"
-        );
-        for linear in [false, true]
-            .into_iter()
-            .take(if dual_output { 2 } else { 1 })
-        {
-            let suffix = if linear { ".linear.spv" } else { ".spv" };
-            jobs.push(ShaderJob {
-                out_name: format!("{file}{suffix}"),
-                source,
-                defines,
-                linear,
-            });
-        }
+            defines,
+        });
     }
     compile_shaders_parallel(&compiler, &compiler_id, &out_dir, &shader_sources, &jobs);
 }
@@ -494,7 +428,6 @@ struct ShaderJob<'a> {
     out_name: String,
     source: &'a str,
     defines: &'a [&'a str],
-    linear: bool,
 }
 
 fn normalize_shader_path(path: &Path) -> String {
@@ -531,7 +464,6 @@ fn digest_shader_job(
     hasher.update(b"render-lab-spv-v1\0");
     hasher.update((compiler_id.len() as u64).to_le_bytes());
     hasher.update(compiler_id);
-    hasher.update([u8::from(job.linear)]);
     hasher.update((job.defines.len() as u64).to_le_bytes());
     for def in job.defines {
         hasher.update((def.len() as u64).to_le_bytes());
@@ -650,7 +582,6 @@ fn compile_shaders_parallel(
                     let dep_path = out_dir.join(format!("{}.d", job.out_name));
                     let meta_path = out_dir.join(format!("{}.meta", job.out_name));
                     let output = Command::new(compiler)
-                        .args(job.linear.then_some("-DHDR_OUTPUT"))
                         .args(job.defines)
                         .args(["--target-env=vulkan1.2", "-O", "-MD", "-MF"])
                         .arg(&dep_path)

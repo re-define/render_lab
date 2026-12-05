@@ -54,7 +54,7 @@ pub fn world(root: &Path, cook: bool) -> Result<(World, Value)> {
         fs::create_dir_all(&dir)?;
     } else {
         ensure!(
-            dir.join("directory-v3.json").is_file(),
+            dir.join("directory-v4.json").is_file(),
             "cook the native city directory first"
         );
     }
@@ -202,12 +202,5 @@ fn camera(t: f32) -> Camera {
         300. - 370. * t,
     );
     let target = eye + Vec3::new(170., -180., -145.);
-    let arm = eye - target;
-    Camera {
-        target,
-        distance: arm.length(),
-        yaw: arm.x.atan2(arm.z),
-        pitch: (arm.y / arm.length()).asin(),
-        ..Default::default()
-    }
+    Camera::look_at(eye, target, 0.)
 }

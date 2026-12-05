@@ -1,17 +1,15 @@
 //! Monument placement, Dragon guardians, static colliders, and unified virtual-geometry streaming setup.
 use super::materials::CitadelMaterials;
 use crate::{
-    assets::{
-        citadel::{
-            ASTRAL_SPIRE_CLOD, BLOSSOM_FERN_CLOD, CORINTHIAN_ARCH_CLOD, IMPERIAL_PINE_CANOPY_CLOD,
-            IMPERIAL_PINE_WOOD_CLOD, RELIEF_MEDALLION_CLOD, RUNIC_OBELISK_CLOD,
-            SACRED_BANYAN_CANOPY_CLOD, SACRED_BANYAN_WOOD_CLOD, SANCTUARY_SHRINE_CLOD,
-            build_stepped_pedestal, load_or_cook,
-            streaming_assets::{
-                REGIONS_DIR, STREAM_MESH_TAG_BASE, estate_ground_height, regions_with_range,
-            },
+    assets::primitives,
+    experiments::citadel::assets::{
+        ASTRAL_SPIRE_CLOD, BLOSSOM_FERN_CLOD, CORINTHIAN_ARCH_CLOD, IMPERIAL_PINE_CANOPY_CLOD,
+        IMPERIAL_PINE_WOOD_CLOD, RELIEF_MEDALLION_CLOD, RUNIC_OBELISK_CLOD,
+        SACRED_BANYAN_CANOPY_CLOD, SACRED_BANYAN_WOOD_CLOD, SANCTUARY_SHRINE_CLOD,
+        build_stepped_pedestal, load_or_cook,
+        streaming_assets::{
+            REGIONS_DIR, STREAM_MESH_TAG_BASE, estate_ground_height, regions_with_range,
         },
-        primitives,
     },
     experiments::motion::silver::contact,
     physics::BoxCollider,
@@ -95,7 +93,7 @@ pub(super) fn spawn_monuments(
     protos: &CitadelPrototypes,
     mats: &CitadelMaterials,
     meshes_to_cluster: &mut BTreeSet<Id>,
-    lights: crate::config::citadel::Lights,
+    lights: crate::experiments::citadel::settings::Lights,
 ) -> Result<()> {
     w.spawn(Entity {
         name: "Central Astral Armillary Spire".into(),
@@ -314,7 +312,7 @@ pub(super) fn attach_streaming(
     npcs: usize,
     protos: &CitadelPrototypes,
     mats: &CitadelMaterials,
-    cfg: &crate::config::citadel::Settings,
+    cfg: &crate::experiments::citadel::settings::Settings,
 ) -> Result<usize> {
     let mut regions = regions_with_range(
         Path::new(REGIONS_DIR),

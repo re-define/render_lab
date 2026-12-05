@@ -20,7 +20,7 @@ pub fn cook_assets() -> Result<()> {
             result.streamed_units, result.streamed_pages
         );
     }
-    let mesh = windward::residents::worker_rig::workwear_mesh(&primitives::sphere(18, 12), false);
+    let mesh = crate::experiments::worker_rig::workwear_mesh(&primitives::sphere(18, 12), false);
     let faces = mesh.indices.len() / 3;
     std::fs::create_dir_all(Path::new(WARDEN).parent().unwrap())?;
     let result = archive::cook_and_save(Path::new(WARDEN), mesh, None, true)?;
@@ -131,8 +131,7 @@ mod tests {
             last.counters["Virtual cluster units resident"],
             units as u64
         );
-        let raw =
-            windward::residents::worker_rig::workwear_mesh(&primitives::sphere(18, 12), false);
+        let raw = crate::experiments::worker_rig::workwear_mesh(&primitives::sphere(18, 12), false);
         let raw_id = world.spawn(Entity {
             mesh: Some(Arc::new(raw)),
             ..Default::default()

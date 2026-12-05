@@ -107,7 +107,7 @@ pub(crate) fn instantiate(
 
 struct Morphs;
 impl SimulationSystem for Morphs {
-    fn access(&self) -> SystemAccess {
+    fn access(&self) -> SystemAccess<'_> {
         use SimulationData::{Component, Mesh};
         SystemAccess {
             name: SURFACE,
