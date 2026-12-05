@@ -1,6 +1,6 @@
 # 从世界更新到 Vulkan 提交
 
-当前改动、尚未达标的指标和每一步的验证结果见[引擎重构进度](refactor-progress.md)。
+当前改动、尚未达标的指标和每一步的验证结果见[引擎重构进度](refactor-progress.md)，各模块尚存的设计债与优先级梳理见[全模块设计审查与问题清单](design-review.md)。
 
 在 Citadel 中，同一帧会用到驻留、角色模拟、蒙皮、植被、光照和显示几个模块。确认开销归属时，先沿 `Engine::tick` 找到执行线程，再看该线程内部的计时。[引擎入口](../../src/engine.rs) · [本机测量](../citadel-benchmark.md)
 
@@ -57,7 +57,7 @@
 | `pipeline` | 装配几何、光照和后处理阶段，安排透明与显示空间叠加，指定最终颜色和呈现或读回。`FrameProducts` 只发布最终颜色、可见性、深度和运动句柄。驻留绑定随帧计划传给 RHI。[组合](../../src/render/pipeline/composition.rs) · [帧产品](../../src/render/pipeline/frame_graph.rs) · [驻留绑定](../../src/render/pipeline/stream_resources.rs) |
 | `outline` | 共享几何轮廓（`edges`、`hull`、`quad`）的拓扑构建与蒙皮后外扩，以及显示阶段屏幕空间 `image` 描边与视图选中轮廓渲染。[描边模块](../../src/render/outline.rs) |
 
-`render::clusters` 和 `render::ibl` 保留为公开导出路径，分别指向几何和光照内部的同一个实现。外部技术仍可通过 `Technique` 构建帧图；内置组合器及其写入接口由引擎内部使用。[公开入口](../../src/render.rs) · [技术接口](../../src/render/pipeline.rs)
+`render::clusters` 和 `render::ibl` 保留为公开导出路径，分别指向几何和光照内部的同一个实现。外部技术仍可通过 `Technique` 构建帧图；内置组合器及其写入接口由引擎内部使用。普通网格、蒙皮、Cluster LOD 三角簇、`4×4×4` 稀疏体素砖与区域代理在可见性缓冲、表面重建、阴影和光追上的完整统一机制及当前接缝见[多几何统一管线](unified-geometry.md)。[公开入口](../../src/render.rs) · [技术接口](../../src/render/pipeline.rs)
 
 **光源跨分区。** 同一世界内，`SceneLights` 按稳定实体 ID 排序维护活动光源并发布只读 GPU 灯表与哈希签名（增删其他灯造成的 GPU 槽位变化不影响实体身份）。当前 VSM 的太阳方向来自投影配置，ReSTIR 以灯表签名维护算法历史。[光源与绑定](../../src/render/lights.rs) · [ReSTIR](../../src/experiments/restir/graph.rs) · [阴影配置](../../src/render/lighting/shadows.rs)
 

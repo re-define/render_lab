@@ -1,5 +1,7 @@
 # 三角簇、体素砖与屏幕误差
 
+三角簇、加权蒙皮簇、`4×4×4` 稀疏体素砖如何与普通网格、区域 HLOD、水面共享同一份 64 位可见性缓冲、`ShadeItem[]` 表面表及 `surfaceTriangle(...)` 重建链路（以及与 `forest_stream`/VSM/半透明的接缝），详见[多几何统一管线](../architecture/unified-geometry.md)。
+
 ## 蒙皮三角形接入虚拟几何
 
 `cargo run --release --example cook_skinned_scene -- INPUT.gltf OUTPUT_DIRECTORY` 导入角色，给使用骨骼的不可变网格分别生成 `.clod`、可选的 `.pages/.index` 和保留原有实例、骨架、材质及动作绑定的 `scene.json`。多名角色可以引用同一几何资产。程序内可直接调用 `archive::cook_skinned_world`。[预处理入口](../../src/render/geometry/clusters/archive.rs) · [命令行示例](../../examples/cook_skinned_scene.rs)

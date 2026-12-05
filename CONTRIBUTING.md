@@ -19,7 +19,7 @@
 
 ## 验证
 
-从仓库根执行下列检查。Python 资产工具需要 NumPy 与 plyfile。渲染 GPU 套件在支持的设备上串行运行，报告实际执行和跳过的范围。
+从仓库根执行下列检查。Python 资产工具需要 NumPy。渲染 GPU 套件在支持的设备上串行运行，报告实际执行和跳过的范围。
 
 ```powershell
 cargo fmt --all -- --check

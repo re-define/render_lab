@@ -4,9 +4,10 @@
 
 | 要回答的问题 | 从这里读 |
 | --- | --- |
-| 重构已经做了什么，下一步改哪里，怎样验收？ | [重构待办与实施记录](architecture/refactor-progress.md) |
+| 重构已经做了什么，下一步改哪里，怎样验收？ | [重构待办与实施记录](architecture/refactor-progress.md) · [全模块设计审查与问题清单](architecture/design-review.md) |
 | 新功能应该由哪个模块管理？ | [模块职责与依赖方向](architecture/README.md#模块职责与依赖方向) |
 | 一次 tick 如何变成图像？ | [线程与帧流程](architecture/README.md) → [提取](architecture/extraction.md) → [RDG 与 RHI](architecture/render-graph.md) |
+| 普通网格、蒙皮、三角簇与稀疏体素砖怎么统一渲染？ | [多几何统一管线](architecture/unified-geometry.md) |
 | 场景几何、碰撞区域、GPU 页如何驻留？ | [区域与流送](architecture/entity-resource-streaming.md) · [Highlands 的驻留、长帧与主线程计时](architecture/seamless-large-world.md) · [虚拟资源](algorithms/virtual-resources.md) |
 | 正常窗口的帧率和显示间隔怎么测？ | [Highlands 可见窗口巡游与采样](architecture/seamless-large-world.md#普通窗口的玩家视角采样) |
 | 如何测量不经过交换链的吞吐？ | [Highlands 离屏吞吐](architecture/seamless-large-world.md#测量不经过呈现的引擎吞吐) |

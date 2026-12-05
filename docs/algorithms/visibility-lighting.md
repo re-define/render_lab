@@ -4,7 +4,7 @@ Citadel 一帧同时运行不透明几何、材质分箱、时空直接光采样
 
 ## 可见性、透明度与运动
 
-普通网格和簇网格把可见标识写入两个 32 位无符号整数组成的附件，同时写 D32 Reverse-Z 深度，近处深度大、远处深度小。Compute 体素使用自己的 64 位深度与命中竞争缓冲，胜者再进入可见性解析。屏幕像素按材质程序分箱，着色器根据胜出网格、图元及实例记录重建属性，需要时还会生成运动向量。[可见性解析](../../src/render/visibility.rs) · [材质分箱](../../src/render/material/shading.rs) · [体素竞争](../../src/render/geometry/clusters/gpu/bricks.rs) · [运动向量](../../src/render/visibility/motion.rs)
+普通网格、GPU 池化蒙皮、Cluster LOD 三角簇、区域代理簇与 `4×4×4` 稀疏体素砖都收敛到同一份 64 位可见性附件（`RG32UI`）和 `D32_SFLOAT` Reverse-Z 深度：普通表面写入 `(surface_id + 1, tri)`，三角簇与体素砖均写入 `(surface_id + 1, (cluster_or_hit_page << 6) | tri_in_page)`，几何描边（`Hull`/`Quad`）写入哨兵 `(0, 1)`。Compute 体素先在 64 位原子胜者缓冲中竞争深度与句柄，再解析发布回主可见性/深度图。屏幕像素按材质程序分箱后，所有着色器统一经 [surface.glsl](../../shaders/surface.glsl) 的 `surfaceTriangle(...)` 从共享 `ShadeItem[]` 与设备地址表重建世界表面属性并生成运动向量；完整的编码位布局与 10 处未统一接缝见[多几何统一管线](../architecture/unified-geometry.md)。[可见性解析](../../src/render/visibility.rs) · [材质分箱](../../src/render/material/shading.rs) · [体素竞争](../../src/render/geometry/clusters/gpu/bricks.rs) · [运动向量](../../src/render/visibility/motion.rs)
 
 glTF `OPAQUE` 走常规路径。`MASK` 在片元阶段将纹理与基色 alpha 相乘并比较阈值，保留的片元写深度和标识。`BLEND` 在场景照明与场景效果后分 16×16 像素块投影三角形，再逐像素按深度排序合成。块列表溢出会扫描全部混合三角形。透明表面保留底层深度，并为时域重建设置响应性标记；屏幕空间 DI/GI 的接收面仍取自不透明层。光追和三角形 VSM 的实心投影体判定可处理均匀通过阈值的常量遮罩，逐纹素镂空投影与透明透射投影尚未实现。[透明合成](../../src/render/pipeline/transparency.rs) · [投影体判定](../../src/scene/material.rs)
 
