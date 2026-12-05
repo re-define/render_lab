@@ -20,13 +20,6 @@ struct Prepare {
 }
 
 impl Stage {
-    pub(super) fn state(&self, cx: &SystemContext<'_>) -> Result<Contact> {
-        Ok(cx
-            .component::<Contact>(self.actor, SETTING)?
-            .context("missing contact state")?
-            .into_owned())
-    }
-
     pub(super) fn parent_world(&self, cx: &SystemContext<'_>) -> Result<Mat4> {
         let mut m = Mat4::IDENTITY;
         for &anc in &self.ancestors {
@@ -95,29 +88,15 @@ impl SimulationSystem for Prepare {
                 .component::<State>(id, PLAYER)?
                 .context("missing motion controller")?
                 .into_owned();
-            let mut c = s.state(cx)?;
+            let c_ref = cx
+                .component::<Contact>(id, SETTING)?
+                .context("missing contact state")?;
             let inherited_velocity = p.standalone_velocity.take();
-            if inherited_velocity.is_some() {
-                c.play = None;
-            }
             let binding_changed = inherited_velocity.is_some()
-                || c.source_binding
+                || c_ref
+                    .source_binding
                     .as_ref()
                     .is_some_and(|old| !Arc::ptr_eq(old, &s.binding) && **old != *s.binding);
-            if binding_changed {
-                c.source = Default::default();
-                c.feet = Default::default();
-                if let Some(layer) = &mut c.physical_pose {
-                    Arc::make_mut(layer).reset();
-                }
-                c.lod_transition = None;
-                c.prev_lod_pose = None;
-                c.graph_phases.clear();
-                (c.pelvis, c.reach, c.palm_load) = (0., 0., 0.);
-                p.transition = None;
-                p.search_in = 0;
-            }
-            c.source_binding = Some(s.binding.clone());
             let root = local_mat(cx, id)?;
             let parent_world = s.parent_world(cx)?;
             let world_pos = parent_world.transform_point3(root.w_axis.truncate());
@@ -140,11 +119,11 @@ impl SimulationSystem for Prepare {
                     .map_or([false; 2], |pose| pose.planted);
                 let grounded = solved.support.is_some();
                 let planted = std::array::from_fn(|i| {
-                    let locked = c.feet[i].anchor.is_some() && !c.feet[i].releasing;
-                    if c.source.is_empty() {
+                    let locked = c_ref.feet[i].anchor.is_some() && !c_ref.feet[i].releasing;
+                    if c_ref.source.is_empty() {
                         grounded && baked[i]
                     } else {
-                        locked || (grounded && baked[i] && c.feet[i].weight > 0.)
+                        locked || (grounded && baked[i] && c_ref.feet[i].weight > 0.)
                     }
                 });
                 p.observe_motion(
@@ -158,6 +137,90 @@ impl SimulationSystem for Prepare {
                 p.observed = None;
             }
             let policy = cx.motion_policy(id, MotionPolicy::DYNAMIC)?;
+            let next_step = previous.as_deref().map_or(1, |m| m.step + 1);
+            let skip_joints = lod == SimLod::Coarse
+                && c_ref.active_lod == SimLod::Coarse
+                && c_ref.play.is_none()
+                && !c_ref.source.is_empty()
+                && ((next_step ^ id) & 1 == 1);
+
+            // Fast path for skipped Coarse-LOD patrollers (Promenade + SpringBridge): avoid
+            // cloning `Contact`, sampling 21 joint rotations, cloning `c.source`, or committing
+            // `SETTING` unless a waypoint changed or a motion-matching cut fired.
+            if skip_joints
+                && !binding_changed
+                && c_ref.source_binding.is_some()
+                && c_ref.course.is_none()
+                && c_ref.palm_load == 0.
+                && policy.physics == PhysicsParticipation::Simulated
+            {
+                p.world_drive = None;
+                if let Some(new_wp) = traversal::steer_patrol_readonly(
+                    &c_ref,
+                    &mut p,
+                    &SteerContext {
+                        actor_id: id,
+                        root: root.w_axis.truncate(),
+                        parent_world,
+                        crowd,
+                        target: Vec3::ZERO,
+                        rail: None,
+                        dt,
+                    },
+                ) {
+                    let (proposed_root, maybe_trs) = self.bank.sample_pose_trs_opt(
+                        &mut p,
+                        root,
+                        dt,
+                        true,
+                        |i, bone| match c_ref.source.get(s.rig.source_slots[i]) {
+                            Some(previous) => Ok(*previous),
+                            None => Ok(TransformTRS::from_mat4(local_mat(cx, bone)?)),
+                        },
+                    )?;
+                    let proposal = ProposedMotion::next(
+                        previous.as_deref(),
+                        RootMotionRequest::new(proposed_root)?,
+                        inherited_velocity,
+                        None,
+                    )?;
+                    cx.set_bound_state(id, PROPOSED, proposal)?;
+                    if new_wp.is_some() || maybe_trs.is_some() {
+                        let mut c = c_ref.into_owned();
+                        if let Some(wp) = new_wp {
+                            c.patrol_waypoint = Some(wp);
+                        }
+                        if let Some(base_trs) = maybe_trs {
+                            let source = Arc::make_mut(&mut c.source);
+                            source.resize(base_trs.len(), TransformTRS::IDENTITY);
+                            for (&slot, joint) in s.rig.source_slots.iter().zip(base_trs) {
+                                source[slot] = joint;
+                            }
+                        }
+                        cx.set_bound_state(id, SETTING, c)?;
+                    }
+                    return cx.set_bound_state(id, PLAYER, p);
+                }
+            }
+
+            let mut c = c_ref.into_owned();
+            if inherited_velocity.is_some() {
+                c.play = None;
+            }
+            if binding_changed {
+                c.source = Default::default();
+                c.feet = Default::default();
+                if let Some(layer) = &mut c.physical_pose {
+                    Arc::make_mut(layer).reset();
+                }
+                c.lod_transition = None;
+                c.prev_lod_pose = None;
+                c.graph_phases.clear();
+                (c.pelvis, c.reach, c.palm_load) = (0., 0., 0.);
+                p.transition = None;
+                p.search_in = 0;
+            }
+            c.source_binding = Some(s.binding.clone());
             let rail_relative = s
                 .rail
                 .as_ref()
@@ -167,6 +230,11 @@ impl SimulationSystem for Prepare {
                 c.play = None;
             } else if c.auto_walk || c.play.is_some() {
                 p.world_drive = None;
+                let target = if c.patrol_waypoint.is_some() {
+                    Vec3::ZERO
+                } else {
+                    target_point(s.target.relative(|id| local_mat(cx, id))?)
+                };
                 traversal::steer(
                     &mut c,
                     &mut p,
@@ -175,23 +243,29 @@ impl SimulationSystem for Prepare {
                         root: root.w_axis.truncate(),
                         parent_world,
                         crowd,
-                        target: target_point(s.target.relative(|id| local_mat(cx, id))?),
+                        target,
                         rail: rail_relative,
                         dt,
                     },
                 );
             }
             let actual_root = root;
-            let (mut root, base_trs) = self.bank.sample_pose_trs(&mut p, root, dt, |i, bone| {
-                match c.source.get(s.rig.source_slots[i]) {
+            let (mut root, maybe_trs) = self.bank.sample_pose_trs_opt(
+                &mut p,
+                root,
+                dt,
+                skip_joints && c.play.is_none(),
+                |i, bone| match c.source.get(s.rig.source_slots[i]) {
                     Some(previous) => Ok(*previous),
                     None => Ok(TransformTRS::from_mat4(local_mat(cx, bone)?)),
+                },
+            )?;
+            if let Some(base_trs) = maybe_trs {
+                let source = Arc::make_mut(&mut c.source);
+                source.resize(base_trs.len(), TransformTRS::IDENTITY);
+                for (&slot, joint) in s.rig.source_slots.iter().zip(base_trs) {
+                    source[slot] = joint;
                 }
-            })?;
-            let source = Arc::make_mut(&mut c.source);
-            source.resize(base_trs.len(), TransformTRS::IDENTITY);
-            for (&slot, joint) in s.rig.source_slots.iter().zip(base_trs) {
-                source[slot] = joint;
             }
             if let Some(play) = c.play {
                 root.w_axis = c.section.ground_goal(play).extend(1.);

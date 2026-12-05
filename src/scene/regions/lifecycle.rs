@@ -71,11 +71,12 @@ impl World {
             index.prepare_group(id, prototype, entity, original, self)?;
         original = root_template;
         let shape = contact_shape(&original)?;
+        let cell = self.region_cell_at(entity.local.w_axis.truncate());
         let has_spring = entity.components.contains_key(crate::physics::SPRING);
-        self.entities.insert(id, entity);
+        self.entities.insert_in_region(id, entity, Some(cell));
         let mut originals = Vec::with_capacity(members.len());
         for (child, entity, baseline) in members {
-            self.entities.insert(child, entity);
+            self.entities.insert_in_region(child, entity, Some(cell));
             originals.push((child, baseline));
         }
         // Finish fallible initialization with the full hierarchy present. On failure discard every row.
@@ -127,8 +128,12 @@ impl World {
             self.invalidate_region_bindings(*child);
         }
         self.invalidate_region_bindings(id);
+        let live_group = crate::scene::StorageGroup {
+            region: Some(cell),
+            signature: 0,
+        };
         static NEXT_BIRTH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        self.partition.live.insert(
+        self.partition.live.insert_in(
             id,
             LiveRow {
                 birth: NEXT_BIRTH.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -137,60 +142,107 @@ impl World {
                 original,
                 members: originals,
             },
+            live_group,
         );
         Ok(actor)
     }
 
-    fn hibernate_clean_leaves(&mut self, ids: &[Id]) -> bool {
-        let Some(live) = self.partition.live.selected_slice(ids) else {
+    fn is_clean_leaf_chunk(&self, group_id: u32, chunk_idx: usize) -> bool {
+        let Some((ids, rows)) = self.entities.rows.chunk_slice(group_id, chunk_idx) else {
             return false;
         };
-        if self
-            .region_changes
-            .records
-            .range(ids[0]..=ids[ids.len() - 1])
-            .next()
-            .is_some()
-            || !self.entities.discard_plain_leaves_if(ids, |rows| {
-                rows.iter().zip(live).all(|(row, baseline)| {
-                    baseline.members.is_empty() && unchanged_static(row, &baseline.original)
-                })
-            })
+        if !self.region_changes.records.is_empty()
+            && ids
+                .iter()
+                .any(|id| self.region_changes.records.contains_key(id))
         {
             return false;
         }
-        self.partition.live.discard_sorted(ids);
-        if !self.partition.actor_owners.is_empty()
-            || !self.partition.blocked.is_empty()
-            || !self.substep_history.is_empty()
-        {
-            for &id in ids {
-                self.clear_row_state(id);
-            }
-        }
-        true
+        let pool = &self.entities.pool;
+        let live = &self.partition.live;
+        ids.iter().zip(rows).all(|(id, row)| {
+            row.components.is_empty()
+                && crate::scene::Entities::plain_leaf(row)
+                && !pool.has_any_for_entity(*id)
+                && live.get(id).is_some_and(|baseline| {
+                    baseline.members.is_empty() && unchanged_static(row, &baseline.original)
+                })
+        })
     }
 
-    /// Stage one ID window at a time. A failed checkpoint leaves that window live;
-    /// windows already committed stay retired. At least one root can progress per tick.
+    /// Stage one 16 KiB runtime chunk at a time (grouped by owning region and component signature).
+    /// Clean whole chunks unlink in one batch; a failed checkpoint leaves that chunk live.
     pub(super) fn hibernate_placements(
         &mut self,
         ids: &[Id],
         start: Instant,
         time_budget: Duration,
     ) -> Result<usize> {
-        debug_assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
-        let mut retired = 0;
-        for window in ids.chunk_by(|a, b| {
-            crate::scene::EntityRows::window(*a) == crate::scene::EntityRows::window(*b)
-        }) {
-            if start.elapsed() <= time_budget && self.hibernate_clean_leaves(window) {
-                retired += window.len();
-                continue;
+        let mut grouped = Vec::with_capacity(ids.len());
+        let mut missing = Vec::new();
+        for &id in ids {
+            if let Some(meta) = self.entities.slot_meta(id) {
+                grouped.push((meta.group_id, meta.chunk, id));
+            } else {
+                missing.push(id);
             }
-            let mut pending = window;
+        }
+        grouped.sort_unstable_by_key(|&(group_id, chunk, _)| (group_id, chunk));
+
+        let mut clean_chunks = Vec::new();
+        let mut slow_slices = Vec::new();
+        let mut clean_count = 0usize;
+        // Visit higher chunk indices first so whole-chunk unlinks never shift lower indices.
+        for slice in grouped
+            .chunk_by(|a, b| a.0 == b.0 && a.1 == b.1)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+        {
+            let group = slice[0].0;
+            let chunk_idx = slice[0].1 as usize;
+            let full_chunk = self
+                .entities
+                .rows
+                .chunk_ids(group, chunk_idx)
+                .is_some_and(|c| c.len() == slice.len());
+            if full_chunk
+                && (clean_count == 0 || start.elapsed() <= time_budget)
+                && self.is_clean_leaf_chunk(group, chunk_idx)
+            {
+                clean_chunks.push((group, chunk_idx));
+                clean_count += slice.len();
+            } else {
+                slow_slices.push(slice);
+            }
+        }
+
+        let mut retired = 0usize;
+        let mut live_retired = Vec::with_capacity(ids.len());
+        if !clean_chunks.is_empty() {
+            let removed = self.entities.discard_plain_chunks(&clean_chunks);
+            let clear_extra = !self.partition.actor_owners.is_empty()
+                || !self.partition.blocked.is_empty()
+                || !self.substep_history.is_empty();
+            for chunk in &removed {
+                retired += chunk.ids.len();
+                live_retired.extend_from_slice(&chunk.ids);
+                if clear_extra {
+                    for &id in &chunk.ids {
+                        self.clear_row_state(id);
+                    }
+                }
+            }
+        }
+
+        let mut chunk_ids_buf = Vec::new();
+        for slice in slow_slices {
+            chunk_ids_buf.clear();
+            chunk_ids_buf.extend(slice.iter().map(|&(_, _, id)| id));
+            let mut pending = chunk_ids_buf.as_slice();
             while !pending.is_empty() {
                 if retired > 0 && start.elapsed() > time_budget {
+                    self.partition.live.discard_batch(&live_retired);
                     return Ok(retired);
                 }
                 let mut edits = Vec::new();
@@ -204,18 +256,23 @@ impl World {
                         .live
                         .get(&id)
                         .context("missing live placement")?;
-                    match changed(id, live, self)? {
-                        // Explicit deletion also invalidates the authored cell's coarse proxy.
-                        Some(None) => break,
-                        Some(Some(saved)) => edits.push((id, Some(saved))),
-                        None if self.region_changes.records.contains_key(&id) => {
+                    match changed(id, live, self) {
+                        Ok(Some(None)) => break,
+                        Ok(Some(Some(saved))) => edits.push((id, Some(saved))),
+                        Ok(None) if self.region_changes.records.contains_key(&id) => {
                             edits.push((id, None))
                         }
-                        None => {}
+                        Ok(None) => {}
+                        Err(err) => {
+                            self.partition.live.discard_batch(&live_retired);
+                            return Err(err);
+                        }
                     }
                     count += 1;
                 }
                 if count == 0 {
+                    self.partition.live.discard_batch(&live_retired);
+                    live_retired.clear();
                     self.destroy_placement(pending[0])?;
                     count = 1;
                 } else {
@@ -244,12 +301,20 @@ impl World {
                     for &id in roots {
                         self.unlink_row(id);
                     }
-                    self.partition.live.discard_sorted(roots);
-                    self.entities.discard_sorted(roots);
+                    live_retired.extend_from_slice(roots);
+                    self.entities.discard_batch(roots);
                 }
                 retired += count;
                 pending = &pending[count..];
             }
+        }
+        self.partition.live.discard_batch(&live_retired);
+        for id in missing {
+            if retired > 0 && start.elapsed() > time_budget {
+                return Ok(retired);
+            }
+            self.destroy_placement(id)?;
+            retired += 1;
         }
         Ok(retired)
     }

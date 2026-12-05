@@ -1697,7 +1697,227 @@ fn thousand_placement_sector_hibernation() -> Result<()> {
 #[ignore = "release benchmark for sparse placement keys and in-flight snapshots"]
 fn sparse_sector_hibernation_with_snapshot() -> Result<()> {
     measure_sector_hibernation("sparse, snapshot", 97, false, true)?;
-    measure_sector_hibernation("sparse, snapshot, 125 modified", 97, true, true)
+    measure_sector_hibernation("sparse, snapshot, 125 modified", 97, true, true)?;
+    measure_random_and_mixed_sector_hibernation()
+}
+
+#[test]
+fn region_chunks_group_mixed_and_random_keys_and_invalidate_weak_handles_on_unload() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let plain = Entity {
+        instance: Some(crate::scene::Instance::new(1, None)),
+        ..Default::default()
+    };
+    let mut collidable = plain.clone();
+    collidable.components.insert(
+        crate::physics::COLLIDER.into(),
+        serde_json::to_value(crate::physics::BoxCollider::default())?,
+    );
+    let mut actor = collidable.clone();
+    actor
+        .components
+        .insert(REGIONAL_ACTOR.into(), serde_json::Value::Bool(true));
+
+    // Random non-monotonic 50-bit placement keys inside the same region cell [0, 0].
+    let mut state = 0x1234_5678_9abc_def1u64;
+    let mut next_key = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state & ((1u64 << 44) - 1)
+    };
+    let mut placements = Vec::new();
+    let mut keys = Vec::new();
+    for i in 0..96 {
+        let key = next_key();
+        keys.push(key);
+        let proto = if i == 0 {
+            2
+        } else if i % 3 == 0 {
+            1
+        } else {
+            0
+        };
+        placements.push(Placement::identified(key, proto, Mat4::IDENTITY));
+    }
+    let index = Arc::new(WorldIndex::cook(
+        directory.path(),
+        vec![
+            Prototype {
+                mesh: 1,
+                interactive: true,
+                entity: plain.clone(),
+            },
+            Prototype {
+                mesh: 1,
+                interactive: true,
+                entity: collidable.clone(),
+            },
+            Prototype {
+                mesh: 1,
+                interactive: true,
+                entity: actor.clone(),
+            },
+        ],
+        placements,
+    )?);
+    let mut world = World {
+        regions: Some(index.clone()),
+        ..Default::default()
+    };
+    let mut ids = Vec::new();
+    for (i, &key) in keys.iter().enumerate() {
+        let id = FIRST + key;
+        ids.push(id);
+        let (proto, template) = if i == 0 {
+            (2, &actor)
+        } else if i % 3 == 0 {
+            (1, &collidable)
+        } else {
+            (0, &plain)
+        };
+        world.activate_placement(
+            lifecycle::Activation {
+                id,
+                prototype: proto,
+                entity: template.clone(),
+                original: template.clone(),
+                shift: Vec3::ZERO,
+                fresh: true,
+            },
+            &index,
+        )?;
+    }
+    // 96 random-key entities across 3 signatures share ~5 chunks (NOT 96 sparse pages).
+    assert_eq!(world.entities.group_count(), 3);
+    assert!(
+        world.entities.chunk_count() <= 8,
+        "expected dense regional chunks, got {}",
+        world.entities.chunk_count()
+    );
+    let actor_id = ids[0];
+    let actor_slot = world.entities.slot_handle(actor_id).unwrap();
+    let weak = world.weak_placement(actor_id).unwrap();
+    assert_eq!(weak.resolve(&world), Some(actor_id));
+
+    // Migrating actor to another cell preserves durable ID and runtime EntitySlot handle.
+    assert!(world.set_actor_cell(actor_id, Some([3, -2])));
+    assert_eq!(
+        world.entities.group_of(actor_id).and_then(|g| g.region),
+        Some([3, -2])
+    );
+    assert_eq!(world.entities.resolve_slot(actor_slot), Some(actor_id));
+    assert_eq!(weak.resolve(&world), Some(actor_id));
+
+    // Unloading invalidates old weak references even after re-activating the same durable ID.
+    let snapshot = world.clone();
+    let retired = world.hibernate_placements(&ids, Instant::now(), Duration::MAX)?;
+    assert_eq!(retired, ids.len());
+    assert!(world.entities.is_empty() && world.partition.live.is_empty());
+    assert_eq!(world.entities.resolve_slot(actor_slot), None);
+    assert_eq!(weak.resolve(&world), None);
+    assert_eq!(snapshot.entities.len(), ids.len());
+    assert_eq!(weak.resolve(&snapshot), Some(actor_id));
+
+    world.activate_placement(
+        lifecycle::Activation {
+            id: actor_id,
+            prototype: 2,
+            entity: actor.clone(),
+            original: actor,
+            shift: Vec3::ZERO,
+            fresh: true,
+        },
+        &index,
+    )?;
+    assert_eq!(world.entities.resolve_slot(actor_slot), None);
+    assert_eq!(weak.resolve(&world), None);
+    Ok(())
+}
+
+fn measure_random_and_mixed_sector_hibernation() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let plain = Entity {
+        instance: Some(crate::scene::Instance::new(1, None)),
+        ..Default::default()
+    };
+    let mut mixed = plain.clone();
+    mixed.components.insert(
+        crate::physics::COLLIDER.into(),
+        serde_json::to_value(crate::physics::BoxCollider::default())?,
+    );
+    let mut state = 0xfeed_face_cafe_beefu64;
+    let mut keys = Vec::with_capacity(1000);
+    for _ in 0..1000 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        keys.push(state & ((1u64 << 44) - 1));
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    let index = Arc::new(WorldIndex::cook(
+        directory.path(),
+        vec![
+            Prototype {
+                mesh: 1,
+                interactive: true,
+                entity: plain.clone(),
+            },
+            Prototype {
+                mesh: 1,
+                interactive: true,
+                entity: mixed.clone(),
+            },
+        ],
+        keys.iter()
+            .enumerate()
+            .map(|(i, &k)| Placement::identified(k, (i % 2) as u32, Mat4::IDENTITY)),
+    )?);
+    let mut world = World {
+        regions: Some(index.clone()),
+        ..Default::default()
+    };
+    let roots: Vec<_> = keys.iter().map(|&k| FIRST + k).collect();
+    let mut times = Vec::new();
+    let mut chunks = 0;
+    let mut mem_bytes = 0;
+    for _ in 0..8 {
+        for (i, &id) in roots.iter().enumerate() {
+            let proto = (i % 2) as u32;
+            let tpl = if proto == 0 { &plain } else { &mixed };
+            world.activate_placement(
+                lifecycle::Activation {
+                    id,
+                    prototype: proto,
+                    entity: tpl.clone(),
+                    original: tpl.clone(),
+                    shift: Vec3::ZERO,
+                    fresh: true,
+                },
+                &index,
+            )?;
+        }
+        chunks = world.entities.chunk_count();
+        mem_bytes = world.entities.estimated_bytes() + world.partition.live.estimated_bytes();
+        let snapshot = world.clone();
+        let start = Instant::now();
+        let retired = world.hibernate_placements(&roots, start, Duration::MAX)?;
+        assert_eq!(retired, roots.len());
+        times.push(start.elapsed().as_secs_f64() * 1000.);
+        assert!(world.partition.live.is_empty() && world.entities.is_empty());
+        assert_eq!(snapshot.entities.len(), roots.len());
+    }
+    times.sort_by(f64::total_cmp);
+    eprintln!(
+        "Hibernating {} random-key mixed-signature roots, main thread: median {:.3} ms, max {:.3} ms (chunks={}, mem={:.1} KiB)",
+        roots.len(),
+        (times[3] + times[4]) * 0.5,
+        times[7],
+        chunks,
+        mem_bytes as f64 / 1024.
+    );
+    Ok(())
 }
 
 fn measure_sector_hibernation(
@@ -1726,6 +1946,8 @@ fn measure_sector_hibernation(
     };
     let roots: Vec<_> = (0..1000).map(|key| FIRST + key * stride).collect();
     let mut times = Vec::new();
+    let mut chunks = 0;
+    let mut mem_bytes = 0;
     for _ in 0..8 {
         for &id in &roots {
             world.activate_placement(
@@ -1745,6 +1967,8 @@ fn measure_sector_hibernation(
                 world.set_typed_component(id, "test.counter", times.len() as u32);
             }
         }
+        chunks = world.entities.chunk_count();
+        mem_bytes = world.entities.estimated_bytes() + world.partition.live.estimated_bytes();
         let snapshot = hold_snapshot.then(|| world.clone());
         let start = Instant::now();
         let retired = world.hibernate_placements(&roots, start, Duration::MAX)?;
@@ -1762,9 +1986,10 @@ fn measure_sector_hibernation(
     }
     times.sort_by(f64::total_cmp);
     eprintln!(
-        "Hibernating 1,000 {label} roots, main thread: median {:.3} ms, max {:.3} ms",
+        "Hibernating 1,000 {label} roots, main thread: median {:.3} ms, max {:.3} ms (chunks={chunks}, mem={:.1} KiB)",
         (times[3] + times[4]) * 0.5,
-        times[7]
+        times[7],
+        mem_bytes as f64 / 1024.
     );
     Ok(())
 }

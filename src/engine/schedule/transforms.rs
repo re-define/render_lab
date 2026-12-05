@@ -1,8 +1,12 @@
 use super::{SimulationData, SystemAccess};
-use crate::scene::{Id, World};
+use crate::scene::{Id, IdHasher, World};
 use anyhow::Result;
 use serde::de::DeserializeOwned;
-use std::borrow::Cow;
+use std::{
+    borrow::Cow, collections::HashSet, hash::BuildHasherDefault, ops::Deref, sync::OnceLock,
+};
+
+type IdSet = HashSet<Id, BuildHasherDefault<IdHasher>>;
 
 /// Entity IDs for a system's LocalTransformsById declaration, in each direction.
 /// Order and duplicate IDs are insignificant.
@@ -21,6 +25,58 @@ impl TransformTargets {
     }
     pub(super) fn ids(&self, writing: bool) -> &[Id] {
         if writing { &self.writes } else { &self.reads }
+    }
+}
+
+/// Normalized `TransformTargets` with lazy O(1) hash lookup for large bound entity sets.
+#[derive(Debug, Default)]
+pub(super) struct BoundTargets {
+    pub(super) targets: TransformTargets,
+    read_set: OnceLock<IdSet>,
+    write_set: OnceLock<IdSet>,
+}
+
+impl PartialEq for BoundTargets {
+    fn eq(&self, other: &Self) -> bool {
+        self.targets == other.targets
+    }
+}
+impl Eq for BoundTargets {}
+
+impl Deref for BoundTargets {
+    type Target = TransformTargets;
+    fn deref(&self) -> &Self::Target {
+        &self.targets
+    }
+}
+
+impl BoundTargets {
+    pub(super) fn new(mut targets: TransformTargets) -> Self {
+        targets.normalize();
+        Self {
+            targets,
+            read_set: OnceLock::new(),
+            write_set: OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn contains(&self, id: Id, writing: bool) -> bool {
+        let ids = self.targets.ids(writing);
+        if ids.len() <= 32 {
+            return ids.binary_search(&id).is_ok();
+        }
+        let slot = if writing {
+            &self.write_set
+        } else {
+            &self.read_set
+        };
+        let set = slot.get_or_init(|| {
+            let mut s = IdSet::with_capacity_and_hasher(ids.len(), Default::default());
+            s.extend(ids.iter().copied());
+            s
+        });
+        set.contains(&id)
     }
 }
 

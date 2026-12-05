@@ -124,6 +124,36 @@ impl SupportFace {
         self
     }
 
+    /// Transform a world-space box face into an upright rigid actor parent frame
+    /// (`frame = T * R_y`, `inverse = frame.inverse()`, `inv_rot = R_y.conjugate()`).
+    /// Because `R_y` preserves `+Y`, the most-upward box face is invariant and neither
+    /// `Mat4::inverse()` nor `to_scale_rotation_translation()` is needed.
+    #[inline]
+    pub(crate) fn transform_rigid_upright(
+        self,
+        frame: Mat4,
+        inverse: Mat4,
+        inv_rot: Quat,
+        min_normal_y: f32,
+    ) -> Self {
+        let center = inverse.transform_point3(self.center);
+        Self {
+            id: self.id,
+            world: inverse * self.world,
+            inverse: self.inverse * frame,
+            triangular: self.triangular,
+            normal: inv_rot * self.normal,
+            center,
+            pivot: center,
+            velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+            rotation: (inv_rot * self.rotation).normalize(),
+            local_normal: self.local_normal,
+            tangent_axes: self.tangent_axes,
+            min_normal_y,
+        }
+    }
+
     /// Sample the center and orientation of this same material face on an earlier box transform.
     pub(crate) fn prior_pose_on(self, old_world: Mat4) -> Option<(Vec3, Quat)> {
         if !old_world.is_finite() || old_world.determinant().abs() <= 1e-12 {

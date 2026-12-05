@@ -96,6 +96,15 @@ impl AllocationActivity {
     }
 }
 
+/// Distinct lifecycle counters for 64 KiB streamed device pages.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct StreamPageCounters {
+    pub created: u64,
+    pub destroyed: u64,
+    pub relocated: u64,
+    pub retired: u64,
+}
+
 #[derive(Default, Debug, Clone, Serialize)]
 pub struct ManagedMemory {
     /// Live explicitly allocated Vulkan memory across all slots and caches at submission.
@@ -127,6 +136,8 @@ pub struct ManagedMemory {
     pub stream_live_page_bytes: u64,
     /// Successful GPU page relocation submissions, counted in 64 KiB pages.
     pub stream_page_moves: u64,
+    /// Separate counters for 64 KiB stream page creation, slab destruction, relocation, and retirement.
+    pub stream_page_counters: StreamPageCounters,
     pub driver_pressure: bool,
     pub driver_heap_budget_bytes: u64,
     pub driver_heap_usage_bytes: u64,

@@ -271,7 +271,7 @@ pub(super) fn frame_candidate(p: &Phase) -> bool {
 
 fn same_wave(phases: &[Phase], plans: &[Vec<plan::Segment>], next: usize) -> bool {
     let entry = &phases[next].entries[0];
-    let target = plans[next][0].bindings.get(&0).map(Arc::as_ref);
+    let target = plans[next][0].bindings.get(&0).map(|t| &t.targets);
     phases[..next].iter().enumerate().all(|(i, phase)| {
         let prior = &phase.entries[0];
         !prior
@@ -283,7 +283,7 @@ fn same_wave(phases: &[Phase], plans: &[Vec<plan::Segment>], next: usize) -> boo
                 .view()
                 .hazards(
                     entry.access.view(),
-                    plans[i][0].bindings.get(&0).map(Arc::as_ref),
+                    plans[i][0].bindings.get(&0).map(|t| &t.targets),
                     target,
                 )
                 .is_empty()

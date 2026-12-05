@@ -1,12 +1,20 @@
 //! Content-keyed immutable assets shared by resident sectors. A recycled slot changes
 //! generation before it can represent new content. Snapshots keep their own payload Arc.
+use crate::scene::{MaterialDefinition, Mesh, Skin, Texture, Track};
 use std::{collections::BTreeMap, sync::Arc};
 
-#[derive(Debug)]
-pub(crate) struct AssetHandle<T> {
+pub struct AssetHandle<T> {
     slot: u32,
     generation: u32,
     asset_type: std::marker::PhantomData<fn() -> T>,
+}
+impl<T> std::fmt::Debug for AssetHandle<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AssetHandle")
+            .field("slot", &self.slot)
+            .field("generation", &self.generation)
+            .finish()
+    }
 }
 impl<T> Copy for AssetHandle<T> {}
 impl<T> Clone for AssetHandle<T> {
@@ -24,21 +32,53 @@ impl<T> AssetHandle<T> {
     pub fn bits(self) -> u64 {
         u64::from(self.generation) << 32 | u64::from(self.slot)
     }
+    pub fn slot(self) -> u32 {
+        self.slot
+    }
+    pub fn generation(self) -> u32 {
+        self.generation
+    }
 }
 struct Live<K, T> {
     key: K,
     value: Arc<T>,
     leases: usize,
 }
+impl<K: Clone, T> Clone for Live<K, T> {
+    fn clone(&self) -> Self {
+        Self {
+            key: self.key.clone(),
+            value: self.value.clone(),
+            leases: self.leases,
+        }
+    }
+}
 struct Slot<K, T> {
     generation: u32,
     live: Option<Live<K, T>>,
 }
+impl<K: Clone, T> Clone for Slot<K, T> {
+    fn clone(&self) -> Self {
+        Self {
+            generation: self.generation,
+            live: self.live.clone(),
+        }
+    }
+}
 
-pub(crate) struct AssetRegistry<K, T> {
+pub struct AssetRegistry<K, T> {
     slots: Vec<Slot<K, T>>,
     by_key: BTreeMap<K, AssetHandle<T>>,
     free: Vec<u32>,
+}
+impl<K: Clone, T> Clone for AssetRegistry<K, T> {
+    fn clone(&self) -> Self {
+        Self {
+            slots: self.slots.clone(),
+            by_key: self.by_key.clone(),
+            free: self.free.clone(),
+        }
+    }
 }
 impl<K, T> Default for AssetRegistry<K, T> {
     fn default() -> Self {
@@ -50,6 +90,12 @@ impl<K, T> Default for AssetRegistry<K, T> {
     }
 }
 impl<K: Ord + Clone, T> AssetRegistry<K, T> {
+    pub fn len(&self) -> usize {
+        self.by_key.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.by_key.is_empty()
+    }
     pub fn acquire(&mut self, key: &K, value: &Arc<T>) -> (AssetHandle<T>, bool) {
         if let Some(&h) = self.by_key.get(key) {
             self.slots[h.slot as usize].live.as_mut().unwrap().leases += 1;
@@ -78,11 +124,23 @@ impl<K: Ord + Clone, T> AssetRegistry<K, T> {
         (h, true)
     }
     pub fn get(&self, h: AssetHandle<T>) -> Option<&T> {
+        self.get_arc(h).map(Arc::as_ref)
+    }
+    pub fn get_arc(&self, h: AssetHandle<T>) -> Option<&Arc<T>> {
         let slot = self.slots.get(h.slot as usize)?;
         if slot.generation != h.generation {
             return None;
         }
         Some(&slot.live.as_ref()?.value)
+    }
+    pub fn leases(&self, h: AssetHandle<T>) -> usize {
+        let Some(slot) = self.slots.get(h.slot as usize) else {
+            return 0;
+        };
+        if slot.generation != h.generation {
+            return 0;
+        }
+        slot.live.as_ref().map_or(0, |l| l.leases)
     }
     /// True when the last valid lease retired and the exported handle can be removed.
     pub fn release(&mut self, h: AssetHandle<T>) -> bool {
@@ -109,9 +167,126 @@ impl<K: Ord + Clone, T> AssetRegistry<K, T> {
         true
     }
 }
+
+/// SHA-256 content key for typed world asset pools.
+pub type AssetDigest = [u8; 32];
+
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum AssetKind {
+    Mesh = 1,
+    Texture = 2,
+    Material = 3,
+    Skin = 4,
+    Animation = 5,
+}
+impl AssetKind {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Mesh),
+            2 => Some(Self::Texture),
+            3 => Some(Self::Material),
+            4 => Some(Self::Skin),
+            5 => Some(Self::Animation),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TypedAssetHandle {
+    Mesh(AssetHandle<Mesh>),
+    Texture(AssetHandle<Texture>),
+    Material(AssetHandle<MaterialDefinition>),
+    Skin(AssetHandle<Skin>),
+    Animation(AssetHandle<Vec<Track>>),
+}
+
+#[derive(Clone)]
+pub enum TypedAssetPayload {
+    Mesh(Arc<Mesh>),
+    Texture(Arc<Texture>),
+    Material(Arc<MaterialDefinition>),
+    Skin(Arc<Skin>),
+    Animation(Arc<Vec<Track>>),
+}
+impl TypedAssetPayload {
+    pub fn kind(&self) -> AssetKind {
+        match self {
+            Self::Mesh(_) => AssetKind::Mesh,
+            Self::Texture(_) => AssetKind::Texture,
+            Self::Material(_) => AssetKind::Material,
+            Self::Skin(_) => AssetKind::Skin,
+            Self::Animation(_) => AssetKind::Animation,
+        }
+    }
+}
+
+/// Generational, content-keyed asset pools separating shared geometry, textures, materials,
+/// skins, and animation clips from scene entities. Snapshots share payloads via `Arc`.
+#[derive(Clone, Default)]
+pub struct WorldAssets {
+    pub meshes: AssetRegistry<AssetDigest, Mesh>,
+    pub textures: AssetRegistry<AssetDigest, Texture>,
+    pub materials: AssetRegistry<AssetDigest, MaterialDefinition>,
+    pub skins: AssetRegistry<AssetDigest, Skin>,
+    pub animations: AssetRegistry<AssetDigest, Vec<Track>>,
+}
+
+impl WorldAssets {
+    pub fn acquire_typed(
+        &mut self,
+        digest: &AssetDigest,
+        payload: &TypedAssetPayload,
+    ) -> (TypedAssetHandle, bool) {
+        match payload {
+            TypedAssetPayload::Mesh(v) => {
+                let (h, fresh) = self.meshes.acquire(digest, v);
+                (TypedAssetHandle::Mesh(h), fresh)
+            }
+            TypedAssetPayload::Texture(v) => {
+                let (h, fresh) = self.textures.acquire(digest, v);
+                (TypedAssetHandle::Texture(h), fresh)
+            }
+            TypedAssetPayload::Material(v) => {
+                let (h, fresh) = self.materials.acquire(digest, v);
+                (TypedAssetHandle::Material(h), fresh)
+            }
+            TypedAssetPayload::Skin(v) => {
+                let (h, fresh) = self.skins.acquire(digest, v);
+                (TypedAssetHandle::Skin(h), fresh)
+            }
+            TypedAssetPayload::Animation(v) => {
+                let (h, fresh) = self.animations.acquire(digest, v);
+                (TypedAssetHandle::Animation(h), fresh)
+            }
+        }
+    }
+
+    pub fn release_typed(&mut self, handle: TypedAssetHandle) -> bool {
+        match handle {
+            TypedAssetHandle::Mesh(h) => self.meshes.release(h),
+            TypedAssetHandle::Texture(h) => self.textures.release(h),
+            TypedAssetHandle::Material(h) => self.materials.release(h),
+            TypedAssetHandle::Skin(h) => self.skins.release(h),
+            TypedAssetHandle::Animation(h) => self.animations.release(h),
+        }
+    }
+
+    pub fn total_live(&self) -> usize {
+        self.meshes.len()
+            + self.textures.len()
+            + self.materials.len()
+            + self.skins.len()
+            + self.animations.len()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scene::{Entity, Instance, Material, Shading, World};
+
     #[test]
     fn old_handle_cannot_release_reused_slot() {
         let mut r = AssetRegistry::default();
@@ -129,5 +304,134 @@ mod tests {
         assert!(r.get(h).is_none());
         assert!(!r.release(h));
         assert_eq!(r.get(next), Some(&42));
+    }
+
+    #[test]
+    fn two_sectors_share_typed_assets_recycle_slots_and_keep_snapshots_and_archives_intact()
+    -> anyhow::Result<()> {
+        let mut world = World::default();
+        let mesh = Arc::new(crate::assets::primitives::cube());
+        let tex = Arc::new(Texture {
+            width: 1,
+            height: 1,
+            rgba: vec![255, 255, 255, 255],
+        });
+        let mat = Arc::new(Material {
+            base_color: [0.8, 0.3, 0.2, 1.],
+            shading: Shading::Pbr,
+            ..Default::default()
+        });
+        let skin = Arc::new(Skin {
+            joints: vec![1],
+            inverse_bind: vec![glam::Mat4::IDENTITY],
+        });
+        let clip = Arc::new(Vec::<Track>::new());
+
+        let k_mesh = [1u8; 32];
+        let k_tex = [2u8; 32];
+        let k_mat = [3u8; 32];
+        let k_skin = [4u8; 32];
+        let k_anim = [5u8; 32];
+
+        // Sector A acquires all 5 typed assets.
+        let (hm_a, fresh_m) = Arc::make_mut(&mut world.assets)
+            .meshes
+            .acquire(&k_mesh, &mesh);
+        let (ht_a, _) = Arc::make_mut(&mut world.assets)
+            .textures
+            .acquire(&k_tex, &tex);
+        let (hmat_a, _) = Arc::make_mut(&mut world.assets)
+            .materials
+            .acquire(&k_mat, &mat);
+        let (hs_a, _) = Arc::make_mut(&mut world.assets)
+            .skins
+            .acquire(&k_skin, &skin);
+        let (ha_a, _) = Arc::make_mut(&mut world.assets)
+            .animations
+            .acquire(&k_anim, &clip);
+        assert!(fresh_m);
+
+        // Sector B shares the same 5 typed assets.
+        let (hm_b, fresh_b) = Arc::make_mut(&mut world.assets)
+            .meshes
+            .acquire(&k_mesh, &mesh);
+        let (ht_b, _) = Arc::make_mut(&mut world.assets)
+            .textures
+            .acquire(&k_tex, &tex);
+        let (hmat_b, _) = Arc::make_mut(&mut world.assets)
+            .materials
+            .acquire(&k_mat, &mat);
+        let (hs_b, _) = Arc::make_mut(&mut world.assets)
+            .skins
+            .acquire(&k_skin, &skin);
+        let (ha_b, _) = Arc::make_mut(&mut world.assets)
+            .animations
+            .acquire(&k_anim, &clip);
+        assert!(!fresh_b);
+        assert_eq!(hm_a, hm_b);
+        assert_eq!(world.assets.meshes.leases(hm_a), 2);
+
+        // Hold an in-flight snapshot while both sectors unload and a new asset recycles the slot.
+        let snapshot = world.clone();
+        assert!(!Arc::make_mut(&mut world.assets).meshes.release(hm_a));
+        assert_eq!(world.assets.meshes.leases(hm_b), 1);
+        assert!(Arc::make_mut(&mut world.assets).meshes.release(hm_b));
+        assert!(!Arc::make_mut(&mut world.assets).textures.release(ht_a));
+        assert!(Arc::make_mut(&mut world.assets).textures.release(ht_b));
+        assert!(!Arc::make_mut(&mut world.assets).materials.release(hmat_a));
+        assert!(Arc::make_mut(&mut world.assets).materials.release(hmat_b));
+        assert!(!Arc::make_mut(&mut world.assets).skins.release(hs_a));
+        assert!(Arc::make_mut(&mut world.assets).skins.release(hs_b));
+        assert!(!Arc::make_mut(&mut world.assets).animations.release(ha_a));
+        assert!(Arc::make_mut(&mut world.assets).animations.release(ha_b));
+        assert_eq!(world.assets.total_live(), 0);
+
+        // Recycled slot gets a higher generation; old handles stay invalid, snapshot stays readable.
+        let (hm_new, fresh_new) = Arc::make_mut(&mut world.assets)
+            .meshes
+            .acquire(&[9u8; 32], &mesh);
+        assert!(fresh_new);
+        assert_eq!(hm_new.slot(), hm_a.slot());
+        assert_ne!(hm_new.generation(), hm_a.generation());
+        assert!(world.assets.meshes.get(hm_a).is_none());
+        assert!(!Arc::make_mut(&mut world.assets).meshes.release(hm_a));
+        assert!(snapshot.assets.meshes.get(hm_a).is_some());
+
+        // Archive round-trip preserves material, pose, and outline identically.
+        let mesh_id = world.spawn(Entity {
+            mesh: Some(mesh),
+            ..Default::default()
+        });
+        let mat_id = world.spawn(Entity {
+            material: Some((*mat).clone()),
+            ..Default::default()
+        });
+        let mut inst = Instance::new(mesh_id, Some(mat_id));
+        inst.outline = true;
+        let pose = glam::Mat4::from_translation(glam::Vec3::new(3., 4., 5.));
+        let actor_id = world.spawn(Entity {
+            local: pose,
+            instance: Some(inst),
+            ..Default::default()
+        });
+        let bytes = serde_json::to_vec(&world)?;
+        let restored: World = serde_json::from_slice(&bytes)?;
+        assert_eq!(restored.entities[&actor_id].local, pose);
+        assert!(
+            restored.entities[&actor_id]
+                .instance
+                .as_ref()
+                .unwrap()
+                .outline
+        );
+        assert_eq!(
+            restored.entities[&mat_id]
+                .material
+                .as_ref()
+                .unwrap()
+                .base_color,
+            mat.base_color
+        );
+        Ok(())
     }
 }

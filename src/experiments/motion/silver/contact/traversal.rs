@@ -5,7 +5,7 @@ mod steering;
 mod tests;
 
 pub(super) use rail::{brace, grip_load};
-pub(super) use steering::{SteerContext, steer};
+pub(super) use steering::{SteerContext, steer, steer_patrol_readonly};
 
 use super::*;
 

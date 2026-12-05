@@ -334,8 +334,13 @@ mod tests {
                 for (name, &time) in schedule.system_profile().unwrap() {
                     *totals.entry(name.clone()).or_default() += time;
                 }
-                *totals.entry(Arc::from("transaction commit")).or_default() +=
-                    schedule.tick_profile().unwrap().commit;
+                let tp = schedule.tick_profile().unwrap();
+                *totals.entry(Arc::from("transaction commit")).or_default() += tp.commit;
+                if detail {
+                    *totals.entry(Arc::from("tick binding")).or_default() += tp.binding;
+                    *totals.entry(Arc::from("tick evaluate")).or_default() += tp.evaluate;
+                    *totals.entry(Arc::from("tick undo capture")).or_default() += tp.capture_undo;
+                }
             }
             wall.sort_unstable();
             let ms = |duration: Duration| duration.as_secs_f64() * 1e3;

@@ -239,20 +239,37 @@ impl BoxIndex {
         }
     }
     pub fn query(&self, area: Bounds, mut found: impl FnMut(usize)) {
-        fn visit(nodes: &[(Bounds, Children)], i: usize, area: Bounds, f: &mut impl FnMut(usize)) {
-            if !nodes[i].0.overlaps(area) {
-                return;
+        let Some(root) = self.nodes.len().checked_sub(1) else {
+            return;
+        };
+        let mut stack = [0usize; 64];
+        let mut overflow = Vec::new();
+        let mut sp = 1usize;
+        stack[0] = root;
+        while sp > 0 || !overflow.is_empty() {
+            let i = if let Some(v) = overflow.pop() {
+                v
+            } else {
+                sp -= 1;
+                stack[sp]
+            };
+            let (bounds, ref children) = self.nodes[i];
+            if !bounds.overlaps(area) {
+                continue;
             }
-            match nodes[i].1 {
-                Children::Leaf(k) => f(k),
+            match *children {
+                Children::Leaf(k) => found(k),
                 Children::Pair(a, b) => {
-                    visit(nodes, a, area, f);
-                    visit(nodes, b, area, f);
+                    if sp + 2 <= stack.len() {
+                        stack[sp] = b;
+                        stack[sp + 1] = a;
+                        sp += 2;
+                    } else {
+                        overflow.push(b);
+                        overflow.push(a);
+                    }
                 }
             }
-        }
-        if let Some(i) = self.nodes.len().checked_sub(1) {
-            visit(&self.nodes, i, area, &mut found);
         }
     }
 }

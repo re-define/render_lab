@@ -135,8 +135,8 @@ struct Journal {
 
 #[derive(Default)]
 struct Epoch {
-    writes: HashSet<(Id, Write)>,
-    poses: HashMap<Id, PublishedPose>,
+    writes: HashSet<(Id, Write), super::entity_rows::FastBuildHasher>,
+    poses: HashMap<Id, PublishedPose, super::entity_rows::FastBuildHasher>,
 }
 
 pub(crate) struct Edits<'a>(std::collections::vec_deque::Iter<'a, Epoch>);
@@ -301,6 +301,20 @@ impl Entities {
     pub(crate) fn record_write(&mut self, id: Id, kind: Write) {
         self.journal.write(id, kind);
     }
+    pub(crate) fn record_typed_value_batch(
+        &mut self,
+        key: &'static str,
+        ids: impl Iterator<Item = Id>,
+    ) {
+        let writes = &mut self.journal.current().writes;
+        let kind = Write::TypedValue(key);
+        for id in ids {
+            writes.insert((id, kind));
+            if !self.rows.is_dirty(id) {
+                Arc::make_mut(&mut self.rows).mark_dirty(id);
+            }
+        }
+    }
     pub fn has_component(&self, id: Id, key: &str) -> bool {
         self.pool.contains(key, id)
             || self
@@ -332,6 +346,9 @@ impl Entities {
                 for key in row.components.keys() {
                     index.entry(key.clone()).or_default().push(id);
                 }
+            }
+            for ids in index.values_mut() {
+                ids.sort_unstable();
             }
             index
         })
@@ -380,13 +397,18 @@ impl Entities {
     ) {
         let joints = layout.0;
         debug_assert_eq!(joints.len(), locals.len());
-        // Read-only scan up to the first edit avoids cloning shared rows for unchanged poses.
-        let Some(first) = joints
-            .iter()
-            .zip(&locals)
-            .position(|(id, local)| self.rows.get(id).is_some_and(|r| r.local != *local))
-        else {
-            return;
+        // Read-only scan up to the first edit only when `rows` is shared with a snapshot.
+        let first_idx = if Arc::strong_count(&self.rows) > 1 {
+            let Some(first) = joints
+                .iter()
+                .zip(&locals)
+                .position(|(id, local)| self.rows.get(id).is_some_and(|r| r.local != *local))
+            else {
+                return;
+            };
+            first
+        } else {
+            0
         };
         let rows = Arc::make_mut(&mut self.rows);
         let journal = &mut self.journal;
@@ -394,14 +416,14 @@ impl Entities {
             .iter()
             .zip(&locals)
             .enumerate()
-            .skip(first)
+            .skip(first_idx)
             .filter_map(|(i, (&id, local))| {
-                let row = rows.get_mut(&id)?;
-                if row.local == *local {
-                    return None;
-                }
-                on_change(id, row.local);
-                row.local = *local;
+                let prior = rows.update_if(
+                    &id,
+                    |row| row.local != *local,
+                    |row| std::mem::replace(&mut row.local, *local),
+                )?;
+                on_change(id, prior);
                 Some(i)
             });
         let Some(first) = changed.next() else {
@@ -507,6 +529,89 @@ impl Entities {
         self.journal.write(id, Write::Component(key));
         Some((prior_typed, prior_raw))
     }
+    pub(crate) fn entity_signature(e: &Entity, pool: &TypedPool, id: Id) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        let mix = |h: &mut u64, v: u64| {
+            *h = (*h ^ v).wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        let structural = u64::from(e.instance.is_some())
+            | (u64::from(e.light.is_some()) << 1)
+            | (u64::from(e.mesh.is_some()) << 2)
+            | (u64::from(e.skin.is_some()) << 3)
+            | (u64::from(e.skin_binding.is_some()) << 4)
+            | (u64::from(e.plant.is_some()) << 5)
+            | (u64::from(e.has_material()) << 6)
+            | (u64::from(e.texture.is_some()) << 7);
+        mix(&mut h, structural);
+        let mut keys: Vec<&str> = e.components.keys().map(String::as_str).collect();
+        if pool.has_any_for_entity(id) {
+            keys.extend(pool.entity_keys(id).map(|k| k as &str));
+            keys.sort_unstable();
+            keys.dedup();
+        }
+        for key in keys {
+            for &b in key.as_bytes() {
+                mix(&mut h, u64::from(b));
+            }
+            mix(&mut h, 0xff);
+        }
+        h
+    }
+    #[inline]
+    pub fn mark_dirty(&mut self, id: Id) {
+        if !self.rows.is_dirty(id) {
+            Arc::make_mut(&mut self.rows).mark_dirty(id);
+        }
+    }
+    pub fn dirty_ids(&self) -> Vec<Id> {
+        self.rows.dirty_ids()
+    }
+    pub fn dirty_chunk_count(&self) -> usize {
+        self.rows.dirty_chunk_count()
+    }
+    pub fn clear_dirty(&mut self) {
+        Arc::make_mut(&mut self.rows).clear_dirty();
+    }
+    pub fn slot_handle(&self, id: Id) -> Option<super::EntitySlot> {
+        self.rows.slot_handle(id)
+    }
+    pub fn resolve_slot(&self, handle: super::EntitySlot) -> Option<Id> {
+        self.rows.resolve_slot(handle)
+    }
+    pub fn slot_meta(&self, id: Id) -> Option<super::SlotMeta> {
+        self.rows.slot_meta(id)
+    }
+    pub(crate) fn relocate_region(&mut self, id: Id, region: Option<[i64; 2]>) -> bool {
+        let Some(old) = self.rows.group_of(id) else {
+            return false;
+        };
+        let new = super::StorageGroup {
+            region,
+            signature: old.signature,
+        };
+        if old == new {
+            return false;
+        }
+        Arc::make_mut(&mut self.rows).relocate(id, new)
+    }
+    pub(crate) fn sync_signature(&mut self, id: Id) {
+        let Some(old) = self.rows.group_of(id) else {
+            return;
+        };
+        let Some(row) = self.rows.get(&id) else {
+            return;
+        };
+        let signature = Self::entity_signature(row, &self.pool, id);
+        if old.signature != signature {
+            Arc::make_mut(&mut self.rows).relocate(
+                id,
+                super::StorageGroup {
+                    region: old.region,
+                    signature,
+                },
+            );
+        }
+    }
     pub(super) fn remove_extension(&mut self, id: Id, key: &'static str) {
         let removed_typed = self.pool.remove_id(key, id);
         let mut removed_raw = false;
@@ -524,6 +629,7 @@ impl Entities {
             self.clear_mixed_owners();
         }
         if removed_typed || removed_raw {
+            self.sync_signature(id);
             self.journal.write(id, Write::Component(key));
         }
     }
@@ -631,10 +737,19 @@ impl Entities {
     }
     fn remember_highest_id(&mut self) {
         if self.highest_id == 0 {
-            self.highest_id = self.rows.last_key_value().map_or(0, |(&id, _)| id);
+            self.highest_id = self.rows.max_id().unwrap_or(0);
         }
     }
     pub fn insert(&mut self, id: Id, entity: Entity) -> Option<Entity> {
+        let region = self.rows.group_of(id).and_then(|g| g.region);
+        self.insert_in_region(id, entity, region)
+    }
+    pub(crate) fn insert_in_region(
+        &mut self,
+        id: Id,
+        entity: Entity,
+        region: Option<[i64; 2]>,
+    ) -> Option<Entity> {
         self.remember_highest_id();
         if id <= self.highest_id {
             static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -642,7 +757,9 @@ impl Entities {
         } else {
             self.highest_id = id;
         }
-        let mut old = Arc::make_mut(&mut self.rows).insert(id, entity);
+        let signature = Self::entity_signature(&entity, &TypedPool::default(), id);
+        let group = super::StorageGroup { region, signature };
+        let (mut old, _) = Arc::make_mut(&mut self.rows).insert_in(id, entity, group);
         if let Some(prev) = &mut old {
             self.pool.demote_entity(id, &mut prev.components);
         } else {
@@ -674,52 +791,74 @@ impl Entities {
         );
         Some(row)
     }
-    /// Component-free rendering leaves publish only a structure edit. Drop a page slice
-    /// after its owner verifies its durable baseline, without materializing individual rows.
-    pub(super) fn discard_plain_leaves_if(
+    /// Component-free rendering leaves across a verified batch of whole 16 KiB chunks publish
+    /// only structure edits and unlink all `Arc<Chunk<Entity>>` handles in one pass.
+    pub(super) fn discard_plain_chunks(
         &mut self,
-        ids: &[Id],
-        unchanged: impl FnOnce(&[Entity]) -> bool,
-    ) -> bool {
-        let Some(rows) = self.rows.selected_slice(ids) else {
-            return false;
-        };
-        if !rows.iter().zip(ids).all(|(row, &id)| {
-            row.components.is_empty() && Self::plain_leaf(row) && !self.pool.has_any_for_entity(id)
-        }) || !unchanged(rows)
-        {
-            return false;
+        chunks: &[(u32, usize)],
+    ) -> Vec<Arc<super::entity_rows::Chunk<Entity>>> {
+        if chunks.is_empty() {
+            return Vec::new();
         }
         self.remember_highest_id();
-        self.hierarchy_revision = self.hierarchy_revision.wrapping_add(ids.len() as u64);
+        let removed = Arc::make_mut(&mut self.rows).discard_whole_chunks(chunks);
+        let total: usize = removed.iter().map(|c| c.ids.len()).sum();
+        self.hierarchy_revision = self.hierarchy_revision.wrapping_add(total as u64);
         let writes = &mut self.journal.current().writes;
+        writes.reserve(total);
+        let check_incarnations = !self.incarnations.is_empty();
+        let overflow_proxy = total > 128;
+        let mut touched_any_proxy = false;
+        for chunk in &removed {
+            for &id in &chunk.ids {
+                writes.insert((id, Write::Structure));
+                if (regions::FIRST..1u64 << 63).contains(&id) {
+                    if overflow_proxy {
+                        touched_any_proxy = true;
+                    } else {
+                        self.proxy_edits.touch(id);
+                    }
+                }
+                if check_incarnations && self.incarnations.contains_key(&id) {
+                    Arc::make_mut(&mut self.incarnations).remove(&id);
+                }
+            }
+        }
+        if touched_any_proxy {
+            self.proxy_edits.invalidate();
+        }
+        removed
+    }
+    /// Discard a batch of regional roots. Publishes structure edits and batch-cleans typed columns
+    /// without redundant JSON demotion, then unlinks/compacts chunks grouped by runtime location.
+    pub(super) fn discard_batch(&mut self, ids: &[Id]) -> usize {
+        self.remember_highest_id();
+        let mut had_typed = false;
         for &id in ids {
-            writes.insert((id, Write::Structure));
-            if (regions::FIRST..1u64 << 63).contains(&id) {
-                self.proxy_edits.touch(id);
+            if self.pool.has_any_for_entity(id) {
+                had_typed = true;
+                let keys: Vec<_> = self.pool.entity_keys(id).collect();
+                self.structure_changed(id, RowChange::DiscardStored);
+                if self.rows.get(&id).is_some_and(Self::plain_leaf) {
+                    let writes = &mut self.journal.current().writes;
+                    for key in keys {
+                        writes.insert((id, Write::Component(key)));
+                    }
+                } else {
+                    self.journal.invalidate();
+                }
+            } else {
+                self.structure_changed(id, RowChange::DiscardStored);
             }
             if self.incarnations.contains_key(&id) {
                 Arc::make_mut(&mut self.incarnations).remove(&id);
             }
         }
-        Arc::make_mut(&mut self.rows).discard_sorted(ids);
-        true
-    }
-    /// The residency owner supplies existing roots in ID order. Publish the ordinary
-    /// removal edits first so outstanding extractors observe individual departures.
-    pub(super) fn discard_sorted(&mut self, ids: &[Id]) {
-        self.remember_highest_id();
-        for &id in ids {
-            if self.pool.has_any_for_entity(id) {
-                self.remove(&id);
-            } else {
-                self.structure_changed(id, RowChange::DiscardStored);
-                if self.incarnations.contains_key(&id) {
-                    Arc::make_mut(&mut self.incarnations).remove(&id);
-                }
-            }
+        if had_typed {
+            self.pool.remove_batch(ids);
+            self.mixed_owners.take();
         }
-        Arc::make_mut(&mut self.rows).discard_sorted(ids);
+        Arc::make_mut(&mut self.rows).discard_batch(ids)
     }
     fn editable_rows(&mut self) -> &mut super::EntityRows {
         self.hierarchy_revision = self.hierarchy_revision.wrapping_add(1);

@@ -94,9 +94,23 @@ fn separation(p: Vec3, q: Vec3, corners: &[Vec3; 8]) -> Vec3 {
                 }
             }
         }
-        for (a, b) in [(a, b), (b, c), (c, d), (d, a)] {
-            take(closest_edge(p, q, a, b));
-        }
+    }
+    // 12 unique box edges (avoids testing each shared edge twice across adjacent faces).
+    for (i, j) in [
+        (0, 1),
+        (2, 3),
+        (4, 5),
+        (6, 7),
+        (0, 2),
+        (1, 3),
+        (4, 6),
+        (5, 7),
+        (0, 4),
+        (1, 5),
+        (2, 6),
+        (3, 7),
+    ] {
+        take(closest_edge(p, q, corners[i], corners[j]));
     }
     best
 }
@@ -108,19 +122,79 @@ fn axis_separation(p: Vec3, q: Vec3, lo: Vec3, hi: Vec3) -> Vec3 {
     gap
 }
 
-fn box_corners(box_world: Mat4) -> Option<[Vec3; 8]> {
+/// Fast geometric classification of a box transform for upright-capsule distance queries.
+enum BoxShape {
+    AxisAligned {
+        lo: Vec3,
+        hi: Vec3,
+    },
+    /// Yaw-rotated box whose local Y axis is vertical: an upright capsule is rotationally
+    /// symmetric around Y, so projecting `(p, q)` onto `(ux, uz)` reduces exact separation to
+    /// 2D+Y clamping (~12 float ops instead of 12 triangles + 12 edges).
+    UprightObb {
+        center: Vec3,
+        ux: Vec3,
+        uz: Vec3,
+        half: Vec3,
+    },
+    General([Vec3; 8]),
+}
+
+#[inline]
+fn classify_box(box_world: Mat4) -> BoxShape {
     let [x, y, z, _] = box_world.to_cols_array_2d();
-    let axis_aligned =
-        x[1] == 0. && x[2] == 0. && y[0] == 0. && y[2] == 0. && z[0] == 0. && z[1] == 0.;
-    (!axis_aligned).then(|| {
-        std::array::from_fn(|i| {
-            box_world.transform_point3(Vec3::new(
-                (i & 1) as f32 - 0.5,
-                ((i >> 1) & 1) as f32 - 0.5,
-                ((i >> 2) & 1) as f32 - 0.5,
-            ))
-        })
-    })
+    let center = box_world.w_axis.truncate();
+    if x[1] == 0. && x[2] == 0. && y[0] == 0. && y[2] == 0. && z[0] == 0. && z[1] == 0. {
+        let half = Vec3::new(x[0], y[1], z[2]).abs() * 0.5;
+        return BoxShape::AxisAligned {
+            lo: center - half,
+            hi: center + half,
+        };
+    }
+    if x[1].abs() < 1e-5 && z[1].abs() < 1e-5 && y[0].abs() < 1e-5 && y[2].abs() < 1e-5 {
+        let lx2 = x[0] * x[0] + x[2] * x[2];
+        let lz2 = z[0] * z[0] + z[2] * z[2];
+        let dot = x[0] * z[0] + x[2] * z[2];
+        if lx2 > 1e-12 && lz2 > 1e-12 && dot * dot < 1e-8 * lx2 * lz2 {
+            let lx = lx2.sqrt();
+            let lz = lz2.sqrt();
+            return BoxShape::UprightObb {
+                center,
+                ux: Vec3::new(x[0] / lx, 0., x[2] / lx),
+                uz: Vec3::new(z[0] / lz, 0., z[2] / lz),
+                half: Vec3::new(lx * 0.5, y[1].abs() * 0.5, lz * 0.5),
+            };
+        }
+    }
+    BoxShape::General(std::array::from_fn(|i| {
+        box_world.transform_point3(Vec3::new(
+            (i & 1) as f32 - 0.5,
+            ((i >> 1) & 1) as f32 - 0.5,
+            ((i >> 2) & 1) as f32 - 0.5,
+        ))
+    }))
+}
+
+#[inline]
+fn shape_separation(p: Vec3, q: Vec3, shape: &BoxShape) -> Vec3 {
+    match shape {
+        BoxShape::AxisAligned { lo, hi } => axis_separation(p, q, *lo, *hi),
+        BoxShape::UprightObb {
+            center,
+            ux,
+            uz,
+            half,
+        } => {
+            let d = p - *center;
+            let lx = d.x * ux.x + d.z * ux.z;
+            let lz = d.x * uz.x + d.z * uz.z;
+            let gx = lx - lx.clamp(-half.x, half.x);
+            let gz = lz - lz.clamp(-half.z, half.z);
+            let gy = (p.y - (center.y + half.y)).max(0.) + (q.y - (center.y - half.y)).min(0.);
+            Vec3::new(gx * ux.x + gz * uz.x, gy, gx * ux.z + gz * uz.z)
+        }
+        BoxShape::General(corners) => separation(p, q, corners),
+    }
 }
 
 /// Compute minimum translational pushout `(outward_normal, depth)` when an upright capsule
@@ -130,18 +204,28 @@ pub(crate) fn depenetrate_capsule(
     at: Vec3,
     box_world: Mat4,
 ) -> Option<(Vec3, f32)> {
+    let center = box_world.w_axis.truncate();
+    let extent = (box_world.x_axis.truncate().abs()
+        + box_world.y_axis.truncate().abs()
+        + box_world.z_axis.truncate().abs())
+        * 0.5;
+    let cap_lo = Vec3::new(at.x - shape.radius, at.y, at.z - shape.radius);
+    let cap_hi = Vec3::new(
+        at.x + shape.radius,
+        at.y + shape.height,
+        at.z + shape.radius,
+    );
+    let tol = Vec3::splat(1e-4);
+    if (cap_hi + tol).cmplt(center - extent).any() || (cap_lo - tol).cmpgt(center + extent).any() {
+        return None;
+    }
     if !box_world.is_finite() || box_world.determinant().abs() <= 1e-12 {
         return None;
     }
     let p = at + Vec3::Y * shape.radius;
     let q = at + Vec3::Y * (shape.height - shape.radius);
-    let [x, y, z, _] = box_world.to_cols_array_2d();
-    let center = box_world.w_axis.truncate();
-    let half = Vec3::new(x[0], y[1], z[2]).abs() * 0.5;
-    let delta = match box_corners(box_world) {
-        Some(corners) => separation(p, q, &corners),
-        None => axis_separation(p, q, center - half, center + half),
-    };
+    let classified = classify_box(box_world);
+    let delta = shape_separation(p, q, &classified);
     let distance = delta.length();
     if distance >= shape.radius - 1e-5 {
         return None;
@@ -190,23 +274,29 @@ pub(crate) fn sweep_capsule(
     box_end: Mat4,
     box_delta: Vec3,
 ) -> Option<(f32, Vec3)> {
-    let motion = end - start - box_delta;
-    if motion.length_squared() < 1e-16 {
-        return depenetrate_capsule(shape, start + box_delta, box_end).map(|(n, _)| (0., n));
-    }
-    let [x, y, z, _] = box_end.to_cols_array_2d();
+    let s0 = start + box_delta;
     let center = box_end.w_axis.truncate();
-    let half = Vec3::new(x[0], y[1], z[2]).abs() * 0.5;
-    let corners = box_corners(box_end);
+    let extent = (box_end.x_axis.truncate().abs()
+        + box_end.y_axis.truncate().abs()
+        + box_end.z_axis.truncate().abs())
+        * 0.5;
+    let cap_lo = s0.min(end) - Vec3::new(shape.radius, 0., shape.radius);
+    let cap_hi = s0.max(end) + Vec3::new(shape.radius, shape.height, shape.radius);
+    let tol = Vec3::splat(1e-4);
+    if (cap_hi + tol).cmplt(center - extent).any() || (cap_lo - tol).cmpgt(center + extent).any() {
+        return None;
+    }
+    let motion = end - s0;
+    if motion.length_squared() < 1e-16 {
+        return depenetrate_capsule(shape, s0, box_end).map(|(n, _)| (0., n));
+    }
+    let classified = classify_box(box_end);
     let mut time = 0.;
     for _ in 0..24 {
-        let at = start + box_delta + time * motion;
+        let at = s0 + time * motion;
         let p = at + Vec3::Y * shape.radius;
         let q = at + Vec3::Y * (shape.height - shape.radius);
-        let delta = match &corners {
-            Some(corners) => separation(p, q, corners),
-            None => axis_separation(p, q, center - half, center + half),
-        };
+        let delta = shape_separation(p, q, &classified);
         let distance = delta.length();
         let normal = if distance > 1e-7 {
             delta / distance
@@ -301,13 +391,8 @@ pub(super) fn sweep_moving(
         let at = start.lerp(end, t);
         let p = at + Vec3::Y * shape.radius;
         let q = at + Vec3::Y * (shape.height - shape.radius);
-        let gap = match box_corners(m) {
-            Some(c) => separation(p, q, &c),
-            None => {
-                let bb = super::collision::Bounds::for_box(m);
-                axis_separation(p, q, bb.lo, bb.hi)
-            }
-        };
+        let classified = classify_box(m);
+        let gap = shape_separation(p, q, &classified);
         let distance = gap.length() - shape.radius;
         if distance <= 1e-5 {
             let normal = gap

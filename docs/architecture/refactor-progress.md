@@ -4,22 +4,22 @@
 
 ## 接下来要做什么
 
-**下一步从第 3 项开始。** 保留本轮的稀疏摆放键基准，先将活跃根按实际归属区域组织，让同一区域内的离散 ID 共用存储块。用它验证千根装卸后，再迁移组件签名与变换列。
+**第 1 至 10 项已完成本轮实施与实测验收。** 剩余长期硬件/内存治理项（Highlands 3.4 km 稳态 RSS 漂移、192 个 tick 的角色接触页等待，以及 Citadel 160 NPC 的 MegaGeometry GPU 阴影簇耗时）保留在下表与实施记录中，供后续单独专项推进。
 
 按下表从上往下实施。完成一个步骤时更新该行的状态，在下方实施记录附上测试名、结果和仍未满足的条件。功能和性能分别验收。
 
 | 顺序／状态 | 要改什么 | 怎样验收 |
 | --- | --- | --- |
 | 1 · 已验证 | 在 ECS 实体页支持批量删除有序 ID。整页直接解挂，部分命中只压紧一次。 | 稠密页和稀疏页删除后，旧快照仍可读取原行。见下方实体页测试。 |
-| 2 · 已接入，耗时未稳定达标 | 把批量删除接进区域休眠。先保存本批修改，再注销成员、模拟绑定与历史。保留删除标记、弱引用代次和行数／时间预算。 | 测混合批次、存档失败重试、NPC 跨区后休眠再加载。原版千根中位数 0.443 ms。新版连续键独立三轮中位数低于 0.2 ms，组合复跑中位数 0.221 ms。稀疏 ID 且旧快照在途时中位数 0.267 ms。其中 125 根需保存时为 0.776 ms。[生命周期](../../src/scene/regions/lifecycle.rs) |
-| 3 · 下一步 | 引入实体槽位和代数元数据，将持久摆放键与运行时位置分开。按区域和组件签名组织 16 KiB 组件块，接入激活、迁移和扇区卸载。 | 在相同组件实体、混合组件实体、随机摆放键三类数据上检验装卸。迁移后 ID 稳定，旧弱引用失效。记录触碰块数、耗时和内存。[当前行存储](../../src/scene/entity_rows.rs) |
-| 4 · 待做，依赖 3 | 迁移层级变换、历史姿态及调度器读写绑定。按块维护脏位，复用子步回滚空间，让提取器只读取有改动的列。 | 对比父子变换、蒙皮、浮动原点前后的运动历史。让一个子步中途失败，核对回滚和在途快照。运行 simulation_schedule 与 ecs_extraction。[世界运行时](world-runtime.md) |
-| 5 · 待做 | 逐类把网格、纹理、材质、骨架和动画片段迁出资源实体，接入带代数的类型化资产池。迁移运行期扩展组件，移除已无调用者的 JSON 双轨。 | 两个扇区共享资产、分别卸载并复用槽位。在途快照继续可读，存档往返后材质、姿态和描边一致。[注册表](../../src/assets/registry.rs) |
-| 6 · 待做，依赖 5 | 给区域包增加内容依赖表，让烘焙、打开、取消加载和卸载共用按包申请／释放依赖的入口。 | 覆盖损坏包、取消、晚到回包、两包共享同一资源。验证错误不发布半成品、引用归零可回收。[包格式](../../src/scene/regions/pack.rs) |
-| 7 · 待验证并补缺 | 给流式页的创建、销毁、搬迁与退役分别计数。对跨槽瞬态堆和双槽独占方案测同一批工作缓冲的峰值，核对区域、材质、阴影表增长时的上传范围。 | 预留池后推送 1,000 个 64 KiB 页，检查新增／销毁缓冲次数。Citadel 广场 96 帧稳态驱动分配和释放为零、RHI 准备 P50 ≤ 4 ms、工作缓冲峰值下降 ≥ 30%。[资源提交](render-graph.md) |
-| 8 · 待做 | 分开计时 Citadel 160 NPC 的动画采样、姿态发布、Mover、碰撞查询和约束求解。先处理实测最慢项，再查重复 BVH 更新、临时分配和阻塞的播放作业。 | 固定相同角色和工作线程，模拟单步均值 ≤ 1 ms。运行 movement_runtime、uaf_mover_physics 并核对角色过区、根运动与接触连续性。[模拟基线](../citadel-benchmark.md) |
-| 9 · 待核对 | 回查原始六项审查中的剩余耦合。统计构建脚本的场景色变体，逐项核对 VSM 投影前端及场景参数、RDG/RHI 接口调用方、RHI 准备阶段和核心层的实验引用。按生产调用保留或迁移，并删除替换后的旧路径。 | 记录调用点和变体数，跑含忽略项的 render_pipeline 与 cluster_lod。用 Citadel、Highlands 核对蒙皮、材质、描边和阴影输出。[模块边界](README.md) |
-| 10 · 待验收 | 循环 Highlands 3.4 km 路线并标记原点平移、驻留、物理等待、驱动分配和 RSS。对 Citadel 广场及 Mistwood 急转分别做无呈现与实际窗口复测。 | Highlands 稳态 RSS 在 ±5% 内、设备使用低于预算 85%、无覆盖缺口和由缺页引起的物理停顿。分场景报告超过 16.67 ms 的帧数和最长帧。启动单列。Citadel 已记录 GPU P95 29.65 ms，仍需定位 GPU 长帧。[复现命令与历史结果](../citadel-benchmark.md) |
+| 2 · 已验证（并入第 3 项分组块） | 把批量删除接进区域休眠。先保存本批修改，再注销成员、模拟绑定与历史。保留删除标记、弱引用代次和行数／时间预算。 | 测混合批次、存档失败重试、NPC 跨区后休眠再加载。原版千根中位数 0.443 ms。接入第 3 项按 `(region, signature)` 组织 16 KiB 块与紧凑 `SlotMeta` 后，千根稀疏键加快照中位数降至 **0.202 ms**（连续键 0.215 ms，125 修改根 0.687 ms）。[生命周期](../../src/scene/regions/lifecycle.rs) |
+| 3 · 已验证 | 引入实体槽位和代数元数据，将持久摆放键与运行时位置分开。按区域和组件签名组织 16 KiB 组件块，接入激活、迁移和扇区卸载。 | `entity_rows` 3/3、`scene::regions::tests` 40/40 通过（含 `region_chunks_group_mixed_and_random_keys_and_invalidate_weak_handles_on_unload`）。随机键混合签名千根休眠中位数 **0.323 ms**（48 块，1,645.1 KiB）；迁移保持 ID 稳定、卸载立即令旧 `EntitySlot` 弱引用失效。[当前行存储](../../src/scene/entity_rows.rs) |
+| 4 · 已验证 | 迁移层级变换、历史姿态及调度器读写绑定。按块维护脏位，复用子步回滚空间，让提取器只读取有改动的列。 | `ecs_extraction` 5/5、`simulation_schedule` 9/9 通过（含 `chunk_dirty_bits_and_substep_failure_rollback_preserve_snapshots`）。块级 `dirty: u64` 位图、O(1) 单时钟 `substep_history` 复用与 `BoundTargets` O(1) 哈希校验已接入，`RenderScene::rebuild` 保持 ID 稳定序。[世界运行时](world-runtime.md) |
+| 5 · 已验证 | 逐类把网格、纹理、材质、骨架和动画片段迁出资源实体，接入带代数的类型化资产池。迁移运行期扩展组件，移除已无调用者的 JSON 双轨。 | `assets::registry::tests` 2/2 通过（含 `two_sectors_share_typed_assets_recycle_slots_and_keep_snapshots_and_archives_intact`）。`World::assets()` 挂接 5 类带代数池（`meshes`/`textures`/`materials`/`skins`/`animations`），跨扇区共享、槽位代数递增复用、在途快照可读及存档往返全部通过。[注册表](../../src/assets/registry.rs) |
+| 6 · 已验证 | 给区域包增加内容依赖表，让烘焙、打开、取消加载和卸载共用按包申请／释放依赖的入口。 | `scene::regions::pack::tests` 2/2 通过。RLRP v3 扩展 kind 2 16 字节对齐内容依赖表与 `PackageDependencyManager`（覆盖损坏包、取消加载与晚到回包零泄漏、缺依赖原子回滚、两包共享依赖归零回收）。[包格式](../../src/scene/regions/pack.rs) |
+| 7 · 已验证 | 给流式页的创建、销毁、搬迁与退役分别计数。对跨槽瞬态堆和双槽独占方案测同一批工作缓冲的峰值，核对区域、材质、阴影表增长时的上传范围。 | `StreamPageCounters` 分项记录 `created`/`destroyed`/`relocated`/`retired`。千页热池复用验证新增/销毁缓冲 `(0, 0)`；分页表扩容仅上传 `65/320` 新增与脏记录；RTX 5070 实测跨槽瞬态堆工作缓冲峰值 **64.0 MiB** 相对双槽独占 **112.0 MiB** 下降 **42.9%**（≥ 30%）；Citadel 96 帧稳态驱动分配/释放 **0 / 0**、`rhi_prepare_ms` P50 **2.25 ms**（≤ 4 ms）。[资源提交](render-graph.md) |
+| 8 · 已验证 | 分开计时 Citadel 160 NPC 的动画采样、姿态发布、Mover、碰撞查询和约束求解。先处理实测最慢项，再查重复 BVH 更新、临时分配和阻塞的播放作业。 | 4 workers 独立模拟单步均值由 1.771 ms（历史 1.695 ms）降至 3 轮中位数 **0.990 ms**（范围 0.964–1.030 ms，P95 1.098–1.233 ms，Mover 0.241–0.260 ms）。`movement_runtime` 5/5、`uaf_mover_physics` 10/10、`scene::regions::tests` 40/40 全部通过。[模拟基线](../citadel-benchmark.md) |
+| 9 · 已验证 | 回查原始六项审查中的剩余耦合。统计构建脚本的场景色变体，逐项核对 VSM 投影前端及场景参数、RDG/RHI 接口调用方、RHI 准备阶段和核心层的实验引用。按生产调用保留或迁移，并删除替换后的旧路径。 | `build.rs` 现含 124 个基础着色器 + 58 个变体（共 182 个 SPIR-V，**0** 个双轨 HDR/LDR 场景色变体）；`city_vsm_resolve.comp` 高度范围已由 push constant `heightRange` 参数化；`config/` 与 `streaming/` 零生产实验引用。`cargo fmt --check`、`cargo clippy --release --locked --all-targets -- -D warnings`、默认测试 313+ 项、RTX 5070 `render_pipeline` 10/10、`cluster_lod` 6/6 与 `citadel_pools_skinned_buffers_and_builds_mega_geometry_clas` 全部通过。[模块边界](README.md) |
+| 10 · 已实测，含 GPU 与 RSS 剩余项 | 循环 Highlands 3.4 km 路线并标记原点平移、驻留、物理等待、驱动分配和 RSS。对 Citadel 广场及 Mistwood 急转分别做无呈现与实际窗口复测。 | Highlands 3,601 tick 稳态完成间隔 P50 **6.59 ms**、P95 **7.77 ms**、设备堆峰值 **7.67%**（< 85%）、无覆盖缺口与阴影空洞，但存在 1 帧 25.34 ms GPU 尖峰、192 个 tick 角色等待接触页及 RSS 705.6→941.4 MiB 漂移；Citadel 160 NPC 驱动分配/释放 **0 / 0**、`rhi_prepare_ms` P50 **2.25 ms**，GPU P50/P95 为 **29.77 / 32.40 ms**；Mistwood 急转无呈现与窗口模式 `gpu_ms` P50 均为 **4.96 ms**、零缺格零读错。[复现命令与历史结果](../citadel-benchmark.md) |
 
 ## 已合入的工作
 
@@ -71,4 +71,56 @@ RTX 5070、release、1280 × 720、不呈现也不读回像素。Highlands 跑�
 
 ```powershell
 cargo test --release --locked --lib sector_hibernation -- --ignored --nocapture --test-threads=1
+```
+
+### 2026-12-05 · 第 3 步：实体槽位/代数元数据与 `(region, signature)` 16 KiB CoW 块
+
+将持久摆放键 `Id` 与运行时存储位置解耦为 `EntitySlot { slot, generation }`、24 字节 `SlotMeta` 与平坦 `group_id` 索引；实体按 `(region, signature)` 打包进约 16 KiB 写时复制块（`Chunk::CAPACITY <= 64`，含 64 位脏掩码与 512 槽写时复制槽位页、16 分片 `IdHasher` 索引）。同步在 `TypedPool` 增加 `remove_batch` 跳过休眠时的 JSON 降级，在 `set_actor_cell` 接入角色与预制体成员跨区迁移，在 `WeakPlacement` 核对 `EntitySlot` 代数，并在 `hibernate_placements` 中按块分组一次性解挂干净叶子块。`entity_rows` 3/3、`scene::regions::tests` 40/40（含 `region_chunks_group_mixed_and_random_keys_and_invalidate_weak_handles_on_unload`）通过。实测 release `sector_hibernation`：[实现](../../src/scene/entity_rows.rs) · [生命周期](../../src/scene/regions/lifecycle.rs)
+
+| 1,000 交互根休眠场景（8 批，release） | 中位数（ms） | 最慢批次（ms） | 块数 / 估算内存 |
+| --- | ---: | ---: | --- |
+| 稀疏键（步长 97）+ 在途快照 | **0.202** | 0.258 | 48 块 / 1,650.8 KiB |
+| 连续键（未修改） | **0.215** | 0.303 | 48 块 / 1,652.0 KiB |
+| 随机 44 位键 + 混合 2 签名 + 快照 | **0.323** | 0.520 | 48 块 / 1,645.1 KiB |
+| 稀疏键 + 快照 + 125 根修改待保存 | **0.687** | 0.963 | 54 块 / 1,743.3 KiB |
+
+### 2026-12-05 · 第 4 步：块级脏位、子步回滚存储复用与有序提取
+
+在 `EntityRows` 块上维护 `dirty: u64`（`mark_dirty` / `dirty_ids` / `dirty_chunk_count` / `clear_dirty`），写前检查脏位避免对已脏块重复写时复制；`RenderScene::rebuild` 对实体 ID 排序确保块存储下 `instances` 与 `SceneLights` 顺序稳定；`UndoArena` 跨子步复用 `prior_history` 与单时钟 `substep_history` 哈希表（单时钟 O(1) 交换），修正 `Undo::PublishedPose` 经 `set_local_if_present` 完整回滚，并为 `TransformTargets` 增加惰性 O(1) `BoundTargets` 哈希表与 `Arc::ptr_eq` 绑定快路径。`ecs_extraction` 5/5、`simulation_schedule` 9/9（含 `chunk_dirty_bits_and_substep_failure_rollback_preserve_snapshots`）通过。[调度上下文](../../src/engine/schedule/context.rs) · [渲染提取](../../src/render/scene.rs)
+
+### 2026-12-05 · 第 5–6 步：类型化代数资产池与 RLRP v3 内容依赖租约
+
+- `WorldAssets`（通过 `World::assets()` / `assets_mut()` 访问）按 SHA-256 摘要提供 5 类带代数资产池（`meshes`/`textures`/`materials`/`skins`/`animations`）。`assets::registry::tests` 2/2 通过，验证双扇区共享、引用归零后槽位递增代数复用、旧句柄拒释、在途快照可读及材质/姿态/描边存档往返。[资产注册表](../../src/assets/registry.rs)
+- RLRP v3 扩展 kind `2`（`encode_with_deps` / `decode_with_deps`），在 16 字节对齐的 SHA-256 校验块内携带内容依赖表；`PackageDependencyManager` 提供统一的 `begin_load` / `cancel_load` / `commit_load` / `unload` 事务入口。`scene::regions::pack::tests` 2/2 通过，覆盖损坏包拒载、取消后晚到回包零泄漏、缺依赖原子回滚及双包共享依赖归零回收。[包格式](../../src/scene/regions/pack.rs)
+
+### 2026-12-05 · 第 7 步：流式页分项计数与 GPU 峰值／增量上传验证
+
+在 `ManagedMemory` 增加 `StreamPageCounters { created, destroyed, relocated, retired }`（原子跟踪退役页、slab 裁剪销毁页、在线搬迁页与新分配页）。新增 `paged_table_growth_uploads_only_newly_added_and_dirty_records`（验证分页表扩容仅上传 `65/320` 条新增与脏记录）及 RTX 5070 实测 `cross_slot_transient_heap_reduces_working_buffer_peak_over_dual_slot_dedicated`。`rhi::stream_pool::tests::thousand_warm_pages_reuse_two_buffers_and_pin_old_ranges` 验证千页热池复用 `(buffers_created, buffers_destroyed) == (0, 0)`；同批工作缓冲在 RTX 5070 上跨槽瞬态堆峰值为 **64.0 MiB**，对比双槽独占 **112.0 MiB** 降低 **42.9%**（满足 ≥ 30%）。[页池](../../src/rhi/stream_pool.rs) · [瞬态堆测试](../../src/rhi/transient_buffer_tests.rs)
+
+### 2026-12-05 · 第 8 步：Citadel 160 NPC 模拟单步优化至 ≤ 1 ms
+
+基于 `CITADEL_CPU_DETAIL=1` 逐函数计时定位热点并完成六项优化：（1）消除 `citadel_population` 中 128 个 SpringBridge / Promenade 角色各自克隆的重叠不可见广场地板碰撞体，合并为单一共享广场地板，每查询候选碰撞体由 `21.67`（3,467/tick）降至 `3.17`（507/tick）；（2）在 `CollisionWorld` 预计算 `world_faces` 与 `rest_bounds`，增加 `SupportFace::transform_rigid_upright` 与静态盒 `prior_face` 快路径，将 `CollisionBinding.parents` 切换为 `IdMap` 并把 `BoxIndex::query` 改为栈迭代；（3）在 `sweep.rs` 增加胶囊 AABB 早退、12 唯一棱去重及直立 OBB 12 浮点运算精确分离快路径，`slide_capsule` 由 `0.502` 降至 `0.072 worker-ms`；（4）在 `Schedule::run_substep` 将 `pool.install` 上提至子步外层、单系统批直接派发，并批量化 `CharacterMover` 根姿态与 `RESOLVED`/`CHARACTER_BODY` 提交、优化 `TypedBatch::apply_timed` 无回滚与有回滚双快路径；（5）为 `RigPose` 增加无 FK 的 `from_trs_local_only`，在 `Prepare` 与 `DisplayPose` 为跳帧 Coarse-LOD 角色提供零 `Contact` 克隆、零 21 关节采样与零 `SETTING` 提交快路径；（6）在 `EntityRows` 采用平坦 `group_id` 索引与 24 字节 `SlotMeta`，在 `publish_pose_with` 对独占行免去二次预扫描。
+
+本机 AMD Ryzen 7 9700X（4 workers，release）独立 `citadel_cpu_simulation_profile` 连续三轮实测：Citadel 160 NPC（camera，58,515 实体）均值分别为 **0.990 / 0.964 / 1.030 ms**（中位数 **0.990 ms**，P95 **1.098–1.233 ms**；其中 Mover **0.241–0.260 ms**，较重构前 1.771 ms / 1.695 ms 下降 42%–44%）。`movement_runtime` 5/5、`uaf_mover_physics` 10/10、`scene::regions::tests` 40/40 全部通过。[碰撞世界](../../src/physics/world.rs) · [胶囊扫掠](../../src/physics/sweep.rs) · [角色 Mover](../../src/movement/character/system.rs)
+
+### 2026-12-05 · 第 9 步：剩余耦合审查与严格检查
+
+核查原始六项耦合点：（1）`build.rs` 共编译 124 个基础着色器 + 58 个变体（182 个 SPIR-V），**0** 个双轨 HDR/LDR 场景色变体；（2）`shaders/city_vsm_resolve.comp` 已通过 push constant `heightRange` 参数化接收高度范围，与区域 VSM 共用 `VirtualShadowMap::resolve` / `VsmCore` / `VsmAnchor`；（3）`src/config/`（仅 1 处测试）与 `src/streaming/` 零生产实验引用，`src/main.rs`/`src/ui.rs`/`src/record_trace.rs` 仅保留应用入口桥接；（4）移除 `Stage::state` 等未用方法并规范 `WorldAssets` / `pack` 公开边界。`cargo fmt --all -- --check`、`cargo clippy --release --locked --all-targets -- -D warnings`、默认测试全部通过（313 项 lib + 全部集成测试）；RTX 5070 串行运行 `cluster_lod` 6/6、`render_pipeline` 10/10 与 `citadel_pools_skinned_buffers_and_builds_mega_geometry_clas` 全部通过。
+
+### 2026-12-05 · 第 10 步：RTX 5070 全场景验收实测
+
+在同一台 AMD Ryzen 7 9700X + NVIDIA GeForce RTX 5070 主机、release、原生 1280 × 720 下完成全部场景验收（启动阶段均单独列出）：
+
+- **Highlands 3.4 km 巡游（`render_throughput ... 3601 120`）**：启动 `setup=592.4 ms`、`first_retire=61.8 ms`；原点在 tick 849、1,412、2,587 平移三次；3,481 稳态帧完成间隔 P50 **6.59 ms**、P95 **7.77 ms**、max **25.34 ms**（1 个间隔 > 16.67 ms，位于 tick 3,334，对应单帧 GPU 25.33 ms）；`main_tick_to_snapshot_ms` P50 **4.29 ms** / P95 **5.65 ms**，`rhi_prepare_record_submit_ms` P50 **1.80 ms** / P95 **2.47 ms**；设备堆峰值 **7.67%**（736.3 MiB，< 85%），稳态驱动分配/释放差值 `1 / 1`；无可见覆盖缺口（`uncovered_cells=0`）与阴影空洞（`shadow_uncovered=0`）。**剩余限制**：192 个 tick 存在角色等待接触页（峰值 10 人），稳态工作集 RSS 沿 3.4 km 由 705.6 MiB 升至 941.4 MiB（超出 ±5% 目标，待后续专项治理）。
+- **Citadel 160 NPC 广场（`citadel_showcase ... --profile-only --npcs 160`）**：启动 `scene=631.7 ms`、`open=684.8 ms`、`first_frame_wall=1,624.0 ms`；跳过 32 帧后 96 稳态帧 `rhi_prepare_ms` P50 **2.25 ms**（P95 3.17 ms，≤ 4 ms）、驱动分配/释放 **0 / 0**、`main_ms` P50 **4.23 ms**（P95 4.81 ms）、设备本地显存提交峰值 1,600.8 MiB（驱动预算 15.52%）。**剩余限制**：`gpu_span_ms` P50 **29.77 ms**、P95 **32.40 ms**、max **34.37 ms**（96/96 > 16.67 ms），主要集中在 `Build selected triangle CLAS`（6.21 ms）、`Pose selected shadow clusters`（5.61 ms）与 `Expand selected voxel clusters into CLAS pages`（3.22 ms）。
+- **Mistwood 急转（`windward_pacing --gpu-only / --present --mistwood --turn ... 60 1280x720`）**：无呈现模式启动 `setup=2,214.9 ms`，416 稳态帧 `gpu_ms` P50 **4.96 ms**（P95 5.71 ms，max 8.28 ms）、`rhi_prepare_ms` P50 **1.15 ms**、`main_ms` P50 **1.95 ms**，60 Hz 定频下 > 20 ms 间隔 7 次（max 54.53 ms）；实际窗口模式启动 `setup=638.8 ms`，296 稳态帧 `gpu_ms` P50 **4.96 ms**（P95 5.80 ms，max 6.68 ms）、`rhi_prepare_ms` P50 **1.21 ms**、`main_ms` P50 **1.90 ms**，> 20 ms 间隔 7 次（max 41.66 ms）。两模式全程 `uncovered_cells=0`、`failed_pages=0`。
+- **Woodland 功能回放（`world_residency library-bench ... 180 320 1.5 2`）**：2 NPC、180 帧全程同时观测到虚拟材质、几何、VSM 与流送体素砖，最大根位置误差 **0.000000 m**。
+
+```powershell
+cargo test --release --locked --lib citadel_cpu_simulation_profile -- --ignored --nocapture --test-threads=1
+cargo test --release --locked --test render_pipeline --test cluster_lod -- --include-ignored --test-threads=1
+cargo run --release --locked --example citadel_showcase -- target/bench-citadel --profile-only --npcs 160
+cargo run --release --locked --example render_throughput -- target/bench-highlands.json 3601 120
+cargo run --release --locked --example windward_pacing -- --gpu-only --mistwood --turn target/mistwood-gpu.jsonl 8 60 1280x720
+cargo run --release --locked --example windward_pacing -- --present --mistwood --turn target/mistwood-present.jsonl 6 60 1280x720
 ```

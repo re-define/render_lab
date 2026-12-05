@@ -73,6 +73,44 @@ fn apply_rvo_avoidance(p: &mut State, ctx: &SteerContext<'_>) {
     }
 }
 
+/// Read-only patrol steering for actors that rarely mutate `Contact`.
+/// Returns `None` if full `steer()` is needed, `Some(None)` if handled with zero `Contact`
+/// mutation, or `Some(Some(new_wp))` if only `patrol_waypoint` advanced.
+pub(in super::super) fn steer_patrol_readonly(
+    c: &Contact,
+    p: &mut State,
+    ctx: &SteerContext<'_>,
+) -> Option<Option<usize>> {
+    #[cfg(test)]
+    let _timer = crate::cpu_probe::time("Intent steer");
+    if !c.auto_walk || c.course.is_some() || c.play.is_some() {
+        return None;
+    }
+    let old_wp = c.patrol_waypoint?;
+    if let Some(points) = &c.patrol_points
+        && super::super::patrol::steer_sidewalk(points, p, ctx.root)
+    {
+        apply_rvo_avoidance(p, ctx);
+        return Some(None);
+    }
+    let mut next_wp = old_wp;
+    let (goal, heading) =
+        super::super::patrol::destination(&mut next_wp, ctx.root, c.patrol_points.as_ref());
+    let delta = Quat::from_rotation_y(-p.yaw) * (goal - ctx.root);
+    let diff = heading - p.yaw;
+    let v = if delta.xz().length() < 0.018 {
+        Vec2::ZERO
+    } else {
+        (delta.xz() * 4.).clamp_length_max(1.55)
+    };
+    p.move_root = true;
+    p.side = v.x;
+    p.speed = v.y;
+    p.turn = (4. * diff.sin().atan2(diff.cos())).clamp(-2.4, 2.4);
+    apply_rvo_avoidance(p, ctx);
+    Some((next_wp != old_wp).then_some(next_wp))
+}
+
 pub(in super::super) fn steer(c: &mut Contact, p: &mut State, ctx: &SteerContext<'_>) {
     #[cfg(test)]
     let _timer = crate::cpu_probe::time("Intent steer");

@@ -66,6 +66,25 @@ impl<T> TypedColumn<T> {
 }
 
 impl<T: Clone> TypedColumn<T> {
+    /// Update an already-present entity in place via `Arc::make_mut` without touching `EntityRows`.
+    #[inline]
+    pub(crate) fn upsert_existing_in_place(
+        &mut self,
+        id: Id,
+        value: T,
+    ) -> std::result::Result<(), T> {
+        let Some(&idx) = self.sparse.get(&id) else {
+            return Err(value);
+        };
+        *Arc::make_mut(&mut self.dense_values[idx]) = value;
+        if let Some(slots) = self.json_cache.get_mut()
+            && let Some(slot) = slots.get_mut(idx)
+        {
+            slot.take();
+        }
+        Ok(())
+    }
+
     /// Update in place via `Arc::make_mut` when `id` exists (zero heap alloc in steady state).
     /// Returns `true` if `id` already existed, `false` if newly inserted.
     pub(crate) fn upsert_in_place(&mut self, id: Id, value: T) -> bool {
@@ -85,6 +104,27 @@ impl<T: Clone> TypedColumn<T> {
 }
 
 impl<T> TypedColumn<T> {
+    /// Update an already-present entity's `Arc<T>` without touching `EntityRows`.
+    /// Returns `Ok(prior_arc)` when `id` was already stored in this typed column, or `Err(value)`
+    /// when `id` is not yet present in the column.
+    #[inline]
+    pub(crate) fn upsert_existing_capturing(
+        &mut self,
+        id: Id,
+        value: T,
+    ) -> std::result::Result<Arc<T>, T> {
+        let Some(&idx) = self.sparse.get(&id) else {
+            return Err(value);
+        };
+        let old = std::mem::replace(&mut self.dense_values[idx], Arc::new(value));
+        if let Some(slots) = self.json_cache.get_mut()
+            && let Some(slot) = slots.get_mut(idx)
+        {
+            slot.take();
+        }
+        Ok(old)
+    }
+
     /// Swap `Arc<T>` and return the previous `Arc<T>` for zero-clone substep undo capture.
     pub(crate) fn upsert_capturing(&mut self, id: Id, value: T) -> Option<Arc<T>> {
         if let Some(&idx) = self.sparse.get(&id) {
@@ -188,6 +228,7 @@ trait ErasedColumn: Send + Sync {
     fn raw_json(&self, id: Id) -> Result<Option<&Value>>;
     fn export_json(&self, id: Id) -> Result<Option<Value>>;
     fn remove_id(&mut self, id: Id) -> bool;
+    fn remove_batch(&mut self, ids: &[Id]) -> usize;
     fn detach(&mut self, id: Id, key: &str, target: &mut ComponentSet) -> bool;
     fn take_restorable(&mut self, key: &'static str, id: Id) -> Option<Box<dyn RestorableTyped>>;
     fn demote_all(&mut self, key: &'static str, rows: &mut super::EntityRows);
@@ -225,6 +266,19 @@ impl<T: Clone + Serialize + Send + Sync + 'static> ErasedColumn for ColumnHolder
             return false;
         }
         Arc::make_mut(&mut self.0).remove(id).is_some()
+    }
+    fn remove_batch(&mut self, ids: &[Id]) -> usize {
+        if self.0.is_empty() || !ids.iter().any(|&id| self.0.contains(id)) {
+            return 0;
+        }
+        let col = Arc::make_mut(&mut self.0);
+        let mut removed = 0;
+        for &id in ids {
+            if col.remove(id).is_some() {
+                removed += 1;
+            }
+        }
+        removed
     }
     fn detach(&mut self, id: Id, key: &str, target: &mut ComponentSet) -> bool {
         if !self.0.contains(id) {
@@ -289,6 +343,22 @@ impl TypedPool {
         }
         let holder = slot.col.as_any().downcast_ref::<ColumnHolder<T>>().unwrap();
         Ok(holder.0.get_arc(id))
+    }
+
+    /// Fast path: borrow an existing typed column of matching `TypeId` without touching `EntityRows`.
+    pub(crate) fn column_mut_existing<T: Clone + Serialize + Send + Sync + 'static>(
+        &mut self,
+        key: &str,
+    ) -> Option<&mut TypedColumn<T>> {
+        let &slot_idx = self.by_key.get(key)?;
+        if self.slots[slot_idx].type_id != TypeId::of::<T>() {
+            return None;
+        }
+        let holder = self.slots[slot_idx]
+            .col
+            .as_any_mut()
+            .downcast_mut::<ColumnHolder<T>>()?;
+        Some(Arc::make_mut(&mut holder.0))
     }
 
     pub fn column_mut<T: Clone + Serialize + Send + Sync + 'static>(
@@ -380,6 +450,17 @@ impl TypedPool {
             any |= slot.col.remove_id(id);
         }
         any
+    }
+
+    pub fn remove_batch(&mut self, ids: &[Id]) -> usize {
+        if self.slots.is_empty() || ids.is_empty() {
+            return 0;
+        }
+        let mut removed = 0;
+        for slot in &mut self.slots {
+            removed += slot.col.remove_batch(ids);
+        }
+        removed
     }
 
     pub fn demote_entity(&mut self, id: Id, components: &mut ComponentSet) -> bool {

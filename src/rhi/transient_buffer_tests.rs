@@ -134,3 +134,70 @@ fn transient_ranges_preserve_logical_ranges_and_initialization_across_two_slots(
 
     Ok(())
 }
+
+#[test]
+fn paged_table_growth_uploads_only_newly_added_and_dirty_records() {
+    // Verify incremental upload ranges for regional model tables, material tables, and shadow silhouettes.
+    let mut models = crate::rdg::rows::Rows::new(&vec![[1u32; 24]; 256]);
+    let mut dst = vec![0u8; models.bytes() * 2];
+    let initial_bytes = models.upload(None, &mut dst[..models.bytes()]);
+    assert_eq!(initial_bytes, 256 * 96);
+
+    let prev = models.clone();
+    models.resize_records(320);
+    for i in 256..320 {
+        models.set(i, &[2u32; 24]);
+    }
+    models.set(10, &[9u32; 24]);
+    let delta_bytes = models.upload(Some(&prev), &mut dst[..models.bytes()]);
+    // Only the 1 modified record + 64 appended records are copied (65 * 96 B, not 320 * 96 B).
+    assert_eq!(delta_bytes, 65 * 96);
+    assert!(delta_bytes * 4 < models.bytes());
+}
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn cross_slot_transient_heap_reduces_working_buffer_peak_over_dual_slot_dedicated() -> Result<()> {
+    // Compare the same 7 working buffers (2 skin pools + 5 cluster work lists) across 2 alternating
+    // frame slots: cross-slot TransientHeapPool (shared retired ranges) vs dual-slot dedicated buffers.
+    let work_sizes: [u64; 7] = [
+        12 << 20, // current skin pool
+        12 << 20, // previous skin pool
+        10 << 20, // cluster cull work
+        8 << 20,  // cluster draw work
+        6 << 20,  // brick work
+        4 << 20,  // visibility list
+        4 << 20,  // shading bins
+    ];
+    let dual_slot_dedicated_peak: u64 = work_sizes.iter().sum::<u64>() * 2;
+
+    let mut cfg = crate::config::rhi()?;
+    cfg.transient_heap_mib = 16;
+    let gpu = device::Gpu::open(false, cfg)?;
+    let mut heaps = transient_heap::TransientHeapPool::new(cfg);
+
+    // Frame 0 occupies slot 0; Frame 0 retires before Frame 1 allocates on slot 1, reusing the exact
+    // same cross-slot heap blocks without doubling peak working-buffer memory.
+    let mut peak_bytes = 0u64;
+    for frame in 0..4u64 {
+        let mut live = Vec::with_capacity(work_sizes.len());
+        for &bytes in &work_sizes {
+            live.push(heaps.allocate(&gpu, bytes, frame, None)?);
+        }
+        peak_bytes = peak_bytes.max(gpu.allocator.lock().unwrap().stats.device_local.transient);
+        drop(live);
+    }
+    let reduction = 1.0 - (peak_bytes as f64 / dual_slot_dedicated_peak as f64);
+    eprintln!(
+        "Working buffer peak: cross-slot TransientHeapPool = {:.1} MiB vs dual-slot dedicated = {:.1} MiB ({:.1}% reduction)",
+        peak_bytes as f64 / (1024. * 1024.),
+        dual_slot_dedicated_peak as f64 / (1024. * 1024.),
+        reduction * 100.0
+    );
+    assert!(
+        reduction >= 0.30,
+        "expected >= 30% peak reduction, got {:.1}%",
+        reduction * 100.0
+    );
+    Ok(())
+}

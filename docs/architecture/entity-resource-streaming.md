@@ -81,16 +81,16 @@ Citadel 新场景用自身预设的 280 米可视半径、48 米预取外圈，�
 ## 发布、快照与物理内存的所有权
 
 - 区域 I/O 工作线程校验目录、解压 RLRP 摆放列并构建不可变资产。同一世界的视觉扇区按内容键共享解码结果，主线程通过带代数的句柄发布资产并维护扇区引用计数。最后一个扇区卸载后，旧快照仍持有它读取的资产。[区域读取与发布](../../src/scene/regions/visual.rs) · [资产注册表](../../src/assets/registry.rs)
-- 实体行按 ID 窗口拆成最多约 16 KiB 的写时复制页。类型化组件使用稠密列与稀疏 ID 索引。借用整个实体时保留类型化值，原始 JSON 在显式检查或序列化时生成。调度器按子步复用回滚记录和姿态矩阵存储，逆序恢复失败子步的写入。按区域和组件签名分块、独立变换列和整块扇区卸载仍是待迁移部分。[实体页](../../src/scene/entity_rows.rs) · [组件列](../../src/scene/pool.rs) · [子步提交](../../src/engine/schedule/context.rs)
-- 流式物理页大小为 64 KiB。每个标准 slab 提供 512 个页槽。在线压缩向已有的早期 slab 搬迁不可变页，每批最多 8 页。复制等待原上传完成，读者等待新地址的复制信号。旧提交与搬迁作业分别持有源区间，最后一次使用结束后才能复用。[页池与搬迁](../../src/rhi/stream_pool.rs) · [队列时间线](../../src/rhi/queues.rs)
+- 实体行将持久 `Id` 与运行时 `EntitySlot { slot, generation }`、24 字节 `SlotMeta` 解耦，按 `(region, signature)` 打包进约 16 KiB 的写时复制块（每块上限 64 行，自带 `dirty: u64` 脏位与平坦 `group_id` 索引）。类型化组件使用稠密列与稀疏 ID 索引，并支持批量移除避免 JSON 降级；调度器复用 `UndoArena` 记录、姿态与单时钟 `substep_history` 哈希表，逆序恢复失败子步写入。[实体块存储](../../src/scene/entity_rows.rs) · [组件列](../../src/scene/pool.rs) · [子步提交](../../src/engine/schedule/context.rs)
+- 流式物理页大小为 64 KiB。每个标准 slab 提供 512 个页槽，`StreamPageCounters` 分别统计创建、销毁、搬迁与退役页数。在线压缩向已有的早期 slab 搬迁不可变页，每批最多 8 页。复制等待原上传完成，读者等待新地址的复制信号。旧提交与搬迁作业分别持有源区间，最后一次使用结束后才能复用。[页池与搬迁](../../src/rhi/stream_pool.rs) · [队列时间线](../../src/rhi/queues.rs)
 
 
-区域资源包使用 RLRP v3，在页头记录格坐标，按列存放放置 ID、原型编号和矩阵。读取端校验版本、解压长度和 SHA-256，再把解码结果交回主线程。摆放目录和视觉资产清单仍各自提供查询入口，RLRP 尚未包含整个世界的资产依赖表。[区域文件](../../src/scene/regions/archive.rs) · [二进制包](../../src/scene/regions/pack.rs)
+区域资源包使用 RLRP v3（kind 1 纯摆放页、kind 2 含 16 字节对齐 SHA-256 内容依赖表），在页头记录格坐标，按列存放放置 ID、原型编号、矩阵及依赖记录。读取端校验版本、解压长度和 SHA-256；`PackageDependencyManager` 与 `WorldAssets` 统一处理打开、取消、晚到回包丢弃、缺依赖原子回滚和卸载引用归零回收。[区域文件](../../src/scene/regions/archive.rs) · [二进制包与依赖租约](../../src/scene/regions/pack.rs) · [类型化资产池](../../src/assets/registry.rs)
 
-变更跨区时，主线程按每 tick 的行数和时间预算激活或休眠实体。休眠前比对原型并记录已修改的状态，再注销碰撞、模拟和渲染绑定。单体卸载可在序列化失败时保留活跃实例，跟随区域的快照和在途 GPU 页面独立退役。[实体生命周期](../../src/scene/regions/lifecycle.rs) · [跨区域状态](../../src/scene/regions.rs) · [实测](../citadel-benchmark.md)
+变更跨区时，主线程按每 tick 的行数和时间预算激活或休眠实体，并在 `set_actor_cell` 中将角色与预制体成员迁移至目标区域块（保持 `Id` 与 `EntitySlot` 稳定）。休眠前比对原型并记录已修改的状态，再注销碰撞、模拟和渲染绑定。单体卸载可在序列化失败时保留活跃实例，跟随区域的快照和在途 GPU 页面独立退役。[实体生命周期](../../src/scene/regions/lifecycle.rs) · [跨区域状态](../../src/scene/regions.rs) · [实测](../citadel-benchmark.md)
 
 
-区域根和活跃记录分别存放在按 ID 窗口划分的写时复制页。驻留器按预算选出要休眠的根；完整命中的页可解挂，旧快照继续持有原页。带扩展组件或预制体成员的根先准备存档，成功后注销绑定并退役。对与基线一致、没有扩展组件或成员的渲染叶子，按页检查后直接发布各 ID 的结构变更。已从实体集合删除的摆放仍走删除标记和粗代理失效流程。[实现](../../src/scene/regions/lifecycle.rs) · [待办与实测](refactor-progress.md)
+区域根和活跃记录按运行时 `(region, signature)` 存放在 16 KiB 写时复制块中。驻留器按块分组选出要休眠的根；完整命中的干净叶子块直接整块解挂 `Arc<Chunk<Entity>>`，旧快照继续持有原块，并递增值位代数使旧 `WeakPlacement` 立即失效。带扩展组件或预制体成员的根先准备存档，成功后批量注销绑定并退役。已从实体集合删除的摆放仍走删除标记和粗代理失效流程。[实现](../../src/scene/regions/lifecycle.rs) · [待办与实测](refactor-progress.md)
 
 ## 当前内存边界
 
@@ -99,4 +99,4 @@ Citadel 新场景用自身预设的 280 米可视半径、48 米预取外圈，�
 | 读盘待上传 | 可移植文件后端从 CPU 的 64 KiB 页池借块。页载荷持有准入凭据，最后一个读者释放后归还。后台区域工作池与 GPU 文件页队列各自记账。[CPU 页池](../../src/streaming/disk.rs) · [区域 I/O](../../src/scene/regions/io.rs) |
 | 跨队列 GPU 上传 | 可映射环保存 CPU 写入，帧槽引用覆盖提交和回收。环无法容纳一次请求时可用独立缓冲。流式设备页、跨槽瞬态区间和持久缓冲分别跟踪。[上传环](../../src/rhi/ring_staging.rs) · [瞬态堆](../../src/rhi/transient_heap.rs) |
 | 长寿命 GPU 资源 | TLSF 按 Vulkan 内存类型分配，缓冲与最优布局图像分池。大分配和驱动强制要求的独占分配走独立路径。驱动压力从 85% 水位进入，在 70% 水位附近退出。[分配器](../../src/rhi/allocator.rs) · [驱动预算](../../src/rhi/streaming.rs) |
-| 常驻 CPU 资产 | 视觉扇区释放最后一个内容句柄后，资产目录可复用槽号并增加代数。提取仍通过资源实体取得部分网格、材质与骨架。存档与部分运行期扩展组件仍使用 JSON。[资源注册表](../../src/assets/registry.rs) · [视觉扇区](../../src/scene/regions/visual.rs) · [组件表示](../../src/scene/component_set.rs) |
+| 常驻 CPU 资产 | `World::assets()` 提供按内容键（SHA-256）索引的 5 类带代数资产池（网格、纹理、材质、骨架、动画片段），视觉扇区与区域包释放最后一份租约后槽位递增代数并复用。历史兼容资源实体与存档仍保留序列化往返。[资源注册表](../../src/assets/registry.rs) · [视觉扇区](../../src/scene/regions/visual.rs) · [组件表示](../../src/scene/component_set.rs) |

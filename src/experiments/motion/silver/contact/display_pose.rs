@@ -111,23 +111,66 @@ fn evaluate_pose(
     let _timer = crate::cpu_probe::time("Display evaluate_pose");
     let bank = env.bank;
     let r = &s.rig;
-    let mut c = s.state(cx)?;
-    let p = cx
-        .component::<State>(s.actor, PLAYER)?
-        .context("missing motion player")?;
-    let body = cx
-        .component::<CharacterBody>(s.actor, CHARACTER_BODY)?
-        .context("missing character body")?;
     let solved = cx
         .component::<ResolvedMotion>(s.actor, RESOLVED)?
         .context("missing resolved motion for pose feedback")?;
-    traversal::apply_motion_events(&mut c, &solved.events, body.flight_time, dt);
+    let c_ref = cx
+        .component::<Contact>(s.actor, SETTING)?
+        .context("missing contact state")?;
 
     let parent_world = s.parent_world(cx)?;
     let world_pos = parent_world.transform_point3(solved.root_local.w_axis.truncate());
     let lod = env
         .lod_cfg
         .map_or(SimLod::Full, |cfg| cfg.classify(s.actor, world_pos));
+
+    // Fast path for steady-state Coarse-LOD actors with no traversal playback, no clip layers,
+    // no procedural/IK tasks, and no active LOD transition: publish `c_ref.source` directly
+    // without cloning `Contact`, building `RigPose`, or committing `SETTING`.
+    if lod == SimLod::Coarse
+        && c_ref.active_lod == SimLod::Coarse
+        && c_ref.play.is_none()
+        && !c_ref.hand_ik
+        && c_ref.lod_transition.is_none()
+        && !c_ref.source.is_empty()
+        && !s.program.uses_clips()
+        && c_ref.physical_pose.is_none()
+        && c_ref.injections.is_empty()
+        && c_ref.pelvis == 0.
+        && c_ref.reach == 0.
+        && c_ref.palm_load == 0.
+        && c_ref.feet[0].weight == 0.
+        && c_ref.feet[1].weight == 0.
+        && c_ref.feet[0].anchor.is_none()
+        && c_ref.feet[1].anchor.is_none()
+    {
+        if (solved.step ^ s.actor) & 1 == 1 {
+            return Ok(());
+        }
+        let matrices: Vec<Mat4> = c_ref.source.iter().map(|t| t.to_mat4()).collect();
+        return cx.publish_pose(s.actor, r.published_joints.clone(), matrices);
+    }
+
+    // Coarse LOD throttles skeletal publish to 30 Hz while keeping root motion at 60 Hz.
+    // Skip without cloning or committing `Contact` when no traversal playback is active.
+    if lod == SimLod::Coarse
+        && c_ref.active_lod == SimLod::Coarse
+        && c_ref.play.is_none()
+        && !c_ref.source.is_empty()
+        && ((solved.step ^ s.actor) & 1 == 1)
+    {
+        return Ok(());
+    }
+
+    let mut c = c_ref.into_owned();
+    let p = cx
+        .component::<State>(s.actor, PLAYER)?
+        .context("missing motion player")?;
+    let body = cx
+        .component::<CharacterBody>(s.actor, CHARACTER_BODY)?
+        .context("missing character body")?;
+    traversal::apply_motion_events(&mut c, &solved.events, body.flight_time, dt);
+
     let promoted = lod < c.active_lod;
     let previous_published_trs: Option<Vec<TransformTRS>> = promoted
         .then(|| {
@@ -140,40 +183,24 @@ fn evaluate_pose(
     let prior_lod_pose = c.prev_lod_pose.take();
     c.active_lod = lod;
 
-    if s.program.uses_clips() {
-        c.graph_seconds += f64::from(dt);
-    }
-
-    // Coarse LOD throttles skeletal publish to 30 Hz while keeping root motion at 60 Hz.
-    if lod == SimLod::Coarse {
-        c.coarse_parity = !c.coarse_parity;
-        if c.coarse_parity && !c.source.is_empty() {
-            if let Some((age, prev)) = prior_lod_pose {
-                c.prev_lod_pose = Some((age + dt, prev));
-            }
-            cx.set_bound_state(s.actor, SETTING, c)?;
-            return Ok(());
-        }
+    let elapsed_steps = if c.last_eval_step == 0 || solved.step <= c.last_eval_step {
+        1
     } else {
-        c.coarse_parity = false;
+        (solved.step - c.last_eval_step).min(4)
+    };
+    c.last_eval_step = solved.step;
+    if s.program.uses_clips() {
+        c.graph_seconds += f64::from(dt) * elapsed_steps as f64;
     }
 
-    let mut pose = rig::pose(r, cx, &c.source, &mut scratch.pose)?;
-    if let (Some(binding), Some(play)) = (&s.action_rig, c.play) {
-        binding.apply(&mut pose, c.section, play);
+    if lod == SimLod::Coarse && !c.source.is_empty() && ((solved.step ^ s.actor) & 1 == 1) {
+        c.prev_lod_pose = prior_lod_pose;
+        cx.set_bound_state(s.actor, SETTING, c)?;
+        return Ok(());
     }
-    let rail_contact =
-        if let (traversal::Section::Rail, Some(play), Some(rail)) = (c.section, c.play, &s.rail) {
-            Some((play, rail.relative(|id| local_mat(cx, id))?))
-        } else {
-            None
-        };
-    c.palm_load = rail_contact.map_or(0., |(play, rail)| {
-        traversal::grip_load(r, &pose, play, rail)
-    });
-    let target = target_point(s.target.relative(|id| local_mat(cx, id))?);
 
-    // 1. Populate UAF MoverDataInterface & SyncGroupTable.
+    // 1. Populate UAF MoverDataInterface & SyncGroupTable before building the rig pose so
+    //    we know whether world-space FK is required by any task.
     let facing = TransformTRS::from_mat4(solved.root_local)
         .rotation
         .conjugate();
@@ -209,6 +236,32 @@ fn evaluate_pose(
             clips: &bank.clips,
         },
     )?;
+
+    let has_procedural = scratch
+        .plan
+        .tasks
+        .iter()
+        .any(|t| matches!(t, EvalTask::Procedural { .. }));
+    let rail_contact =
+        if let (traversal::Section::Rail, Some(play), Some(rail)) = (c.section, c.play, &s.rail) {
+            Some((play, rail.relative(|id| local_mat(cx, id))?))
+        } else {
+            None
+        };
+    let needs_fk = has_procedural || c.play.is_some() || c.hand_ik || rail_contact.is_some();
+
+    let mut pose = rig::pose(r, cx, &c.source, &mut scratch.pose, needs_fk)?;
+    if let (Some(binding), Some(play)) = (&s.action_rig, c.play) {
+        binding.apply(&mut pose, c.section, play);
+    }
+    c.palm_load = rail_contact.map_or(0., |(play, rail)| {
+        traversal::grip_load(r, &pose, play, rail)
+    });
+    let target = if needs_fk {
+        target_point(s.target.relative(|id| local_mat(cx, id))?)
+    } else {
+        Vec3::ZERO
+    };
 
     let nodes = s.program.procedural_nodes();
     // Gather nearby solid obstacles only when physical limbs will actually run.
@@ -335,7 +388,8 @@ fn evaluate_pose(
     // pose velocity captured while below `Full` LOD.
     if let Some(prev_trs) = previous_published_trs {
         c.lod_transition = match prior_lod_pose {
-            Some((age, prev_prev)) => {
+            Some((captured_step, prev_prev)) => {
+                let age = solved.step.saturating_sub(captured_step).max(1) as f32 * dt;
                 InertialState::from_pose_cut_c1(&prev_prev, &prev_trs, pose.local, r.hip, age)
             }
             None => InertialState::from_pose_cut(&prev_trs, pose.local, r.hip),
@@ -356,12 +410,14 @@ fn evaluate_pose(
     // Retain the previous pose only while below Full LOD so promotion has a real velocity sample
     // without allocating on Full-LOD actors.
     if lod != SimLod::Full {
-        c.prev_lod_pose = Some((dt, Arc::from(pose.local.to_vec())));
+        c.prev_lod_pose = Some((solved.step, Arc::from(pose.local.to_vec())));
     }
 
-    c.error_m = pose.world[r.finger]
-        .transform_point3(r.fingertip)
-        .distance(target);
+    if needs_fk {
+        c.error_m = pose.world[r.finger]
+            .transform_point3(r.fingertip)
+            .distance(target);
+    }
     cx.publish_pose(s.actor, r.published_joints.clone(), pose.publish_matrices())?;
     cx.set_bound_state(s.actor, SETTING, c)
 }

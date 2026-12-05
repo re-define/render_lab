@@ -159,6 +159,7 @@ impl Backend {
         let mut alloc = self.gpu.allocator.lock().unwrap();
         let stats = &mut alloc.stats;
         stats.stream_live_page_bytes = self.stream_pages.len() as u64 * page_size;
+        stats.stream_page_counters = self.stream_pool.counters();
         let cap = stats.stream_budget_bytes.unwrap_or(u64::MAX);
         #[cfg(lab_directstorage)]
         if let Some(adapter) = self.gpu.stream_adapter {

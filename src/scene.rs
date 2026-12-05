@@ -11,7 +11,7 @@ mod changes;
 mod entity_rows;
 pub(crate) use changes::{Cursor as ChangeCursor, PublishedPose, Write as EntityWrite};
 pub use changes::{Entities, LocalPose, PoseLayout};
-pub use entity_rows::EntityRows;
+pub use entity_rows::{EntityRows, EntitySlot, SlotMeta, StorageGroup};
 mod component_set;
 pub use component_set::ComponentSet;
 mod components;
@@ -393,6 +393,8 @@ pub struct World {
     #[serde(skip)]
     binding_edits: BTreeMap<&'static str, u64>,
     #[serde(skip)]
+    pub(crate) assets: Arc<crate::assets::registry::WorldAssets>,
+    #[serde(skip)]
     pub(crate) substep_history: Arc<SubstepHistory>,
     #[serde(skip)]
     pub(crate) clock_alpha: BTreeMap<&'static str, f32>,
@@ -414,6 +416,7 @@ impl Default for World {
             control_target: ControlTarget::Automatic,
             entities: Entities::default(),
             binding_edits: Default::default(),
+            assets: Default::default(),
             substep_history: Default::default(),
             clock_alpha: Default::default(),
             simulation_resources: Default::default(),
@@ -423,6 +426,14 @@ impl Default for World {
 impl World {
     pub fn time_seconds(&self) -> f64 {
         self.time_seconds
+    }
+
+    pub fn assets(&self) -> &crate::assets::registry::WorldAssets {
+        &self.assets
+    }
+
+    pub fn assets_mut(&mut self) -> &mut crate::assets::registry::WorldAssets {
+        Arc::make_mut(&mut self.assets)
     }
 
     pub(crate) fn interpolated_local(&self, id: Id, enabled: bool) -> Mat4 {
@@ -461,9 +472,8 @@ impl World {
     pub fn spawn(&mut self, e: Entity) -> Id {
         let id = self
             .entities
-            .range(..regions::FIRST)
-            .next_back()
-            .map_or(1, |(k, _)| k.checked_add(1).expect("entity IDs exhausted"));
+            .max_global_id()
+            .map_or(1, |k| k.checked_add(1).expect("entity IDs exhausted"));
         assert!(id < regions::FIRST, "persistent entity IDs exhausted");
         self.entities.insert(id, e);
         id

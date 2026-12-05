@@ -922,3 +922,98 @@ fn failed_substep_restores_the_original_mesh_allocation() -> Result<()> {
     ));
     Ok(())
 }
+
+#[test]
+fn chunk_dirty_bits_and_substep_failure_rollback_preserve_snapshots() -> Result<()> {
+    let pool = ThreadPoolBuilder::new().num_threads(2).build()?;
+    let mut world = World::default();
+    let root = world.spawn(Entity {
+        local: Mat4::from_translation(Vec3::X),
+        ..Default::default()
+    });
+    let child = world.spawn(Entity {
+        parent: Some(root),
+        local: Mat4::from_translation(Vec3::Y),
+        ..Default::default()
+    });
+    let untouched = world.spawn(Entity::default());
+    world.entities.clear_dirty();
+    assert_eq!(world.entities.dirty_chunk_count(), 0);
+    assert!(world.entities.dirty_ids().is_empty());
+
+    let mut world = Arc::new(world);
+    let snapshot_before = world.clone();
+    let original_group = world.entities.slot_meta(root).unwrap().group_id;
+    let move_and_tag = task(
+        "move_and_tag",
+        &[],
+        &[SimulationData::LocalTransform],
+        &[
+            SimulationData::LocalTransform,
+            SimulationData::Component("step4.tag"),
+        ],
+        move |cx, _| {
+            cx.set_pose([
+                (root, Mat4::from_translation(Vec3::new(5., 0., 0.))),
+                (child, Mat4::from_translation(Vec3::new(0., 3., 0.))),
+            ])?;
+            cx.set_component(root, "step4.tag", serde_json::json!(42u32))
+        },
+    );
+    let fail = task(
+        "fail_mid_substep",
+        &["move_and_tag"],
+        &[SimulationData::LocalTransform],
+        &[],
+        move |cx, _| {
+            assert_eq!(
+                cx.local(root)?.unwrap(),
+                Mat4::from_translation(Vec3::new(5., 0., 0.))
+            );
+            anyhow::bail!("simulated mid-substep failure")
+        },
+    );
+    let mut schedule = Schedule::default();
+    schedule.fixed_stage(Duration::from_millis(100), 1, vec![move_and_tag, fail])?;
+    assert!(
+        schedule
+            .tick(&mut world, 0.1, &pool)
+            .unwrap_err()
+            .to_string()
+            .contains("simulated mid-substep failure")
+    );
+    // Transforms, component membership, chunk signature, and in-flight snapshot are all intact.
+    assert_eq!(world.entities[&root].local, Mat4::from_translation(Vec3::X));
+    assert_eq!(
+        world.entities[&child].local,
+        Mat4::from_translation(Vec3::Y)
+    );
+    assert!(world.entities.component_owners("step4.tag").is_empty());
+    assert_eq!(
+        world.entities.slot_meta(root).unwrap().group_id,
+        original_group
+    );
+    assert_eq!(
+        snapshot_before.entities[&root].local,
+        Mat4::from_translation(Vec3::X)
+    );
+    // Clean commit marks only the mutated chunk rows dirty.
+    Arc::make_mut(&mut world).entities.clear_dirty();
+    let mut ok_schedule = Schedule::default();
+    ok_schedule.fixed_stage(
+        Duration::from_millis(100),
+        1,
+        vec![task(
+            "move_root_only",
+            &[],
+            &[],
+            &[SimulationData::LocalTransform],
+            move |cx, _| cx.set_pose([(root, Mat4::from_translation(Vec3::new(2., 0., 0.)))]),
+        )],
+    )?;
+    ok_schedule.tick(&mut world, 0.1, &pool)?;
+    let dirty = world.entities.dirty_ids();
+    assert!(dirty.contains(&root));
+    assert!(!dirty.contains(&untouched));
+    Ok(())
+}

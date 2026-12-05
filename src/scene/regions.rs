@@ -21,7 +21,7 @@ mod coarse;
 mod interest;
 mod io;
 mod lifecycle;
-mod pack;
+pub mod pack;
 mod staging;
 pub use lifecycle::PlacementState;
 mod origin;
@@ -661,6 +661,20 @@ impl World {
                 .entry(new)
                 .or_default()
                 .insert(id);
+            self.entities.relocate_region(id, Some(new));
+            if let Some(group) = self.partition.live.group_of(id) {
+                self.partition.live.relocate(
+                    id,
+                    super::StorageGroup {
+                        region: Some(new),
+                        signature: group.signature,
+                    },
+                );
+            }
+            let members: Vec<Id> = self.placement_members(id).collect();
+            for member in members {
+                self.entities.relocate_region(member, Some(new));
+            }
         }
         old.is_some() && cell.is_some()
     }

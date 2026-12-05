@@ -187,7 +187,7 @@ pub fn scene() -> Result<World> {
             active_lod: SimLod::Full,
             lod_transition: None,
             prev_lod_pose: None,
-            coarse_parity: false,
+            last_eval_step: 0,
             source_binding: None,
             finger: None,
             floor,

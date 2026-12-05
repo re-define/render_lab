@@ -216,10 +216,7 @@ impl<T: SimulationSystem + 'static> System for T {
     fn update(&self, world: &World, dt: f32) -> Result<Edit> {
         let access = SimulationSystem::access(self);
         let targets = match self.bound_transforms() {
-            Some(mut targets) if access.scoped() => {
-                targets.normalize();
-                Some(targets)
-            }
+            Some(targets) if access.scoped() => Some(transforms::BoundTargets::new(targets)),
             _ => resolve_targets(self, access, world)?,
         };
         let mut context = SystemContext::new(world, access, targets.as_ref());
@@ -237,13 +234,12 @@ fn resolve_targets(
     system: &dyn SimulationSystem,
     access: SystemAccess,
     world: &World,
-) -> Result<Option<TransformTargets>> {
+) -> Result<Option<transforms::BoundTargets>> {
     if !access.scoped() {
         return Ok(None);
     }
-    let mut targets = system.transform_targets(&TransformBindings { world, access })?;
-    targets.normalize();
-    Ok(Some(targets))
+    let targets = system.transform_targets(&TransformBindings { world, access })?;
+    Ok(Some(transforms::BoundTargets::new(targets)))
 }
 
 enum Implementation {
@@ -255,7 +251,7 @@ struct Entry {
     profile_names: OnceLock<[Arc<str>; 2]>,
     access: SystemAccessReport,
     order: InstalledOrder,
-    bound: Option<Arc<TransformTargets>>,
+    bound: Option<Arc<transforms::BoundTargets>>,
 }
 impl Entry {
     fn new(system: Arc<dyn System>) -> Self {
@@ -264,10 +260,7 @@ impl Entry {
                 bound: checked
                     .bound_transforms()
                     .filter(|_| checked.access().scoped())
-                    .map(|mut t| {
-                        t.normalize();
-                        Arc::new(t)
-                    }),
+                    .map(|t| Arc::new(transforms::BoundTargets::new(t))),
                 access: checked.access().into(),
                 order: checked.order().into(),
                 profile_names: OnceLock::new(),
@@ -288,7 +281,7 @@ impl Entry {
             }
         }
     }
-    fn targets(&self, world: &World) -> Result<Option<Arc<TransformTargets>>> {
+    fn targets(&self, world: &World) -> Result<Option<Arc<transforms::BoundTargets>>> {
         if let Some(bound) = &self.bound {
             return Ok(Some(bound.clone()));
         }
@@ -303,7 +296,7 @@ impl Entry {
         &self,
         world: &World,
         dt: f32,
-        targets: Option<&TransformTargets>,
+        targets: Option<&transforms::BoundTargets>,
     ) -> Result<Vec<Change>> {
         match &self.system {
             Implementation::Checked(system) => {
@@ -859,34 +852,28 @@ fn run_substep(
         .fixed
         .as_ref()
         .and_then(|_| phase.clock.map(|c| c.name));
-    // Drop this clock's previous-substep samples, keeping them for rollback. Taking them out
-    // (instead of cloning the shared map) keeps the map uniquely owned so commits never copy it.
-    let prior_substep_history = fixed_clock.map(|clock_name| {
-        let mut removed = Vec::new();
-        if world
-            .substep_history
-            .values()
-            .any(|(c, _)| *c == clock_name)
-        {
-            Arc::make_mut(&mut Arc::make_mut(world).substep_history).retain(|&id, entry| {
-                let keep = entry.0 != clock_name;
-                if !keep {
-                    removed.push((id, *entry));
-                }
-                keep
-            });
-        }
-        (clock_name, removed)
-    });
+    // Drop this clock's previous-substep samples into the reusable UndoArena buffer.
+    if let Some(clock_name) = fixed_clock {
+        undo.take_prior_history(world, clock_name);
+    }
     let segment_count = segments.len();
-    let result = (|| {
+    let result = pool.install(|| {
         for (index, segment) in segments.iter_mut().enumerate() {
             timed(enabled.then_some(&mut profile.binding), || {
                 segment.bind(phase, world, None)
             })?;
             for (level, batch) in segment.batches.iter().enumerate() {
                 let edits = timed(enabled.then_some(&mut profile.evaluate), || {
-                    pool.install(|| {
+                    if batch.ids.len() == 1 {
+                        let i = batch.ids[0];
+                        let start = enabled.then(std::time::Instant::now);
+                        let changes = phase.entries[i].prepare(
+                            world,
+                            dt,
+                            segment.bindings.get(&i).map(Arc::as_ref),
+                        )?;
+                        Ok(vec![(changes, start.map(|s| s.elapsed()))])
+                    } else {
                         batch
                             .ids
                             .par_iter()
@@ -900,7 +887,7 @@ fn run_substep(
                                 Ok((changes, start.map(|s| s.elapsed())))
                             })
                             .collect::<Result<Vec<_>>>()
-                    })
+                    }
                 })?;
                 let more = index + 1 < segment_count || level + 1 < segment.batches.len();
                 let mut capture = Duration::ZERO;
@@ -929,14 +916,12 @@ fn run_substep(
             }
         }
         Ok(())
-    })();
+    });
     if result.is_err() {
         timed(enabled.then_some(&mut profile.rollback), || {
             undo.rollback(Arc::make_mut(world));
-            if let Some((clock_name, removed)) = prior_substep_history {
-                let history = Arc::make_mut(&mut Arc::make_mut(world).substep_history);
-                history.retain(|_, (c, _)| *c != clock_name);
-                history.extend(removed);
+            if let Some(clock_name) = fixed_clock {
+                undo.restore_prior_history(world, clock_name);
             }
         });
     }

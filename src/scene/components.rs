@@ -103,8 +103,11 @@ impl World {
             self.entities.clear_mixed_owners();
         }
         let write = if existed || had_raw {
+            self.entities.mark_dirty(id);
             super::changes::Write::TypedValue(key)
         } else {
+            self.entities.sync_signature(id);
+            self.entities.mark_dirty(id);
             super::changes::Write::TypedMembership(key)
         };
         self.entities.record_write(id, write);
@@ -163,15 +166,19 @@ impl World {
                 serializer: S,
             ) -> std::result::Result<S::Ok, S::Error> {
                 let pool = &self.0.entities.pool;
+                let mut rows: Vec<_> = self
+                    .0
+                    .entities
+                    .iter()
+                    .filter(|(id, _)| {
+                        **id < super::regions::FIRST
+                            || (!self.0.region_owned_row(**id)
+                                && !self.0.partition.visual_rows.contains(id))
+                    })
+                    .collect();
+                rows.sort_unstable_by_key(|&(&id, _)| id);
                 serializer.collect_map(
-                    self.0
-                        .entities
-                        .iter()
-                        .filter(|(id, _)| {
-                            **id < super::regions::FIRST
-                                || (!self.0.region_owned_row(**id)
-                                    && !self.0.partition.visual_rows.contains(id))
-                        })
+                    rows.into_iter()
                         .map(|(&id, entity)| (id, EntityWithPool { id, entity, pool })),
                 )
             }

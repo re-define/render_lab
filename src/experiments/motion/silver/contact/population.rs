@@ -116,6 +116,24 @@ pub(in crate::experiments) fn citadel_population(roles: &[CitadelRole]) -> Resul
         )
     });
     let upper_graph = needs_upper.then(|| pose_graph::spawn_upper_body_asset(&mut w));
+    let shared_plaza_floor = roles
+        .iter()
+        .any(|r| !matches!(r, CitadelRole::Parkour { .. }))
+        .then(|| -> Result<Id> {
+            let id = w.spawn(Entity {
+                name: "Citadel shared plaza floor collider".into(),
+                local: Mat4::from_scale_rotation_translation(
+                    Vec3::new(128.0, 0.4, 128.0),
+                    Quat::IDENTITY,
+                    Vec3::new(0., -0.2, 0.),
+                ),
+                ..Default::default()
+            });
+            w.set_motion_policy(id, MotionPolicy::FIXED_COLLIDER)?;
+            w.set_box_collider(id, crate::physics::BoxCollider::default())?;
+            Ok(id)
+        })
+        .transpose()?;
 
     for (i, &role) in roles.iter().enumerate() {
         let is_parkour = matches!(role, CitadelRole::Parkour { .. });
@@ -126,7 +144,6 @@ pub(in crate::experiments) fn citadel_population(roles: &[CitadelRole]) -> Resul
             full_nodes.clone()
         } else {
             let mut sub = actor_nodes.clone();
-            sub.insert(prototype.floor);
             sub.insert(prototype.target);
             if is_bridge && let Some(plate) = prototype.plate {
                 sub.insert(plate);
@@ -262,18 +279,9 @@ pub(in crate::experiments) fn citadel_population(roles: &[CitadelRole]) -> Resul
                 w.set_typed_component(actor_id, CHARACTER_BODY, b);
             }
             CitadelRole::SpringBridge { .. } => {
-                let floor_id = map(prototype.floor);
+                let floor_id = shared_plaza_floor.expect("shared plaza floor");
                 let target_id = map(prototype.target);
                 let plate_id = map(prototype.plate.expect("spring bridge plate"));
-                {
-                    let floor_ent = w.entities.get_mut(&floor_id).unwrap();
-                    floor_ent.instance = None;
-                    floor_ent.local = Mat4::from_scale_rotation_translation(
-                        Vec3::new(6.4, 0.4, 12.5),
-                        Quat::IDENTITY,
-                        Vec3::new(0., -0.2, 0.),
-                    );
-                }
                 w.entities.get_mut(&target_id).unwrap().instance = None;
                 {
                     let plank = w.entities.get_mut(&plate_id).unwrap();
@@ -364,17 +372,8 @@ pub(in crate::experiments) fn citadel_population(roles: &[CitadelRole]) -> Resul
                 ..
             } => {
                 let reach = reach.max(7.5);
-                let floor_id = map(prototype.floor);
+                let floor_id = shared_plaza_floor.expect("shared plaza floor");
                 let target_id = map(prototype.target);
-                {
-                    let floor_ent = w.entities.get_mut(&floor_id).unwrap();
-                    floor_ent.instance = None;
-                    floor_ent.local = Mat4::from_scale_rotation_translation(
-                        Vec3::new(8.0, 0.4, 2.0 * (reach + 4.0)),
-                        Quat::IDENTITY,
-                        Vec3::new(0., -0.2, 0.),
-                    );
-                }
                 w.entities.get_mut(&target_id).unwrap().instance = None;
 
                 let pts = [

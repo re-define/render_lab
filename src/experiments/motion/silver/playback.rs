@@ -101,14 +101,17 @@ impl SilverMatcher {
     }
 
     /// Data-oriented TRS pose sampling without per-bone matrix polar decompositions.
-    /// Also updates `p.gait_phase` (`[0.0, 1.0)`) for UAF `SyncGroupTable` followers.
-    pub(super) fn sample_pose_trs(
+    /// When `skip_joints_if_no_cut` is true and no motion-matching cut occurred on this substep,
+    /// skips the 21-joint slerp/retargeting pass and returns `None` while still advancing root
+    /// motion and any active inertial transition timer identically.
+    pub(super) fn sample_pose_trs_opt(
         &self,
         p: &mut State,
         root: Mat4,
         dt: f32,
+        skip_joints_if_no_cut: bool,
         mut previous_local: impl FnMut(usize, Id) -> Result<TransformTRS>,
-    ) -> Result<(Mat4, Vec<TransformTRS>)> {
+    ) -> Result<(Mat4, Option<Vec<TransformTRS>>)> {
         #[cfg(test)]
         let _timer = crate::cpu_probe::time("Intent sample_pose_trs");
         ensure!(
@@ -167,6 +170,21 @@ impl SilverMatcher {
             .0;
         p.gait_phase = (((p.sample - span.start) as f32 + p.fraction) / span.len().max(1) as f32)
             .rem_euclid(1.0);
+        if skip_joints_if_no_cut && jump.is_none() {
+            if let Some(active) = &mut p.transition
+                && !active.advance(time, p.bones.len())
+            {
+                p.transition = None;
+            }
+            return Ok((
+                Mat4::from_scale_rotation_translation(
+                    scale,
+                    Quat::from_rotation_y(p.yaw),
+                    root_pos,
+                ),
+                None,
+            ));
+        }
         let pose = &self.poses[p.sample];
         let after = &self.poses[(p.sample + 1).min(span.end - 1)];
         let rig = p.rig.as_deref().unwrap_or(&profile::DEFAULT.rig);
@@ -235,7 +253,20 @@ impl SilverMatcher {
         }
         Ok((
             Mat4::from_scale_rotation_translation(scale, Quat::from_rotation_y(p.yaw), root_pos),
-            joints,
+            Some(joints),
         ))
+    }
+
+    /// Data-oriented TRS pose sampling without per-bone matrix polar decompositions.
+    /// Also updates `p.gait_phase` (`[0.0, 1.0)`) for UAF `SyncGroupTable` followers.
+    pub(super) fn sample_pose_trs(
+        &self,
+        p: &mut State,
+        root: Mat4,
+        dt: f32,
+        previous_local: impl FnMut(usize, Id) -> Result<TransformTRS>,
+    ) -> Result<(Mat4, Vec<TransformTRS>)> {
+        let (root_mat, joints) = self.sample_pose_trs_opt(p, root, dt, false, previous_local)?;
+        Ok((root_mat, joints.expect("full pose sample")))
     }
 }

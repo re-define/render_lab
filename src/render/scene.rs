@@ -517,7 +517,10 @@ impl SceneExtractor {
             .into_iter()
             .flat_map(|scene| scene.instances.iter())
             .peekable();
-        for (&id, entity) in &world.entities {
+        let mut ordered_ids: Vec<Id> = world.entities.keys().copied().collect();
+        ordered_ids.sort_unstable();
+        for id in ordered_ids {
+            let entity = &world.entities[&id];
             stats.entities_visited += 1;
             if let Some(light) = entity.light {
                 light_count += 1;

@@ -181,9 +181,9 @@ struct Contact {
     #[serde(skip)]
     lod_transition: Option<InertialState>,
     #[serde(skip)]
-    prev_lod_pose: Option<(f32, Arc<[TransformTRS]>)>,
+    prev_lod_pose: Option<(u64, Arc<[TransformTRS]>)>,
     #[serde(skip)]
-    coarse_parity: bool,
+    last_eval_step: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_binding: Option<Arc<PoseBinding>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

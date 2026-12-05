@@ -2,12 +2,15 @@
 //! until all GPU readers have retired on their respective queue timelines.
 use super::*;
 use crate::streaming::PAGE_BYTES;
-use std::sync::Mutex;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 
 const PAGES_PER_SLAB: usize = 512;
 
 enum ReturnRange {
-    Page(Arc<Mutex<Vec<u16>>>),
+    Page(Arc<Mutex<Vec<u16>>>, Arc<AtomicU64>),
     Transient(Arc<Mutex<allocator::FreeRanges>>),
 }
 pub(super) struct BufferRange {
@@ -46,10 +49,12 @@ impl BufferRange {
 impl Drop for BufferRange {
     fn drop(&mut self) {
         match &self.returned {
-            Some(ReturnRange::Page(free)) => free
-                .lock()
-                .unwrap()
-                .push((self.offset / PAGE_BYTES as u64) as u16),
+            Some(ReturnRange::Page(free, retired)) => {
+                free.lock()
+                    .unwrap()
+                    .push((self.offset / PAGE_BYTES as u64) as u16);
+                retired.fetch_add(1, Ordering::Relaxed);
+            }
             Some(ReturnRange::Transient(free)) => free
                 .lock()
                 .unwrap()
@@ -65,7 +70,7 @@ struct Slab {
     last_active: u64,
 }
 impl Slab {
-    fn take(&mut self, epoch: u64) -> Option<Arc<BufferRange>> {
+    fn take(&mut self, epoch: u64, retired: &Arc<AtomicU64>) -> Option<Arc<BufferRange>> {
         let slot = self.free.lock().unwrap().pop()?;
         self.last_active = epoch;
         Some(Arc::new(BufferRange {
@@ -73,7 +78,7 @@ impl Slab {
             offset: u64::from(slot) * PAGE_BYTES as u64,
             size: PAGE_BYTES as u64,
             copy_ready: Default::default(),
-            returned: Some(ReturnRange::Page(self.free.clone())),
+            returned: Some(ReturnRange::Page(self.free.clone(), retired.clone())),
         }))
     }
 }
@@ -81,15 +86,34 @@ impl Slab {
 #[derive(Default)]
 pub(super) struct StreamPagePool {
     slabs: Vec<Slab>,
+    created: u64,
+    destroyed: u64,
+    relocated: u64,
+    retired: Arc<AtomicU64>,
 }
 impl StreamPagePool {
+    pub fn counters(&self) -> memory::StreamPageCounters {
+        memory::StreamPageCounters {
+            created: self.created,
+            destroyed: self.destroyed,
+            relocated: self.relocated,
+            retired: self.retired.load(Ordering::Relaxed),
+        }
+    }
+    pub fn record_relocated(&mut self, pages: u64) {
+        self.relocated += pages;
+    }
     pub fn trim(&mut self, epoch: u64, standby: u64) {
+        let destroyed = &mut self.destroyed;
         self.slabs.retain_mut(|s| {
             if Arc::strong_count(&s.buffer) > 1 {
                 s.last_active = epoch;
                 true
+            } else if epoch.saturating_sub(s.last_active) < standby {
+                true
             } else {
-                epoch.saturating_sub(s.last_active) < standby
+                *destroyed += s.buffer.size / PAGE_BYTES as u64;
+                false
             }
         });
     }
@@ -103,8 +127,9 @@ impl StreamPagePool {
             .slabs
             .iter_mut()
             .filter(|s| s.buffer.usage.contains(usage))
-            .find_map(|s| s.take(epoch))
+            .find_map(|s| s.take(epoch, &self.retired))
         {
+            self.created += 1;
             return Ok(page);
         }
         let available = gpu.allocator.lock().unwrap().stats.stream_available();
@@ -127,7 +152,8 @@ impl StreamPagePool {
             free: Arc::new(Mutex::new((0..pages as u16).rev().collect())),
             last_active: epoch,
         };
-        let page = slab.take(epoch).unwrap();
+        let page = slab.take(epoch, &self.retired).unwrap();
+        self.created += 1;
         self.slabs.push(slab);
         Ok(page)
     }
@@ -174,7 +200,7 @@ impl StreamPagePool {
                 let Some(to) = earlier
                     .iter_mut()
                     .filter(|s| s.buffer.usage.contains(usage))
-                    .find_map(|s| s.take(epoch))
+                    .find_map(|s| s.take(epoch, &self.retired))
                 else {
                     break;
                 };
@@ -250,6 +276,7 @@ impl Compaction {
             pages.get_mut(&m.key).unwrap().1 = m.to.clone();
         }
         let n = moves.len();
+        pool.record_relocated(n as u64);
         // Keep both sides alive even if the logical page is evicted during this copy.
         self.pending = Some((q, point, moves));
         Ok(n)
@@ -300,6 +327,11 @@ mod tests {
         drop(pinned);
         pool.trim(3, 0);
         assert!(pool.slabs.is_empty());
+        let counters = pool.counters();
+        assert_eq!(counters.created, 2000);
+        assert_eq!(counters.retired, 2000);
+        assert_eq!(counters.destroyed, 2 * PAGES_PER_SLAB as u64);
+        assert_eq!(counters.relocated, 0);
         Ok(())
     }
 }

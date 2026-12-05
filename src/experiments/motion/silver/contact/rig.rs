@@ -28,13 +28,19 @@ pub(super) fn pose<'a>(
     cx: &SystemContext<'_>,
     source: &[TransformTRS],
     scratch: &'a mut PoseScratch,
+    needs_fk: bool,
 ) -> Result<RigPose<'a>> {
-    RigPose::from_trs(rig, scratch, |_, id, slot| match slot {
+    let reader = |_: usize, id: Id, slot: Option<usize>| match slot {
         Some(s) => Ok(*source.get(s).context("missing sampled base pose")?),
         None => Ok(TransformTRS::from_mat4(
             cx.local(id)?.context("missing bound contact joint")?,
         )),
-    })
+    };
+    if needs_fk {
+        RigPose::from_trs(rig, scratch, reader)
+    } else {
+        RigPose::from_trs_local_only(rig, scratch, reader)
+    }
 }
 
 #[cfg(test)]

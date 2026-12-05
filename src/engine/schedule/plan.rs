@@ -1,4 +1,4 @@
-use super::{Phase, SimulationData, SystemAccess, SystemAccessReport, TransformTargets};
+use super::{Phase, SimulationData, SystemAccess, SystemAccessReport, transforms::BoundTargets};
 use crate::scene::World;
 use anyhow::{Result, bail, ensure};
 use std::{
@@ -140,12 +140,12 @@ impl Plan {
             let next = first + n.max(1);
             if n > 0 && next < phases.len() && super::clocks::frame_candidate(&phases[next]) {
                 let right = &phases[next].entries[0];
-                let target = self.phases[next][0].bindings.get(&0).map(Arc::as_ref);
+                let target = self.phases[next][0].bindings.get(&0).map(|t| &t.targets);
                 for (i, left) in phases.iter().enumerate().take(next).skip(first) {
                     let left = &left.entries[0];
                     for ((data, entity), hazard) in left.access.view().hazards(
                         right.access.view(),
-                        self.phases[i][0].bindings.get(&0).map(Arc::as_ref),
+                        self.phases[i][0].bindings.get(&0).map(|t| &t.targets),
                         target,
                     ) {
                         let entity = entity.map(|id| format!(" entity {id}")).unwrap_or_default();
@@ -199,7 +199,7 @@ pub(super) struct Segment {
     nodes: Vec<(usize, Vec<usize>)>,
     scoped: Vec<usize>,
     boundary: Option<String>,
-    pub bindings: BTreeMap<usize, Arc<TransformTargets>>,
+    pub bindings: BTreeMap<usize, Arc<BoundTargets>>,
     pub batches: Vec<Batch>,
 }
 
@@ -253,7 +253,12 @@ impl Segment {
                 bindings.insert(id, targets);
             }
         }
-        if bindings != self.bindings {
+        let unchanged = bindings.len() == self.bindings.len()
+            && bindings
+                .iter()
+                .zip(&self.bindings)
+                .all(|((k1, v1), (k2, v2))| k1 == k2 && (Arc::ptr_eq(v1, v2) || v1 == v2));
+        if !unchanged {
             self.bindings = bindings;
             self.group(phase);
         }
@@ -271,8 +276,8 @@ impl Segment {
                 let prior = phase.entries[*j].access.view();
                 for ((data, entity), hazard) in prior.hazards(
                     access,
-                    self.bindings.get(j).map(Arc::as_ref),
-                    self.bindings.get(id).map(Arc::as_ref),
+                    self.bindings.get(j).map(|t| &t.targets),
+                    self.bindings.get(id).map(|t| &t.targets),
                 ) {
                     level = level.max(levels[*j] + 1);
                     let entity = entity.map(|id| format!(" entity {id}")).unwrap_or_default();

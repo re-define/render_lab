@@ -74,7 +74,8 @@ pub fn register_bound(
         let mut last = previous.lock().expect("character collision binding cache");
         let binding = Arc::new(CollisionBinding::new(w, actor_component, last.as_deref())?);
         *last = Some(binding.clone());
-        let owners: Vec<_> = binding.parents.keys().copied().collect();
+        let mut owners: Vec<_> = binding.parents.keys().copied().collect();
+        owners.sort_unstable();
         let shape_version = [
             w.binding_version(COLLIDER),
             w.binding_version(crate::physics::HEIGHTFIELD),

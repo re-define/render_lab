@@ -206,25 +206,43 @@ impl SimulationSystem for CharacterMover {
         super::contact::commit(cx, solved.iter().flat_map(|r| r.reactions.iter().copied()))?;
 
         // 4. Horizontal capsule separation in world space between simulated characters.
-        separate_crowd(&mut solved, query);
+        let frames = separate_crowd(&mut solved, query);
 
         // 5. Commit roots, refreshed plate faces, resolved exchanges and the crowd snapshot.
         let mut crowd = Vec::with_capacity(solved.len());
-        for result in solved {
-            commit(result, dt, &springs, query, &mut crowd, cx)?;
+        let mut root_poses = Vec::with_capacity(solved.len());
+        let mut resolved_batch = Vec::with_capacity(solved.len());
+        let mut body_batch = Vec::with_capacity(solved.len());
+        for (result, frame) in solved.into_iter().zip(frames) {
+            commit(
+                result,
+                frame,
+                dt,
+                &springs,
+                query,
+                &mut crowd,
+                &mut root_poses,
+                &mut resolved_batch,
+                &mut body_batch,
+            )?;
         }
+        if !root_poses.is_empty() {
+            cx.set_pose(root_poses)?;
+        }
+        cx.set_bound_state_batch(RESOLVED, resolved_batch)?;
+        cx.set_bound_state_batch(CHARACTER_BODY, body_batch)?;
         cx.set_resource(CROWD_SNAPSHOT, CrowdSnapshot::new(crowd))?;
         springs.commit(cx)
     }
 }
 
-fn separate_crowd(solved: &mut [Solved], query: &CollisionWorld) {
+fn separate_crowd(solved: &mut [Solved], query: &CollisionWorld) -> Vec<Mat4> {
     #[cfg(test)]
     let _timer = crate::cpu_probe::time("Mover separate crowd");
-    if solved.len() < 2 {
-        return;
-    }
     let frames: Vec<Mat4> = solved.iter().map(|r| query.parent_world(r.actor)).collect();
+    if solved.len() < 2 {
+        return frames;
+    }
     let bodies: Vec<SeparationBody> = solved
         .iter()
         .zip(&frames)
@@ -244,7 +262,11 @@ fn separate_crowd(solved: &mut [Solved], query: &CollisionWorld) {
         if delta == Vec3::ZERO {
             continue;
         }
-        let local_delta = frame.inverse().transform_vector3(delta);
+        let local_delta = if *frame == Mat4::IDENTITY {
+            delta
+        } else {
+            frame.inverse().transform_vector3(delta)
+        };
         r.body.particle.position += local_delta;
         let n = local_delta.normalize_or_zero();
         let inward = r.body.particle.momentum.dot(n);
@@ -252,15 +274,20 @@ fn separate_crowd(solved: &mut [Solved], query: &CollisionWorld) {
             r.body.particle.momentum -= n * inward;
         }
     }
+    frames
 }
 
+#[allow(clippy::too_many_arguments)]
 fn commit(
     mut result: Solved,
+    frame: Mat4,
     dt: f32,
     springs: &SpringSet,
     query: &CollisionWorld,
     crowd: &mut Vec<CharacterProxy>,
-    cx: &mut SystemContext<'_>,
+    root_poses: &mut Vec<(crate::scene::Id, Mat4)>,
+    resolved_batch: &mut Vec<(crate::scene::Id, ResolvedMotion)>,
+    body_batch: &mut Vec<(crate::scene::Id, CharacterBody)>,
 ) -> Result<()> {
     #[cfg(test)]
     let _timer = crate::cpu_probe::time("Mover stage one root");
@@ -302,17 +329,14 @@ fn commit(
         simulated.then_some(result.body.particle.position),
     )?;
     if let Some(sensors) = &mut result.body.sensors {
-        let sole = query
-            .parent_world(result.actor)
-            .transform_point3(root.w_axis.truncate());
+        let sole = frame.transform_point3(root.w_axis.truncate());
         sensors.update(query, result.actor, result.body.capsule, sole);
     }
     if root != result.before {
-        cx.set_pose([(result.actor, root)])?;
+        root_poses.push((result.actor, root));
     }
     let velocity = (root.w_axis.truncate() - result.before.w_axis.truncate()) / dt;
     if result.policy.physics != PhysicsParticipation::Off {
-        let frame = query.parent_world(result.actor);
         crowd.push(CharacterProxy {
             id: result.actor,
             world_pos: frame.transform_point3(root.w_axis.truncate()),
@@ -327,9 +351,8 @@ fn commit(
         .support
         .and_then(|id| result.faces.iter().find(|f| f.id == id))
         .map_or(Vec3::ZERO, |f| f.velocity_at(root.w_axis.truncate()));
-    cx.set_bound_state(
+    resolved_batch.push((
         result.actor,
-        RESOLVED,
         ResolvedMotion {
             step: result.step,
             root_local: root,
@@ -345,6 +368,7 @@ fn commit(
             surfaces: result.faces.into(),
             events: result.events,
         },
-    )?;
-    cx.set_bound_state::<CharacterBody>(result.actor, CHARACTER_BODY, result.body)
+    ));
+    body_batch.push((result.actor, result.body));
+    Ok(())
 }

@@ -1,4 +1,4 @@
-use super::{Edit, SimulationData, SystemAccess, TransformTargets};
+use super::{Edit, SimulationData, SystemAccess, transforms::BoundTargets};
 use crate::scene::{EntityWrite, Id, LocalPose, PoseLayout, World, pool::RestorableTyped};
 use anyhow::{Context, Result, ensure};
 use glam::Mat4;
@@ -76,7 +76,9 @@ impl<T: Clone + Serialize + Send + Sync + 'static> UndoBatch for UndoTypedBatch<
                     col.restore_arc(id, arc);
                     if !existed {
                         world.entities.clear_mixed_owners();
+                        world.entities.sync_signature(id);
                     }
+                    world.entities.mark_dirty(id);
                     world.entities.record_write(
                         id,
                         if existed || had_raw {
@@ -126,7 +128,27 @@ impl<T: Clone + Serialize + Send + Sync + 'static> StagedBatch for TypedBatch<T>
         }
         let Some(undo_out) = undo else {
             let mut binding_dirty = false;
-            for (id, value, binding) in self.entries {
+            let mut slow_entries: Vec<(Id, T, bool)> = Vec::new();
+            let mut updated_ids: Vec<Id> = Vec::with_capacity(len);
+            if let Some(col) = world.entities.pool.column_mut_existing::<T>(self.key) {
+                for (id, value, binding) in self.entries {
+                    match col.upsert_existing_in_place(id, value) {
+                        Ok(()) => {
+                            if binding {
+                                binding_dirty = true;
+                            }
+                            updated_ids.push(id);
+                        }
+                        Err(value) => slow_entries.push((id, value, binding)),
+                    }
+                }
+                world
+                    .entities
+                    .record_typed_value_batch(self.key, updated_ids.into_iter());
+            } else {
+                slow_entries = self.entries;
+            }
+            for (id, value, binding) in slow_entries {
                 if world.set_typed_if_present(id, self.key, value, false) && binding {
                     binding_dirty = true;
                 }
@@ -140,7 +162,26 @@ impl<T: Clone + Serialize + Send + Sync + 'static> StagedBatch for TypedBatch<T>
         let started = capture.as_ref().map(|_| Instant::now());
         let mut revert_entries = Vec::with_capacity(len);
         let mut binding_dirty = false;
-        for (id, value, binding) in self.entries {
+        let mut slow_entries: Vec<(Id, T, bool)> = Vec::new();
+        if let Some(col) = world.entities.pool.column_mut_existing::<T>(self.key) {
+            for (id, value, binding) in self.entries {
+                match col.upsert_existing_capturing(id, value) {
+                    Ok(prior_arc) => {
+                        if binding {
+                            binding_dirty = true;
+                        }
+                        revert_entries.push((id, PreviousTyped::Typed(prior_arc)));
+                    }
+                    Err(value) => slow_entries.push((id, value, binding)),
+                }
+            }
+            world
+                .entities
+                .record_typed_value_batch(self.key, revert_entries.iter().map(|&(id, _)| id));
+        } else {
+            slow_entries = self.entries;
+        }
+        for (id, value, binding) in slow_entries {
             if !world.entities.rows.contains_key(&id) {
                 continue;
             }
@@ -167,6 +208,10 @@ impl<T: Clone + Serialize + Send + Sync + 'static> StagedBatch for TypedBatch<T>
                 world.entities.clear_mixed_owners();
             }
             let existed = prior_arc.is_some() || prior_raw.is_some();
+            if !existed {
+                world.entities.sync_signature(id);
+            }
+            world.entities.mark_dirty(id);
             world.entities.record_write(
                 id,
                 if existed {
@@ -216,17 +261,89 @@ pub(super) enum Change {
     Whole(Edit),
 }
 
-/// A schedule owns one transaction at a time. Reuse the record and pose backing
-/// stores across substeps, but release all component/world references on commit.
+/// A schedule owns one transaction at a time. Reuse the record, pose and substep-history
+/// backing stores across substeps, releasing all component/world references on commit.
 #[derive(Default)]
 pub(super) struct UndoArena {
     records: Vec<Undo>,
     poses: Vec<(Id, Mat4)>,
+    prior_history: Vec<(Id, (&'static str, Mat4))>,
+    prior_history_map: Option<Arc<crate::scene::SubstepHistory>>,
+    spare_history: Option<Arc<crate::scene::SubstepHistory>>,
 }
 impl UndoArena {
     pub fn clear(&mut self) {
         self.records.clear();
         self.poses.clear();
+        self.prior_history.clear();
+        if let Some(mut old) = self.prior_history_map.take()
+            && let Some(map) = Arc::get_mut(&mut old)
+        {
+            map.clear();
+            self.spare_history = Some(old);
+        }
+    }
+    pub fn take_prior_history(&mut self, world: &mut Arc<World>, clock_name: &'static str) {
+        self.prior_history.clear();
+        if let Some(mut old) = self.prior_history_map.take()
+            && let Some(map) = Arc::get_mut(&mut old)
+        {
+            map.clear();
+            self.spare_history = Some(old);
+        }
+        if world.substep_history.is_empty() {
+            return;
+        }
+        let mut any_match = false;
+        let mut all_match = true;
+        for &(c, _) in world.substep_history.values() {
+            if c == clock_name {
+                any_match = true;
+            } else {
+                all_match = false;
+                if any_match {
+                    break;
+                }
+            }
+        }
+        if !any_match {
+            return;
+        }
+        if all_match {
+            // Fast O(1) swap when every entry belongs to this clock: avoids retaining & copying
+            // thousands of entries while reusing the backing hash table capacity next substep.
+            let replacement = self
+                .spare_history
+                .take()
+                .unwrap_or_else(|| Arc::new(crate::scene::SubstepHistory::default()));
+            let old = std::mem::replace(&mut Arc::make_mut(world).substep_history, replacement);
+            self.prior_history_map = Some(old);
+            return;
+        }
+        let removed = &mut self.prior_history;
+        Arc::make_mut(&mut Arc::make_mut(world).substep_history).retain(|&id, entry| {
+            let keep = entry.0 != clock_name;
+            if !keep {
+                removed.push((id, *entry));
+            }
+            keep
+        });
+    }
+    pub fn restore_prior_history(&mut self, world: &mut Arc<World>, clock_name: &'static str) {
+        if let Some(old) = self.prior_history_map.take() {
+            Arc::make_mut(world).substep_history = old;
+            return;
+        }
+        if world
+            .substep_history
+            .values()
+            .any(|(c, _)| *c == clock_name)
+            || !self.prior_history.is_empty()
+        {
+            let history = Arc::make_mut(&mut Arc::make_mut(world).substep_history);
+            history.retain(|_, (c, _)| *c != clock_name);
+            history.extend(self.prior_history.drain(..));
+        }
     }
     pub fn rollback(&mut self, world: &mut World) {
         for record in self.records.drain(..).rev() {
@@ -267,7 +384,7 @@ impl Undo {
             }
             Self::PublishedPose(range) => {
                 for &(id, local) in &poses[range] {
-                    let _ = world.set_local(id, local);
+                    world.entities.set_local_if_present(id, local);
                 }
             }
             Self::RawComponent {
@@ -469,11 +586,20 @@ fn record_substep_priors(
     }
 }
 
+#[derive(Clone, Copy)]
+enum LocalScopeMode {
+    Denied,
+    All,
+    Scoped,
+}
+
 /// A system can only inspect its declared inputs and enqueue writes to its declared outputs.
 pub struct SystemContext<'w> {
     world: &'w World,
     access: SystemAccess<'w>,
-    targets: Option<&'w TransformTargets>,
+    targets: Option<&'w BoundTargets>,
+    read_local_mode: LocalScopeMode,
+    write_local_mode: LocalScopeMode,
     changes: Vec<Change>,
 }
 
@@ -481,12 +607,25 @@ impl<'w> SystemContext<'w> {
     pub(super) fn new(
         world: &'w World,
         access: SystemAccess<'w>,
-        targets: Option<&'w TransformTargets>,
+        targets: Option<&'w BoundTargets>,
     ) -> Self {
+        let mode = |declared: &[SimulationData]| {
+            if declared.contains(&SimulationData::World)
+                || declared.contains(&SimulationData::LocalTransform)
+            {
+                LocalScopeMode::All
+            } else if declared.contains(&SimulationData::LocalTransformsById) {
+                LocalScopeMode::Scoped
+            } else {
+                LocalScopeMode::Denied
+            }
+        };
         Self {
             world,
             access,
             targets,
+            read_local_mode: mode(access.reads),
+            write_local_mode: mode(access.writes),
             changes: Vec::new(),
         }
     }
@@ -598,8 +737,8 @@ impl<'w> SystemContext<'w> {
         let (world, access, targets) = (self.world, self.access, self.targets);
         let grain = items
             .len()
-            .div_ceil(4 * rayon::current_num_threads())
-            .clamp(1, 16);
+            .div_ceil(2 * rayon::current_num_threads())
+            .clamp(1, 32);
         let batches = items
             .par_chunks(grain)
             .map_init(init, |scratch, chunk| {
@@ -618,24 +757,24 @@ impl<'w> SystemContext<'w> {
         Ok(())
     }
 
-    fn local_scope(&self, writing: bool) -> Result<Option<&[Id]>> {
-        let declared = if writing {
-            self.access.writes
+    #[inline]
+    fn local_scope(&self, writing: bool) -> Result<Option<&'w BoundTargets>> {
+        let mode = if writing {
+            self.write_local_mode
         } else {
-            self.access.reads
+            self.read_local_mode
         };
-        if declared.contains(&SimulationData::World)
-            || declared.contains(&SimulationData::LocalTransform)
-        {
-            return Ok(None);
+        match mode {
+            LocalScopeMode::All => Ok(None),
+            LocalScopeMode::Scoped => Ok(Some(
+                self.targets.context("missing local transform binding")?,
+            )),
+            LocalScopeMode::Denied => {
+                self.access
+                    .require(SimulationData::LocalTransformsById, writing)?;
+                unreachable!()
+            }
         }
-        self.access
-            .require(SimulationData::LocalTransformsById, writing)?;
-        Ok(Some(
-            self.targets
-                .context("missing local transform binding")?
-                .ids(writing),
-        ))
     }
 
     pub fn region_contact_ready(&self, actor: Id) -> bool {
@@ -700,10 +839,11 @@ impl<'w> SystemContext<'w> {
         }
         Ok(self.world.root_provider(id).is_some())
     }
+    #[inline]
     pub fn local(&self, id: Id) -> Result<Option<Mat4>> {
-        if let Some(ids) = self.local_scope(false)? {
+        if let Some(scope) = self.local_scope(false)? {
             ensure!(
-                ids.binary_search(&id).is_ok(),
+                scope.contains(id, false),
                 "{}: undeclared read of LocalTransform entity {id}",
                 self.access.name
             );
@@ -713,9 +853,9 @@ impl<'w> SystemContext<'w> {
     pub fn set_pose(&mut self, transforms: impl IntoIterator<Item = (Id, Mat4)>) -> Result<()> {
         let scope = self.local_scope(true)?;
         let pose = LocalPose::prepare_checked(self.world, transforms, |id| {
-            if let Some(ids) = scope {
+            if let Some(scope) = scope {
                 ensure!(
-                    ids.binary_search(&id).is_ok(),
+                    scope.contains(id, true),
                     "{}: undeclared write of LocalTransform entity {id}",
                     self.access.name
                 );
@@ -740,7 +880,7 @@ impl<'w> SystemContext<'w> {
         let scope = self.local_scope(true)?;
         for (&id, local) in joints.iter().zip(&locals) {
             ensure!(
-                scope.is_none_or(|ids| ids.binary_search(&id).is_ok()),
+                scope.is_none_or(|targets| targets.contains(id, true)),
                 "{}: undeclared write of LocalTransform entity {id}",
                 self.access.name
             );
@@ -796,6 +936,31 @@ impl<'w> SystemContext<'w> {
         value: T,
     ) -> Result<()> {
         self.stage_typed(id, key, value, false)
+    }
+
+    /// Stage a full batch of dynamic state writes for a single component key in one check.
+    pub(crate) fn set_bound_state_batch<T: Clone + Serialize + Send + Sync + 'static>(
+        &mut self,
+        key: &'static str,
+        entries: Vec<(Id, T)>,
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        self.access.require(SimulationData::Component(key), true)?;
+        let mut batch = Vec::with_capacity(entries.len());
+        for (id, value) in entries {
+            ensure!(
+                self.world.entities.contains_key(&id),
+                "missing component entity {id}"
+            );
+            batch.push((id, value, false));
+        }
+        self.push_coalesced(Change::TypedBatch(Box::new(TypedBatch {
+            key,
+            entries: batch,
+        })));
+        Ok(())
     }
     fn stage_typed<T: Clone + Serialize + Send + Sync + 'static>(
         &mut self,

@@ -339,9 +339,36 @@ pub struct RigPose<'a> {
     pub local: &'a mut [TransformTRS],
     pub world_trs: &'a mut [TransformTRS],
     pub world: &'a mut [Mat4],
+    has_world: bool,
 }
 
 impl<'a> RigPose<'a> {
+    /// Populate only local TRS transforms without computing world-space FK matrices.
+    /// Used on Coarse/Medium LOD actors whose evaluation plan has no procedural/IK tasks.
+    pub fn from_trs_local_only(
+        rig: &'a HumanoidRig,
+        scratch: &'a mut PoseScratch,
+        mut read_joint: impl FnMut(usize, Id, Option<usize>) -> Result<TransformTRS>,
+    ) -> Result<Self> {
+        let n = rig.ids.len();
+        scratch.local.clear();
+        scratch.world_trs.clear();
+        scratch.world.clear();
+        scratch.local.reserve(n);
+        for (i, &id) in rig.ids.iter().enumerate() {
+            scratch
+                .local
+                .push(read_joint(i, id, rig.source_for_joint[i])?);
+        }
+        Ok(Self {
+            rig,
+            local: &mut scratch.local,
+            world_trs: &mut scratch.world_trs,
+            world: &mut scratch.world,
+            has_world: false,
+        })
+    }
+
     pub fn from_trs(
         rig: &'a HumanoidRig,
         scratch: &'a mut PoseScratch,
@@ -376,6 +403,7 @@ impl<'a> RigPose<'a> {
             local: &mut scratch.local,
             world_trs: &mut scratch.world_trs,
             world: &mut scratch.world,
+            has_world: true,
         })
     }
 
@@ -401,18 +429,27 @@ impl<'a> RigPose<'a> {
     }
 
     pub fn forward(&mut self) {
+        if !self.has_world {
+            return;
+        }
         for i in 0..self.rig.ids.len() {
             self.step_joint(i);
         }
     }
 
     pub fn refresh(&mut self, joints: &[usize]) {
+        if !self.has_world {
+            return;
+        }
         for &i in joints {
             self.step_joint(i);
         }
     }
 
     pub fn refresh_subtree(&mut self, joint: usize) {
+        if !self.has_world {
+            return;
+        }
         for &i in &self.rig.descendants[joint] {
             self.step_joint(i);
         }

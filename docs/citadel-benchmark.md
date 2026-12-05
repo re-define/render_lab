@@ -2,6 +2,21 @@
 
 当前版本按用途分配跨帧槽缓冲、图像和加速结构的显存。复现命令使用仓库内的 RHI 默认配置。[RHI 实现](../src/rhi/transient_heap.rs) · [流送与阴影预算](algorithms/cluster-voxels.md#预算对照)
 
+## 2026-12-05 第 3–10 步架构重构后验收
+
+同一台 AMD Ryzen 7 9700X + NVIDIA GeForce RTX 5070 主机、release 构建、原生 1280 × 720。完整实施记录与全部复测命令见[重构进度](architecture/refactor-progress.md)。
+
+| 实测项 | 结果 | 验收口径 |
+| --- | --- | --- |
+| Citadel 160 NPC，独立 CPU 模拟（4 workers，3 轮） | 中位数 **0.990 ms**（范围 0.964–1.030 ms，P95 1.098–1.233 ms；Mover **0.241–0.260 ms**） | 固定子步均值 ≤ 1 ms（重构前 1.695–1.771 ms） |
+| Citadel 160 NPC，96 帧稳态 RHI 准备 / 驱动分配 | `rhi_prepare_ms` P50 **2.25 ms**（P95 3.17 ms），驱动分配 **0** 次、释放 **0** 次 | RHI 准备 P50 ≤ 4 ms、驱动分配与释放均为零 |
+| Citadel 160 NPC，96 帧稳态 GPU 跨度 / 主线程 | `gpu_span_ms` P50 **29.77 ms**（P95 32.40 ms，96/96 > 16.67 ms）；`main_ms` P50 **4.23 ms**（P95 4.81 ms）；启动 `scene=631.7 ms`, `open=684.8 ms` | 60 Hz 预算 16.67 ms（瓶颈仍在三项 MegaGeometry CLAS 阴影簇 pass：6.21 / 5.61 / 3.22 ms） |
+| 工作缓冲峰值对比（RTX 5070 单元实测） | 跨槽瞬态堆 **64.0 MiB** vs 双槽独占 **112.0 MiB**（下降 **42.9%**） | 相对双槽独占下降 ≥ 30% |
+| 1,000 交互根休眠（16 KiB `(region, signature)` 块） | 稀疏键+快照中位数 **0.202 ms**（连续键 0.215 ms；125 修改根 0.687 ms；随机键混合签名 **0.323 ms**，48 块，1,645.1 KiB） | 较原版 0.443 ms / 0.289 ms 稀疏键显著收窄，全路径保持快照只读与弱引用代数失效 |
+| Highlands 3.4 km 巡游（3,601 tick，跳过前 120） | 完成间隔 P50 **6.59 ms**、P95 **7.77 ms**、max **25.34 ms**（1 帧 > 16.67 ms，tick 3,334）；设备堆峰值 **7.67%**（736.3 MiB）；无覆盖缺口与阴影空洞；稳态 RSS 705.6–941.4 MiB；192 tick 存在角色等待接触页；启动 `setup=592.4 ms` | 设备使用 < 85% 与覆盖连续性达标；RSS 漂移与接触等待待后续专项处理 |
+| Mistwood 急转（60 Hz 定频，1280 × 720） | 无呈现 / 实际窗口：`gpu_ms` P50 **4.96 / 4.96 ms**（P95 5.71 / 5.80 ms），`rhi_prepare_ms` P50 **1.15 / 1.21 ms**，`main_ms` P50 **1.95 / 1.90 ms**，缺格 **0**、读错 **0** | 两模式均零缺格、零读错、GPU 与 CPU 准备远低于 16.67 ms |
+| Woodland 320 × 180 功能回放（2 NPC，180 帧） | 180 帧全部同时观测到虚拟材质、几何、VSM 与流送体素砖，最大根位置误差 **0.000000 m** | 全程无缺页、根位置零误差 |
+
 ## 2026-12-05 流式框架验收
 
 RTX 5070、release、原生 1280 × 720。Citadel 沿广场固定镜头路线逐帧读回，跳过 32 帧后测 96 帧。Highlands 关闭交换链和像素回读，允许双帧在途，沿 3.4 公里路线运行 3,601 个 tick，跳过前 120 个。模拟与休眠另起进程单独计时。[机器可读摘要](../captures/citadel-benchmark/rtx5070-streaming-framework.json) · [广场基准](../examples/citadel_showcase.rs) · [巡游基准](../examples/render_throughput.rs)

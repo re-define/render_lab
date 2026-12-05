@@ -57,11 +57,12 @@ pub struct WeakPlacement {
     id: Id,
     root: Id,
     birth: u64,
+    slot: crate::scene::EntitySlot,
 }
 impl WeakPlacement {
     pub fn resolve(self, world: &World) -> Option<Id> {
         (world.partition.live.get(&self.root)?.birth == self.birth
-            && world.entities.contains_key(&self.id))
+            && world.entities.resolve_slot(self.slot) == Some(self.id))
         .then_some(self.id)
     }
 }
@@ -87,9 +88,13 @@ impl World {
     pub fn weak_placement(&self, id: Id) -> Option<WeakPlacement> {
         let root = owner(id).unwrap_or(id);
         let birth = self.partition.live.get(&root)?.birth;
-        self.entities
-            .contains_key(&id)
-            .then_some(WeakPlacement { id, root, birth })
+        let slot = self.entities.slot_handle(id)?;
+        Some(WeakPlacement {
+            id,
+            root,
+            birth,
+            slot,
+        })
     }
     pub(in crate::scene) fn region_owned_row(&self, id: Id) -> bool {
         self.partition.live.contains_key(&owner(id).unwrap_or(id))
