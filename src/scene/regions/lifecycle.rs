@@ -165,7 +165,9 @@ impl World {
                 && crate::scene::Entities::plain_leaf(row)
                 && !pool.has_any_for_entity(*id)
                 && live.get(id).is_some_and(|baseline| {
-                    baseline.members.is_empty() && unchanged_static(row, &baseline.original)
+                    baseline.members.is_empty()
+                        && baseline.original.components.is_empty()
+                        && unchanged_fields(row, &baseline.original)
                 })
         })
     }
@@ -235,78 +237,77 @@ impl World {
             }
         }
 
-        let mut chunk_ids_buf = Vec::new();
+        let mut slow_ids = Vec::new();
         for slice in slow_slices {
-            chunk_ids_buf.clear();
-            chunk_ids_buf.extend(slice.iter().map(|&(_, _, id)| id));
-            let mut pending = chunk_ids_buf.as_slice();
-            while !pending.is_empty() {
-                if retired > 0 && start.elapsed() > time_budget {
-                    self.partition.live.discard_batch(&live_retired);
-                    return Ok(retired);
-                }
-                let mut edits = Vec::new();
-                let mut count = 0;
-                for &id in pending {
-                    if count > 0 && start.elapsed() > time_budget {
-                        break;
-                    }
-                    let live = self
-                        .partition
-                        .live
-                        .get(&id)
-                        .context("missing live placement")?;
-                    match changed(id, live, self) {
-                        Ok(Some(None)) => break,
-                        Ok(Some(Some(saved))) => edits.push((id, Some(saved))),
-                        Ok(None) if self.region_changes.records.contains_key(&id) => {
-                            edits.push((id, None))
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            self.partition.live.discard_batch(&live_retired);
-                            return Err(err);
-                        }
-                    }
-                    count += 1;
-                }
-                if count == 0 {
-                    self.partition.live.discard_batch(&live_retired);
-                    live_retired.clear();
-                    self.destroy_placement(pending[0])?;
-                    count = 1;
-                } else {
-                    for (id, saved) in edits {
-                        let changes = Arc::make_mut(&mut self.region_changes);
-                        if let Some(saved) = saved {
-                            changes.insert(id, Some(saved));
-                        } else {
-                            changes.remove(&id);
-                        }
-                    }
-                    let roots = &pending[..count];
-                    let children: Vec<_> = roots
-                        .iter()
-                        .flat_map(|id| {
-                            self.partition.live[id]
-                                .members
-                                .iter()
-                                .rev()
-                                .map(|(child, _)| *child)
-                        })
-                        .collect();
-                    for child in children {
-                        self.retire_row(child);
-                    }
-                    for &id in roots {
-                        self.unlink_row(id);
-                    }
-                    live_retired.extend_from_slice(roots);
-                    self.entities.discard_batch(roots);
-                }
-                retired += count;
-                pending = &pending[count..];
+            slow_ids.extend(slice.iter().map(|&(_, _, id)| id));
+        }
+        let mut pending = slow_ids.as_slice();
+        while !pending.is_empty() {
+            if retired > 0 && start.elapsed() > time_budget {
+                self.partition.live.discard_batch(&live_retired);
+                return Ok(retired);
             }
+            let mut edits = Vec::new();
+            let mut count = 0;
+            for &id in pending {
+                if count > 0 && start.elapsed() > time_budget {
+                    break;
+                }
+                let live = self
+                    .partition
+                    .live
+                    .get(&id)
+                    .context("missing live placement")?;
+                match changed(id, live, self) {
+                    Ok(Some(None)) => break,
+                    Ok(Some(Some(saved))) => edits.push((id, Some(saved))),
+                    Ok(None) if self.region_changes.records.contains_key(&id) => {
+                        edits.push((id, None))
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        self.partition.live.discard_batch(&live_retired);
+                        return Err(err);
+                    }
+                }
+                count += 1;
+            }
+            if count == 0 {
+                self.partition.live.discard_batch(&live_retired);
+                live_retired.clear();
+                self.destroy_placement(pending[0])?;
+                count = 1;
+            } else {
+                for (id, saved) in edits {
+                    let changes = Arc::make_mut(&mut self.region_changes);
+                    if let Some(saved) = saved {
+                        changes.insert(id, Some(saved));
+                    } else {
+                        changes.remove(&id);
+                    }
+                }
+                let roots = &pending[..count];
+                let children: Vec<_> = roots
+                    .iter()
+                    .flat_map(|id| {
+                        self.partition.live[id]
+                            .members
+                            .iter()
+                            .rev()
+                            .map(|(child, _)| *child)
+                    })
+                    .collect();
+                for child in children {
+                    self.retire_row(child);
+                }
+                for &id in roots {
+                    self.unlink_row(id);
+                }
+                live_retired.extend_from_slice(roots);
+                self.entities.discard_batch(roots);
+            }
+            retired += count;
+            pending = &pending[count..];
         }
         self.partition.live.discard_batch(&live_retired);
         for id in missing {

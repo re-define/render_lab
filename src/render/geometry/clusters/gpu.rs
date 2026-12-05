@@ -1115,6 +1115,7 @@ impl Technique for ClusterLod {
             Shader::Compute(spirv!("brick_raster.comp")),
             Shader::Compute(spirv!("brick_raster_measure.comp")),
             Shader::Compute(spirv!("brick_resolve.comp")),
+            Shader::Compute(spirv!("brick_resolve_job.comp")),
             Shader::Compute(spirv!("brick_compare.comp")),
             Shader::Compute(spirv!("plants.comp")),
             Shader::Compute(spirv!("plants_previous.comp")),

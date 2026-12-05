@@ -229,9 +229,11 @@ pub struct Entities {
     #[serde(skip)]
     hierarchy_revision: u64,
     // Monotonically allocated IDs use generation zero. Reused or explicitly inserted
-    // IDs below the high-water mark get a distinct lifetime for motion history.
+    // IDs below the domain high-water mark get a distinct lifetime for motion history.
     #[serde(skip)]
-    highest_id: Id,
+    highest_global_id: Id,
+    #[serde(skip)]
+    highest_regional_id: Id,
     #[serde(skip)]
     incarnations: Arc<HashMap<Id, u64>>,
     #[serde(skip)]
@@ -249,7 +251,8 @@ impl Clone for Entities {
             rows: self.rows.clone(),
             pool: self.pool.clone(),
             hierarchy_revision: self.hierarchy_revision,
-            highest_id: self.highest_id,
+            highest_global_id: self.highest_global_id,
+            highest_regional_id: self.highest_regional_id,
             incarnations: self.incarnations.clone(),
             journal: Default::default(),
             proxy_edits: self.proxy_edits.clone(),
@@ -734,9 +737,26 @@ impl Entities {
         self.incarnations.get(&id).copied().unwrap_or(0)
     }
     fn remember_highest_id(&mut self) {
-        if self.highest_id == 0 {
-            self.highest_id = self.rows.max_id().unwrap_or(0);
+        if self.highest_global_id == 0 && self.highest_regional_id == 0 {
+            self.highest_global_id = self.rows.max_global_id().unwrap_or(0);
+            self.highest_regional_id = self
+                .rows
+                .max_id()
+                .filter(|&id| id >= regions::FIRST)
+                .unwrap_or(0);
         }
+    }
+    pub(super) fn shift_animation_tracks(
+        &mut self,
+        id: Id,
+        shift: glam::Vec3,
+        is_root: impl Fn(Id) -> bool,
+    ) {
+        Arc::make_mut(&mut self.rows).update_if(
+            &id,
+            |e| e.animation.is_some(),
+            |e| super::regions::origin::shift_track_keys(e, shift, is_root),
+        );
     }
     pub fn insert(&mut self, id: Id, entity: Entity) -> Option<Entity> {
         let region = self.rows.group_of(id).and_then(|g| g.region);
@@ -749,11 +769,16 @@ impl Entities {
         region: Option<[i64; 2]>,
     ) -> Option<Entity> {
         self.remember_highest_id();
-        if id <= self.highest_id {
+        let high = if id < regions::FIRST {
+            &mut self.highest_global_id
+        } else {
+            &mut self.highest_regional_id
+        };
+        if id <= *high {
             static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
             Arc::make_mut(&mut self.incarnations).insert(id, NEXT.fetch_add(1, Ordering::Relaxed));
         } else {
-            self.highest_id = id;
+            *high = id;
         }
         let signature = Self::entity_signature(&entity, &TypedPool::default(), id);
         let group = super::StorageGroup { region, signature };
@@ -1063,5 +1088,23 @@ mod component_index_tests {
         assert_eq!(w.entities.component_owners("type"), [a]);
         w.entities.insert(a, Entity::default());
         assert!(w.first_raw_component("type").is_none());
+    }
+    #[test]
+    fn regional_placement_ids_do_not_force_global_spawns_into_incarnations() {
+        let mut w = World::default();
+        w.entities
+            .insert_in_region(regions::FIRST + 42, Entity::default(), Some([1, 2]));
+        assert!(w.entities.incarnations.is_empty());
+        let g1 = w.spawn(Entity::default());
+        let g2 = w.spawn(Entity::default());
+        assert!(g1 < regions::FIRST && g2 < regions::FIRST);
+        assert!(
+            w.entities.incarnations.is_empty(),
+            "global spawns after regional activation must not populate incarnations"
+        );
+        // Reusing a lower regional id still increments incarnation as expected.
+        w.entities
+            .insert_in_region(regions::FIRST + 1, Entity::default(), Some([1, 2]));
+        assert!(w.entities.incarnations.contains_key(&(regions::FIRST + 1)));
     }
 }

@@ -48,6 +48,7 @@ struct Batch {
     page: Source,
     previous: bool,
     first_in_pool: bool,
+    vertex_count: u32,
     jobs: Vec<SkinJob>,
 }
 
@@ -204,6 +205,7 @@ impl SkinBatches {
                     page,
                     previous,
                     first_in_pool: first_pool_alloc,
+                    vertex_count: vertices,
                     jobs: Vec::new(),
                 });
                 self.active.insert(key, i);
@@ -235,18 +237,34 @@ impl SkinBatches {
             .into_iter()
             .map(|records| g.table("Skin pose matrices", &crate::rdg::rows::Rows::new(&records)))
             .collect();
+        let current_batches = self.batches.iter().filter(|b| !b.previous).count();
+        let previous_batches = self.batches.iter().filter(|b| b.previous).count();
+        let split_current = self.current_vertices > 0
+            && current_batches > 1
+            && self
+                .batches
+                .iter()
+                .filter(|b| !b.previous)
+                .all(|b| b.vertex_count > 0);
+        let split_previous = self.previous_vertices > 0
+            && previous_batches > 1
+            && self
+                .batches
+                .iter()
+                .filter(|b| b.previous)
+                .all(|b| b.vertex_count > 0);
         for batch in self.batches {
             let instances = batch.jobs.len() as u32;
             let jobs = g.input(
                 "Skin part transforms and palette offsets",
                 bytemuck::cast_slice(&batch.jobs).to_vec(),
             );
-            let pool = if batch.previous {
-                self.previous_pool.unwrap()
+            let (pool, split, stride) = if batch.previous {
+                (self.previous_pool.unwrap(), split_previous, 16usize)
             } else {
-                self.current_pool.unwrap()
+                (self.current_pool.unwrap(), split_current, 32usize)
             };
-            let access = if batch.first_in_pool {
+            let access = if split || batch.first_in_pool {
                 Access::ComputeWrite
             } else {
                 Access::ComputeReadWrite
@@ -266,6 +284,22 @@ impl SkinBatches {
                 (pool, access),
                 (jobs, Access::ComputeRead),
             ]);
+            if split {
+                let mut ranges: Vec<(std::ops::Range<usize>, Access)> = Vec::new();
+                for job in &batch.jobs {
+                    let start = job.offset[1] as usize * stride;
+                    let end = (job.offset[1] + batch.vertex_count) as usize * stride;
+                    if let Some((prev, _)) = ranges.last_mut()
+                        && prev.end == start
+                    {
+                        prev.end = end;
+                    } else {
+                        ranges.push((start..end, Access::ComputeWrite));
+                    }
+                }
+                g.buffer_ranges(batch.pass, pool, ranges)
+                    .expect("disjoint skinning pool byte ranges");
+            }
         }
         pages
     }
@@ -430,6 +464,76 @@ mod tests {
                 assert!(consumer.parents.contains(&producer));
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn distinct_skinned_meshes_execute_in_parallel_via_buffer_ranges() -> Result<()> {
+        let mut g = FrameGraph::new([4, 1]);
+        let vertices: [[f32; 8]; 2] = [[1., 0., 0., 0.25, 0., 1., 0., 0.75]; 2];
+        let joints = [[0, 0, 0, 0, 1_f32.to_bits(), 0, 0, 0], [0; 8]];
+        let mesh_a = MeshInputs {
+            vertices: g.input("mesh_a", bytemuck::cast_slice(&vertices).to_vec()),
+            faces: g.input("faces_a", vec![0; 16]),
+            influences: Some(g.input("inf_a", bytemuck::cast_slice(&joints).to_vec())),
+            last_joint: Some(0),
+        };
+        let mesh_b = MeshInputs {
+            vertices: g.input("mesh_b", bytemuck::cast_slice(&vertices).to_vec()),
+            faces: g.input("faces_b", vec![0; 16]),
+            influences: Some(g.input("inf_b", bytemuck::cast_slice(&joints).to_vec())),
+            last_joint: Some(0),
+        };
+        let palette = Arc::from([Mat4::IDENTITY]);
+        let slice_a = g.geometry.skins.add(
+            &mut g.graph,
+            mesh_a,
+            2,
+            [Mat4::IDENTITY; 2],
+            &palette,
+            false,
+        )?;
+        let slice_b = g.geometry.skins.add(
+            &mut g.graph,
+            mesh_b,
+            2,
+            [Mat4::IDENTITY; 2],
+            &palette,
+            false,
+        )?;
+        assert_eq!(slice_a.buffer, slice_b.buffer);
+        assert_eq!(slice_a.vertex_offset, 0);
+        assert_eq!(slice_b.vertex_offset, 2);
+        let readback = g.input("out", vec![0; 48 * 4]);
+        g.pass(
+            "consume skinned pool",
+            Op::Compute {
+                program: Dispatch {
+                    shader: Shader::Compute(include_bytes!(concat!(
+                        env!("OUT_DIR"),
+                        "/surface_tail.comp.spv"
+                    ))),
+                    bindings: vec![
+                        (slice_a.buffer, Access::ComputeRead),
+                        (readback, Access::ComputeReadWrite),
+                    ],
+                    push: bytemuck::bytes_of(&[0u32, 32u32]).to_vec(),
+                },
+                groups: [1; 3],
+            },
+        );
+        g.set_output(readback);
+        let plan = g.compile()?;
+        let anim_steps: Vec<_> = plan
+            .steps
+            .iter()
+            .filter(|s| plan.graph.passes[s.index].phase == PassPhase::Animation)
+            .collect();
+        assert_eq!(anim_steps.len(), 2);
+        assert!(
+            anim_steps[0].parents.is_empty() && anim_steps[1].parents.is_empty(),
+            "disjoint skin batches must not serialize against each other"
+        );
         Ok(())
     }
 

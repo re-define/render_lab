@@ -260,6 +260,7 @@ impl CoarseStream {
         }
         self.ready.retain(|i, _| wanted.contains_key(i));
         self.requests.failures.retain(|i, _| wanted.contains_key(i));
+        self.requests.cancel_unwanted(|i| wanted.contains_key(&i));
         while let Ok((i, r)) = worker.replies.try_recv() {
             self.requests.complete(budget, i);
             if wanted.contains_key(&i) {
@@ -296,13 +297,18 @@ impl CoarseStream {
                     .count
                     .checked_mul(ROW_BYTES * 2 + size_of::<CellProxy>())
                     .context("coarse staging size overflow")?;
-                if self.requests.admit(budget, i, bytes, now, policy.retry_ms) {
-                    worker.submit(
+                if let Some(cancel) =
+                    self.requests
+                        .admit_cancellable(budget, i, bytes, now, policy.retry_ms)
+                {
+                    worker.submit_cancellable(
                         if visible {
                             io::Priority::Visible
                         } else {
                             io::Priority::Prefetch
                         },
+                        i,
+                        cancel,
                         i,
                     );
                 }

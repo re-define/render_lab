@@ -94,16 +94,7 @@ pub(crate) fn draw(
                 ("Silhouette edges", &entry.edges),
                 ("Incident faces", &entry.incidence),
             ] {
-                bindings.push((
-                    g.resource(
-                        name,
-                        Storage::Buffer {
-                            bytes: data.len(),
-                            initial: Some(data.clone()),
-                        },
-                    ),
-                    M,
-                ));
+                bindings.push((g.resident_input(name, data.clone()), M));
             }
             (
                 "Degenerate edge quads",

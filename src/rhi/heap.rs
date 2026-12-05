@@ -7,6 +7,7 @@ pub(super) struct Heap {
     pub(super) bind: vk::BindHeapInfoEXT,
     pub(super) stride: u32,
     pub(super) slots: Vec<Option<HeapBinding>>,
+    pending: Vec<usize>,
     base: usize,
 }
 
@@ -70,37 +71,28 @@ impl Heap {
             bind,
             stride: stride.try_into()?,
             slots: vec![None; count],
+            pending: Vec::new(),
             base,
         })
     }
 
-    pub(super) fn write(&mut self, g: &Gpu, r: usize, buf: &Buffer, bytes: u64) -> Result<()> {
-        debug_assert!(bytes <= buf.size);
-        self.write_address_range(g, r, buf.address, bytes)
+    pub(super) fn clear(&mut self) {
+        self.slots.fill(None);
+        self.pending.clear();
     }
-    pub(super) fn write_address_range(
-        &mut self,
-        g: &Gpu,
-        r: usize,
-        address: u64,
-        bytes: u64,
-    ) -> Result<()> {
+
+    pub(super) fn write(&mut self, r: usize, buf: &Buffer, bytes: u64) {
+        debug_assert!(bytes <= buf.size);
+        self.write_address_range(r, buf.address, bytes);
+    }
+
+    pub(super) fn write_address_range(&mut self, r: usize, address: u64, bytes: u64) {
         let binding = HeapBinding::Buffer(address, bytes);
         if self.slots[r] == Some(binding) {
-            return Ok(());
+            return;
         }
-        let range = vk::DeviceAddressRangeEXT {
-            address,
-            size: bytes,
-        };
-        let desc = vk::ResourceDescriptorInfoEXT {
-            type_: vk::DescriptorType::STORAGE_BUFFER,
-            data: vk::ResourceDescriptorDataEXT {
-                address_range: &range,
-            },
-            ..Default::default()
-        };
-        self.write_descriptor(g, r, binding, desc, g.heap.buffer_descriptor_size)
+        self.slots[r] = Some(binding);
+        self.pending.push(r);
     }
 }
 
@@ -113,15 +105,8 @@ pub(super) struct ImageViewDesc {
 }
 
 impl Heap {
-    pub(super) fn write_image(
-        &mut self,
-        g: &Gpu,
-        r: usize,
-        image: &Image,
-        storage: bool,
-    ) -> Result<()> {
+    pub(super) fn write_image(&mut self, r: usize, image: &Image, storage: bool) {
         self.write_image_view(
-            g,
             r,
             ImageViewDesc {
                 raw: image.raw,
@@ -130,16 +115,10 @@ impl Heap {
                 range: image.range,
             },
             storage,
-        )
+        );
     }
 
-    pub(super) fn write_image_view(
-        &mut self,
-        g: &Gpu,
-        r: usize,
-        desc: ImageViewDesc,
-        storage: bool,
-    ) -> Result<()> {
+    pub(super) fn write_image_view(&mut self, r: usize, desc: ImageViewDesc, storage: bool) {
         let binding = HeapBinding::Image {
             raw: desc.raw,
             format: desc.format,
@@ -152,60 +131,138 @@ impl Heap {
             storage,
         };
         if self.slots[r] == Some(binding) {
-            return Ok(());
+            return;
         }
-        let view = vk::ImageViewCreateInfo::builder()
-            .image(desc.raw)
-            .view_type(desc.view_type)
-            .format(desc.format)
-            .subresource_range(desc.range)
-            .build();
-        let (ty, layout) = if storage {
-            (vk::DescriptorType::STORAGE_IMAGE, vk::ImageLayout::GENERAL)
-        } else {
-            (
-                vk::DescriptorType::SAMPLED_IMAGE,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-            )
-        };
-        let image = vk::ImageDescriptorInfoEXT {
-            view: &view,
-            layout,
-            ..Default::default()
-        };
-        self.write_descriptor(
-            g,
-            r,
-            binding,
-            vk::ResourceDescriptorInfoEXT {
-                type_: ty,
-                data: vk::ResourceDescriptorDataEXT { image: &image },
-                ..Default::default()
-            },
-            g.heap.image_descriptor_size,
-        )
+        self.slots[r] = Some(binding);
+        self.pending.push(r);
     }
 
-    fn write_descriptor(
-        &mut self,
-        g: &Gpu,
-        r: usize,
-        binding: HeapBinding,
-        desc: vk::ResourceDescriptorInfoEXT,
-        size: u64,
-    ) -> Result<()> {
-        self._buffer.mapped(|data| {
-            let offset = self.base + r * self.stride as usize;
-            let dst = vk::HostAddressRangeEXT {
-                address: data[offset..].as_mut_ptr().cast(),
-                size: size as usize,
-            };
+    /// Flush all queued descriptor changes to the heap buffer in one batched Vulkan call.
+    pub(super) fn flush(&mut self, g: &Gpu) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        self.pending.sort_unstable();
+        self.pending.dedup();
+        self.pending.retain(|&r| self.slots[r].is_some());
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let mut buf_count = 0usize;
+        let mut img_count = 0usize;
+        for &r in &self.pending {
+            match self.slots[r].unwrap() {
+                HeapBinding::Buffer(..) => buf_count += 1,
+                HeapBinding::Image { .. } => img_count += 1,
+            }
+        }
+        let mut ranges = Vec::with_capacity(buf_count);
+        let mut views = Vec::with_capacity(img_count);
+        let mut images = Vec::with_capacity(img_count);
+        for &r in &self.pending {
+            match self.slots[r].unwrap() {
+                HeapBinding::Buffer(address, size) => {
+                    ranges.push(vk::DeviceAddressRangeEXT { address, size });
+                }
+                HeapBinding::Image {
+                    raw,
+                    format,
+                    aspect,
+                    base_mip,
+                    level_count,
+                    base_layer,
+                    layer_count,
+                    view_type,
+                    ..
+                } => {
+                    views.push(
+                        vk::ImageViewCreateInfo::builder()
+                            .image(raw)
+                            .view_type(view_type)
+                            .format(format)
+                            .subresource_range(vk::ImageSubresourceRange {
+                                aspect_mask: aspect,
+                                base_mip_level: base_mip,
+                                level_count,
+                                base_array_layer: base_layer,
+                                layer_count,
+                            })
+                            .build(),
+                    );
+                }
+            }
+        }
+        let mut view_idx = 0usize;
+        for &r in &self.pending {
+            if let HeapBinding::Image { storage, .. } = self.slots[r].unwrap() {
+                let layout = if storage {
+                    vk::ImageLayout::GENERAL
+                } else {
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                };
+                images.push(vk::ImageDescriptorInfoEXT {
+                    view: &views[view_idx],
+                    layout,
+                    ..Default::default()
+                });
+                view_idx += 1;
+            }
+        }
+        let result = self._buffer.mapped(|data| {
+            let mut descs = Vec::with_capacity(self.pending.len());
+            let mut dsts = Vec::with_capacity(self.pending.len());
+            let mut range_idx = 0usize;
+            let mut image_idx = 0usize;
+            for &r in &self.pending {
+                let offset = self.base + r * self.stride as usize;
+                match self.slots[r].unwrap() {
+                    HeapBinding::Buffer(..) => {
+                        descs.push(vk::ResourceDescriptorInfoEXT {
+                            type_: vk::DescriptorType::STORAGE_BUFFER,
+                            data: vk::ResourceDescriptorDataEXT {
+                                address_range: &ranges[range_idx],
+                            },
+                            ..Default::default()
+                        });
+                        dsts.push(vk::HostAddressRangeEXT {
+                            address: data[offset..].as_mut_ptr().cast(),
+                            size: g.heap.buffer_descriptor_size as usize,
+                        });
+                        range_idx += 1;
+                    }
+                    HeapBinding::Image { storage, .. } => {
+                        let ty = if storage {
+                            vk::DescriptorType::STORAGE_IMAGE
+                        } else {
+                            vk::DescriptorType::SAMPLED_IMAGE
+                        };
+                        descs.push(vk::ResourceDescriptorInfoEXT {
+                            type_: ty,
+                            data: vk::ResourceDescriptorDataEXT {
+                                image: &images[image_idx],
+                            },
+                            ..Default::default()
+                        });
+                        dsts.push(vk::HostAddressRangeEXT {
+                            address: data[offset..].as_mut_ptr().cast(),
+                            size: g.heap.image_descriptor_size as usize,
+                        });
+                        image_idx += 1;
+                    }
+                }
+            }
             unsafe {
-                g.dev.write_resource_descriptors_ext(&[desc], &[dst])?;
+                g.dev.write_resource_descriptors_ext(&descs, &dsts)?;
             }
             Ok(())
-        })?;
-        self.slots[r] = Some(binding);
+        });
+        if let Err(err) = result {
+            for r in self.pending.drain(..) {
+                self.slots[r] = None;
+            }
+            return Err(err);
+        }
+        self.pending.clear();
         Ok(())
     }
 }

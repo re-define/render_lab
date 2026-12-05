@@ -78,7 +78,7 @@ pub(crate) fn dispatch(
     bindings: Vec<(Resource, Access)>,
     push: Vec<u8>,
     count: u32,
-) {
+) -> usize {
     let groups = count.div_ceil(64);
     g.pass_in(
         PassPhase::Lighting,
@@ -91,7 +91,7 @@ pub(crate) fn dispatch(
             },
             groups: [groups.min(32768), groups.div_ceil(32768), 1],
         },
-    );
+    )
 }
 pub(crate) fn software(g: &mut FrameGraph, dynamic_only: bool) -> Result<Software> {
     let surfaces: Vec<_> = g
@@ -158,6 +158,8 @@ pub(crate) fn software(g: &mut FrameGraph, dynamic_only: bool) -> Result<Softwar
 
 fn gather(g: &mut FrameGraph, surfaces: &[Surface], count: u32, name: &str) -> Resource {
     let triangles = g.scratch_buffer(name, 0, count as usize * 128);
+    let non_empty = surfaces.iter().filter(|s| s.geometry.count > 0).count();
+    let split = non_empty > 1;
     let mut empty_attributes = None;
     let mut first = 0;
     for source in surfaces {
@@ -180,7 +182,7 @@ fn gather(g: &mut FrameGraph, surfaces: &[Surface], count: u32, name: &str) -> R
             u32::from(source.surface_attributes.is_some()),
             u32::from_le_bytes([source.tint[0], source.tint[1], source.tint[2], 255]),
         ]));
-        dispatch(
+        let pass = dispatch(
             g,
             "Gather shared ray triangles",
             include_bytes!(concat!(env!("OUT_DIR"), "/ray_gather.comp.spv")),
@@ -189,7 +191,7 @@ fn gather(g: &mut FrameGraph, surfaces: &[Surface], count: u32, name: &str) -> R
                 (s.faces, Access::ComputeRead),
                 (
                     triangles,
-                    if first == 0 {
+                    if split || first == 0 {
                         Access::ComputeWrite
                     } else {
                         Access::ComputeReadWrite
@@ -200,6 +202,12 @@ fn gather(g: &mut FrameGraph, surfaces: &[Surface], count: u32, name: &str) -> R
             push,
             s.count,
         );
+        if split {
+            let start = first as usize * 128;
+            let end = (first + s.count) as usize * 128;
+            g.buffer_ranges(pass, triangles, vec![(start..end, Access::ComputeWrite)])
+                .expect("disjoint ray triangle gather byte ranges");
+        }
         first += s.count;
     }
     triangles

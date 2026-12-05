@@ -335,17 +335,19 @@ impl WorldIndex {
 pub(super) fn checkpoint(world: &World, members: &[(Id, Entity)]) -> Result<BTreeMap<u8, Entity>> {
     let mut saved = BTreeMap::new();
     for (id, baseline) in members {
-        let state = world
+        let e = world
             .entities
-            .export_entity(*id)?
+            .get(id)
             .context("owned member removed outside placement lifecycle")?;
         ensure!(
-            state.parent == baseline.parent,
+            e.parent == baseline.parent,
             "owned member reparented outside prefab"
         );
-        if !unchanged_static(&state, baseline)
-            && serde_json::to_vec(&state)? != serde_json::to_vec(baseline)?
-        {
+        if !unchanged_with_pool(*id, e, baseline, &world.entities.pool)? {
+            let state = world
+                .entities
+                .export_entity(*id)?
+                .context("owned member removed outside placement lifecycle")?;
             saved.insert(*id as u8, state);
         }
     }

@@ -118,6 +118,7 @@ pub(crate) struct SurfaceRecords {
     pub(in crate::render) prefix: Option<SurfacePrefix>,
     pub(in crate::render) motion: Option<motion::Table>,
     addresses: Vec<AddressEntry>,
+    address_map: std::collections::HashMap<AddressEntry, u32>,
 }
 impl SurfaceRecords {
     pub(in crate::render) fn new(s: &Snapshot) -> Self {
@@ -126,6 +127,7 @@ impl SurfaceRecords {
             prefix: None,
             motion: s.temporal.as_ref().map(|_| motion::Table::default()),
             addresses: Vec::new(),
+            address_map: std::collections::HashMap::new(),
         }
     }
     pub(in crate::render) fn geometry_addresses(&mut self, geometry: Geometry) -> Result<[u32; 4]> {
@@ -152,11 +154,12 @@ impl SurfaceRecords {
     }
     pub(crate) fn address(&mut self, r: impl Into<AddressEntry>) -> Result<u32> {
         let entry = r.into();
-        if let Some(i) = self.addresses.iter().position(|&v| v == entry) {
-            return Ok(i.try_into()?);
+        if let Some(&i) = self.address_map.get(&entry) {
+            return Ok(i);
         }
-        let i = self.addresses.len().try_into()?;
+        let i: u32 = self.addresses.len().try_into()?;
         self.addresses.push(entry);
+        self.address_map.insert(entry, i);
         Ok(i)
     }
 }

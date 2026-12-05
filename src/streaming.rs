@@ -591,26 +591,45 @@ impl Streamer {
         }
         let mut copies = Vec::new();
         if dispatch {
-            while self.slots.iter().filter(|x| x.strong_count() > 0).count()
-                < self.budget.pool_pages
-            {
-                let limit = self.budget.pool_pages.min(self.slots.len());
-                let Some(slot) = self.slots[..limit]
-                    .iter()
-                    .position(|x| x.strong_count() == 0)
-                    .or_else(|| self.slots.iter().position(|x| x.strong_count() == 0))
-                else {
+            let limit = self.budget.pool_pages.min(self.slots.len());
+            let mut live_slots = 0usize;
+            let mut free_in_range = Vec::new();
+            let mut free_above = Vec::new();
+            for (idx, weak) in self.slots.iter().enumerate() {
+                if weak.strong_count() > 0 {
+                    live_slots += 1;
+                } else if idx < limit {
+                    free_in_range.push(idx);
+                } else {
+                    free_above.push(idx);
+                }
+            }
+            // Pop lowest free indices first to match the original linear-scan allocation order.
+            free_in_range.reverse();
+            free_above.reverse();
+            while live_slots < self.budget.pool_pages {
+                let Some(slot) = free_in_range.pop().or_else(|| free_above.pop()) else {
                     break;
                 };
                 let Ok(((io, level, page), result)) = self.results.try_recv() else {
                     break;
                 };
                 let Some(&row) = self.io_rows.get(&io) else {
+                    if slot < limit {
+                        free_in_range.push(slot);
+                    } else {
+                        free_above.push(slot);
+                    }
                     continue;
                 };
                 let key = (row, level, page);
                 self.pending.remove(&key);
                 if !wanted.contains(&key) {
+                    if slot < limit {
+                        free_in_range.push(slot);
+                    } else {
+                        free_above.push(slot);
+                    }
                     continue;
                 }
                 let stage = match result {
@@ -619,6 +638,11 @@ impl Streamer {
                         self.retry_after
                             .insert(key, self.frame.saturating_add(self.retry_frames));
                         self.last_error = Some(e);
+                        if slot < limit {
+                            free_in_range.push(slot);
+                        } else {
+                            free_above.push(slot);
+                        }
                         continue;
                     }
                 };
@@ -634,6 +658,7 @@ impl Streamer {
                     ready: Default::default(),
                 });
                 self.slots[slot] = Arc::downgrade(&lease);
+                live_slots += 1;
                 self.pages.insert(
                     key,
                     Pending {

@@ -113,6 +113,7 @@ pub struct IdRows<T> {
     group_chunks: Vec<Vec<Arc<Chunk<T>>>>,
     group_keys: Vec<StorageGroup>,
     group_map: BTreeMap<StorageGroup, u32>,
+    free_groups: Vec<u32>,
     slots: Vec<Arc<Vec<SlotMeta>>>,
     free_slots: Arc<Vec<u32>>,
     index: Box<[Arc<FastIdMap>; INDEX_SHARDS]>,
@@ -127,6 +128,7 @@ impl<T> Default for IdRows<T> {
             group_chunks: Vec::new(),
             group_keys: Vec::new(),
             group_map: BTreeMap::new(),
+            free_groups: Vec::new(),
             slots: Vec::new(),
             free_slots: Arc::default(),
             index: Box::new(std::array::from_fn(|_| Arc::default())),
@@ -193,11 +195,37 @@ impl<T: Clone> IdRows<T> {
         if let Some(&gid) = self.group_map.get(&group) {
             return gid;
         }
+        if let Some(gid) = self.free_groups.pop() {
+            self.group_keys[gid as usize] = group;
+            self.group_map.insert(group, gid);
+            return gid;
+        }
         let gid = u32::try_from(self.group_chunks.len()).expect("group id overflow");
         self.group_chunks.push(Vec::new());
         self.group_keys.push(group);
         self.group_map.insert(group, gid);
         gid
+    }
+
+    fn reclaim_empty_group(&mut self, gid: u32) {
+        let idx = gid as usize;
+        if self.group_chunks.get(idx).is_some_and(Vec::is_empty) {
+            let key = self.group_keys[idx];
+            if self.group_map.get(&key) == Some(&gid) {
+                self.group_map.remove(&key);
+                self.group_chunks[idx] = Vec::new();
+                self.free_groups.push(gid);
+            }
+        }
+    }
+
+    fn maybe_shrink_index(&mut self) {
+        for shard in self.index.iter_mut() {
+            let cap = shard.capacity();
+            if cap > 256 && shard.len() * 4 < cap {
+                Arc::make_mut(shard).shrink_to_fit();
+            }
+        }
     }
 
     fn alloc_slot(&mut self, id: Id, group_id: u32, chunk: u32, row: u16) -> (u32, u32) {
@@ -509,6 +537,9 @@ impl<T: Clone> IdRows<T> {
                 self.slot_get_mut(s).chunk = new_chunk_idx;
             }
         }
+        if became_empty {
+            self.reclaim_empty_group(group_id);
+        }
         removed_row
     }
 
@@ -658,6 +689,9 @@ impl<T: Clone> IdRows<T> {
             }
             total_rows += chunk.ids.len();
             removed.push(chunk);
+            if self.group_chunks[group_id as usize].is_empty() {
+                self.reclaim_empty_group(group_id);
+            }
         }
         self.len -= total_rows;
         if self.len == 0 {
@@ -672,6 +706,7 @@ impl<T: Clone> IdRows<T> {
                     Arc::make_mut(&mut self.index[shard_of(id)]).remove(&id);
                 }
             }
+            self.maybe_shrink_index();
         }
         for chunk in &removed {
             self.release_slots_batch(&chunk.slots);
@@ -708,9 +743,10 @@ impl<T: Clone> IdRows<T> {
         // Fast path: discarding all live rows clears groups & index shards without CoW cloning maps.
         if entries.len() == self.len {
             let touched = self.chunk_count();
-            for chunks in &mut self.group_chunks {
-                chunks.clear();
-            }
+            self.group_chunks.clear();
+            self.group_keys.clear();
+            self.group_map.clear();
+            self.free_groups.clear();
             for shard in self.index.iter_mut() {
                 if !shard.is_empty() {
                     *shard = Arc::default();
@@ -781,6 +817,7 @@ impl<T: Clone> IdRows<T> {
                 self.slot_get_mut(slot).row = new_row;
             }
         }
+        self.maybe_shrink_index();
         if self.max_global_id != 0 && !self.contains_key(&self.max_global_id) {
             self.recompute_max_global_id();
         }
@@ -942,5 +979,25 @@ mod tests {
             &snapshot.group_chunks[g1_id][0]
         ));
         assert_ne!(rows[&10].name, snapshot[&10].name);
+    }
+
+    #[test]
+    fn empty_storage_groups_are_reclaimed_and_reused_across_region_churn() {
+        let mut rows = EntityRows::default();
+        for sector in 0..200i64 {
+            let group = StorageGroup {
+                region: Some([sector, 0]),
+                signature: 7,
+            };
+            let id = super::super::regions::FIRST + sector as u64;
+            rows.insert_in(id, Entity::default(), group);
+            rows.remove(&id);
+        }
+        assert!(rows.group_map.is_empty());
+        assert!(
+            rows.group_chunks.len() <= 2,
+            "expected empty group slots to be recycled, got {}",
+            rows.group_chunks.len()
+        );
     }
 }

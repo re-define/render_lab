@@ -351,7 +351,7 @@ pub struct Schedule {
     profiling: bool,
     profile: TickProfile,
     system_profile: SystemProfile,
-    undo: std::sync::Mutex<context::UndoArena>,
+    undo: context::UndoArena,
     phases: Vec<Phase>,
     fixed_owners: std::collections::BTreeSet<&'static str>,
     compiled: OnceLock<std::result::Result<Plan, String>>,
@@ -714,18 +714,25 @@ impl Schedule {
         }
         for phase in &self.phases {
             if let Some(clock) = phase.clock {
-                let w = Arc::make_mut(world);
-                if let Some(f) = &phase.fixed {
-                    let alpha = (f.remainder / f.seconds).clamp(0., 1.) as f32;
-                    w.clock_alpha.insert(clock.name, alpha);
-                } else {
-                    w.clock_alpha.remove(clock.name);
-                }
-                let clocks = &mut w.clocks;
-                if let Some(slot) = clocks.get_mut(clock.name) {
-                    *slot = phase.checkpoint();
-                } else {
-                    clocks.insert(clock.name.to_owned(), phase.checkpoint());
+                let next_alpha = phase
+                    .fixed
+                    .as_ref()
+                    .map(|f| (f.remainder / f.seconds).clamp(0., 1.) as f32);
+                let next_checkpoint = phase.checkpoint();
+                let alpha_changed = world.clock_alpha.get(clock.name).copied() != next_alpha;
+                let clock_changed = world.clocks.get(clock.name) != Some(&next_checkpoint);
+                if alpha_changed || clock_changed {
+                    let w = Arc::make_mut(world);
+                    if let Some(alpha) = next_alpha {
+                        w.clock_alpha.insert(clock.name, alpha);
+                    } else {
+                        w.clock_alpha.remove(clock.name);
+                    }
+                    if let Some(slot) = w.clocks.get_mut(clock.name) {
+                        *slot = next_checkpoint;
+                    } else {
+                        w.clocks.insert(clock.name.to_owned(), next_checkpoint);
+                    }
                 }
             }
         }
@@ -808,7 +815,7 @@ impl Schedule {
             run_substep(
                 phase,
                 &mut plan.phases[first],
-                self.undo.get_mut().unwrap(),
+                &mut self.undo,
                 world,
                 interval,
                 pool,

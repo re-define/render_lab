@@ -32,6 +32,7 @@ impl Budget {
 #[derive(Default)]
 pub(super) struct Requests {
     pub pending: BTreeMap<usize, usize>,
+    pub cancels: BTreeMap<usize, Arc<std::sync::atomic::AtomicBool>>,
     pub failures: BTreeMap<usize, (Instant, anyhow::Error)>,
 }
 impl Requests {
@@ -65,7 +66,30 @@ impl Requests {
             }
         }
     }
+    pub fn admit_cancellable(
+        &mut self,
+        budget: &mut Budget,
+        id: usize,
+        bytes: usize,
+        now: Instant,
+        retry_ms: u64,
+    ) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        if !self.admit(budget, id, bytes, now, retry_ms) {
+            return None;
+        }
+        let token = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.cancels.insert(id, token.clone());
+        Some(token)
+    }
+    pub fn cancel_unwanted(&self, keep: impl Fn(usize) -> bool) {
+        for (&id, token) in &self.cancels {
+            if !keep(id) {
+                token.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
     pub fn complete(&mut self, budget: &mut Budget, id: usize) {
+        self.cancels.remove(&id);
         budget.release(
             self.pending
                 .remove(&id)

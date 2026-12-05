@@ -12,7 +12,7 @@ const DEMOTE_GAIN_MS: f64 = 0.03;
 /// exponentially smoothed hardware pass timestamps, with analytical cold-start priors.
 #[derive(Default)]
 pub(super) struct PassCostHistory {
-    by_pass: HashMap<(PassPhase, String), f64>,
+    by_pass: [HashMap<Box<str>, f64>; 16],
     by_phase: [Option<f64>; 16],
     last_multi_queue: bool,
     single_submit_ms: Option<f64>,
@@ -53,15 +53,19 @@ impl PassCostHistory {
                 continue;
             }
             let clamped = p.ms.clamp(0.0005, 500.0);
-            self.by_pass
-                .entry((p.phase, p.name.clone()))
-                .and_modify(|ema| *ema = *ema * 0.8 + clamped * 0.2)
-                .or_insert(clamped);
+            let table = &mut self.by_pass[p.phase as usize];
+            if let Some(ema) = table.get_mut(p.name.as_str()) {
+                *ema = *ema * 0.8 + clamped * 0.2;
+            } else {
+                table.insert(p.name.as_str().into(), clamped);
+            }
             let slot = &mut self.by_phase[p.phase as usize];
             *slot = Some(slot.map_or(clamped, |ema| ema * 0.85 + clamped * 0.15));
         }
-        if self.by_pass.len() > 2048 {
-            self.by_pass.clear();
+        if self.by_pass.iter().map(HashMap::len).sum::<usize>() > 2048 {
+            for table in &mut self.by_pass {
+                table.clear();
+            }
         }
     }
 
@@ -72,7 +76,7 @@ impl PassCostHistory {
         ) {
             return 0.0;
         }
-        if let Some(&measured) = self.by_pass.get(&(pass.phase, pass.name.clone())) {
+        if let Some(&measured) = self.by_pass[pass.phase as usize].get(pass.name.as_str()) {
             return measured;
         }
         let cold = analytical_pass_ms(graph, pass);
@@ -481,18 +485,40 @@ impl Timelines {
                     let (src, v) = signals[parent];
                     if src != q {
                         let pass = &p.graph.passes[step.index];
-                        let stages = uses[step.index]
-                            .iter()
-                            .filter(|(r, access)| {
-                                let root_r = *r;
-                                uses[parent].iter().any(|(prior, source)| {
-                                    *prior == root_r
-                                        && (source.writes()
+                        let parent_uses = &uses[parent];
+                        let stages = if parent_uses.len() > 8 && uses[step.index].len() > 8 {
+                            let mut by_res: HashMap<Resource, bool> =
+                                HashMap::with_capacity(parent_uses.len());
+                            for &(prior, source) in parent_uses {
+                                by_res
+                                    .entry(prior)
+                                    .and_modify(|writes| *writes |= source.writes())
+                                    .or_insert(source.writes());
+                            }
+                            uses[step.index]
+                                .iter()
+                                .filter(|(r, access)| {
+                                    by_res.get(r).is_some_and(|&prior_writes| {
+                                        prior_writes
                                             || access.writes()
-                                            || p.graph.image_desc(*r).is_some())
+                                            || p.graph.image_desc(*r).is_some()
+                                    })
                                 })
-                            })
-                            .fold(Stage::empty(), |stages, (_, a)| stages | wait_stage(*a));
+                                .fold(Stage::empty(), |stages, (_, a)| stages | wait_stage(*a))
+                        } else {
+                            uses[step.index]
+                                .iter()
+                                .filter(|(r, access)| {
+                                    let root_r = *r;
+                                    parent_uses.iter().any(|(prior, source)| {
+                                        *prior == root_r
+                                            && (source.writes()
+                                                || access.writes()
+                                                || p.graph.image_desc(*r).is_some())
+                                    })
+                                })
+                                .fold(Stage::empty(), |stages, (_, a)| stages | wait_stage(*a))
+                        };
                         require(
                             src,
                             v,

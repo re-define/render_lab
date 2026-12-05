@@ -468,23 +468,29 @@ impl Console {
                 engine.post.reset();
             }
             "lodview" => {
-                let e = Arc::make_mut(&mut engine.world)
-                    .entities
-                    .values_mut()
-                    .find(|e| e.components.contains_key(clusters::SETTING))
+                let (id, current) = engine
+                    .world
+                    .first_raw_component(clusters::SETTING)
+                    .map(|(id, _)| {
+                        let enabled = engine
+                            .world
+                            .raw_component(id, clusters::VISUALIZE)
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        (id, enabled)
+                    })
                     .context("scene has no cluster geometry settings")?;
                 let enabled = match arg {
                     "on" => true,
                     "off" => false,
-                    "" => !e
-                        .components
-                        .get(clusters::VISUALIZE)
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false),
+                    "" => !current,
                     _ => bail!("lodview on/off"),
                 };
-                e.components
-                    .insert(clusters::VISUALIZE.into(), enabled.into());
+                Arc::make_mut(&mut engine.world).set_setting(
+                    id,
+                    clusters::VISUALIZE,
+                    enabled.into(),
+                );
                 return Ok(format!(
                     "LOD colors {} · L0 green / L1 blue / L2 yellow / L3 orange / L4 violet",
                     if enabled { "on" } else { "off" }
@@ -496,12 +502,11 @@ impl Console {
                     pixels.is_finite() && pixels >= 0.,
                     "expected nonnegative pixel error"
                 );
-                let settings = Arc::make_mut(&mut engine.world)
-                    .entities
-                    .values_mut()
-                    .find_map(|e| e.components.get_mut(clusters::SETTING))
+                let (id, _) = engine
+                    .world
+                    .first_raw_component(clusters::SETTING)
                     .context("no cluster LOD settings in this scene")?;
-                *settings = pixels.into();
+                Arc::make_mut(&mut engine.world).set_setting(id, clusters::SETTING, pixels.into());
             }
             "rays" => {
                 ensure!(

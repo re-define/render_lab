@@ -14,7 +14,7 @@ pub enum TickRate {
     Hertz(u32),
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct ClockCheckpoint {
     pub rate: TickRate,

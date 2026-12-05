@@ -3,7 +3,11 @@ use anyhow::Result;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::{
     collections::VecDeque,
-    sync::{Arc, LazyLock, Mutex, mpsc},
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
 };
 
 #[derive(Clone, Copy)]
@@ -53,6 +57,30 @@ impl<J: Send + 'static, R: Send + 'static> Loader<J, R> {
                 read(job, &send);
             }
         }));
+        self.spawn_worker();
+    }
+    /// Submit a job that skips disk I/O and decoding if `cancel` is raised before execution.
+    pub fn submit_cancellable(
+        &self,
+        priority: Priority,
+        id: usize,
+        cancel: Arc<AtomicBool>,
+        job: J,
+    ) {
+        let read = Arc::downgrade(&self.read);
+        let send = self.send.clone();
+        QUEUES.lock().unwrap()[priority as usize].push_back(Box::new(move || {
+            if cancel.load(Ordering::Acquire) {
+                let _ = send.send((id, Err(anyhow::anyhow!("cancelled"))));
+                return;
+            }
+            if let Some(read) = read.upgrade() {
+                read(job, &send);
+            }
+        }));
+        self.spawn_worker();
+    }
+    fn spawn_worker(&self) {
         self.pool.spawn_fifo(|| {
             let task = QUEUES
                 .lock()

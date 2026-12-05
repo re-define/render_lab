@@ -31,14 +31,16 @@ impl std::ops::Deref for PooledPage {
         &self.block.as_ref().unwrap().0[..self.len]
     }
 }
+const MAX_CACHED_HOST_SLABS: usize = 128;
+
 impl Drop for PooledPage {
     fn drop(&mut self) {
-        self.permit
-            .owner
-            .free
-            .lock()
-            .unwrap()
-            .push(self.block.take().unwrap());
+        if let Some(block) = self.block.take() {
+            let mut free = self.permit.owner.free.lock().unwrap();
+            if free.len() < MAX_CACHED_HOST_SLABS {
+                free.push(block);
+            }
+        }
     }
 }
 impl PooledPage {
@@ -167,11 +169,11 @@ pub(super) fn run(work: mpsc::Receiver<Batch>, send: Output, stop: Arc<AtomicBoo
                         let p = pending.swap_remove(i);
                         eprintln!("DirectStorage batch failed, using file staging: {e:#}");
                         if !stopping {
-                            readers.get_mut(&p.file.first).unwrap().1.read_file(
-                                &p.file.path,
-                                p.jobs,
-                                &send,
-                            );
+                            readers
+                                .entry(p.file.first)
+                                .or_insert_with(|| (Arc::downgrade(&p.file), Reader::default()))
+                                .1
+                                .read_file(&p.file.path, p.jobs, &send);
                         }
                     }
                 }
@@ -269,5 +271,28 @@ pub(super) fn run(work: mpsc::Receiver<Batch>, send: Output, stop: Arc<AtomicBoo
                 reader.read_file(&file.path, jobs, &send);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_page_slab_pool_caps_cached_idle_slabs() {
+        let pool = Arc::new(PageSlabPool::default());
+        let permit = Arc::new(crate::streaming::Permit {
+            owner: pool.clone(),
+        });
+        let mut live = Vec::with_capacity(MAX_CACHED_HOST_SLABS + 32);
+        for _ in 0..(MAX_CACHED_HOST_SLABS + 32) {
+            live.push(PooledPage {
+                block: Some(Box::new(Block([0; crate::streaming::PAGE_BYTES]))),
+                len: 0,
+                permit: permit.clone(),
+            });
+        }
+        drop(live);
+        assert_eq!(pool.free.lock().unwrap().len(), MAX_CACHED_HOST_SLABS);
     }
 }

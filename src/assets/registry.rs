@@ -223,17 +223,38 @@ impl TypedAssetPayload {
 }
 
 /// Generational, content-keyed asset pools separating shared geometry, textures, materials,
-/// skins, and animation clips from scene entities. Snapshots share payloads via `Arc`.
+/// skins, and animation clips from scene entities. Each pool is independently `Arc`-wrapped
+/// so copy-on-write mutations only clone the modified pool while snapshots share the rest.
 #[derive(Clone, Default)]
 pub struct WorldAssets {
-    pub meshes: AssetRegistry<AssetDigest, Mesh>,
-    pub textures: AssetRegistry<AssetDigest, Texture>,
-    pub materials: AssetRegistry<AssetDigest, MaterialDefinition>,
-    pub skins: AssetRegistry<AssetDigest, Skin>,
-    pub animations: AssetRegistry<AssetDigest, Vec<Track>>,
+    pub meshes: Arc<AssetRegistry<AssetDigest, Mesh>>,
+    pub textures: Arc<AssetRegistry<AssetDigest, Texture>>,
+    pub materials: Arc<AssetRegistry<AssetDigest, MaterialDefinition>>,
+    pub skins: Arc<AssetRegistry<AssetDigest, Skin>>,
+    pub animations: Arc<AssetRegistry<AssetDigest, Vec<Track>>>,
 }
 
 impl WorldAssets {
+    pub fn meshes_mut(&mut self) -> &mut AssetRegistry<AssetDigest, Mesh> {
+        Arc::make_mut(&mut self.meshes)
+    }
+
+    pub fn textures_mut(&mut self) -> &mut AssetRegistry<AssetDigest, Texture> {
+        Arc::make_mut(&mut self.textures)
+    }
+
+    pub fn materials_mut(&mut self) -> &mut AssetRegistry<AssetDigest, MaterialDefinition> {
+        Arc::make_mut(&mut self.materials)
+    }
+
+    pub fn skins_mut(&mut self) -> &mut AssetRegistry<AssetDigest, Skin> {
+        Arc::make_mut(&mut self.skins)
+    }
+
+    pub fn animations_mut(&mut self) -> &mut AssetRegistry<AssetDigest, Vec<Track>> {
+        Arc::make_mut(&mut self.animations)
+    }
+
     pub fn acquire_typed(
         &mut self,
         digest: &AssetDigest,
@@ -241,23 +262,23 @@ impl WorldAssets {
     ) -> (TypedAssetHandle, bool) {
         match payload {
             TypedAssetPayload::Mesh(v) => {
-                let (h, fresh) = self.meshes.acquire(digest, v);
+                let (h, fresh) = self.meshes_mut().acquire(digest, v);
                 (TypedAssetHandle::Mesh(h), fresh)
             }
             TypedAssetPayload::Texture(v) => {
-                let (h, fresh) = self.textures.acquire(digest, v);
+                let (h, fresh) = self.textures_mut().acquire(digest, v);
                 (TypedAssetHandle::Texture(h), fresh)
             }
             TypedAssetPayload::Material(v) => {
-                let (h, fresh) = self.materials.acquire(digest, v);
+                let (h, fresh) = self.materials_mut().acquire(digest, v);
                 (TypedAssetHandle::Material(h), fresh)
             }
             TypedAssetPayload::Skin(v) => {
-                let (h, fresh) = self.skins.acquire(digest, v);
+                let (h, fresh) = self.skins_mut().acquire(digest, v);
                 (TypedAssetHandle::Skin(h), fresh)
             }
             TypedAssetPayload::Animation(v) => {
-                let (h, fresh) = self.animations.acquire(digest, v);
+                let (h, fresh) = self.animations_mut().acquire(digest, v);
                 (TypedAssetHandle::Animation(h), fresh)
             }
         }
@@ -265,11 +286,11 @@ impl WorldAssets {
 
     pub fn release_typed(&mut self, handle: TypedAssetHandle) -> bool {
         match handle {
-            TypedAssetHandle::Mesh(h) => self.meshes.release(h),
-            TypedAssetHandle::Texture(h) => self.textures.release(h),
-            TypedAssetHandle::Material(h) => self.materials.release(h),
-            TypedAssetHandle::Skin(h) => self.skins.release(h),
-            TypedAssetHandle::Animation(h) => self.animations.release(h),
+            TypedAssetHandle::Mesh(h) => self.meshes_mut().release(h),
+            TypedAssetHandle::Texture(h) => self.textures_mut().release(h),
+            TypedAssetHandle::Material(h) => self.materials_mut().release(h),
+            TypedAssetHandle::Skin(h) => self.skins_mut().release(h),
+            TypedAssetHandle::Animation(h) => self.animations_mut().release(h),
         }
     }
 
@@ -335,37 +356,37 @@ mod tests {
 
         // Sector A acquires all 5 typed assets.
         let (hm_a, fresh_m) = Arc::make_mut(&mut world.assets)
-            .meshes
+            .meshes_mut()
             .acquire(&k_mesh, &mesh);
         let (ht_a, _) = Arc::make_mut(&mut world.assets)
-            .textures
+            .textures_mut()
             .acquire(&k_tex, &tex);
         let (hmat_a, _) = Arc::make_mut(&mut world.assets)
-            .materials
+            .materials_mut()
             .acquire(&k_mat, &mat);
         let (hs_a, _) = Arc::make_mut(&mut world.assets)
-            .skins
+            .skins_mut()
             .acquire(&k_skin, &skin);
         let (ha_a, _) = Arc::make_mut(&mut world.assets)
-            .animations
+            .animations_mut()
             .acquire(&k_anim, &clip);
         assert!(fresh_m);
 
         // Sector B shares the same 5 typed assets.
         let (hm_b, fresh_b) = Arc::make_mut(&mut world.assets)
-            .meshes
+            .meshes_mut()
             .acquire(&k_mesh, &mesh);
         let (ht_b, _) = Arc::make_mut(&mut world.assets)
-            .textures
+            .textures_mut()
             .acquire(&k_tex, &tex);
         let (hmat_b, _) = Arc::make_mut(&mut world.assets)
-            .materials
+            .materials_mut()
             .acquire(&k_mat, &mat);
         let (hs_b, _) = Arc::make_mut(&mut world.assets)
-            .skins
+            .skins_mut()
             .acquire(&k_skin, &skin);
         let (ha_b, _) = Arc::make_mut(&mut world.assets)
-            .animations
+            .animations_mut()
             .acquire(&k_anim, &clip);
         assert!(!fresh_b);
         assert_eq!(hm_a, hm_b);
@@ -373,28 +394,52 @@ mod tests {
 
         // Hold an in-flight snapshot while both sectors unload and a new asset recycles the slot.
         let snapshot = world.clone();
-        assert!(!Arc::make_mut(&mut world.assets).meshes.release(hm_a));
+        assert!(!Arc::make_mut(&mut world.assets).meshes_mut().release(hm_a));
         assert_eq!(world.assets.meshes.leases(hm_b), 1);
-        assert!(Arc::make_mut(&mut world.assets).meshes.release(hm_b));
-        assert!(!Arc::make_mut(&mut world.assets).textures.release(ht_a));
-        assert!(Arc::make_mut(&mut world.assets).textures.release(ht_b));
-        assert!(!Arc::make_mut(&mut world.assets).materials.release(hmat_a));
-        assert!(Arc::make_mut(&mut world.assets).materials.release(hmat_b));
-        assert!(!Arc::make_mut(&mut world.assets).skins.release(hs_a));
-        assert!(Arc::make_mut(&mut world.assets).skins.release(hs_b));
-        assert!(!Arc::make_mut(&mut world.assets).animations.release(ha_a));
-        assert!(Arc::make_mut(&mut world.assets).animations.release(ha_b));
+        assert!(Arc::make_mut(&mut world.assets).meshes_mut().release(hm_b));
+        assert!(
+            !Arc::make_mut(&mut world.assets)
+                .textures_mut()
+                .release(ht_a)
+        );
+        assert!(
+            Arc::make_mut(&mut world.assets)
+                .textures_mut()
+                .release(ht_b)
+        );
+        assert!(
+            !Arc::make_mut(&mut world.assets)
+                .materials_mut()
+                .release(hmat_a)
+        );
+        assert!(
+            Arc::make_mut(&mut world.assets)
+                .materials_mut()
+                .release(hmat_b)
+        );
+        assert!(!Arc::make_mut(&mut world.assets).skins_mut().release(hs_a));
+        assert!(Arc::make_mut(&mut world.assets).skins_mut().release(hs_b));
+        assert!(
+            !Arc::make_mut(&mut world.assets)
+                .animations_mut()
+                .release(ha_a)
+        );
+        assert!(
+            Arc::make_mut(&mut world.assets)
+                .animations_mut()
+                .release(ha_b)
+        );
         assert_eq!(world.assets.total_live(), 0);
 
         // Recycled slot gets a higher generation; old handles stay invalid, snapshot stays readable.
         let (hm_new, fresh_new) = Arc::make_mut(&mut world.assets)
-            .meshes
+            .meshes_mut()
             .acquire(&[9u8; 32], &mesh);
         assert!(fresh_new);
         assert_eq!(hm_new.slot(), hm_a.slot());
         assert_ne!(hm_new.generation(), hm_a.generation());
         assert!(world.assets.meshes.get(hm_a).is_none());
-        assert!(!Arc::make_mut(&mut world.assets).meshes.release(hm_a));
+        assert!(!Arc::make_mut(&mut world.assets).meshes_mut().release(hm_a));
         assert!(snapshot.assets.meshes.get(hm_a).is_some());
 
         // Archive round-trip preserves material, pose, and outline identically.

@@ -546,6 +546,7 @@ impl VisualStream {
             }
         }
         self.requests.failures.retain(|i, _| wanted.contains_key(i));
+        self.requests.cancel_unwanted(|i| wanted.contains_key(&i));
         self.active.retain(|&i, active| {
             if wanted.contains_key(&i) {
                 return true;
@@ -619,8 +620,11 @@ impl VisualStream {
                 .get(i)
                 .copied()
                 .unwrap_or(budget.limit);
-            if self.requests.admit(budget, i, bytes, now, policy.retry_ms) {
-                jobs.submit(io::Priority::Visible, (i, bytes));
+            if let Some(cancel) =
+                self.requests
+                    .admit_cancellable(budget, i, bytes, now, policy.retry_ms)
+            {
+                jobs.submit_cancellable(io::Priority::Visible, i, cancel, (i, bytes));
             }
         }
         Ok(Stats {

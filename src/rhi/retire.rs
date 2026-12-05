@@ -47,7 +47,7 @@ impl Backend {
             }
         });
         // GPU frees run only on the RHI thread. A stale notification can follow slot reuse.
-        for key in self.retired_pages.try_iter().take(8) {
+        for key in self.retired_pages.try_iter().take(256) {
             if self
                 .stream_pages
                 .get(&key)

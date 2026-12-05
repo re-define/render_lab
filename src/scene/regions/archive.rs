@@ -164,6 +164,7 @@ pub struct WorldIndex {
     pub(super) packages: Vec<coarse::Package>,
     pub(super) coarse: Vec<CellProxy>,
     pub(super) directory: PathBuf,
+    object_table: Arc<std::sync::Mutex<Option<(PathBuf, fs::File, u64)>>>,
 }
 impl Serialize for WorldIndex {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -271,6 +272,7 @@ impl<'de> Deserialize<'de> for WorldIndex {
             packages: data.coarse_sectors,
             coarse: data.coarse,
             directory: PathBuf::new(),
+            object_table: Default::default(),
         })
     }
 }
@@ -506,6 +508,7 @@ impl WorldIndex {
             scenery: Default::default(),
             regions,
             directory: directory.to_owned(),
+            object_table: Default::default(),
         };
         index.validate()?;
         Ok(index)
@@ -552,10 +555,17 @@ impl WorldIndex {
     // The id index stays on disk; a deletion can locate the authored aggregate even if no pages are live.
     pub(super) fn object_cell(&self, id: Id) -> Result<Option<Option<[i64; 2]>>> {
         let path = self.directory.join(&self.objects);
-        let mut f = fs::File::open(&path)
-            .with_context(|| format!("opening region object index {}", path.display()))?;
+        let mut guard = self.object_table.lock().unwrap();
+        let needs_open = guard.as_ref().is_none_or(|(cached, _, _)| cached != &path);
+        if needs_open {
+            let f = fs::File::open(&path)
+                .with_context(|| format!("opening region object index {}", path.display()))?;
+            let size = f.metadata()?.len();
+            *guard = Some((path.clone(), f, size));
+        }
+        let (_, f, size) = guard.as_mut().unwrap();
         let stride = if self.spatial_object_table { 24 } else { 8 };
-        let size = f.metadata()?.len();
+        let size = *size;
         ensure!(size % stride == 0, "invalid object table length");
         let (mut lo, mut hi) = (0, size / stride);
         while lo < hi {

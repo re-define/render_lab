@@ -34,7 +34,7 @@ impl FrameSlot {
         self.resources.clear();
         self.image_arenas.clear();
         self.layout.clear();
-        self.heap.slots.fill(None);
+        self.heap.clear();
     }
 
     pub fn prepare_layout(&mut self, g: &Arc<Gpu>, graph: &Graph, index: usize) -> Result<()> {

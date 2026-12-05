@@ -81,16 +81,18 @@ pub(in crate::render) struct Table {
     objects: Vec<Object>,
     // Previous geometry is only a dependency of the motion pass.
     addresses: Vec<AddressEntry>,
+    address_map: std::collections::HashMap<AddressEntry, u32>,
 }
 
 impl Table {
     pub(in crate::render) fn address(&mut self, entry: impl Into<AddressEntry>) -> Result<u32> {
         let entry = entry.into();
-        if let Some(i) = self.addresses.iter().position(|&r| r == entry) {
-            return Ok(i.try_into()?);
+        if let Some(&i) = self.address_map.get(&entry) {
+            return Ok(i);
         }
-        let i = self.addresses.len().try_into()?;
+        let i: u32 = self.addresses.len().try_into()?;
         self.addresses.push(entry);
+        self.address_map.insert(entry, i);
         Ok(i)
     }
     pub(in crate::render) fn register(

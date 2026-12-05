@@ -22,19 +22,8 @@ impl World {
         }
         Ok(())
     }
-    /// Commit the frame change atomically. In-flight region payloads remain cell-local.
-    /// Returns the translation to subtract from independently owned cameras and spatial data.
-    pub fn rebase_regions(&mut self, origin: [i64; 2]) -> Result<Vec3> {
-        ensure!(
-            self.regions.is_some(),
-            "world has no region coordinate frame"
-        );
-        let shift = cell_offset(origin, self.region_origin);
-        if shift == Vec3::ZERO {
-            return Ok(shift);
-        }
-        let mut next = self.clone();
-        let roots: BTreeSet<_> = next
+    fn apply_rebase_in_place(&mut self, origin: [i64; 2], shift: Vec3) -> Result<()> {
+        let roots: BTreeSet<_> = self
             .entities
             .iter()
             .filter_map(|(&id, e)| e.parent.is_none().then_some(id))
@@ -44,21 +33,21 @@ impl World {
             m
         };
         // set_local discards the old interpolation sample; transform both ends of the interval.
-        let mut history = std::mem::take(&mut next.substep_history);
+        let mut history = std::mem::take(&mut self.substep_history);
         let history_mut = Arc::make_mut(&mut history);
         for &id in &roots {
-            next.set_local(id, move_model(next.entities[&id].local))?;
+            self.set_local(id, move_model(self.entities[&id].local))?;
             if let Some((_, m)) = history_mut.get_mut(&id) {
                 *m = move_model(*m);
             }
-            next.rebase_root_components(id, shift)?;
+            self.rebase_root_components(id, shift)?;
         }
-        next.substep_history = history;
-        for (_, row) in next.partition.live.iter_mut() {
+        self.substep_history = history;
+        for (_, row) in self.partition.live.iter_mut() {
             row.original.local = move_model(row.original.local);
         }
         // glTF cubic triplets contain in tangent, value, out tangent; translate only the value.
-        let clips: Vec<_> = next
+        let clips: Vec<_> = self
             .entities
             .iter()
             .filter_map(|(&id, e)| {
@@ -74,26 +63,49 @@ impl World {
             })
             .collect();
         for id in clips {
-            shift_track_keys(next.entities.get_mut(&id).unwrap(), shift, |id| {
-                roots.contains(&id)
-            });
+            self.entities
+                .shift_animation_tracks(id, shift, |target| roots.contains(&target));
         }
-        crate::animation::playback::rebase(&mut next, shift)?;
-        for resource in next.simulation_resources.values_mut() {
+        crate::animation::playback::rebase(self, shift)?;
+        for resource in self.simulation_resources.values_mut() {
             if let Some(world) = resource.downcast_ref::<crate::physics::CollisionWorld>() {
                 *resource = Arc::new(world.rebased(shift));
             } else if let Some(crowd) = resource.downcast_ref::<crate::physics::CrowdSnapshot>() {
                 *resource = Arc::new(crowd.rebased(shift));
             }
         }
-        next.region_origin = origin;
-        *self = next;
+        self.region_origin = origin;
+        Ok(())
+    }
+
+    /// Commit the frame change atomically. In-flight region payloads remain cell-local.
+    /// Returns the translation to subtract from independently owned cameras and spatial data.
+    pub fn rebase_regions(&mut self, origin: [i64; 2]) -> Result<Vec3> {
+        ensure!(
+            self.regions.is_some(),
+            "world has no region coordinate frame"
+        );
+        let shift = cell_offset(origin, self.region_origin);
+        if shift == Vec3::ZERO {
+            return Ok(shift);
+        }
+        if self.partition.rebase_hooks.is_empty() {
+            self.apply_rebase_in_place(origin, shift)?;
+        } else {
+            let mut next = self.clone();
+            next.apply_rebase_in_place(origin, shift)?;
+            *self = next;
+        }
         Ok(shift)
     }
 }
 
 /// Slide root translation samples into the new coordinate frame, preserving cubic tangents.
-pub(super) fn shift_track_keys(entity: &mut Entity, shift: Vec3, target: impl Fn(Id) -> bool) {
+pub(in crate::scene) fn shift_track_keys(
+    entity: &mut Entity,
+    shift: Vec3,
+    target: impl Fn(Id) -> bool,
+) {
     if shift == Vec3::ZERO {
         return;
     }

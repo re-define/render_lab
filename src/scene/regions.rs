@@ -24,7 +24,7 @@ mod lifecycle;
 pub mod pack;
 mod staging;
 pub use lifecycle::PlacementState;
-mod origin;
+pub(super) mod origin;
 mod overlays;
 mod proxy_membership;
 mod publication;
@@ -493,7 +493,7 @@ pub struct Residency {
     coverage_holes: Arc<[[i32; 2]]>,
     visible_cells: BTreeSet<[i64; 2]>,
 }
-fn unchanged_static(e: &Entity, orig: &Entity) -> bool {
+fn unchanged_fields(e: &Entity, orig: &Entity) -> bool {
     fn same_asset<T>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
         match (a, b) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -522,7 +522,7 @@ fn unchanged_static(e: &Entity, orig: &Entity) -> bool {
         hierarchy,
         topology,
         plant,
-        components,
+        components: _,
     } = e;
     name == &orig.name
         && parent == &orig.parent
@@ -543,7 +543,41 @@ fn unchanged_static(e: &Entity, orig: &Entity) -> bool {
         && same_asset(hierarchy, &orig.hierarchy)
         && same_asset(topology, &orig.topology)
         && same_asset(plant, &orig.plant)
-        && components == &orig.components
+}
+
+fn unchanged_with_pool(
+    id: Id,
+    e: &Entity,
+    orig: &Entity,
+    pool: &super::pool::TypedPool,
+) -> Result<bool> {
+    if !unchanged_fields(e, orig) {
+        return Ok(false);
+    }
+    if !pool.has_any_for_entity(id) {
+        return Ok(e.components == orig.components);
+    }
+    for key in orig.components.keys() {
+        let expected = orig.components.get(key);
+        let current = match pool.raw_json(key, id)? {
+            Some(v) => Some(v),
+            None => e.components.get(key),
+        };
+        if current != expected {
+            return Ok(false);
+        }
+    }
+    for key in e.components.keys() {
+        if !orig.components.contains_key(key) {
+            return Ok(false);
+        }
+    }
+    for key in pool.entity_keys(id) {
+        if !orig.components.contains_key(key) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn changed(id: Id, row: &LiveRow, world: &World) -> Result<Option<Option<Override>>> {
@@ -551,18 +585,7 @@ fn changed(id: Id, row: &LiveRow, world: &World) -> Result<Option<Option<Overrid
         return Ok(Some(None));
     };
     let members = prefab::checkpoint(world, &row.members)?;
-    if members.is_empty()
-        && !world.entities.pool.has_any_for_entity(id)
-        && unchanged_static(e, &row.original)
-    {
-        return Ok(None);
-    }
-    let projected = super::pool::EntityWithPool {
-        id,
-        entity: e,
-        pool: &world.entities.pool,
-    };
-    if members.is_empty() && serde_json::to_vec(&projected)? == serde_json::to_vec(&row.original)? {
+    if members.is_empty() && unchanged_with_pool(id, e, &row.original, &world.entities.pool)? {
         return Ok(None);
     }
     let exported = world

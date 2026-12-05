@@ -45,13 +45,13 @@ fn profiled<T>(
 fn write_buffer_binding(
     sample: &mut Option<&mut BufferPreparation>,
     heap: &mut Heap,
-    gpu: &Arc<Gpu>,
     index: usize,
     buffer: &Buffer,
     bytes: u64,
-) -> Result<()> {
+) {
     let Some(s) = sample.as_deref_mut() else {
-        return heap.write(gpu, index, buffer, bytes);
+        heap.write(index, buffer, bytes);
+        return;
     };
     s.bound_capacity_bytes += buffer.size;
     if buffer.allocation.device_local {
@@ -60,10 +60,9 @@ fn write_buffer_binding(
     let rewrite =
         heap.slots[index] != Some(super::heap::HeapBinding::Buffer(buffer.address, bytes));
     let t = Instant::now();
-    heap.write(gpu, index, buffer, bytes)?;
+    heap.write(index, buffer, bytes);
     s.descriptor_ms += t.elapsed().as_secs_f64() * 1000.;
     s.descriptor_writes += usize::from(rewrite);
-    Ok(())
 }
 
 fn release_and_bind(
@@ -257,7 +256,7 @@ impl UploadBytes {
                 let old = b.table.take();
                 let n = profiled(
                     timing,
-                    || b.mapped(|p| Ok(table.upload(old.as_ref(), p))),
+                    || b.mapped_prefix(table.bytes(), |p| Ok(table.upload(old.as_ref(), p))),
                     |sample, n, ms| {
                         sample.upload_ms += ms;
                         if let Ok(n) = n {
@@ -333,10 +332,21 @@ impl PhysicalRequest<'_> {
         self.resource == self.plan.output && self.plan.capture_output
     }
 
+    fn exact_size(&self) -> bool {
+        self.resource == self.plan.output
+            || self.plan.graph.histories.contains_key(&self.resource)
+            || self.plan.graph.cluster_caches.contains_key(&self.resource)
+    }
+
     fn matches(&self, entry: &Physical, timing: &mut Option<&mut BufferPreparation>) -> bool {
         match (entry, &self.plan.graph.resources[self.resource.0].1) {
             (Physical::Buffer(b), Storage::Buffer { bytes, .. }) => {
-                let fits = b.size == *bytes as u64;
+                let req = *bytes as u64;
+                let fits = if self.exact_size() {
+                    b.size == req
+                } else {
+                    b.size >= req && b.size <= req.saturating_mul(2).max(256)
+                };
                 if !fits && let Some(sample) = timing.as_deref_mut() {
                     sample.size_mismatches += 1;
                 }
@@ -567,7 +577,7 @@ impl Backend {
                     "stream binding exceeds its physical page"
                 );
                 slot.heap
-                    .write_address_range(g, i, range.buffer.address + range.offset, bytes)?;
+                    .write_address_range(i, range.buffer.address + range.offset, bytes);
                 slot.resources[i] = Physical::Range(range.clone());
                 continue;
             } else if let Some((source, ticket)) = plan.residency.upload_sources.get(&resource) {
@@ -593,11 +603,10 @@ impl Backend {
                     crate::streaming::Upload::Host(data) => {
                         let range = self.staging.upload(g, data)?;
                         slot.heap.write_address_range(
-                            g,
                             i,
                             range.buffer.address + range.offset,
                             range.size,
-                        )?;
+                        );
                         slot.resources[i] = Physical::Range(range);
                         continue;
                     }
@@ -633,11 +642,10 @@ impl Backend {
                     uploads.dynamic += header.len() as u64;
                 }
                 slot.heap.write_address_range(
-                    g,
                     i,
                     range.buffer.address + range.offset,
                     *bytes as u64,
-                )?;
+                );
                 slot.resources[i] = Physical::Range(range.clone());
                 continue;
             }
@@ -689,7 +697,8 @@ impl Backend {
                         let old = slot.resources.get(leader.0).and_then(|item| match item {
                             Physical::SharedBuffer(b)
                                 if b.class == Class::Transient
-                                    && b.size == bytes as u64
+                                    && b.size >= bytes as u64
+                                    && b.size <= (bytes as u64).saturating_mul(2).max(256)
                                     && b.usage == usage
                                     && b.prefer_local == prefer_local
                                     && claimed.insert(b.address) =>
@@ -813,7 +822,7 @@ impl Backend {
                     Storage::Buffer { bytes, .. } => *bytes as u64,
                     _ => buffer.size,
                 };
-                write_buffer_binding(&mut timing, &mut slot.heap, g, i, &buffer, bound)?;
+                write_buffer_binding(&mut timing, &mut slot.heap, i, &buffer, bound);
                 release_and_bind(
                     &mut timing,
                     &mut slot.resources[i],
@@ -862,14 +871,15 @@ impl Backend {
                     unreachable!()
                 };
                 b.use_bytes(*bytes as u64);
-                write_buffer_binding(&mut timing, &mut slot.heap, g, i, b, *bytes as u64)?;
+                write_buffer_binding(&mut timing, &mut slot.heap, i, b, *bytes as u64);
             }
             if let Physical::Image(image, ..) = &slot.resources[i]
                 && plan.image_usage[i].descriptor_sampled
             {
-                slot.heap.write_image(g, i, image, false)?;
+                slot.heap.write_image(i, image, false);
             }
         }
+        slot.heap.flush(g)?;
         if let Some((label, start)) = previous {
             *resource_times.entry(label).or_default() += start.elapsed().as_secs_f64() * 1000.;
         }
