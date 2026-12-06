@@ -272,7 +272,10 @@ impl Studio {
         cx.notify();
     }
     fn schedule_frame(entity: WeakEntity<Self>, window: &mut Window) {
-        window.request_animation_frame();
+        // Note: gpui 0.2.2's `window.request_animation_frame()` calls `current_view().unwrap()`,
+        // which panics outside `Render::render` / `prepaint` / `paint`. GPUI's VSync frame loop
+        // already drains `on_next_frame` callbacks each frame, and `step_frame` calls `cx.notify()`
+        // whenever UI state or a newly retired GPU frame requires a redraw.
         window.on_next_frame(move |window, cx| {
             if let Some(studio) = entity.upgrade() {
                 let keep_running = studio.update(cx, |this, cx| this.step_frame(window, cx));
