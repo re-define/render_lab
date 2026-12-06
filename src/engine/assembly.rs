@@ -58,7 +58,10 @@ pub(crate) fn install_simulation(
     }
     if world.can_spawn_component(crate::physics::TURNTABLE) && !planar && !external_turntables {
         schedule.add_fixed_system(
-            crate::config::simulation::movement().clock(linear::CLOCK),
+            crate::engine::FixedDomain::from_movement_config(
+                linear::CLOCK,
+                crate::config::simulation::movement(),
+            ),
             Arc::new(crate::physics::Turntables),
         )?;
     }

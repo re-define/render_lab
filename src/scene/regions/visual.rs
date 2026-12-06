@@ -3,8 +3,8 @@ use super::*;
 use crate::assets::registry::{
     ASSET_CLUSTER_BASE, ASSET_MESH_BASE, AssetDigest, AssetHandle, ClusterMesh,
 };
+use crate::config::regions::Regions;
 use crate::scene::{Instance, Mesh};
-use crate::streaming::settings::Regions;
 use std::sync::OnceLock;
 const VISUAL_BASE: Id = 0xa000_0000_0000_0000;
 

@@ -324,7 +324,10 @@ impl SimulationSystem for Integrate {
 
 pub fn register(schedule: &mut Schedule) -> Result<()> {
     crate::movement::register_scene_hooks();
-    let domain = crate::config::simulation::movement().clock(CLOCK);
+    let domain = crate::engine::FixedDomain::from_movement_config(
+        CLOCK,
+        crate::config::simulation::movement(),
+    );
     register_dynamic(
         schedule,
         CollisionPublisherSpec {

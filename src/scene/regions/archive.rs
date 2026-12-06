@@ -237,13 +237,11 @@ impl<'de> Deserialize<'de> for WorldIndex {
         }
         let data = Directory::deserialize(deserializer)?;
         check_sector_size(data.sector_cells).map_err(serde::de::Error::custom)?;
-        // An omitted interest override inherits the project setting.
+        // An omitted interest override inherits the bundled project setting without disk I/O.
         let (visual_radius, prefetch_margin) = match (data.visual_radius, data.prefetch_margin) {
             (Some(radius), Some(margin)) => (radius, margin),
             (radius, margin) => {
-                let r = settings::Settings::load()
-                    .map_err(serde::de::Error::custom)?
-                    .regions;
+                let r = Regions::embedded();
                 (
                     radius.unwrap_or(r.visual_radius),
                     margin.unwrap_or(r.prefetch_margin),
@@ -488,7 +486,7 @@ impl WorldIndex {
                 regions[index].pack.clone_from(&key);
             }
         }
-        let policy = settings::Settings::load()?.regions;
+        let policy = Regions::load()?;
         let index = Self {
             format: 2,
             spatial_object_table: true,

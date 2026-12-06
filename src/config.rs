@@ -1,5 +1,6 @@
 //! Typed module defaults. Scene builders copy their resolved settings into the world.
-pub(crate) mod simulation;
+pub(crate) mod regions;
+pub mod simulation;
 use anyhow::{Context, Result, ensure};
 use serde::de::DeserializeOwned;
 use std::{fs, io::ErrorKind, path::Path};
@@ -67,11 +68,18 @@ pub(crate) fn module<T: DeserializeOwned>(name: &str, embedded: &str) -> Result<
     {
         return read(&parent.join("config"), name, embedded);
     }
-    read(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("config"),
-        name,
-        embedded,
-    )
+    let cwd_config = Path::new("config");
+    if cwd_config.is_dir() {
+        return read(cwd_config, name, embedded);
+    }
+    #[cfg(any(debug_assertions, test))]
+    {
+        let manifest_config = Path::new(env!("CARGO_MANIFEST_DIR")).join("config");
+        if manifest_config.is_dir() {
+            return read(&manifest_config, name, embedded);
+        }
+    }
+    serde_json::from_str(embedded).with_context(|| format!("parse embedded config/{name}"))
 }
 
 fn read<T: DeserializeOwned>(dir: &Path, name: &str, embedded: &str) -> Result<T> {

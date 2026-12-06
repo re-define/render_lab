@@ -44,7 +44,12 @@ impl Drop for PooledPage {
     }
 }
 impl PooledPage {
-    fn read(file: &mut File, permit: Arc<super::Permit>, len: usize) -> Result<Arc<Self>> {
+    fn read(
+        file: &mut File,
+        permit: Arc<super::Permit>,
+        len: usize,
+        expected_crc32: Option<u32>,
+    ) -> Result<Arc<Self>> {
         anyhow::ensure!(
             len <= super::PAGE_BYTES,
             "stream range exceeds a physical page"
@@ -61,7 +66,15 @@ impl PooledPage {
             len,
             permit,
         };
-        file.read_exact(&mut page.block.as_mut().unwrap().0[..len])?;
+        let slice = &mut page.block.as_mut().unwrap().0[..len];
+        file.read_exact(slice)?;
+        if let Some(expected) = expected_crc32 {
+            let actual = super::package::crc32(slice);
+            anyhow::ensure!(
+                actual == expected,
+                "corrupt streaming page payload (crc32 mismatch: expected {expected:#010x}, got {actual:#010x})"
+            );
+        }
         Ok(Arc::new(page))
     }
 }
@@ -102,7 +115,12 @@ impl Reader {
                 if cursor != Some(range.offset) {
                     file.seek(SeekFrom::Start(range.offset))?;
                 }
-                let upload = Upload::Host(PooledPage::read(file, permit.clone(), range.bytes)?);
+                let upload = Upload::Host(PooledPage::read(
+                    file,
+                    permit.clone(),
+                    range.bytes,
+                    range.crc32,
+                )?);
                 Ok(Staged { upload, permit })
             })();
             cursor = if result.is_ok() {

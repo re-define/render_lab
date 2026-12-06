@@ -205,10 +205,7 @@ fn old_directories_resolve_missing_interest_fields_and_preserve_authored_values(
     file.as_object_mut().unwrap().remove("visual_radius");
     file["prefetch_margin"] = 17.0.into();
     let index: WorldIndex = serde_json::from_value(file)?;
-    assert_eq!(
-        index.visual_radius,
-        settings::Settings::load()?.regions.visual_radius
-    );
+    assert_eq!(index.visual_radius, Regions::embedded().visual_radius);
     assert_eq!(index.prefetch_margin, 17.);
     Ok(())
 }

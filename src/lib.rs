@@ -1,7 +1,7 @@
 pub mod animation;
 pub mod assets;
 pub mod audio;
-pub(crate) mod config;
+pub mod config;
 pub mod console;
 #[cfg(test)]
 pub(crate) mod cpu_probe;

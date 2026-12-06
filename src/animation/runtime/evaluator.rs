@@ -341,7 +341,10 @@ pub fn register_pose_graph_actors(world: &World, schedule: &mut Schedule) -> Res
         });
     }
     schedule.add_fixed_system(
-        crate::config::simulation::movement().clock("uaf-pose-graph"),
+        crate::engine::FixedDomain::from_movement_config(
+            "uaf-pose-graph",
+            crate::config::simulation::movement(),
+        ),
         Arc::new(UafPoseGraphSystem { actors }),
     )?;
     Ok(())

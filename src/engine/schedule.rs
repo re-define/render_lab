@@ -424,6 +424,20 @@ pub struct FixedDomain {
     pub max_steps: u32,
 }
 
+impl FixedDomain {
+    /// Construct a fixed-rate clock from the movement simulation configuration.
+    pub(crate) fn from_movement_config(
+        name: &'static str,
+        cfg: crate::config::simulation::Movement,
+    ) -> Self {
+        Self {
+            name,
+            step: cfg.fixed_step(),
+            max_steps: cfg.max_fixed_steps,
+        }
+    }
+}
+
 type SystemFactory<B> = dyn Fn(&B) -> Arc<dyn System> + Send + Sync;
 
 /// Independently registered systems share one immutable membership binding per rebuild.

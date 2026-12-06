@@ -1,4 +1,5 @@
 use super::{Budget, StreamBudgetConfig};
+pub(crate) use crate::config::regions::{Regions, view_range};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::sync::LazyLock;
@@ -8,30 +9,6 @@ const BUILTIN: &str = include_str!("../../config/streaming.json");
 pub const VSM_PHYSICAL_SLOTS: usize = 128;
 pub(crate) static EMBEDDED: LazyLock<Settings> =
     LazyLock::new(|| serde_json::from_str(BUILTIN).expect("built-in streaming.json"));
-
-#[derive(Clone, Copy, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Regions {
-    pub visual_radius: f32,
-    pub prefetch_margin: f32,
-    pub actor_radius: f32,
-    pub prediction_seconds: f32,
-    pub detail_radius_fraction: f32,
-    pub activate_radius: f32,
-    pub retain_radius: f32,
-    pub max_pending_pages: usize,
-    #[serde(default = "default_visual_pending")]
-    pub visual_pending_sectors: usize,
-    #[serde(default = "default_cpu_staging")]
-    pub cpu_staging_mib: usize,
-    #[serde(default = "default_contact_prefetch")]
-    pub contact_prefetch_m: f32,
-    pub rows_per_tick: usize,
-    pub row_budget_ms: u64,
-    pub retry_ms: u64,
-    #[serde(default = "default_handoff_timeout_ms")]
-    pub handoff_timeout_ms: u64,
-}
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,20 +25,6 @@ pub(crate) struct Settings {
     pub cluster_pixel_error: f32,
 }
 
-const fn default_cpu_staging() -> usize {
-    96
-}
-const fn default_contact_prefetch() -> f32 {
-    24.
-}
-const fn default_visual_pending() -> usize {
-    8
-}
-
-const fn default_handoff_timeout_ms() -> u64 {
-    5_000
-}
-
 /// Transfers consume 64 KiB pages. Shadow updates consume GPU-rendered tiles.
 #[derive(Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -70,14 +33,6 @@ pub(crate) struct SharedLimits {
     pub copy_pages: usize,
     pub shadow_updates_per_view: u32,
     pub resident_mib: u64,
-}
-
-pub(crate) fn view_range(visual: f32, prefetch: f32) -> Result<()> {
-    ensure!(
-        visual.is_finite() && visual > 0. && prefetch >= 0. && visual + prefetch <= 2048.,
-        "invalid region view range"
-    );
-    Ok(())
 }
 
 impl Settings {
@@ -92,31 +47,7 @@ impl Settings {
             (1..=VSM_PHYSICAL_SLOTS as u32).contains(&self.vsm_updates),
             "VSM update budget must fit its physical pool"
         );
-        let r = self.regions;
-        view_range(r.visual_radius, r.prefetch_margin)?;
-        ensure!(
-            r.actor_radius.is_finite()
-                && r.actor_radius >= r.activate_radius
-                && r.actor_radius <= 1024.
-                && r.prediction_seconds.is_finite()
-                && r.prediction_seconds >= 0.
-                && (0.0..=1.0).contains(&r.detail_radius_fraction)
-                && r.activate_radius > 0.
-                && r.retain_radius >= r.activate_radius
-                && r.retain_radius <= 1024.,
-            "invalid region activation or retention radius"
-        );
-        ensure!(
-            r.max_pending_pages > 0
-                && (1..=1024).contains(&r.visual_pending_sectors)
-                && (1..=2048).contains(&r.cpu_staging_mib)
-                && (0.0..=1024.).contains(&r.contact_prefetch_m)
-                && r.rows_per_tick > 0
-                && r.row_budget_ms > 0
-                && r.retry_ms > 0
-                && (1..=300_000).contains(&r.handoff_timeout_ms),
-            "region I/O, row, time and retry budgets must be positive"
-        );
+        self.regions.validate()?;
         self.pages.validate()?;
         self.texture_pages.validate()?;
         self.cluster_pages.validate()?;

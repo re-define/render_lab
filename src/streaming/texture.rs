@@ -1,65 +1,12 @@
-//! Offline RGBA8 tile pyramid. The ECS texture holds the always-resident coarse image.
+//! Offline tile pyramid cooker and loader (RGBA8 / BC7 / BC5 metadata).
+//! The ECS texture holds the always-resident coarse mip tail.
 use crate::scene::Texture;
+pub use crate::scene::{TAIL, TILE, TexturePages, TileFormat};
 use anyhow::{Context, Result, ensure};
 use image::{RgbaImage, imageops};
-use serde::{Deserialize, Serialize};
-use std::{
-    io::Write,
-    path::{Path, PathBuf},
-};
+use std::{io::Write, path::Path};
 
-pub const TILE: u32 = 256;
-pub const TAIL: u32 = 64;
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TexturePages {
-    pub package: PathBuf,
-    pub extent: [u32; 2],
-    pub(crate) tail_mips: std::sync::Arc<[u8]>,
-}
 impl TexturePages {
-    pub fn levels(&self) -> impl Iterator<Item = [u32; 2]> {
-        std::iter::successors(Some(self.extent), |e| Some(e.map(|v| (v / 2).max(1))))
-            .take_while(|e| e[0].max(e[1]) > TAIL)
-    }
-    pub fn tile_count(&self) -> usize {
-        self.levels()
-            .map(|[w, h]| (w.div_ceil(TILE) * h.div_ceil(TILE)) as usize)
-            .sum()
-    }
-    pub fn tail_extent(&self) -> [u32; 2] {
-        self.levels()
-            .last()
-            .map_or(self.extent, |e| e.map(|v| (v / 2).max(1)))
-    }
-    fn mip_chain_bytes(base: [u32; 2], skip_base: bool) -> usize {
-        std::iter::successors(Some(base), |&[w, h]| {
-            (w != 1 || h != 1).then(|| [(w / 2).max(1), (h / 2).max(1)])
-        })
-        .skip(usize::from(skip_base))
-        .map(|[w, h]| (w * h * 4) as usize)
-        .sum()
-    }
-    pub(crate) fn validate_tail(&self, tail: &Texture) -> Result<()> {
-        ensure!(
-            self.extent.iter().all(|v| *v > 0 && *v <= 16384),
-            "invalid virtual extent"
-        );
-        ensure!(
-            self.levels().next().is_some(),
-            "virtual texture has no detail levels"
-        );
-        let [w, h] = self.tail_extent();
-        ensure!(
-            [w, h] == [tail.width, tail.height],
-            "invalid resident tail extent"
-        );
-        ensure!(
-            Self::mip_chain_bytes([w, h], true) == self.tail_mips.len(),
-            "invalid resident mip chain"
-        );
-        tail.validate()
-    }
     pub(crate) fn validate_package(&self, package: &super::Package) -> Result<()> {
         ensure!(
             package.parts.len() == self.tile_count(),
@@ -71,7 +18,7 @@ impl TexturePages {
             for y in (0..h).step_by(TILE as usize) {
                 for x in (0..w).step_by(TILE as usize) {
                     let part = parts.next().unwrap();
-                    let size = (TILE.min(w - x) * TILE.min(h - y) * 4) as usize;
+                    let size = self.format.tile_bytes(TILE.min(w - x), TILE.min(h - y));
                     ensure!(
                         part.levels.len() == 1 && part.levels[0].bytes == size,
                         "invalid tile payload in {}",
@@ -90,6 +37,7 @@ impl TexturePages {
         );
         let spec = Self {
             extent,
+            format: TileFormat::Rgba8,
             package: path.into(),
             tail_mips: Default::default(),
         };
@@ -159,6 +107,7 @@ impl TexturePages {
         tex.validate()?;
         let spec = Self {
             extent: [word(0), word(1)],
+            format: TileFormat::Rgba8,
             package: path.into(),
             tail_mips: bytes[end..].into(),
         };
@@ -191,6 +140,9 @@ mod tests {
         assert_eq!([tail.width, tail.height], [64, 16]);
         std::fs::remove_file(&path)?;
         assert_eq!(TexturePages::open(&path)?.0.rgba, tail.rgba);
+        assert_eq!(TileFormat::Rgba8.tile_bytes(256, 256), 256 * 256 * 4);
+        assert_eq!(TileFormat::Bc7.tile_bytes(256, 256), 64 * 64 * 16);
+        assert_eq!(TileFormat::Bc5.tile_bytes(131, 513), 33 * 129 * 16);
         Ok(())
     }
 }

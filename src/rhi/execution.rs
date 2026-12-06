@@ -34,6 +34,7 @@ pub struct FrameResidency {
     pub(crate) physical_pages: BTreeMap<Resource, Arc<Lease>>,
     pub(crate) upload_sources: BTreeMap<Resource, (Upload, Arc<CopyTicket>)>,
     pub(crate) roots: BTreeSet<Resource>,
+    pub(crate) root_bindings: BTreeMap<Resource, (u64, std::sync::Weak<()>)>,
     pub(crate) feedback: BTreeMap<Resource, FeedbackSink>,
     atlases: BTreeMap<Resource, Option<AtlasUpload>>,
 }
@@ -137,14 +138,15 @@ impl FrameResidency {
             }
             graph.pass("Upload streamed pages", Op::CopyImportedBuffers { copies });
         }
-        let mut roots: HashMap<*const u8, Resource> = HashMap::new();
+        let mut roots: HashMap<crate::streaming::RootId, Resource> = HashMap::new();
         let bindings = selection
             .bindings
             .iter()
             .map(|b| match b {
-                PageBinding::Root(data) => *roots.entry(data.as_ptr()).or_insert_with(|| {
+                PageBinding::Root { id, owner, data } => *roots.entry(*id).or_insert_with(|| {
                     let r = graph.resident_input("Pinned stream root", data.clone());
                     self.roots.insert(r);
+                    self.root_bindings.insert(r, (id.0, Arc::downgrade(owner)));
                     r
                 }),
                 PageBinding::Page(lease) => physical_page(self, graph, lease.clone()),

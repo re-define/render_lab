@@ -95,7 +95,12 @@ pub struct Capsule {
 }
 impl Default for Capsule {
     fn default() -> Self {
-        crate::config::simulation::physics().capsule()
+        let cfg = crate::config::simulation::physics();
+        Self {
+            radius: cfg.capsule_radius_m,
+            height: cfg.capsule_height_m,
+            mask: u32::MAX,
+        }
     }
 }
 impl Capsule {

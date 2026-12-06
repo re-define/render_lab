@@ -1,20 +1,17 @@
-//! Resolve project-wide simulation defaults once. Existing component saves retain their values.
-use crate::{
-    movement::character::MoverSettings,
-    physics::{Capsule, Spring},
-};
+//! Resolve project-wide simulation defaults once. Pure L0 POD types with zero upward module
+//! dependencies and thread-local test/runtime override scopes.
 use anyhow::{Result, ensure};
 use serde::Deserialize;
-use std::sync::LazyLock;
+use std::{cell::RefCell, sync::LazyLock, time::Duration};
 
 use super::Checked;
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Physics {
+pub struct Physics {
     pub gravity_m_s2: f32,
-    capsule_radius_m: f32,
-    capsule_height_m: f32,
+    pub capsule_radius_m: f32,
+    pub capsule_height_m: f32,
     pub limb_substep_hz: u16,
     pub limb_solver_iterations: u8,
     pub rotating_sweep_iterations: u16,
@@ -22,9 +19,9 @@ pub(crate) struct Physics {
     pub spring: SpringTuning,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct SpringTuning {
+pub struct SpringTuning {
     pub mass_kg: f32,
     pub stiffness_n_m: f32,
     pub damping_ns_m: f32,
@@ -33,34 +30,39 @@ pub(crate) struct SpringTuning {
 }
 
 impl SpringTuning {
-    pub fn plate(&self, rest_y: f32) -> Spring {
-        Spring {
-            rest_y,
-            velocity: 0.,
-            mass: self.mass_kg,
-            stiffness: self.stiffness_n_m,
-            damping: self.damping_ns_m,
-            min_travel: self.min_travel_m,
-            max_travel: self.max_travel_m,
-        }
+    fn validate(self) -> Result<()> {
+        ensure!(
+            self.mass_kg.is_finite()
+                && self.mass_kg > 0.
+                && self.stiffness_n_m.is_finite()
+                && self.stiffness_n_m >= 0.
+                && self.damping_ns_m.is_finite()
+                && self.damping_ns_m >= 0.
+                && self.min_travel_m.is_finite()
+                && self.max_travel_m.is_finite()
+                && self.min_travel_m <= 0.
+                && self.max_travel_m >= 0.
+                && self.min_travel_m <= self.max_travel_m,
+            "invalid spring tuning"
+        );
+        Ok(())
     }
 }
 
 impl Physics {
-    pub fn capsule(&self) -> Capsule {
-        Capsule {
-            radius: self.capsule_radius_m,
-            height: self.capsule_height_m,
-            mask: u32::MAX,
-        }
-    }
     fn validate(&self) -> Result<()> {
-        self.capsule().validate()?;
+        ensure!(
+            self.capsule_radius_m.is_finite()
+                && self.capsule_radius_m > 0.
+                && self.capsule_height_m.is_finite()
+                && self.capsule_height_m >= 2. * self.capsule_radius_m,
+            "invalid upright capsule tuning"
+        );
         ensure!(
             self.rotating_sweep_iterations > 0 && self.triangle_sweep_iterations > 0,
             "sweep iteration limits must be positive"
         );
-        self.spring.plate(0.).validate()?;
+        self.spring.validate()?;
         ensure!(
             self.gravity_m_s2.is_finite() && self.gravity_m_s2 > 0.,
             "gravity_m_s2 must be finite and positive"
@@ -73,18 +75,18 @@ impl Physics {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Movement {
-    fixed_step_hz: u16,
-    max_fixed_steps: u32,
+pub struct Movement {
+    pub fixed_step_hz: u16,
+    pub max_fixed_steps: u32,
     pub character_mass_kg: f32,
     pub jump_impulse_ns: f32,
-    max_step_m: f32,
-    traction: f32,
-    air_control: f32,
-    landing_friction: f32,
-    wall_friction: f32,
+    pub max_step_m: f32,
+    pub traction: f32,
+    pub air_control: f32,
+    pub landing_friction: f32,
+    pub wall_friction: f32,
     pub walkable_normal_y: f32,
     pub linear_wall_friction: f32,
     pub linear_support_friction: f32,
@@ -92,29 +94,25 @@ pub(crate) struct Movement {
 }
 
 impl Movement {
-    pub(crate) fn clock(&self, name: &'static str) -> crate::engine::FixedDomain {
-        crate::engine::FixedDomain {
-            name,
-            step: std::time::Duration::from_secs_f64(1. / f64::from(self.fixed_step_hz)),
-            max_steps: self.max_fixed_steps,
-        }
+    pub(crate) fn fixed_step(&self) -> Duration {
+        Duration::from_secs_f64(1. / f64::from(self.fixed_step_hz))
     }
-    pub fn mover(&self) -> MoverSettings {
-        MoverSettings {
-            max_step: self.max_step_m,
-            traction: self.traction,
-            air_control: self.air_control,
-            landing_friction: self.landing_friction,
-            wall_friction: self.wall_friction,
-            walkable_normal_y: self.walkable_normal_y,
-        }
-    }
+
     fn validate(&self) -> Result<()> {
         ensure!(
             self.fixed_step_hz > 0 && self.max_fixed_steps > 0,
             "movement fixed clock requires a positive frequency and step limit"
         );
-        self.mover().validate()?;
+        ensure!(
+            (0.0..=1.0).contains(&self.max_step_m)
+                && self.traction.is_finite()
+                && self.traction >= 0.
+                && (0.0..=1.0).contains(&self.air_control)
+                && (0.0..=2.0).contains(&self.landing_friction)
+                && (0.0..=2.0).contains(&self.wall_friction)
+                && (0.0..=1.0).contains(&self.walkable_normal_y),
+            "invalid character mover settings"
+        );
         ensure!(
             [self.linear_wall_friction, self.linear_support_friction]
                 .into_iter()
@@ -137,9 +135,9 @@ impl Movement {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Animation {
+pub struct Animation {
     pub simulation_lod_enabled: bool,
     pub full_distance_m: f32,
     pub medium_distance_m: f32,
@@ -167,6 +165,50 @@ impl Animation {
     }
 }
 
+/// Complete simulation configuration snapshot for explicit injection or scoped test overrides.
+#[derive(Clone, Copy, Debug)]
+pub struct SimulationConfig {
+    pub physics: Physics,
+    pub movement: Movement,
+    pub animation: Animation,
+}
+
+impl SimulationConfig {
+    pub fn current() -> Self {
+        Self {
+            physics: physics(),
+            movement: movement(),
+            animation: animation(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        self.physics.validate()?;
+        self.movement.validate()?;
+        self.animation.validate()?;
+        Ok(())
+    }
+}
+
+thread_local! {
+    static OVERRIDE: RefCell<Option<SimulationConfig>> = const { RefCell::new(None) };
+}
+
+/// Temporarily override simulation defaults on the current thread (useful for in-process tests
+/// without spawning child processes or mutating global `LazyLock` state).
+pub fn with_simulation_config<R>(cfg: SimulationConfig, f: impl FnOnce() -> R) -> Result<R> {
+    cfg.validate()?;
+    struct Reset(Option<SimulationConfig>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            OVERRIDE.with(|cell| *cell.borrow_mut() = self.0.take());
+        }
+    }
+    let prior = OVERRIDE.with(|cell| cell.borrow_mut().replace(cfg));
+    let _guard = Reset(prior);
+    Ok(f())
+}
+
 static PHYSICS: LazyLock<Checked<Physics>> = LazyLock::new(|| {
     Checked::load(
         "physics.json",
@@ -189,14 +231,14 @@ static ANIMATION: LazyLock<Checked<Animation>> = LazyLock::new(|| {
     )
 });
 
-pub(crate) fn physics() -> &'static Physics {
-    &PHYSICS.values
+pub(crate) fn physics() -> Physics {
+    OVERRIDE.with(|cell| cell.borrow().map_or(PHYSICS.values, |c| c.physics))
 }
-pub(crate) fn movement() -> &'static Movement {
-    &MOVEMENT.values
+pub(crate) fn movement() -> Movement {
+    OVERRIDE.with(|cell| cell.borrow().map_or(MOVEMENT.values, |c| c.movement))
 }
-pub(crate) fn animation() -> &'static Animation {
-    &ANIMATION.values
+pub(crate) fn animation() -> Animation {
+    OVERRIDE.with(|cell| cell.borrow().map_or(ANIMATION.values, |c| c.animation))
 }
 pub(crate) fn validate() -> Result<()> {
     if let Some(error) = PHYSICS
@@ -215,9 +257,30 @@ mod tests {
     use super::*;
     use crate::{
         animation::SimLodConfig,
-        movement::{character::CharacterBody, linear::LinearBody},
+        movement::{
+            character::{CharacterBody, MoverSettings},
+            linear::LinearBody,
+        },
     };
     use glam::Vec3;
+
+    #[test]
+    fn scoped_simulation_config_overrides_in_process_without_child_process() -> Result<()> {
+        let baseline = SimulationConfig::current();
+        let mut custom = baseline;
+        custom.physics.gravity_m_s2 = 3.71;
+        custom.movement.max_step_m = 0.42;
+        custom.animation.full_distance_m = 15.0;
+        custom.animation.medium_distance_m = 30.0;
+        with_simulation_config(custom, || {
+            assert_eq!(physics().gravity_m_s2, 3.71);
+            assert_eq!(MoverSettings::default().max_step, 0.42);
+            assert_eq!(LinearBody::default().acceleration, Vec3::NEG_Y * 3.71);
+            assert_eq!(SimLodConfig::default().full_distance, 15.0);
+        })?;
+        assert_eq!(physics().gravity_m_s2, baseline.physics.gravity_m_s2);
+        Ok(())
+    }
 
     #[test]
     fn module_overrides_reach_new_simulation_components_and_preserve_authored_values() -> Result<()>

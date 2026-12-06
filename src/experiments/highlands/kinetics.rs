@@ -66,7 +66,10 @@ pub(super) fn restore_components(w: &mut World) -> Result<()> {
 }
 
 pub(super) fn install(schedule: &mut Schedule) -> Result<()> {
-    let linear_domain = crate::config::simulation::movement().clock(LINEAR_CLOCK);
+    let linear_domain = crate::engine::FixedDomain::from_movement_config(
+        LINEAR_CLOCK,
+        crate::config::simulation::movement(),
+    );
     schedule.add_fixed_system(linear_domain, Arc::new(CascadeRecycler))?;
     schedule.add_fixed_system(
         crate::movement::character::control::clock(),

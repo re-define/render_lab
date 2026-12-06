@@ -24,8 +24,9 @@ mod components;
 mod geometry_assets;
 pub(crate) mod pool;
 pub mod regions;
-pub use crate::streaming::texture::TexturePages;
+mod texture;
 pub use geometry_assets::{GeometryAssets, LocalBounds};
+pub use texture::{TAIL, TILE, TexturePages, TileFormat};
 mod gi;
 mod material;
 pub use material::{

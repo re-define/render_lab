@@ -178,11 +178,15 @@ impl Backend {
             stats.stream_staging_bytes = stats.stream_native_staging_bytes;
             return;
         }
-        let mut roots = std::collections::HashSet::new();
+        let mut roots = std::collections::HashSet::<u64>::new();
         stats.stream_root_bytes = 0;
         for key in &self.stream_roots {
             if let Some(r) = self.resident.get(key) {
-                roots.insert(key.0);
+                let id = match *key {
+                    prepare::ResidentKey::Root(id, _) => id,
+                    prepare::ResidentKey::SharedPtr(ptr, _) => ptr as u64,
+                };
+                roots.insert(id);
                 stats.stream_root_bytes += r.buffer.allocation.allocated_bytes;
             }
         }
@@ -192,9 +196,15 @@ impl Backend {
                 initial: Some(data),
                 bytes,
             } = &graph.resources[r.0].1
-                && roots.insert(data.as_ptr() as usize)
             {
-                stats.stream_root_bytes += *bytes as u64;
+                let id = plan
+                    .residency
+                    .root_bindings
+                    .get(r)
+                    .map_or(data.as_ptr() as u64, |(id, _)| *id);
+                if roots.insert(id) {
+                    stats.stream_root_bytes += *bytes as u64;
+                }
             }
         }
         let mut host = std::collections::HashSet::new();

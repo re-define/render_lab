@@ -70,7 +70,7 @@ pub const fn pack_hlod_cell(dx: i32, dz: i32) -> f32 {
     debug_assert!(dx >= -2048 && dx < 2048 && dz >= -2048 && dz < 2048);
     (((dx + 2048) << 12) | ((dz + 2048) & 0xfff)) as f32
 }
-use crate::streaming::settings::{self, Regions};
+use crate::config::regions::{self as settings, Regions};
 
 pub fn cell_offset(cell: [i64; 2], origin: [i64; 2]) -> Vec3 {
     Vec3::new(
@@ -868,7 +868,7 @@ impl Residency {
             .chain(index.extra_prototypes.iter().map(|(&i, p)| (i, p)))
             .map(|(i, p)| Ok((i, contact_shape(&p.entity)?)))
             .collect::<Result<_>>()?;
-        let policy = settings::Settings::load()?.regions;
+        let policy = Regions::load()?;
         let files = index.clone();
         let jobs = io::Loader::new(move |batch, out| files.read_batch(batch, out))?;
         Ok(Some(Self {

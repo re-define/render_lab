@@ -203,6 +203,8 @@ pub struct StreamStats {
     /// Wall time from the first observed request for a unit/level to a binding selecting it.
     pub first_use_p95_ms: f64,
     pub deferred_units: usize,
+    /// Number of read batches deferred due to `DiskIoService` channel backpressure.
+    pub backpressure_drops: u64,
 }
 #[derive(Default)]
 pub(super) struct Metrics {

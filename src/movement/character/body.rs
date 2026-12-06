@@ -30,7 +30,15 @@ pub struct MoverSettings {
 
 impl Default for MoverSettings {
     fn default() -> Self {
-        crate::config::simulation::movement().mover()
+        let cfg = crate::config::simulation::movement();
+        Self {
+            max_step: cfg.max_step_m,
+            traction: cfg.traction,
+            air_control: cfg.air_control,
+            landing_friction: cfg.landing_friction,
+            wall_friction: cfg.wall_friction,
+            walkable_normal_y: cfg.walkable_normal_y,
+        }
     }
 }
 
@@ -123,7 +131,7 @@ impl CharacterBody {
             palm_impulse: 0.,
             capsule: Capsule::default(),
             crowd_separation: true,
-            settings: movement.mover(),
+            settings: MoverSettings::default(),
             previous_faces: Vec::new(),
             base_velocity: Vec3::ZERO,
         }

@@ -3,20 +3,67 @@ use anyhow::{Result, ensure};
 use std::{
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
+
+/// Monotonic identity for a pinned stream root buffer, avoiding raw `Arc::as_ptr()` keys
+/// and allowing zero-copy root re-ownership when rotating streaming pools.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RootId(pub u64);
+
+impl RootId {
+    pub fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+fn fresh_root_owner() -> Arc<()> {
+    Arc::new(())
+}
+
+/// Standard IEEE 802.3 CRC32 checksum for `.pages` read integrity verification.
+pub(crate) fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
 /// Level 0 is pinned. Other levels are immutable aligned file ranges, coarse to fine.
-#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Part {
     pub root: Arc<[u8]>,
+    #[serde(skip, default = "RootId::next")]
+    pub root_id: RootId,
+    #[serde(skip, default = "fresh_root_owner")]
+    pub root_owner: Arc<()>,
     pub levels: Vec<Level>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     inline: Vec<Option<usize>>,
 }
+
+impl PartialEq for Part {
+    fn eq(&self, other: &Self) -> bool {
+        self.root == other.root && self.levels == other.levels && self.inline == other.inline
+    }
+}
+impl Eq for Part {}
+
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Level {
     pub offset: u64,
     pub bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crc32: Option<u32>,
 }
 impl Part {
     pub(super) fn root_offset(&self, level: usize) -> Option<usize> {
@@ -33,7 +80,7 @@ pub struct Package {
     pub parts: Vec<Part>,
 }
 impl Package {
-    /// Give a new page pool distinct root owners so the backend can retire the previous pool.
+    /// Give a new page pool distinct root identities & retirement owners with zero byte copies.
     pub(crate) fn fresh_root_owners(&self) -> Self {
         Self {
             path: self.path.clone(),
@@ -42,7 +89,8 @@ impl Package {
                 .iter()
                 .cloned()
                 .map(|mut part| {
-                    part.root = std::sync::Arc::from(part.root.as_ref());
+                    part.root_id = RootId::next();
+                    part.root_owner = Arc::new(());
                     part
                 })
                 .collect(),
@@ -138,14 +186,17 @@ impl Package {
                     ranges.push(Level {
                         offset: 0,
                         bytes: bytes.len(),
+                        crc32: None,
                     });
                     root.extend(bytes);
                     continue;
                 }
                 inline.push(None);
+                let checksum = (bytes.len() <= PAGE_BYTES).then(|| crc32(&bytes));
                 ranges.push(Level {
                     offset,
                     bytes: bytes.len(),
+                    crc32: checksum,
                 });
                 out.write_all(&bytes)?;
                 offset += (bytes.len().div_ceil(PAGE_BYTES) * PAGE_BYTES) as u64;
@@ -154,6 +205,8 @@ impl Package {
             }
             manifest.push(Part {
                 root: root.into(),
+                root_id: RootId::next(),
+                root_owner: Arc::new(()),
                 levels: ranges,
                 inline,
             });
@@ -190,4 +243,31 @@ fn publish_immutable(file: tempfile::NamedTempFile, path: &Path) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fresh_root_owners_is_zero_copy_and_levels_record_crc32() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("crc.pages");
+        let root = vec![1u8; 64];
+        let fine = (0..1024u32).flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        let pkg = Package::cook(&path, vec![vec![root, fine.clone()]])?;
+        assert_eq!(pkg.parts[0].levels[0].crc32, Some(crc32(&fine)));
+
+        let rotated = pkg.fresh_root_owners();
+        assert!(
+            Arc::ptr_eq(&pkg.parts[0].root, &rotated.parts[0].root),
+            "fresh_root_owners must share root bytes without copying"
+        );
+        assert_ne!(pkg.parts[0].root_id, rotated.parts[0].root_id);
+        assert!(!Arc::ptr_eq(
+            &pkg.parts[0].root_owner,
+            &rotated.parts[0].root_owner
+        ));
+        Ok(())
+    }
 }

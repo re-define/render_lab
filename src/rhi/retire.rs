@@ -38,11 +38,7 @@ impl Backend {
 
     pub(super) fn prune_stream_pages(&mut self) {
         self.stream_roots.retain(|key| {
-            if self
-                .resident
-                .get(key)
-                .is_some_and(|r| r.source.strong_count() != 0)
-            {
+            if self.resident.get(key).is_some_and(|r| r.owner.is_alive()) {
                 true
             } else {
                 self.resident.remove(key);

@@ -3,7 +3,9 @@ pub use crate::rdg::AtlasMapping;
 use crate::render::{FrameGraph, Snapshot};
 use crate::{
     rdg::{ImportedBufferCopy, Op, Resource, TileCopy},
-    streaming::{Binding, Lease, PAGE_BYTES, PageBinding, Selection, StreamStats, Streamer},
+    streaming::{
+        Binding, Lease, PAGE_BYTES, PageBinding, RootId, Selection, StreamStats, Streamer,
+    },
 };
 use anyhow::Result;
 use std::{collections::HashMap, sync::Arc};
@@ -19,7 +21,7 @@ pub struct StreamView {
 pub(crate) struct SelectedStream {
     selection: Selection,
     uploads: usize,
-    roots: HashMap<*const u8, Resource>,
+    roots: HashMap<RootId, Resource>,
 }
 
 impl SelectedStream {
@@ -38,10 +40,9 @@ impl SelectedStream {
 
     fn page(&mut self, g: &mut FrameGraph, index: usize) -> Resource {
         match &self.selection.bindings[index] {
-            PageBinding::Root(data) => *self
-                .roots
-                .entry(data.as_ptr())
-                .or_insert_with(|| g.pinned_input("Pinned stream root", data.clone())),
+            PageBinding::Root { id, owner, data } => *self.roots.entry(*id).or_insert_with(|| {
+                g.pinned_input("Pinned stream root", *id, owner.clone(), data.clone())
+            }),
             PageBinding::Page(lease) => g.physical_page(lease.clone()),
         }
     }
@@ -100,9 +101,7 @@ impl FrameGraph {
         let (reserve_reads, reserve_copies) = if self.residency.stream_calls == 0 {
             let (vt_reads, vt_copies) = s.scene.texture_pages.pending_demand();
             if vt_reads > 0 || vt_copies > 0 {
-                static TURN: std::sync::atomic::AtomicUsize =
-                    std::sync::atomic::AtomicUsize::new(0);
-                let turn = TURN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let turn = stream.frame_index() as usize;
                 let fair = |total: usize, demand: usize| -> usize {
                     if demand == 0 || total == 0 {
                         0
@@ -199,9 +198,18 @@ impl FrameGraph {
             .insert(buffer, stream.feedback_sink(view_id.0));
     }
 
-    pub(crate) fn pinned_input(&mut self, name: &str, data: Arc<[u8]>) -> Resource {
+    pub(crate) fn pinned_input(
+        &mut self,
+        name: &str,
+        root_id: RootId,
+        owner: Arc<()>,
+        data: Arc<[u8]>,
+    ) -> Resource {
         let resource = self.resident_input(name, data);
         self.residency.roots.insert(resource);
+        self.residency
+            .root_bindings
+            .insert(resource, (root_id.0, Arc::downgrade(&owner)));
         resource
     }
 

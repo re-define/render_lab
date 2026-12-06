@@ -18,8 +18,30 @@ pub(super) struct UploadBytes {
     pub(super) buffers: BTreeMap<String, BufferPreparation>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) enum ResidentKey {
+    /// Monotonic root ID + buffer usage bits (decoupled from `Arc::as_ptr()`).
+    Root(u64, u32),
+    /// Non-streaming shared static buffer address + buffer usage bits.
+    SharedPtr(usize, u32),
+}
+
+pub(super) enum ResidentOwner {
+    Bytes(Weak<[u8]>),
+    Pool(Weak<()>),
+}
+
+impl ResidentOwner {
+    pub(super) fn is_alive(&self) -> bool {
+        match self {
+            Self::Bytes(w) => w.strong_count() != 0,
+            Self::Pool(w) => w.strong_count() != 0,
+        }
+    }
+}
+
 pub(super) struct ResidentBuffer {
-    pub(super) source: Weak<[u8]>,
+    pub(super) owner: ResidentOwner,
     pub(super) buffer: Arc<Buffer>,
 }
 
@@ -450,7 +472,7 @@ impl Backend {
         self.paged_assets
             .retain(|_, entry| entry.strong_count() > 0);
         self.resident
-            .retain(|_, resource| resource.source.strong_count() != 0);
+            .retain(|_, resource| resource.owner.is_alive());
         let frame_now = self.submitted_frames;
         for (&r, &key) in &graph.histories {
             if let Storage::Buffer { bytes, .. } = graph.resources[r.0].1
@@ -604,7 +626,7 @@ impl Backend {
                 match source {
                     #[cfg(lab_directstorage)]
                     crate::streaming::Upload::Direct(page) => {
-                        slot.resources[i] = match page.import(g.dev.handle()) {
+                        slot.resources[i] = match directstorage::import_page(page, g.dev.handle()) {
                             Ok(import) => Physical::External(import),
                             Err(e) => {
                                 lease.fail(crate::streaming::UploadFailure::Import(e.to_string()));
@@ -813,7 +835,19 @@ impl Backend {
                 else {
                     unreachable!()
                 };
-                let key = (source.as_ptr() as usize, usage.bits());
+                let (key, owner) = if let Some((root_id, pool_owner)) =
+                    plan.residency.root_bindings.get(&resource)
+                {
+                    (
+                        ResidentKey::Root(*root_id, usage.bits()),
+                        ResidentOwner::Pool(pool_owner.clone()),
+                    )
+                } else {
+                    (
+                        ResidentKey::SharedPtr(source.as_ptr() as usize, usage.bits()),
+                        ResidentOwner::Bytes(Arc::downgrade(source)),
+                    )
+                };
                 if plan.residency.roots.contains(&resource) {
                     self.stream_roots.insert(key);
                 }
@@ -829,7 +863,7 @@ impl Backend {
                         })?;
                         uploads.resident += source.len() as u64;
                         entry.insert(ResidentBuffer {
-                            source: Arc::downgrade(source),
+                            owner,
                             buffer: Arc::new(buffer),
                         })
                     }

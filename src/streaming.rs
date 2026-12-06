@@ -16,7 +16,7 @@ pub mod texture;
 
 use anyhow::{Context, Result, ensure};
 pub(crate) use disk::Upload;
-pub use package::{Level, Package, Part};
+pub use package::{Level, Package, Part, RootId};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -39,9 +39,7 @@ pub struct Budget {
 }
 impl Default for Budget {
     fn default() -> Self {
-        settings::Settings::load()
-            .unwrap_or(*settings::EMBEDDED)
-            .pages
+        settings::EMBEDDED.pages
     }
 }
 impl Budget {
@@ -76,9 +74,7 @@ fn default_cache_frames() -> u64 {
 
 impl Default for StreamBudgetConfig {
     fn default() -> Self {
-        crate::streaming::settings::Settings::load()
-            .unwrap_or(*crate::streaming::settings::EMBEDDED)
-            .cluster_pages
+        settings::EMBEDDED.cluster_pages
     }
 }
 
@@ -211,7 +207,11 @@ pub struct Binding {
     pub payload_words: usize,
 }
 pub(crate) enum PageBinding {
-    Root(Arc<[u8]>),
+    Root {
+        id: RootId,
+        owner: Arc<()>,
+        data: Arc<[u8]>,
+    },
     Page(Arc<Lease>),
 }
 
@@ -308,13 +308,18 @@ impl Streamer {
     ) -> Result<Self> {
         let mut sources = Vec::new();
         let mut parts = Vec::new();
-        let mut roots = std::collections::HashSet::<Arc<[u8]>>::new();
+        let mut roots = std::collections::HashMap::<Arc<[u8]>, (RootId, Arc<()>, Arc<[u8]>)>::new();
         for mut package in packages {
             for part in &mut package.parts {
-                if let Some(shared) = roots.get(&part.root) {
+                if let Some((id, owner, shared)) = roots.get(&part.root) {
+                    part.root_id = *id;
+                    part.root_owner = owner.clone();
                     part.root = shared.clone();
                 } else {
-                    roots.insert(part.root.clone());
+                    roots.insert(
+                        part.root.clone(),
+                        (part.root_id, part.root_owner.clone(), part.root.clone()),
+                    );
                 }
             }
             let file = Arc::new(disk::Source::new(parts.len(), package.path));
@@ -362,6 +367,10 @@ impl Streamer {
             last_error: None,
         })
     }
+    pub(crate) fn frame_index(&self) -> u64 {
+        self.frame
+    }
+
     /// Change the shader-visible unit directory in place. Old frame graphs own their feedback
     /// epoch and leases. Reads completing after the change resolve by immutable package ID.
     pub(crate) fn replace_refinements(
@@ -390,12 +399,14 @@ impl Streamer {
         let mut sources = Vec::with_capacity(count);
         let mut rows = BTreeMap::new();
         let mut next_io = self.next_io;
-        let mut roots = std::collections::HashSet::<Arc<[u8]>>::new();
+        let mut roots = std::collections::HashMap::<Arc<[u8]>, (RootId, Arc<()>, Arc<[u8]>)>::new();
         for &(package, base) in packages {
             if let Some(base) = base {
                 for old in base..base + package.parts.len() {
                     let part = self.parts[old].as_ref().unwrap();
-                    roots.insert(part.root.clone());
+                    roots.entry(part.root.clone()).or_insert_with(|| {
+                        (part.root_id, part.root_owner.clone(), part.root.clone())
+                    });
                     rows.insert(old, parts.len());
                     parts.push(Some(part.clone()));
                     sources.push(self.sources[old].clone());
@@ -406,10 +417,15 @@ impl Streamer {
                     .checked_add(package.parts.len())
                     .context("stream source identifier overflow")?;
                 for (i, mut part) in package.parts.iter().cloned().enumerate() {
-                    if let Some(root) = roots.get(&part.root) {
+                    if let Some((id, owner, root)) = roots.get(&part.root) {
+                        part.root_id = *id;
+                        part.root_owner = owner.clone();
                         part.root = root.clone();
                     } else {
-                        roots.insert(part.root.clone());
+                        roots.insert(
+                            part.root.clone(),
+                            (part.root_id, part.root_owner.clone(), part.root.clone()),
+                        );
                     }
                     parts.push(Some(part));
                     sources.push((file.clone(), file.first + i));
@@ -709,9 +725,13 @@ impl Streamer {
             let (i, l, n) = k;
             let level = self.parts[i].as_ref().unwrap().levels[l - 1];
             let start = n * PAGE_BYTES;
+            let bytes = (level.bytes - start).min(PAGE_BYTES);
             let range = Level {
                 offset: level.offset + start as u64,
-                bytes: (level.bytes - start).min(PAGE_BYTES),
+                bytes,
+                crc32: (start == 0 && bytes == level.bytes)
+                    .then_some(level.crc32)
+                    .flatten(),
             };
             jobs.push((
                 k,
@@ -732,18 +752,22 @@ impl Streamer {
                     (file.clone(), ((*io, key.1, key.2), range, adapter, permit))
                 })
                 .collect();
-            if self
-                .jobs
-                .try_send(disk::DiskBatch {
-                    jobs: batch,
-                    reply: self.reply.clone(),
-                    cancel: self.cancelled.clone(),
-                })
-                .is_ok()
-            {
-                for (k, n) in submitted {
-                    self.pending.insert(k);
-                    self.metrics.read(k, n);
+            match self.jobs.try_send(disk::DiskBatch {
+                jobs: batch,
+                reply: self.reply.clone(),
+                cancel: self.cancelled.clone(),
+            }) {
+                Ok(()) => {
+                    for (k, n) in submitted {
+                        self.pending.insert(k);
+                        self.metrics.read(k, n);
+                    }
+                }
+                Err(mpsc::TrySendError::Full(_)) => {
+                    self.metrics.stats.backpressure_drops += 1;
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    self.last_error = Some("page I/O worker disconnected".into());
                 }
             }
         }
@@ -809,7 +833,11 @@ impl Streamer {
                 }
             }
             if p.root_offset(selected).is_some() {
-                bindings.push(PageBinding::Root(p.root.clone()));
+                bindings.push(PageBinding::Root {
+                    id: p.root_id,
+                    owner: p.root_owner.clone(),
+                    data: p.root.clone(),
+                });
             } else {
                 for j in 0..p.levels[selected - 1].bytes.div_ceil(PAGE_BYTES) {
                     bindings.push(PageBinding::Page(

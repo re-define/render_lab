@@ -60,7 +60,16 @@ impl Default for Spring {
 
 impl Spring {
     pub fn new(rest_y: f32) -> Self {
-        crate::config::simulation::physics().spring.plate(rest_y)
+        let s = crate::config::simulation::physics().spring;
+        Self {
+            rest_y,
+            velocity: 0.,
+            mass: s.mass_kg,
+            stiffness: s.stiffness_n_m,
+            damping: s.damping_ns_m,
+            min_travel: s.min_travel_m,
+            max_travel: s.max_travel_m,
+        }
     }
 
     pub fn validate(self) -> Result<()> {

@@ -141,7 +141,7 @@ impl SimulationSystem for Drive {
 }
 /// Default fixed domain for the planar producer, its mover, and consumers of the result.
 pub fn clock() -> FixedDomain {
-    crate::config::simulation::movement().clock(CONTROL)
+    crate::engine::FixedDomain::from_movement_config(CONTROL, crate::config::simulation::movement())
 }
 
 pub fn install(world: &World, schedule: &mut Schedule, domain: FixedDomain) -> Result<()> {

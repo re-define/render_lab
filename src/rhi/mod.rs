@@ -3,6 +3,8 @@
 mod allocator;
 mod clusters;
 mod device;
+#[cfg(lab_directstorage)]
+mod directstorage;
 mod driver_profile;
 mod execution;
 mod frame;
@@ -42,7 +44,7 @@ use memory::Class;
 pub use memory::{AllocationActivity, ManagedMemory, MemoryBreakdown};
 use pipeline::Pipeline;
 pub(crate) use pipeline::PipelineLibrary;
-use prepare::ResidentBuffer;
+use prepare::{ResidentBuffer, ResidentKey};
 use purposes::Purpose;
 pub use purposes::PurposeMemory;
 use record::Recorder;
@@ -61,7 +63,7 @@ use vulkanalia::prelude::v1_4::*;
 
 enum Physical {
     #[cfg(lab_directstorage)]
-    External(crate::streaming::directstorage::Imported),
+    External(directstorage::Imported),
     Vacant,
     Buffer(Buffer),
     SharedBuffer(Arc<Buffer>),
@@ -157,14 +159,14 @@ pub struct Backend {
     pipes: HashMap<(Shader, usize), Arc<Pipeline>>,
     page_retirement: Arc<std::sync::mpsc::Sender<(u64, usize)>>,
     retired_pages: std::sync::mpsc::Receiver<(u64, usize)>,
-    stream_roots: BTreeSet<(usize, u32)>,
+    stream_roots: BTreeSet<ResidentKey>,
     stream_pages: stream_pool::ResidentPages,
     compaction: stream_pool::Compaction,
     stream_pool: stream_pool::StreamPagePool,
     staging: ring_staging::RingStaging,
     transient_heaps: transient_heap::TransientHeapPool,
     standby_submissions: u64,
-    resident: HashMap<(usize, u32), ResidentBuffer>,
+    resident: HashMap<ResidentKey, ResidentBuffer>,
     paged_assets: HashMap<(usize, u32), Weak<Buffer>>,
     static_blas: ray::StaticCache,
     histories: HistoryBuffers,
