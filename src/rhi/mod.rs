@@ -4,6 +4,7 @@ mod allocator;
 mod clusters;
 mod device;
 mod driver_profile;
+mod execution;
 mod frame;
 mod heap;
 mod live_trace;
@@ -28,6 +29,8 @@ mod transient;
 mod transient_buffer_tests;
 mod transient_heap;
 
+pub use crate::rdg::PipelineWarmup;
+pub use execution::{FrameResidency, FrameSubmission};
 pub use frame::{
     AllocationInfo, Frame, FrameCounters, FrameMemory, FrameProfile, PassReport,
     PassResourceReport, ResourcePreparationProfile, ResourceReport,
@@ -39,7 +42,6 @@ use memory::Class;
 pub use memory::{AllocationActivity, ManagedMemory, MemoryBreakdown};
 use pipeline::Pipeline;
 pub(crate) use pipeline::PipelineLibrary;
-pub use pipeline::PipelineWarmup;
 use prepare::ResidentBuffer;
 use purposes::Purpose;
 pub use purposes::PurposeMemory;
@@ -47,7 +49,6 @@ use record::Recorder;
 use slot::FrameSlot;
 
 use crate::rdg::*;
-use crate::render::FramePlan;
 use anyhow::{Context, Result, ensure};
 use device::{Buffer, Gpu, Image};
 use rayon::prelude::*;
@@ -124,7 +125,16 @@ pub struct RayCapabilities {
     pub clusters: bool,
 }
 
-type HistoryBuffers = HashMap<(u64, usize, [u32; 2]), Arc<Buffer>>;
+struct HistoryEntry {
+    buffer: Arc<Buffer>,
+    last_used_frame: u64,
+}
+
+/// Retain inactive GPU history buffers across this many submissions so multi-view alternation
+/// and single-frame skipped passes do not destroy warm temporal state.
+pub(super) const HISTORY_GRACE_FRAMES: u64 = 4;
+
+type HistoryBuffers = HashMap<(u64, usize, [u32; 2]), HistoryEntry>;
 
 pub(crate) fn device_lost(e: &anyhow::Error) -> bool {
     e.downcast_ref::<vk::ErrorCode>() == Some(&vk::ErrorCode::DEVICE_LOST)
@@ -163,7 +173,7 @@ pub struct Backend {
 }
 
 struct Submitted {
-    plan: FramePlan,
+    plan: FrameSubmission,
     slot: usize,
     output: Resource,
     retire: Vec<u64>,
@@ -262,14 +272,14 @@ impl Backend {
         self.gpu.allocator.lock().unwrap().stats.set_budget(limit)
     }
 
-    pub fn execute(&mut self, plan: FramePlan, tasks: &rayon::ThreadPool) -> Result<Frame> {
+    pub fn execute(&mut self, plan: FrameSubmission, tasks: &rayon::ThreadPool) -> Result<Frame> {
         self.execute_to(plan, tasks, None)
     }
 
     /// Compile the exact live shader/layout combinations of a plan without submitting GPU work.
     pub fn prewarm_plan(
         &self,
-        plan: &FramePlan,
+        plan: &FrameSubmission,
         tasks: &rayon::ThreadPool,
     ) -> Result<PipelineWarmup> {
         self.pipelines.warm_plan(plan, tasks)
@@ -277,7 +287,7 @@ impl Backend {
 
     pub(crate) fn execute_to(
         &mut self,
-        plan: FramePlan,
+        plan: FrameSubmission,
         tasks: &rayon::ThreadPool,
         window: Option<isize>,
     ) -> Result<Frame> {
@@ -295,7 +305,7 @@ impl Backend {
 
     pub(crate) fn enqueue(
         &mut self,
-        plan: FramePlan,
+        plan: FrameSubmission,
         tasks: &rayon::ThreadPool,
         window: impl Into<Option<isize>>,
     ) -> Result<Option<Frame>> {
@@ -370,7 +380,7 @@ impl Backend {
 
     fn submit_frame(
         &mut self,
-        mut plan: FramePlan,
+        mut plan: FrameSubmission,
         tasks: &rayon::ThreadPool,
         window: Option<isize>,
         index: usize,
@@ -587,10 +597,10 @@ impl Backend {
             render_queue_ms: elapsed(stamp.snapshot_ready.zip(stamp.render_dequeued)),
             rhi_queue_ms: elapsed(stamp.plan_ready.map(|t| (t, frame_start))),
             tick_to_present_request_ms: stamp.tick_started.filter(|_| image.is_some()).map(ms),
-            main_ms: plan.main_ms,
-            extract_ms: plan.extract_ms,
-            build_stages_us: std::mem::take(&mut plan.build_stages_us),
-            build_ms: plan.build_ms,
+            main_ms: plan.telemetry.main_ms,
+            extract_ms: plan.telemetry.extract_ms,
+            build_stages_us: std::mem::take(&mut plan.telemetry.build_stages_us),
+            build_ms: plan.telemetry.build_ms,
             compile_ms: plan.compile_ms,
             rdg_template_hit: plan.template_hit,
             rdg_template_miss:plan.commands.template_miss.take(),
@@ -627,23 +637,23 @@ impl Backend {
             tile_atlas_binding_bytes: tile_allocation,
             resident_upload_bytes: uploads.resident,
             atlas_upload_bytes: uploads.atlas,
-            atlas_revision: plan.atlas_build.0,
-            atlas_version_repack_bytes: plan.atlas_build.1,
+            atlas_revision: plan.telemetry.atlas_build.0,
+            atlas_version_repack_bytes: plan.telemetry.atlas_build.1,
             transient_reuse_bytes: reuse.saved_bytes,
             dynamic_upload_bytes: uploads.dynamic,
             scene_table_upload_bytes: uploads.tables,
             skin_pose_upload_bytes: uploads.skin_poses,
-            geometry_instance_visits: plan.instance_visits,
-            region_model_rows: plan.region_model_rows,
-            shadow_proxy_pages: plan.shadow_proxy_pages,
-            extraction_full_rebuild: plan.extraction.full_rebuild,
-            updated_transforms: plan.extraction.transforms_updated,
-            updated_palettes: plan.extraction.palettes_updated,
-            pose_blocks_read: plan.extraction.pose_blocks_read,
-            pose_locals_read: plan.extraction.pose_locals_read,
-            palette_joints_examined: plan.extraction.palette_joints_examined,
-            extracted_entities: plan.extraction.entities_visited,
-            updated_instances: plan.extraction.instances_updated,
+            geometry_instance_visits: plan.telemetry.instance_visits,
+            region_model_rows: plan.telemetry.region_model_rows,
+            shadow_proxy_pages: plan.telemetry.shadow_proxy_pages,
+            extraction_full_rebuild: plan.telemetry.extraction.full_rebuild,
+            updated_transforms: plan.telemetry.extraction.transforms_updated,
+            updated_palettes: plan.telemetry.extraction.palettes_updated,
+            pose_blocks_read: plan.telemetry.extraction.pose_blocks_read,
+            pose_locals_read: plan.telemetry.extraction.pose_locals_read,
+            palette_joints_examined: plan.telemetry.extraction.palette_joints_examined,
+            extracted_entities: plan.telemetry.extraction.entities_visited,
+            updated_instances: plan.telemetry.extraction.instances_updated,
             acceleration_builds: slot
                 .resources
                 .iter()

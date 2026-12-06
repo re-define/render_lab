@@ -10,12 +10,6 @@ struct PipelineSlot {
     init: Mutex<()>,
 }
 
-#[derive(Clone, Copy, Default)]
-pub struct PipelineWarmup {
-    pub created: usize,
-    pub elapsed_ms: f64,
-}
-
 /// Device-local pipelines may be created while the RHI retires or records a previous frame.
 pub(crate) struct PipelineLibrary {
     gpu: Arc<Gpu>,
@@ -58,13 +52,21 @@ impl PipelineLibrary {
     ) -> Result<PipelineWarmup> {
         let variants = shaders
             .iter()
-            .map(|&shader| Ok((shader, shader.reflected_binding_count()?)))
+            .copied()
+            .filter(|shader| match shader {
+                Shader::RayTracing(..) => self.gpu.ray_caps.pipeline,
+                Shader::ClusterShadows(..) | Shader::ClusterRays(..) => {
+                    self.gpu.ray_caps.pipeline && self.gpu.ray_caps.clusters
+                }
+                Shader::Compute(..) | Shader::Mesh(..) => true,
+            })
+            .map(|shader| Ok((shader, shader.reflected_binding_count()?)))
             .collect::<Result<Vec<_>>>()?;
         self.warm(variants.into_iter(), pool)
     }
     pub(crate) fn warm_plan(
         &self,
-        plan: &FramePlan,
+        plan: &FrameSubmission,
         pool: &rayon::ThreadPool,
     ) -> Result<PipelineWarmup> {
         if !self.gpu.ray_caps.inline {

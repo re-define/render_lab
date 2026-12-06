@@ -25,6 +25,14 @@ pub struct RaySceneRequest {
 pub trait AccelAlgorithm: RenderAlgorithm {
     fn traversal(&self) -> Traversal;
     fn build_ray_scene(&self, g: &mut FrameGraph, request: &RaySceneRequest) -> Result<RayScene>;
+    fn build_material_hits(
+        &self,
+        g: &mut FrameGraph,
+        occluders: &RayScene,
+        request: &RaySceneRequest,
+    ) -> Result<RayScene> {
+        occluders.material_hits(g, self.traversal(), request.rigid_bvh.clone())
+    }
 }
 
 /// Hardware ray-tracing pipeline acceleration builder (`VK_KHR_ray_tracing_pipeline` + optional CLAS).

@@ -237,6 +237,7 @@ pub(crate) fn store_singular_rest(w: &mut World, id: Id, t: [f32; 3], r: [f32; 4
 
 /// Binds clips that address the same instance. The first clip starts at time zero.
 pub fn attach(w: &mut World, clips: &[Id]) -> Result<Id> {
+    register_scene_hooks();
     let &first = clips
         .first()
         .context("animation player needs at least one clip")?;
@@ -603,6 +604,7 @@ impl SimulationSystem for Players {
 }
 
 pub(crate) fn register(w: &World, schedule: &mut Schedule) -> Result<()> {
+    register_scene_hooks();
     if w.can_spawn_component(PLAYER) {
         use SimulationData::{ClipTracks, Component, Hierarchy, LocalTransformsById};
         let mut reads = vec![
@@ -628,7 +630,18 @@ pub(crate) fn register(w: &World, schedule: &mut Schedule) -> Result<()> {
     morph::register(w, schedule)
 }
 
+/// Register animation playback floating-origin and prefab hooks with `scene::hooks` (once per process).
+pub fn register_scene_hooks() {
+    static REGISTERED: std::sync::Once = std::sync::Once::new();
+    REGISTERED.call_once(|| {
+        crate::scene::hooks::register_default_world_rebase(rebase);
+        crate::scene::hooks::register_default_placement_rebase(rebase_placement_player);
+        crate::scene::hooks::register_default_prefab_references(remap_entity_references);
+    });
+}
+
 pub(crate) fn restore(w: &mut World) -> Result<()> {
+    register_scene_hooks();
     w.hydrate_components::<Binding>(BINDING)?;
     w.hydrate_components::<Player>(PLAYER)?;
     w.hydrate_components::<Vec<f32>>(WEIGHTS)?;

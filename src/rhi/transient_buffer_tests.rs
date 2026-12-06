@@ -1,11 +1,10 @@
 use super::*;
-use crate::render::FrameGraph;
 
 const ORIGINAL: usize = (256 << 10) + 4096;
 const SMALLER: usize = (256 << 10) + 16;
 
-fn probe(bytes: usize, append: bool, initial: &Arc<[u8]>, stamp: u32) -> Result<FramePlan> {
-    let mut graph = FrameGraph::new([4, 1]);
+fn probe(bytes: usize, append: bool, initial: &Arc<[u8]>, stamp: u32) -> Result<FrameSubmission> {
+    let mut graph = Graph::new([4, 1]);
     let data = if append {
         graph.append_list("variable", bytes - 16)
     } else {
@@ -44,15 +43,13 @@ fn probe(bytes: usize, append: bool, initial: &Arc<[u8]>, stamp: u32) -> Result<
             groups: [1; 3],
         },
     );
-    graph.set_output(output);
-    graph.compile()
+    FrameSubmission::from_graph(graph, FrameResidency::default(), output)
 }
 
-fn without_buffer(stamp: u32) -> Result<FramePlan> {
-    let mut graph = FrameGraph::new([4, 1]);
+fn without_buffer(stamp: u32) -> Result<FrameSubmission> {
+    let mut graph = Graph::new([4, 1]);
     let output = graph.input("probe", stamp.to_ne_bytes().repeat(4));
-    graph.set_output(output);
-    graph.compile()
+    FrameSubmission::from_graph(graph, FrameResidency::default(), output)
 }
 
 fn read_words(backend: &mut Backend) -> Result<[u32; 4]> {

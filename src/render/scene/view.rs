@@ -270,9 +270,24 @@ fn joint_palette(w: &World, e: &Entity, transforms: &BTreeMap<Id, Mat4>) -> Opti
                 .collect::<Vec<_>>()
         })
 }
+/// Stable identifier for an active render viewport within a world.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ViewId(pub u32);
+
+impl ViewId {
+    pub const PRIMARY: Self = Self(0);
+    pub const SECONDARY: Self = Self(1);
+}
+
 pub struct Snapshot {
     pub selected: Option<Id>,
     pub region_origin: [i64; 2],
+    pub view_id: ViewId,
+    pub world_epoch: u64,
+    /// Simulation frame delta time in seconds (`0.0` when paused).
+    pub delta_time: f32,
+    /// Monotonic world/engine elapsed time in seconds.
+    pub world_time: f64,
     pub(crate) stream_limits: crate::streaming::settings::SharedLimits,
     pub(crate) secondary_view: bool,
     pub(crate) stream_adapter: Option<[u8; 8]>,
@@ -317,6 +332,10 @@ impl Snapshot {
     pub fn for_camera(&self, camera: Camera, extent: [u32; 2]) -> Self {
         Self {
             region_origin: self.region_origin,
+            view_id: ViewId::SECONDARY,
+            world_epoch: self.world_epoch,
+            delta_time: self.delta_time,
+            world_time: self.world_time,
             secondary_view: true,
             selected: None,
             stream_limits: self.stream_limits,

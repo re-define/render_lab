@@ -345,13 +345,13 @@ fn run_render(
                 )?;
                 plan.stamp = frame.stamp;
                 // Include finalizing skin batches, output validation and view products in build time.
-                plan.build_ms =
+                plan.telemetry.build_ms =
                     (started.elapsed().as_secs_f64() * 1000. - plan.commands.compile_ms).max(0.);
                 plan.pipeline_warmup = Some(pipelines.warm_plan(&plan, &shared.pool)?);
                 plan.stamp.plan_ready = Some(Instant::now());
-                plan.main_ms = frame.main_ms;
-                plan.extract_ms = if secondary { 0. } else { frame.extract_ms };
-                plan.extraction = snapshot.scene.stats;
+                plan.telemetry.main_ms = frame.main_ms;
+                plan.telemetry.extract_ms = if secondary { 0. } else { frame.extract_ms };
+                plan.telemetry.extraction = snapshot.scene.stats;
                 Ok::<_, anyhow::Error>(plan)
             });
             match result {

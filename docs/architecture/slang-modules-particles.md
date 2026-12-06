@@ -36,7 +36,7 @@ shaders/
 
 ## 2. 全模块 RDG 友好算法接口化
 
-为方便在不同 GI、阴影、直接光、降噪、后处理、粒子与几何算法之间自由切换而不破坏 RDG 依赖跟踪，所有子系统均通过统一基础契约 [`RenderAlgorithm`](../../src/render/pipeline/modules.rs) 暴露元数据（`AlgorithmMeta`）和管线预热入口（`prewarm_shaders`），并通过挂载于 [`FrameGraph`](../../src/render/pipeline/frame_graph.rs) 的类型安全黑板 [`FrameBlackboard`](../../src/render/pipeline/modules.rs) 交换 RDG `Resource` 句柄：
+为方便在不同 GI、阴影、直接光、降噪、后处理、粒子与几何算法之间自由切换而不破坏 RDG 依赖跟踪，所有子系统均通过统一基础契约 [`RenderAlgorithm`](../../src/render/pipeline/modules.rs) 暴露元数据（`AlgorithmMeta`）和管线预热入口（`prewarm_shaders`），由各渲染器（`VisibilityRenderer`、`LightStack`、`ComposedRenderer`）独立持有 `PipelineModules`（零全局有状态单例），并通过统一帧骨架 `build_frame_with_staged_modules` 与挂载于 [`FrameGraph`](../../src/render/pipeline/frame_graph.rs) 的类型安全黑板 [`FrameBlackboard`](../../src/render/pipeline/modules.rs) 交换 RDG `Resource` 句柄：
 
 ```mermaid
 flowchart LR
@@ -53,17 +53,17 @@ flowchart LR
 
 | 渲染模块 | 核心 Trait 接口 | 内建具体算法实现 | 源码位置 |
 | --- | --- | --- | --- |
-| 通用帧总线与装配 | `RenderAlgorithm`, `FrameBlackboard`, `PipelineModules` | 强类型 RDG 槽位（`VisibilitySlot`、`DepthSlot`、`MotionSlot`、`HdrColorSlot`、`DisplayColorSlot`、`ParticleStatsSlot`） | [modules.rs](../../src/render/pipeline/modules.rs) |
+| 通用帧总线与装配 | `RenderAlgorithm`, `FrameBlackboard`, `PipelineModules`, `ViewId` | 强类型 RDG 槽位（`VisibilitySlot`、`DepthSlot`、`MotionSlot`、`HdrColorSlot`、`DisplayColorSlot`、`ParticleStatsSlot`）与 `BackdropSlot` | [modules.rs](../../src/render/pipeline/modules.rs) |
 | 几何前端 | `GeometryAlgorithm` | `OrdinaryMeshGeometry`, `ClusterLodGeometry` | [geometry/interface.rs](../../src/render/geometry/interface.rs) |
-| 光追加速结构 | `AccelAlgorithm` | `HardwareRayPipelineAccel`, `InlineRayQueryAccel`, `SoftwareBvhAccel` | [accel/interface.rs](../../src/render/accel/interface.rs) |
+| 光追加速结构 | `AccelAlgorithm`（`build_ray_scene` + `build_material_hits`） | `HardwareRayPipelineAccel`, `InlineRayQueryAccel`, `SoftwareBvhAccel` | [accel/interface.rs](../../src/render/accel/interface.rs) |
 | 材质着色 | `MaterialAlgorithm` | `VisibilityBinMaterialShading` | [material/interface.rs](../../src/render/material/interface.rs) |
 | 阴影 | `ShadowAlgorithm` | `RegionalVsmShadowAlgorithm`, `SkinnedVsmShadowAlgorithm`, `NullShadowAlgorithm` | [shadows/interface.rs](../../src/render/lighting/shadows/interface.rs) |
-| 直接光 | `DirectLightAlgorithm` | `DisabledDirectAlgorithm`（及 `LightStack` / ReSTIR DI 扩展接入） | [lighting/direct.rs](../../src/render/lighting/direct.rs) |
+| 直接光 | `DirectLightAlgorithm` | `RestirDirectAlgorithm`（核心 ReSTIR DI 运行时）、`DisabledDirectAlgorithm` | [lighting/direct.rs](../../src/render/lighting/direct.rs) · [lighting/restir.rs](../../src/render/lighting/restir.rs) |
 | 全局光照 (GI) | `GlobalIlluminationAlgorithm` | `Gi12ScreenProbeGi`（Single / Multi / Uncached）, `DisabledGi` | [lighting/diffuse_gi.rs](../../src/render/lighting/diffuse_gi.rs) |
 | 降噪 | `DenoiserAlgorithm` | `SvgfDenoiser`, `SpatialAtrousDenoiser`, `PassthroughDenoiser` | [lighting/denoise.rs](../../src/render/lighting/denoise.rs) |
-| 环境光 / IBL | `EnvironmentAlgorithm` | `BakedIblEnvironment`, `DisabledEnvironment` | [lighting/ibl.rs](../../src/render/lighting/ibl.rs) |
-| 后处理与色调映射 | `PostProcessAlgorithm`, `ToneMapAlgorithm` | `TaaPostAlgorithm`, `DlssPostAlgorithm`, `PassthroughPostAlgorithm`, `AcesToneMapAlgorithm` | [post.rs](../../src/render/post.rs) |
-| 场景特效与粒子 | `EffectAlgorithm`, `ParticleAlgorithm` | `GpuComputeParticleAlgorithm`, `NullParticleAlgorithm`, `ParticleEffectAdapter`, `ShadowEffectAdapter` | [particles.rs](../../src/render/particles.rs) |
+| 环境光 / IBL | `EnvironmentAlgorithm` | `BakedIblEnvironment`（已接入 `ibl::open_producer`）, `DisabledEnvironment` | [lighting/ibl.rs](../../src/render/lighting/ibl.rs) |
+| 后处理与色调映射 | `PostProcessAlgorithm`（含 `supports_upscaling` 校验）, `ToneMapAlgorithm` | `TaaPostAlgorithm`, `DlssPostAlgorithm`, `PassthroughPostAlgorithm`, `AcesToneMapAlgorithm` | [post.rs](../../src/render/post.rs) |
+| 场景特效与粒子 | `EffectAlgorithm`, `ParticleAlgorithm` | `GpuComputeParticleAlgorithm`（按 `(world_epoch, ViewId)` 隔离时钟与 `geometry_history` 抗缩容历史）, `NullParticleAlgorithm`, `ParticleEffectAdapter`, `ShadowEffectAdapter` | [particles.rs](../../src/render/particles.rs) |
 
 新算法只需实现对应模块的 Trait 并通过 `PipelineModules` / `GeometryModules` 替换，即可自动接入 RDG 屏障、跨帧历史、死 Pass 裁剪与管线预热。
 
@@ -71,7 +71,7 @@ flowchart LR
 
 ## 3. GPU 计算粒子系统
 
-GPU 粒子系统（[src/render/particles.rs](../../src/render/particles.rs)）完全基于 4 个 Slang Compute Pass 与 RDG 历史双缓冲实现，零 CPU 逐粒子循环，默认通过 `ParticleAlgorithm` 接口自动挂入所有渲染场景（位于线性 HDR 着色之后、透明与 TAA/DLSS/ACES 色调映射之前）：
+GPU 粒子系统（[src/render/particles.rs](../../src/render/particles.rs)）完全基于 4 个 Slang Compute Pass 与分辨率无关的 `geometry_history` 双缓冲实现（切换视口分辨率或同一 `Backend` 交替渲染主/副 `ViewId` 时均保持在飞粒子不丢失），消费 `Snapshot::delta_time` 与黑板 `DepthSlot`/`HdrColorSlot`，零 CPU 逐粒子循环，默认通过 `ParticleAlgorithm` 接口自动挂入所有渲染场景（位于线性 HDR 着色之后、透明与 TAA/DLSS/ACES 色调映射之前）：
 
 1. **`particle_simulate.slang`**（[源码](../../shaders/particles/particle_simulate.slang)）：读取上一帧存活粒子双缓冲，执行浮动原点重基准位移（`rebaseShift`）、重力、风场耦合、3D 无散度 Curl-Noise 湍流、指数阻力与可选 Reverse-Z 深度缓冲屏幕空间碰撞反弹，丢弃过期粒子并原子压缩写入目标缓冲。
 2. **`particle_emit.slang`**（[源码](../../shaders/particles/particle_emit.slang)）：按所有启用发射器（`Point` / `Sphere` / `Box` / `Cone`）的速率与 Burst 切片，使用确定性 PCG 哈希在 GPU 上并行生成粒子并追加至存活列表。
@@ -81,7 +81,7 @@ GPU 粒子系统（[src/render/particles.rs](../../src/render/particles.rs)）�
 ### 场景组件与控制台命令
 
 - **ECS 组件**：在任意实体上挂载组件键 `engine.particles.emitter`（[`ParticleEmitter`](../../src/render/particles/settings.rs)），内置 `fireflies`、`sparks`、`embers`、`snow`、`fountain` 五种预设，支持增量快照提取与实体变换跟踪。
-- **控制台命令**：
+- **控制台命令**（实现于核心 [src/console/particles.rs](../../src/console/particles.rs)，不引入 `render -> engine` 反向依赖）：
   - `particles status` — 查看当前场景活跃发射器数量与总容量
   - `particles preset fireflies|sparks|embers|snow|fountain` — 切换或创建预设粒子发射器
   - `particles burst N` / `particles rate R` / `particles count N` / `particles clear` / `particles on|off`

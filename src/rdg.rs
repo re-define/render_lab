@@ -1,5 +1,6 @@
 //! Render dependency graph declaration and resource metadata builder.
 mod compile;
+mod execution;
 mod liveness;
 mod ranges;
 pub(crate) mod rows;
@@ -10,6 +11,7 @@ mod validate;
 
 pub(crate) use compile::ImageUsage;
 pub use compile::Plan;
+pub use execution::*;
 use rows::Rows;
 pub(crate) use schedule_cache::Compiler;
 pub(crate) use spirv::validate_material_spirv;
@@ -50,6 +52,8 @@ pub struct Graph {
     pub(crate) local_buffers: BTreeSet<Resource>,
     /// Stable owner for matching work resources when a graph changes layout.
     pub(crate) scratch_owners: BTreeMap<Resource, u64>,
+    /// Optional explicit structural slot keys for physical resource recycling independent of debug labels.
+    pub(crate) resource_keys: BTreeMap<Resource, u64>,
     // Imported buffers can only be initialized from their designated transfer source.
     imported_buffers: BTreeSet<Resource>,
     upload_targets: BTreeMap<Resource, Resource>,
@@ -82,6 +86,7 @@ impl Graph {
             display_extent: None,
             local_buffers: Default::default(),
             scratch_owners: Default::default(),
+            resource_keys: Default::default(),
             imported_buffers: Default::default(),
             upload_targets: Default::default(),
             resident_inputs: Default::default(),
@@ -149,6 +154,13 @@ impl Graph {
     pub fn resource(&mut self, name: &str, storage: Storage) -> Resource {
         let r = Resource(self.resources.len());
         self.resources.push((name.into(), storage));
+        r
+    }
+
+    /// Declare a logical resource with an explicit stable structural key for physical slot recycling.
+    pub fn keyed_resource(&mut self, key: u64, name: &str, storage: Storage) -> Resource {
+        let r = self.resource(name, storage);
+        self.resource_keys.insert(r, key);
         r
     }
 
@@ -324,7 +336,7 @@ impl Graph {
     }
 
     /// Particle and geometry state survives viewport resolution changes.
-    pub(crate) fn geometry_history(&mut self, name: &str, key: u64, bytes: usize) -> Resource {
+    pub fn geometry_history(&mut self, name: &str, key: u64, bytes: usize) -> Resource {
         let r = self.history_buffer(name, key, bytes);
         self.extent_independent.insert(r);
         r

@@ -102,6 +102,7 @@ fn gpu_cluster_lod_matches_cpu_reference_and_chains_hiz() -> Result<()> {
     let view = extraction.snapshot(&w, camera, [256, 160], Default::default())?;
     let reference = Forward {
         selection: Arc::new(clusters::ClusterLod::default()),
+        ..Default::default()
     };
     let draw =
         |g: &mut Backend, t: &dyn Technique, v: &Snapshot| g.execute(t.build(v)?.compile()?, &pool);
@@ -189,6 +190,7 @@ fn different_assets_share_one_frontier_and_cluster_list() -> Result<()> {
     assert!(frame.counters["PBR pixels"] > 0 && frame.counters["Toon pixels"] > 0);
     let reference = Forward {
         selection: Arc::new(technique),
+        ..Default::default()
     };
     let cpu = gpu.execute(reference.build(&view)?.compile()?, &pool)?;
     let mismatches = cpu

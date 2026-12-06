@@ -69,6 +69,7 @@ const DEFAULT_READS: &[SimulationData] = &[
 /// `spec.domain`. Any entity owning `spec.actor_component` (and `CharacterBody`) with a
 /// `ProposedMotion` is simulated.
 pub fn install(world: &World, schedule: &mut Schedule, spec: CharacterPhysics) -> Result<()> {
+    crate::movement::register_scene_hooks();
     super::modes::validate_registry(spec.modes)?;
     schedule.add_fixed_system(spec.domain, Arc::new(Turntables))?;
     register_collision(world, schedule, spec.domain, spec.actor_component)?;
@@ -231,7 +232,7 @@ impl SimulationSystem for CharacterMover {
         }
         cx.set_bound_state_batch(RESOLVED, resolved_batch)?;
         cx.set_bound_state_batch(CHARACTER_BODY, body_batch)?;
-        cx.set_resource(CROWD_SNAPSHOT, CrowdSnapshot::new(crowd))?;
+        cx.set_spatial_resource(CROWD_SNAPSHOT, CrowdSnapshot::new(crowd))?;
         springs.commit(cx)
     }
 }

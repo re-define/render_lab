@@ -448,7 +448,7 @@ impl Timelines {
     pub fn submit(
         &mut self,
         g: &Gpu,
-        p: &FramePlan,
+        p: &FrameSubmission,
         recorders: &[Recorder],
         layout: &RecordingLayout,
         resources: &[Physical],
@@ -460,7 +460,8 @@ impl Timelines {
                 g.queues.len().min(p.queue_limit),
             )
         };
-        let previous = std::mem::take(&mut self.histories);
+        // Snapshot prior signal points without discarding grace-retained views' histories.
+        let previous = self.histories.clone();
         let uses = &p.pass_uses;
         let mut signals = vec![(0, 0u64); p.steps.len()];
         let mut covered = vec![vec![(0u64, Stage::empty()); g.queues.len()]; g.queues.len()];
@@ -751,10 +752,11 @@ mod tests {
         stream.set_minimum(0, 1)?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            let mut g = crate::render::FrameGraph::new([1, 1]);
-            g.bind_stream_for_test(&mut stream, None);
-            if !g.residency.upload_sources.is_empty() {
-                let plan = g.graph.compile_frame()?;
+            let mut g = Graph::new([1, 1]);
+            let mut residency = FrameResidency::default();
+            residency.bind_stream_for_test(&mut g, &mut stream, None);
+            if !residency.upload_sources.is_empty() {
+                let plan = g.compile_frame()?;
                 let mut history = PassCostHistory::default();
                 assert_eq!(history.choose_queue_count(3, false, &plan), 1);
                 assert_eq!(history.choose_queue_count(3, true, &plan), 3);

@@ -86,9 +86,7 @@ pub fn snapshot_registry() -> crate::render::SnapshotRegistry {
                 [
                     cartoon::SNAPSHOT,
                     SnapshotComponent::setting(effects::SETTING),
-                    SnapshotComponent::setting(composition::SETTING),
                     SnapshotComponent::setting(vegetation::SETTING),
-                    SnapshotComponent::setting(restir::REGISTRATION.key),
                 ]
                 .into_iter()
                 .chain(VISIBILITY_OVERLAYS.iter().map(|overlay| overlay.component)),

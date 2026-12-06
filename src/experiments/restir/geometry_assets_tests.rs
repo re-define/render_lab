@@ -1,5 +1,13 @@
 use super::*;
-use crate::{render::MaterialPrograms, rhi::Backend};
+use crate::{
+    render::{
+        MaterialPrograms,
+        lighting::{denoise::Denoise, diffuse_gi::DiffuseGi},
+    },
+    rhi::Backend,
+};
+use anyhow::ensure;
+use std::sync::Arc;
 
 #[test]
 #[ignore = "requires Vulkan 1.4 descriptor heaps, KHR pipeline and inline ray queries"]
@@ -56,7 +64,7 @@ fn rigid_derived_assets_change_shadows_but_preserve_visual_and_gi_geometry() -> 
             )?;
             let mut view = reader.snapshot(&world, camera, [160, 100], materials.clone())?;
             view.ray_caps = caps;
-            let technique = Restir::new();
+            let technique = Restir::with_light_bank(scene::lights());
             let cfg = Settings {
                 rays,
                 sampling: Sampling::Reference,

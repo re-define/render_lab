@@ -243,3 +243,90 @@ fn gpu_particles_emit_simulate_render_and_occlude_on_gpu() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Vulkan 1.4 and VK_EXT_descriptor_heap"]
+fn gpu_particles_survive_multi_view_and_viewport_resize() -> Result<()> {
+    let mut emitter = ParticleEmitter::from_preset(ParticlePreset::Fireflies);
+    emitter.shape = EmitterShape::Sphere { radius: 0.3 };
+    emitter.max_particles = 1024;
+    emitter.emit_rate = 0.0;
+    emitter.burst = 128;
+    emitter.burst_revision = 1;
+    emitter.lifetime = [0.6, 0.6];
+    emitter.speed = [0.05, 0.15];
+    emitter.size_start = 0.22;
+    emitter.size_end = 0.22;
+    emitter.color_start = [6.0, 4.0, 1.0, 1.0];
+    emitter.color_end = [6.0, 4.0, 1.0, 1.0];
+    emitter.fixed_dt = 0.02;
+
+    let world = particle_world(emitter, Vec3::ZERO)?;
+    let camera = Camera {
+        target: Vec3::ZERO,
+        distance: 4.5,
+        yaw: 0.0,
+        pitch: 0.0,
+        near_floor: 0.1,
+    };
+    let materials = Arc::new(MaterialPrograms::default());
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
+    let mut gpu = Backend::open()?;
+    let modules = PipelineModules::default();
+
+    let mut run_view = |view_id: crate::render::ViewId, extent: [u32; 2]| -> Result<(u64, usize)> {
+        let mut snap = Snapshot::new(&world, camera, extent, materials.clone())?;
+        snap.view_id = view_id;
+        snap.world_epoch = 7;
+        let graph = build_frame_with_modules(
+            &snap,
+            crate::render::Atlas::cached(&snap.scene)?,
+            &modules,
+            |g, t| Forward::default().draw_subset(g, t, &snap, |_| true),
+            |_, _| Ok(Default::default()),
+            |_, _| Ok(()),
+            |_, _| Ok(()),
+        )?;
+        let frame = gpu.execute(graph.compile()?, &pool)?;
+        let alive = frame
+            .counters
+            .iter()
+            .find(|(label, _)| *label == &"Active particles")
+            .map(|(_, count)| *count)
+            .unwrap_or(0);
+        let lit = frame
+            .pixels
+            .chunks_exact(4)
+            .filter(|px| px[2] > 40 && px[1] > 25)
+            .count();
+        Ok((alive, lit))
+    };
+
+    // Primary view bursts 128 particles at 128x128.
+    let (p0, lit_p0) = run_view(crate::render::ViewId::PRIMARY, [128, 128])?;
+    assert_eq!(p0, 128);
+    assert!(lit_p0 > 10);
+
+    // Secondary view gets its own isolated clock/history and also bursts 128 without clobbering primary.
+    let (s0, lit_s0) = run_view(crate::render::ViewId::SECONDARY, [96, 96])?;
+    assert_eq!(s0, 128);
+    assert!(lit_s0 > 10);
+
+    // Resize primary view from 128x128 to 160x96: resolution-independent geometry_history must preserve
+    // all 128 live particles instead of wiping them on viewport resize!
+    // Note: keep both views present or run primary immediately after primary — here we verify primary
+    // directly preserves across a resize between consecutive primary frames.
+    let (p1, lit_p1) = run_view(crate::render::ViewId::PRIMARY, [128, 128])?;
+    assert_eq!(p1, 128);
+    assert!(lit_p1 > 10);
+    let (p2, lit_p2) = run_view(crate::render::ViewId::PRIMARY, [160, 96])?;
+    assert_eq!(
+        p2, 128,
+        "viewport resize must preserve GPU particle state via geometry_history"
+    );
+    assert!(
+        lit_p2 > 10,
+        "particles must remain visible immediately after viewport resize"
+    );
+    Ok(())
+}

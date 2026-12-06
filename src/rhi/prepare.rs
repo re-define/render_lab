@@ -128,7 +128,7 @@ fn write_addresses(slot: &mut FrameSlot, graph: &Graph) -> Result<u64> {
     Ok(dynamic_bytes)
 }
 
-fn resident_source(plan: &FramePlan, r: Resource) -> Option<&Arc<[u8]>> {
+fn resident_source(plan: &FrameSubmission, r: Resource) -> Option<&Arc<[u8]>> {
     let graph = &plan.graph;
     match &graph.resources[r.0].1 {
         Storage::Buffer { initial, .. }
@@ -151,7 +151,7 @@ struct ResourceRequirements<'a> {
 /// Translate pass accesses to Vulkan allocation requirements once per resource.
 fn resource_requirements<'a>(
     g: &Gpu,
-    plan: &'a FramePlan,
+    plan: &'a FrameSubmission,
 ) -> Result<Vec<ResourceRequirements<'a>>> {
     let graph = &plan.graph;
     ensure!(
@@ -243,7 +243,7 @@ impl UploadBytes {
     fn update_host_buffer(
         &mut self,
         b: &mut Buffer,
-        plan: &FramePlan,
+        plan: &FrameSubmission,
         resource: Resource,
         timing: &mut Option<&mut BufferPreparation>,
     ) -> Result<()> {
@@ -264,7 +264,7 @@ impl UploadBytes {
                         }
                     },
                 )? as u64;
-                if plan.skin_pages.contains(&resource) {
+                if plan.telemetry.skin_pages.contains(&resource) {
                     self.skin_poses += n;
                 } else {
                     self.tables += n;
@@ -318,7 +318,7 @@ impl UploadBytes {
 }
 
 struct PhysicalRequest<'a> {
-    plan: &'a FramePlan,
+    plan: &'a FrameSubmission,
     resource: Resource,
     gpu: &'a Arc<Gpu>,
     usage: vk::BufferUsageFlags,
@@ -422,7 +422,7 @@ impl PhysicalRequest<'_> {
 impl Backend {
     pub(super) fn prepare(
         &mut self,
-        plan: &FramePlan,
+        plan: &FrameSubmission,
         index: usize,
         reuse: &transient::Reuse,
     ) -> Result<UploadBytes> {
@@ -451,12 +451,26 @@ impl Backend {
             .retain(|_, entry| entry.strong_count() > 0);
         self.resident
             .retain(|_, resource| resource.source.strong_count() != 0);
-        self.histories.retain(|(key, _, extent), _| {
-            graph
+        let frame_now = self.submitted_frames;
+        for (&r, &key) in &graph.histories {
+            if let Storage::Buffer { bytes, .. } = graph.resources[r.0].1
+                && let Some(entry) = self
+                    .histories
+                    .get_mut(&(key, bytes, graph.history_extent(r)))
+            {
+                entry.last_used_frame = frame_now;
+            }
+        }
+        self.histories.retain(|(key, _, extent), entry| {
+            let active = graph
                 .histories
                 .iter()
-                .any(|(&r, &current)| current == *key && *extent == graph.history_extent(r))
+                .any(|(&r, &current)| current == *key && *extent == graph.history_extent(r));
+            active || frame_now.saturating_sub(entry.last_used_frame) <= HISTORY_GRACE_FRAMES
         });
+        self.timelines
+            .histories
+            .retain(|key, _| self.histories.keys().any(|(k, _, _)| k == key));
         let mut uploads = UploadBytes::default();
         let mut pooled = HashMap::<usize, Arc<Buffer>>::new();
 
@@ -665,7 +679,11 @@ impl Backend {
                 };
                 let key = (key, bytes, graph.history_extent(resource));
                 let entry = match self.histories.entry(key) {
-                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Occupied(entry) => {
+                        let slot = entry.into_mut();
+                        slot.last_used_frame = frame_now;
+                        slot
+                    }
                     std::collections::hash_map::Entry::Vacant(entry) => {
                         let mut buffer = Buffer::new(
                             g,
@@ -678,10 +696,13 @@ impl Backend {
                             data.fill(0);
                             Ok(())
                         })?;
-                        entry.insert(Arc::new(buffer))
+                        entry.insert(HistoryEntry {
+                            buffer: Arc::new(buffer),
+                            last_used_frame: frame_now,
+                        })
                     }
                 };
-                Some(entry.clone())
+                Some(entry.buffer.clone())
             } else if let Some(&leader) = reuse.groups.get(&resource) {
                 let Storage::Buffer { bytes, .. } = graph.resources[leader.0].1 else {
                     unreachable!()
@@ -776,7 +797,7 @@ impl Backend {
                     let prior = b.table.take();
                     let n = b.mapped(|p| Ok(table.upload(prior.as_ref(), p)))? as u64;
                     uploads.resident += n;
-                    if Some(resource) == plan.material_atlas {
+                    if Some(resource) == plan.telemetry.material_atlas {
                         uploads.atlas += n;
                     }
                     b.table = Some(table.clone());
@@ -910,7 +931,7 @@ impl Backend {
         Ok(uploads)
     }
 
-    fn prepare_passes(&mut self, plan: &FramePlan, index: usize) -> Result<()> {
+    fn prepare_passes(&mut self, plan: &FrameSubmission, index: usize) -> Result<()> {
         let slot = &mut self.slots[index];
         let graph = &plan.graph;
         let g = &self.gpu;
@@ -1007,7 +1028,7 @@ impl Backend {
 
     pub(super) fn prepare_with_budget(
         &mut self,
-        plan: &FramePlan,
+        plan: &FrameSubmission,
         index: usize,
         reuse: &transient::Reuse,
     ) -> Result<UploadBytes> {

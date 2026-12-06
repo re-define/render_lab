@@ -1,28 +1,15 @@
 //! Bind immutable residency selections to stable RDG resource handles for a single frame.
+pub use crate::rdg::AtlasMapping;
 use crate::render::{FrameGraph, Snapshot};
 use crate::{
-    rdg::{Graph, ImportedBufferCopy, Op, Resource, Storage, TileCopy},
-    streaming::{
-        Binding, CopyTicket, FeedbackSink, Lease, PAGE_BYTES, PageBinding, Selection, StreamStats,
-        Streamer, Upload,
-    },
+    rdg::{ImportedBufferCopy, Op, Resource, TileCopy},
+    streaming::{Binding, Lease, PAGE_BYTES, PageBinding, Selection, StreamStats, Streamer},
 };
-use anyhow::{Result, ensure};
-use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
-    sync::Arc,
-};
-
-/// Each entry identifies the immutable virtual tile occupying one physical rectangle.
-#[derive(Clone, Debug)]
-pub struct AtlasMapping {
-    /// A retired image may release its storage as soon as the streaming owner leaves the scene.
-    pub owner: std::sync::Weak<()>,
-    pub generation: u64,
-    pub tiles: Vec<Option<u32>>,
-}
+use anyhow::Result;
+use std::{collections::HashMap, sync::Arc};
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub struct StreamView {
     pub generation: u64,
     pub table: Resource,
@@ -92,57 +79,6 @@ impl SelectedStream {
             uploads: self.uploads,
             table: g.address_table(bindings),
         }
-    }
-}
-
-struct AtlasUpload {
-    mapping: AtlasMapping,
-    slots: Vec<usize>,
-    regions: std::sync::Weak<[TileCopy]>,
-}
-
-#[derive(Default)]
-pub(crate) struct FrameResidency {
-    pub(crate) stream_calls: usize,
-    pub(crate) stream_reads: usize,
-    pub(crate) stream_copies: usize,
-
-    pub physical_pages: BTreeMap<Resource, Arc<Lease>>,
-    pub upload_sources: BTreeMap<Resource, (Upload, Arc<CopyTicket>)>,
-    pub roots: BTreeSet<Resource>,
-    pub feedback: BTreeMap<Resource, FeedbackSink>,
-    atlases: BTreeMap<Resource, Option<AtlasUpload>>,
-}
-
-impl FrameResidency {
-    pub(crate) fn validate(&self, graph: &Graph) -> Result<()> {
-        let buffer_size = |r: Resource| match graph.resources.get(r.0) {
-            Some((_, Storage::Buffer { bytes, .. })) => Some(*bytes),
-            _ => None,
-        };
-        for &page in self.physical_pages.keys() {
-            ensure!(
-                buffer_size(page) == Some(PAGE_BYTES),
-                "imported page size differs from its backing"
-            );
-        }
-        for (&src, (upload, _)) in &self.upload_sources {
-            ensure!(
-                buffer_size(src) == Some(upload.bytes()),
-                "upload size differs from its backing"
-            );
-        }
-        Ok(())
-    }
-
-    pub(crate) fn atlas(
-        &self,
-        image: Resource,
-        regions: &Arc<[TileCopy]>,
-    ) -> Option<(&AtlasMapping, &[usize])> {
-        let upload = self.atlases.get(&image)?.as_ref()?;
-        std::ptr::eq(upload.regions.as_ptr(), Arc::as_ptr(regions))
-            .then_some((&upload.mapping, &upload.slots))
     }
 }
 
@@ -280,34 +216,7 @@ impl FrameGraph {
         tiles: Vec<(usize, TileCopy)>,
         mapping: AtlasMapping,
     ) -> Result<()> {
-        let (slots, regions): (Vec<_>, Vec<_>) = tiles.into_iter().unzip();
-        ensure!(
-            slots
-                .iter()
-                .all(|&slot| mapping.tiles.get(slot).is_some_and(Option::is_some)),
-            "atlas upload references an unmapped tile"
-        );
-        let spans: Arc<[TileCopy]> = regions.into();
-        // Only this exact immutable copy list can reuse the previous slot contents.
         self.residency
-            .atlases
-            .entry(image)
-            .and_modify(|v| *v = None)
-            .or_insert_with(|| {
-                Some(AtlasUpload {
-                    mapping,
-                    slots,
-                    regions: Arc::downgrade(&spans),
-                })
-            });
-        self.pass(
-            name,
-            Op::UploadAtlas {
-                image,
-                spans,
-                preserve: false,
-            },
-        );
-        Ok(())
+            .upload_atlas(&mut self.graph, name, image, tiles, mapping)
     }
 }

@@ -111,12 +111,12 @@ impl WorkingArena {
 
 impl Reuse {
     #[cfg(test)]
-    pub fn plan(plan: &mut FramePlan, queues: usize) -> Self {
+    pub fn plan(plan: &mut FrameSubmission, queues: usize) -> Self {
         Self::plan_with(plan, queues, |_, _| None)
     }
 
     pub fn plan_with(
-        plan: &mut FramePlan,
+        plan: &mut FrameSubmission,
         queues: usize,
         mut image_req: impl FnMut(ImageDesc, ImageUsage) -> Option<ImageAliasReq>,
     ) -> Self {
@@ -395,10 +395,9 @@ impl Reuse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::FrameGraph;
 
-    fn graph(second_queue: Queue, order: bool, late_read: bool) -> Result<FramePlan> {
-        let mut g = FrameGraph::new([1, 1]);
+    fn graph(second_queue: Queue, order: bool, late_read: bool) -> Result<FrameSubmission> {
+        let mut g = Graph::new([1, 1]);
         let storage = Storage::Buffer {
             bytes: 4096,
             initial: None,
@@ -438,8 +437,7 @@ mod tests {
         let output = g.input("output", vec![0; 64 * 64 * 4]);
         let export = g.pass("Observe completed producers", Op::ExportBuffer(output));
         g.passes[export].after = producers;
-        g.set_output(output);
-        g.compile()
+        FrameSubmission::from_graph(g, FrameResidency::default(), output)
     }
 
     #[test]
@@ -459,7 +457,7 @@ mod tests {
         let mut plan = graph(Queue::Compute, false, false)?;
         plan.commands.graph.scratch_owners.insert(Resource(0), 7);
         assert!(Reuse::plan(&mut plan, 1).groups.is_empty());
-        let mut graph = FrameGraph::new([1, 1]);
+        let mut graph = Graph::new([1, 1]);
         let scratch = graph.scratch_buffer("test rays", 7, 64);
         assert!(!graph.host_readable_buffer(scratch));
         let image = graph.resource(
@@ -474,10 +472,8 @@ mod tests {
             },
         );
         let output = graph.input("output", vec![0; 16]);
-        graph.set_output(output);
         assert!(
-            graph
-                .compile()
+            FrameSubmission::from_graph(graph, FrameResidency::default(), output)
                 .err()
                 .unwrap()
                 .to_string()
@@ -505,7 +501,7 @@ mod tests {
     #[test]
     fn device_owned_versions_cannot_be_selected_for_a_host_read() {
         for counter in [false, true] {
-            let mut frame = FrameGraph::new([1, 1]);
+            let mut frame = Graph::new([1, 1]);
             let versions = frame.resource(
                 "versions",
                 Storage::Buffer {
@@ -523,7 +519,7 @@ mod tests {
                     force_rebuild: false,
                 },
             );
-            if counter {
+            let selected = if counter {
                 frame.pass(
                     "probe",
                     Op::Counters {
@@ -532,11 +528,13 @@ mod tests {
                         labels: vec!["version"],
                     },
                 );
-                frame.set_output(out);
+                out
             } else {
-                frame.set_output(versions);
-            }
-            let err = frame.compile().err().expect("owned readback required");
+                versions
+            };
+            let err = FrameSubmission::from_graph(frame, FrameResidency::default(), selected)
+                .err()
+                .expect("owned readback required");
             assert!(format!("{err:#}").contains(if counter {
                 "frame-local"
             } else {
@@ -574,7 +572,7 @@ mod tests {
 
     #[test]
     fn transient_images_pack_non_overlapping_lifetimes_into_shared_arena() -> Result<()> {
-        let mut g = FrameGraph::new([64, 64]);
+        let mut g = Graph::new([64, 64]);
         let big = g.resource(
             "hdr scratch",
             Storage::Image(ImageDesc::new([64, 64], ImageFormat::Rgba32Float)),
@@ -621,8 +619,7 @@ mod tests {
             pass
         });
         g.pass("consume both halves", sample(&[half_a, half_b]));
-        g.set_output(output);
-        let mut plan = g.compile()?;
+        let mut plan = FrameSubmission::from_graph(g, FrameResidency::default(), output)?;
         let reuse = Reuse::plan_with(&mut plan, 1, |desc, _| {
             let bpp = match desc.format {
                 ImageFormat::Rgba32Float => 16u64,

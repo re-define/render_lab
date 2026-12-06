@@ -5,12 +5,11 @@ use crate::render::pipeline::modules::{AlgorithmMeta, RenderAlgorithm, RenderMod
 mod bake;
 
 use crate::{
-    engine::Engine,
     rdg::{Access, Dispatch, Op, Resource, Shader},
     render::{Camera, PosedSurface, Snapshot},
     scene::World,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
@@ -72,46 +71,7 @@ pub fn decode(raw: &serde_json::Value) -> Result<Settings> {
 
 pub(crate) fn open_producer(world: &World, tasks: &rayon::ThreadPool) -> Result<Box<dyn Producer>> {
     read(world)?;
-    Ok(Box::new(Ibl::new(tasks)?))
-}
-
-pub fn command(engine: &mut Engine, args: &str) -> Result<String> {
-    let (id, mut cfg) = read(&engine.world)?;
-    let args: Vec<_> = args.split_whitespace().collect();
-    match args.as_slice() {
-        ["ev", ev] => {
-            cfg.exposure = ev.parse()?;
-            ensure!(
-                (-8. ..=8.).contains(&cfg.exposure),
-                "ibl ev expects [-8, 8]"
-            );
-        }
-        ["yaw", yaw] => {
-            let degrees: f32 = yaw.parse()?;
-            ensure!(degrees.is_finite(), "ibl yaw expects finite degrees");
-            cfg.yaw = degrees.rem_euclid(360.).to_radians();
-        }
-        ["view", mode] => {
-            cfg.view = match *mode {
-                "combined" => View::Combined,
-                "diffuse" => View::Diffuse,
-                "specular" => View::Specular,
-                _ => bail!("ibl view combined/diffuse/specular"),
-            }
-        }
-        ["sky", "on"] => cfg.sky = true,
-        ["sky", "off"] => cfg.sky = false,
-        _ => bail!(
-            "ibl ev EV · ibl yaw DEGREES · ibl view combined/diffuse/specular · ibl sky on/off"
-        ),
-    }
-    Arc::make_mut(&mut engine.world)
-        .entities
-        .get_mut(&id)
-        .unwrap()
-        .components
-        .insert(SETTING.into(), serde_json::to_value(cfg)?);
-    Ok(format!("ibl {}", args.join(" ")))
+    Ok(Box::new(BakedIblEnvironment::new(tasks)?))
 }
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -281,7 +241,24 @@ pub(crate) const REGISTRATION: Registration = Registration {
     open: open_producer,
     camera: || Ok(CAMERA),
 };
+impl Producer for BakedIblEnvironment {
+    fn prewarm_shaders(&self, shaders: &mut Vec<Shader>) {
+        <Self as RenderAlgorithm>::prewarm_shaders(self, shaders);
+    }
+
+    fn prepare<'a>(&'a self, s: &'a Snapshot, _: &[PosedSurface<'_>]) -> Result<Vec<AddLight<'a>>> {
+        Ok(vec![self.stage(s)?])
+    }
+}
+
 impl Producer for Ibl {
+    fn prewarm_shaders(&self, shaders: &mut Vec<Shader>) {
+        shaders.push(Shader::Compute(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/ibl_sky.comp.spv"
+        ))));
+    }
+
     fn prepare<'a>(&'a self, s: &'a Snapshot, _: &[PosedSurface<'_>]) -> Result<Vec<AddLight<'a>>> {
         let cfg = decode(
             s.scene

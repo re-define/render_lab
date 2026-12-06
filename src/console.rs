@@ -3,7 +3,7 @@ use crate::{
     engine::{Engine, TransitionOutcome},
     import,
     render::{
-        Camera, clusters, ibl,
+        Camera, clusters,
         post::{DebugView, Mode},
     },
     rhi::PassReport,
@@ -13,9 +13,12 @@ use anyhow::{Context, Result, bail, ensure};
 use std::{path::Path, sync::Arc};
 mod audio;
 mod camera;
+mod ibl;
 mod lights;
 mod memory;
 mod object;
+mod particles;
+mod restir;
 
 const CORE_HELP: &[&str] = &[
     "open/map [NAME|PATH|list|status|preload|cancel]",
@@ -47,6 +50,8 @@ const CORE_HELP: &[&str] = &[
     "stoprecord",
     "object [ID [static|movable off|query|simulated] | velocity X Y Z | drive SPEED/off | impulse JX JY JZ [at PX PY PZ]]",
     "ibl ev/yaw/view/sky",
+    "restir gi/uniform/ris/reuse/reference/rays/denoise/source/lights/candidates/samples/ev/camera/history-stats",
+    "particles status/preset/burst/rate/count/clear/on/off",
     "rays hardware/software/normals/distance/off",
 ];
 
@@ -516,11 +521,11 @@ impl Console {
                     ),
                     "rays hardware/software/normals/distance/off"
                 );
-                let world = Arc::make_mut(&mut engine.world);
                 ensure!(
                     arg != "hardware" || engine.ray_caps.pipeline,
                     "hardware inspection requires VK_KHR_ray_tracing_pipeline"
                 );
+                let world = Arc::make_mut(&mut engine.world);
                 let key = crate::render::accel::VIEW;
                 let id = world
                     .first_raw_component(key)
@@ -537,6 +542,8 @@ impl Console {
             }
             "light" => return lights::command(engine, arg),
             "ibl" => return ibl::command(engine, arg),
+            "restir" => return restir::command(engine, arg),
+            "particles" => return particles::command(engine, arg),
             _ => {
                 if let Some(ext) = self.extension.as_deref() {
                     if let Some(reply) = ext.execute(engine, verb, arg)? {

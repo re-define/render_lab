@@ -2,7 +2,7 @@
 
 每个视图根据场景快照建立 `FrameGraph`。产生资源的 pass 和消费资源的 pass 用同一资源句柄描述其依赖。阶段名用于组织报告和估计队列开销，实际执行顺序由读写、显式父节点及跨帧可见副作用决定。[帧构建](../../src/render/pipeline.rs) · [图类型](../../src/rdg/types.rs)
 
-几何、光追和光源的建图缓存随视图构建结束。公开的 `FrameProducts` 记录最终颜色、可见性、深度与运动句柄。需要检查当前姿态的光追几何时，读取 `FrameGraph::ray_surfaces()`。提交仍需保活的页租约与上传源由帧计划持有。[帧产品与编译](../../src/render/pipeline/frame_graph.rs) · [光追表面](../../src/render/accel.rs) · [帧绑定](../../src/render/pipeline/stream_resources.rs)
+几何、光追和光源的建图缓存随视图构建结束。公开的 `FrameProducts` 记录最终颜色、可见性、深度与运动句柄。需要检查当前姿态的光追几何时，读取 `FrameGraph::ray_surfaces()`。提交仍需保活的页租约与上传源由 `FrameSubmission`（在渲染层别名为 `FramePlan`）持有，其纯执行元数据位于 `rdg::execution`，RHI 仅依赖 `rdg` 与 `streaming`、对 `render` 零反向依赖。[帧产品与编译](../../src/render/pipeline/frame_graph.rs) · [执行契约](../../src/rhi/execution.rs) · [光追表面](../../src/render/accel.rs) · [帧绑定](../../src/render/pipeline/stream_resources.rs)
 
 ## 编译时检查
 
@@ -12,15 +12,15 @@
 
 ## 准备和执行
 
-RHI 为图资源准备内存、描述符堆和管线。瞬态缓冲和图像按生命期及规格兼容性复用；跨帧持久资源由语义键标识。启动时，技术模块和材质可声明已知着色器供管线预热；构图线程还会为即将提交的计划补齐组合。用户直接驱动后端时可调用 `Backend::prewarm_plan`。首次遇到未预热的状态组合仍可能增加当帧延迟。[准备](../../src/rhi/prepare.rs) · [瞬态分配](../../src/rhi/transient.rs) · [管线](../../src/rhi/pipeline.rs)
+RHI 为图资源准备内存、描述符堆和管线。瞬态缓冲和图像按生命期及规格兼容性复用；跨帧持久资源由语义键标识，并在 `HISTORY_GRACE_FRAMES` 宽限期内与 `Timelines.histories` 同步保留，避免同一 `Backend` 交替渲染多视图时互相驱逐暖历史。启动时，技术模块、光照生产者与材质声明已知着色器供管线预热（`rhi/pipeline.rs` 按设备光追与硬件簇能力过滤不受支持阶段）；构图线程还会为即将提交的计划补齐组合。用户直接驱动后端时可调用 `Backend::prewarm_plan`。首次遇到未预热的状态组合仍可能增加当帧延迟。[准备](../../src/rhi/prepare.rs) · [瞬态分配](../../src/rhi/transient.rs) · [管线](../../src/rhi/pipeline.rs)
 
-帧槽布局变化时，相同前缀保留资源和描述符缓存，后缀按名称、所有者及同名出现次序重新匹配。设备堆扩容时建立新的缓存。缓冲以地址和逻辑范围作为绑定键，图像还检查格式、aspect、mip、层范围、视图类型与存储访问。资源物理分配及图的访问校验仍逐帧执行。[帧槽](../../src/rhi/slot.rs) · [描述符堆](../../src/rhi/heap.rs)
+帧槽布局变化时，相同前缀保留资源和描述符缓存，后缀按零分配类型化结构键 `SlotKey`（`Explicit`、`History`、`Scratch`、`ClusterCache` 或由存储类型与静态着色器/操作角色哈希生成的 `Structural`）重新匹配，不再依赖可变调试标签字符串。设备堆扩容时建立新的缓存。缓冲以地址和逻辑范围作为绑定键，图像还检查格式、aspect、mip、层范围、视图类型与存储访问。资源物理分配及图的访问校验仍逐帧执行。[帧槽](../../src/rhi/slot.rs) · [描述符堆](../../src/rhi/heap.rs)
 
 设备只写且满足容量门槛的临时缓冲从跨帧槽堆分配子区间。RDG 的向量时钟决定帧内哪些资源可共享区间，帧间的最后一个引用随提交退役后归还。最优平铺图像按内存类型进入独立堆，图像绑定同时满足内存要求和别名区间对齐。同一帧槽再次使用同一描述与绑定时复用图像及视图。[区间分配](../../src/rhi/transient_heap.rs) · [生命周期规划](../../src/rhi/transient.rs)
 
 簇追加列表在跨槽共享的可映射缓冲堆中获得互不重叠的区间，每次使用只初始化 16 字节的计数头。消费者的描述符始终绑定本帧的逻辑范围，旧帧在队列完成前持有原区间。工作缓冲的大小由当帧任务决定。静态轮廓、区域模型和材质行按页上传，GPU 通过页地址和页内索引读取，修改一页时可以复用其余页。[图接口](../../src/rdg.rs) · [帧槽](../../src/rhi/slot.rs) · [分页表寻址](../../shaders/common/paged_table.slang) · [RHI 配置](../configuration.md)
 
-队列成本估计使用 GPU 各 pass 的时间戳和 RHI 线程提交 Vulkan 批次的实测耗时。额外批次的 CPU 开销按视图平滑，单队列运行期间逐步回到初始估计，以便后续负载重新尝试并行。调度器比较独立计算带来的收益和交接开销，按显式依赖生成信号量等待与屏障。设备支持决定能否使用独立队列、内联查询、光追管线与硬件簇加速结构。Vulkan 后端检查网格着色器、描述符堆等必需特性，ReSTIR 在设备已启用的遍历方式中选择。[设备能力](../../src/rhi/device.rs) · [队列](../../src/rhi/queues.rs) · [光线策略](../../src/experiments/restir.rs)
+队列成本估计使用 GPU 各 pass 的时间戳和 RHI 线程提交 Vulkan 批次的实测耗时。额外批次的 CPU 开销按视图平滑，单队列运行期间逐步回到初始估计，以便后续负载重新尝试并行。调度器比较独立计算带来的收益和交接开销，按显式依赖生成信号量等待与屏障。设备支持决定能否使用独立队列、内联查询、光追管线与硬件簇加速结构。Vulkan 后端检查网格着色器、描述符堆等必需特性，核心 ReSTIR 在设备已启用的遍历方式中选择。[设备能力](../../src/rhi/device.rs) · [队列](../../src/rhi/queues.rs) · [光线策略](../../src/render/lighting/restir.rs)
 
 ## 驻留资源怎样跨帧交接
 

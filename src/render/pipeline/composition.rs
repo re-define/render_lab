@@ -26,6 +26,7 @@ pub(crate) struct GeometryModules<O> {
     ordinary: Option<Box<OrdinaryDraw>>,
     providers: Vec<Arc<dyn Technique>>,
     pub modules: PipelineModules,
+    modules_customized: bool,
     pub layers: Contributors<O>,
     pub scene_shaders: Vec<crate::rdg::Shader>,
 }
@@ -101,24 +102,27 @@ impl<O: Default + 'static> GeometryModules<O> {
             routes,
             ordinary,
             modules,
+            modules_customized,
             mut layers,
             mut providers,
             scene_shaders,
             shared_pager: _,
         } = self;
         layers.scene.sort_by_key(|(stage, _)| *stage);
-        let has_contributors = !layers.geometry.is_empty()
+        let has_contributors = modules_customized
+            || !layers.geometry.is_empty()
             || !layers.scene.is_empty()
             || !layers.display.is_empty()
             || !modules.shadows.is_empty()
-            || !modules.effects.is_empty();
+            || !modules.effects.is_empty()
+            || modules.post_override.is_some();
         match (providers.len(), lights) {
             (0, Some(lights)) if !has_contributors => Arc::new(lights),
-            (0, None) if !has_contributors => Arc::new(Forward::default()),
+            (0, None) if !has_contributors => Arc::new(Forward::default().with_modules(modules)),
             (1, None) if !has_contributors => providers.pop().unwrap(),
             (_, lights) => {
                 let mut shaders = scene_shaders;
-                Forward::prewarm_visibility_shaders(&mut shaders);
+                Forward::prewarm_base_shaders(&mut shaders);
                 modules.prewarm_shaders(&mut shaders);
                 for provider in &providers {
                     provider.prewarm_shaders(&mut shaders);
@@ -270,16 +274,19 @@ impl<O: 'static> GeometryModules<O> {
             self.layers.skinned_shadow_views.push(coverage);
         }
         self.modules.add_shadow(shadow);
+        self.modules_customized = true;
     }
 
     #[allow(dead_code)]
     pub(crate) fn install_effect(&mut self, effect: Arc<dyn EffectAlgorithm>) {
         self.modules.add_effect(effect);
+        self.modules_customized = true;
     }
 
     #[allow(dead_code)]
     pub(crate) fn set_particles(&mut self, particles: Arc<dyn ParticleAlgorithm>) {
         self.modules.particles = particles;
+        self.modules_customized = true;
     }
 
     pub(crate) fn install_skinned_vsm(

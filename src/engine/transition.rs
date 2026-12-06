@@ -112,12 +112,42 @@ impl WorldLoader for DefaultWorldLoader {
         movement.validate(world)?;
         schedule.restore_clocks(world)?;
         schedule.bind_transforms(world)?;
-        let technique: Arc<dyn Technique> = Arc::new(crate::render::Forward::default());
-        let materials = Arc::new(MaterialPrograms::default());
+        for light in crate::render::lighting::BUILTIN_LIGHT_REGISTRY {
+            if let Some(check) = light.validate_device
+                && world.first_raw_component(light.key).is_some()
+                && crate::render::lighting::enabled_in_world(world, light.feature)
+            {
+                check(world, ctx.ray_caps)?;
+            }
+        }
+        let mut materials = MaterialPrograms::default();
+        let (technique, camera) = if let Some((stack, camera)) =
+            crate::render::lighting::LightStack::open_modules(
+                world,
+                &mut materials,
+                &ctx.tasks,
+                crate::render::lighting::BUILTIN_LIGHT_REGISTRY,
+                |scene| {
+                    scene
+                        .setting(crate::render::lighting::restir::SETTING)
+                        .map_or(0, |raw| {
+                            crate::render::lighting::restir::color_revision(raw, 0)
+                        })
+                },
+                |_, _, _, _| Ok(()),
+            )? {
+            (Arc::new(stack) as Arc<dyn Technique>, camera)
+        } else {
+            (
+                Arc::new(crate::render::Forward::default()) as Arc<dyn Technique>,
+                Camera::fit(world)?,
+            )
+        };
+        let materials = Arc::new(materials);
         super::assembly::prewarm(technique.as_ref(), &materials, &ctx.pipelines, &ctx.tasks)?;
         Ok(ConfiguredWorld {
             snapshot_registry: Default::default(),
-            camera: Camera::fit(world)?,
+            camera,
             camera_route: None,
             materials,
             schedule,

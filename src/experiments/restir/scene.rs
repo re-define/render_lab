@@ -2,9 +2,11 @@ use super::*;
 use crate::render::lights::LightTable;
 use crate::{
     assets::primitives::{cube, sphere},
-    scene::{EMITTER, Entity, Instance, Material, Mesh, Shading},
+    scene::{EMITTER, Entity, Id, Instance, Material, Mesh, Shading, World},
 };
-use glam::{Mat4, Quat};
+use anyhow::Result;
+use glam::{Mat4, Quat, Vec3};
+use std::sync::Arc;
 
 fn random(seed: &mut u32) -> f32 {
     *seed ^= *seed << 13;

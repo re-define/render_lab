@@ -4,9 +4,9 @@ use super::*;
 impl Backend {
     /// Only reuse a retired slot whose image was written once and ended in shader-read layout.
     pub(super) fn prepare_atlases(
-        plan: &mut FramePlan,
+        plan: &mut FrameSubmission,
         images: &mut [Physical],
-    ) -> (u64, u64, Vec<(Resource, crate::render::AtlasMapping)>) {
+    ) -> (u64, u64, Vec<(Resource, AtlasMapping)>) {
         let mut installed = Vec::new();
         let mut uploads = 0;
         let mut allocated = 0;
@@ -104,7 +104,7 @@ impl Backend {
             .trim_standby(&self.gpu.dev, standby);
     }
 
-    pub(super) fn update_stream_pressure(&mut self, plan: &FramePlan) {
+    pub(super) fn update_stream_pressure(&mut self, plan: &FrameSubmission) {
         let graph = &plan.graph;
         let page_size = crate::streaming::PAGE_BYTES as u64;
         let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
@@ -288,10 +288,7 @@ impl Backend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        render::{AtlasMapping, FrameGraph},
-        streaming::{Budget, PAGE_BYTES, Package, Streamer},
-    };
+    use crate::streaming::{Budget, PAGE_BYTES, Package, Streamer};
     #[test]
     #[ignore = "requires Vulkan 1.4 descriptor heaps"]
     fn changed_tile_keeps_its_sampled_neighbor_in_the_retired_image() -> Result<()> {
@@ -307,7 +304,8 @@ mod tests {
             (2, 80, 128),
         ] {
             for _ in 0..2 {
-                let mut g = FrameGraph::new([8, 4]);
+                let mut g = Graph::new([8, 4]);
+                let mut residency = FrameResidency::default();
                 g.display_extent = Some([3, 1]);
                 let colors = [70, right];
                 let mut spans = Vec::new();
@@ -327,7 +325,8 @@ mod tests {
                     "physical tiles",
                     Storage::Image(ImageDesc::new([8, 4], ImageFormat::Rgba8)),
                 );
-                g.upload_atlas(
+                residency.upload_atlas(
+                    &mut g,
                     "upload tiles",
                     image,
                     spans,
@@ -355,8 +354,14 @@ mod tests {
                         groups: [1, 1, 1],
                     },
                 );
-                g.set_output(depths);
-                assert!(gpu.enqueue(g.compile()?, &workers, None)?.is_none());
+                assert!(
+                    gpu.enqueue(
+                        FrameSubmission::from_graph(g, residency, depths)?,
+                        &workers,
+                        None
+                    )?
+                    .is_none()
+                );
             }
             for _ in 0..2 {
                 let frame = gpu.retire_next().unwrap()?;
@@ -428,15 +433,18 @@ mod tests {
         let tasks = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
         let deadline = Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            let mut graph = FrameGraph::new([1, 1]);
-            let view = graph.bind_stream_for_test(&mut manager, None);
-            let part = view.parts[0].unwrap();
-            let src = graph.addresses[&view.table][part.first_page as usize].resource;
+            let mut graph = Graph::new([1, 1]);
+            let mut residency = FrameResidency::default();
+            let (generation, table, parts) =
+                residency.bind_stream_for_test(&mut graph, &mut manager, None);
+            let part = parts[0].unwrap();
+            let src = graph.addresses[&table][part.first_page as usize].resource;
             let atlas = graph.resource(
                 "One pixel",
                 Storage::Image(ImageDesc::new([1, 1], ImageFormat::Rgba8)),
             );
-            graph.upload_atlas(
+            residency.upload_atlas(
+                &mut graph,
                 "Copy last texel",
                 atlas,
                 vec![(
@@ -454,7 +462,7 @@ mod tests {
                 )],
                 AtlasMapping {
                     owner: std::sync::Weak::new(),
-                    generation: view.generation,
+                    generation,
                     tiles: vec![Some(part.level as u32)],
                 },
             )?;
@@ -466,8 +474,7 @@ mod tests {
                     buffer: dst,
                 },
             );
-            graph.set_output(dst);
-            let f = backend.execute(graph.compile()?, &tasks)?;
+            let f = backend.execute(FrameSubmission::from_graph(graph, residency, dst)?, &tasks)?;
             assert_eq!(f.pixels, vec![if part.level == 0 { 0 } else { 91 }; 4]);
             if part.level == 1 {
                 let range = &backend.stream_pages.values().next().unwrap().1;
@@ -512,18 +519,17 @@ mod tests {
         let workers = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
         let deadline = Instant::now() + std::time::Duration::from_secs(15);
         let (plan, leases) = loop {
-            let mut g = FrameGraph::new([1, 1]);
-            g.bind_stream_for_test(&mut manager, adapter);
-            if g.residency.upload_sources.len() == 3 {
-                let leases: Vec<_> = g
-                    .residency
+            let mut g = Graph::new([1, 1]);
+            let mut residency = FrameResidency::default();
+            residency.bind_stream_for_test(&mut g, &mut manager, adapter);
+            if residency.upload_sources.len() == 3 {
+                let leases: Vec<_> = residency
                     .upload_sources
                     .values()
                     .map(|(_, t)| t.lease.clone())
                     .collect();
                 let output = g.input("readback", vec![0; 4]);
-                g.set_output(output);
-                break (g.compile()?, leases);
+                break (FrameSubmission::from_graph(g, residency, output)?, leases);
             }
             ensure!(Instant::now() < deadline, "timed out reading batch");
             std::thread::sleep(std::time::Duration::from_millis(2));
@@ -565,13 +571,13 @@ mod tests {
             .map(|_| Streamer::new(Package::open(&file)?, Budget::default()))
             .collect::<Result<_>>()?;
         let workers = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
-        let bind = |s: &mut Streamer| -> Result<(usize, FramePlan)> {
-            let mut g = FrameGraph::new([1, 1]);
-            let v = g.bind_stream_for_test(s, None);
-            let level = v.parts[0].unwrap().level;
+        let bind = |s: &mut Streamer| -> Result<(usize, FrameSubmission)> {
+            let mut g = Graph::new([1, 1]);
+            let mut residency = FrameResidency::default();
+            let (_, _, parts) = residency.bind_stream_for_test(&mut g, s, None);
+            let level = parts[0].unwrap().level;
             let output = g.input("readback", vec![0; 4]);
-            g.set_output(output);
-            Ok((level, g.compile()?))
+            Ok((level, FrameSubmission::from_graph(g, residency, output)?))
         };
         let deadline = Instant::now() + std::time::Duration::from_secs(15);
         for owner in &mut owners {

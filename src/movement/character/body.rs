@@ -7,7 +7,7 @@ use anyhow::{Result, ensure};
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
-pub const CHARACTER_BODY: &str = "engine.character.body";
+pub use crate::scene::keys::CHARACTER_BODY;
 
 /// Tuning shared by every character mover. All values are SI and configurable per character.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -218,6 +218,7 @@ impl World {
                 .has_component(id, crate::movement::linear::LINEAR_BODY),
             "entity {id} already has a linear body"
         );
+        crate::movement::register_scene_hooks();
         self.set_typed_component(id, CHARACTER_BODY, body);
         Ok(())
     }

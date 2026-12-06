@@ -112,7 +112,7 @@ impl SilverMatcher {
                 poses[row].turn_step = angle.sin().atan2(angle.cos());
             }
         }
-        let search = search::Index::load(raw_features, &clips)?;
+        let search = search::load(raw_features, &clips)?;
         Ok(Self {
             channels: index.bones,
             poses,

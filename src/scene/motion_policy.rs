@@ -120,20 +120,10 @@ impl World {
             if previous == policy {
                 return Ok(());
             }
-            // Transfer the live parent-space velocity between the two movable linear solvers.
-            // Initial authoring and a static interval preserve the explicitly authored command.
-            if previous.mobility == Mobility::Movable
-                && policy.mobility == Mobility::Movable
-                && (previous.physics == PhysicsParticipation::Simulated)
-                    != (policy.physics == PhysicsParticipation::Simulated)
-                && let Some(mut body) = self.linear_body(id)?
-            {
-                if policy.physics == PhysicsParticipation::Simulated {
-                    body.momentum = body.target_velocity * body.mass;
-                } else {
-                    body.target_velocity = body.momentum / body.mass;
-                }
-                self.set_linear_body(id, body)?;
+            // Notify registered motion subsystems (e.g. linear solver velocity/momentum handoff).
+            super::hooks::run_default_motion_policy_hooks(self, id, previous, policy)?;
+            for hook in self.motion_policy_hooks.clone() {
+                hook(self, id, previous, policy)?;
             }
         }
         self.set_typed_component(id, MOTION_POLICY, policy);

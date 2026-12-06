@@ -210,6 +210,8 @@ impl SnapshotRegistry {
                 SnapshotComponent::setting(clusters::COUNTED_REGION_TAGS),
                 SnapshotComponent::setting(clusters::STREAM_BUDGET_SETTING),
                 SnapshotComponent::setting(ibl::SETTING),
+                SnapshotComponent::setting(crate::render::lighting::restir::SETTING),
+                SnapshotComponent::setting(crate::render::lighting::COMPOSITION_SETTING),
             ]
             .into_iter()
             .chain(extensions),

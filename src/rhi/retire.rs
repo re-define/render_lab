@@ -486,7 +486,11 @@ impl Backend {
                 scratch.take();
             }
         }
-        if let Some(r) = plan.material_atlas.filter(|r| !plan.unused.contains(r)) {
+        if let Some(r) = plan
+            .telemetry
+            .material_atlas
+            .filter(|r| !plan.unused.contains(r))
+        {
             let atlas = slot.resources[r.0].buffer();
             memory.atlas_buffer_bytes = plan
                 .graph

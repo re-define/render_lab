@@ -6,7 +6,7 @@ use anyhow::{Result, ensure};
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
-pub const ANGULAR_BODY: &str = "engine.physics.angular_body";
+pub use crate::scene::keys::ANGULAR_BODY;
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct AngularBody {
     /// Diagonal principal moments (kg m²).
@@ -80,6 +80,7 @@ impl World {
             "angular integration requires a linear body on entity {id}"
         );
         body.validate()?;
+        crate::physics::register_scene_hooks();
         self.set_typed_component(id, ANGULAR_BODY, body);
         Ok(())
     }

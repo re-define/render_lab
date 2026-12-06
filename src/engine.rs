@@ -150,6 +150,7 @@ impl Engine {
 
     /// Start the pipeline before the caller applies its scene-specific camera and systems.
     pub(crate) fn start_workers(mut world: World, technique: Arc<dyn Technique>) -> Result<Self> {
+        crate::render::clusters::archive::register_scene_cluster_loader();
         world.validate()?;
         crate::movement::validate_configuration()?;
         let settings = EngineSettings::load()?;
@@ -600,6 +601,10 @@ impl Engine {
         let mut snapshot =
             self.extraction
                 .snapshot(&self.world, self.camera, extent, self.materials.clone())?;
+        snapshot.view_id = crate::render::ViewId::PRIMARY;
+        snapshot.world_epoch = self.world_epoch;
+        snapshot.delta_time = dt.max(0.0);
+        snapshot.world_time = self.timing.origin.elapsed().as_secs_f64();
         if let Some(residency) = &self.residency {
             snapshot.region_proxies = residency.proxies();
             snapshot.region_holes = Some(residency.coverage_holes());

@@ -250,7 +250,11 @@ pub(super) enum Change {
     PublishedPose(Id, PoseLayout, Vec<Mat4>),
     RawComponent(Id, &'static str, Value),
     TypedBatch(Box<dyn StagedBatch>),
-    Resource(&'static str, Arc<dyn Any + Send + Sync>),
+    Resource(
+        &'static str,
+        Arc<dyn Any + Send + Sync>,
+        Option<crate::scene::ResourceRebaser>,
+    ),
     Whole(Edit),
 }
 
@@ -479,15 +483,26 @@ impl Change {
             Self::RawComponent(..) | Self::TypedBatch(..) => {
                 unreachable!("component updates capture undo inline")
             }
-            Self::Resource(key, _) => {
+            Self::Resource(key, _, _) => {
                 let key = *key;
                 let old = world.simulation_resources.get(key).cloned();
-                Undo::Other(Box::new(move |w| match old {
-                    Some(old) => {
-                        w.simulation_resources.insert(key, old);
+                let old_rebaser = world.resource_rebasers.get(key).copied();
+                Undo::Other(Box::new(move |w| {
+                    match old {
+                        Some(old) => {
+                            w.simulation_resources.insert(key, old);
+                        }
+                        None => {
+                            w.simulation_resources.remove(key);
+                        }
                     }
-                    None => {
-                        w.simulation_resources.remove(key);
+                    match old_rebaser {
+                        Some(rebaser) => {
+                            w.resource_rebasers.insert(key, rebaser);
+                        }
+                        None => {
+                            w.resource_rebasers.remove(key);
+                        }
                     }
                 }))
             }
@@ -587,8 +602,11 @@ impl Change {
                 None => world.entities.publish_pose(owner, layout, locals),
             },
             Self::RawComponent(..) | Self::TypedBatch(..) => unreachable!(),
-            Self::Resource(key, value) => {
+            Self::Resource(key, value, rebaser) => {
                 world.simulation_resources.insert(key, value);
+                if let Some(rebaser) = rebaser {
+                    world.resource_rebasers.insert(key, rebaser);
+                }
             }
             Self::Mesh(id, mesh) => world.entities.replace_mesh(id, mesh),
             Self::Whole(edit) => edit(world),
@@ -1050,13 +1068,42 @@ impl<'w> SystemContext<'w> {
         key: &'static str,
         value: T,
     ) -> Result<()> {
+        self.set_resource_inner(key, value, None)
+    }
+
+    /// Publish a [`crate::scene::SpatialResource`] whose floating-origin rebaser is automatically
+    /// attached to [`World::resource_rebasers`] on commit.
+    pub fn set_spatial_resource<T: crate::scene::SpatialResource>(
+        &mut self,
+        key: &'static str,
+        value: T,
+    ) -> Result<()> {
+        self.set_resource_inner(
+            key,
+            value,
+            Some(|raw, shift| {
+                Arc::new(
+                    raw.downcast_ref::<T>()
+                        .expect("spatial resource type mismatch")
+                        .rebased(shift),
+                )
+            }),
+        )
+    }
+
+    fn set_resource_inner<T: Send + Sync + 'static>(
+        &mut self,
+        key: &'static str,
+        value: T,
+        rebaser: Option<crate::scene::ResourceRebaser>,
+    ) -> Result<()> {
         self.access.require(SimulationData::Resource(key), true)?;
         let existing = self
             .changes
             .iter()
             .rev()
             .find_map(|change| match change {
-                Change::Resource(k, value) if *k == key => Some(value),
+                Change::Resource(k, value, _) if *k == key => Some(value),
                 _ => None,
             })
             .or_else(|| self.world.simulation_resources.get(key));
@@ -1066,7 +1113,8 @@ impl<'w> SystemContext<'w> {
             self.access.name
         );
 
-        self.changes.push(Change::Resource(key, Arc::new(value)));
+        self.changes
+            .push(Change::Resource(key, Arc::new(value), rebaser));
         Ok(())
     }
     pub fn world(&self) -> Result<&'w World> {

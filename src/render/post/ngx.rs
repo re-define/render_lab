@@ -23,6 +23,10 @@ impl RenderAlgorithm for DlssPostAlgorithm {
 }
 
 impl PostProcessAlgorithm for DlssPostAlgorithm {
+    fn supports_upscaling(&self) -> bool {
+        true
+    }
+
     fn resolve(
         &self,
         graph: &mut FrameGraph,

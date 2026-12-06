@@ -556,6 +556,12 @@ impl CollisionWorld {
     }
 }
 
+impl crate::scene::SpatialResource for CollisionWorld {
+    fn rebased(&self, shift: Vec3) -> Self {
+        CollisionWorld::rebased(self, shift)
+    }
+}
+
 /// Bounds are compared in leaf order: independent fixed clocks can share broad phase
 /// storage while retaining their own swept bounds, owner mappings and previous poses.
 #[derive(Default)]
@@ -756,7 +762,7 @@ fn publish_snapshot(
         Some(q) if !moved && !q.swept => q.hierarchy.clone(),
         Some(q) => indexes.boxes.resolve(bounds.clone(), Some(&q.hierarchy)),
     };
-    cx.set_resource(
+    cx.set_spatial_resource(
         resource_key,
         CollisionWorld {
             binding: binding.clone(),

@@ -88,6 +88,7 @@ fn removed_actors_can_wait_for_the_hibernation_budget() -> Result<()> {
         regions: Some(Arc::new(index)),
         ..Default::default()
     };
+    crate::movement::register_scene_hooks();
     let mut rt = Residency::open(&w)?.unwrap();
     settle(&mut rt, &mut w, &[Vec3::ZERO], &[Vec3::ZERO])?;
     for id in [FIRST, FIRST + 1] {
@@ -553,6 +554,7 @@ fn coarse_cell_is_continuous_and_cross_cell_contacts_are_actor_local() -> Result
         regions: Some(Arc::new(index)),
         ..Default::default()
     };
+    crate::movement::register_scene_hooks();
     let mut rt = Residency::open(&w)?.unwrap();
     let actors = [(7, Vec3::X * 52.), (8, Vec3::X * 120.)];
     rt.advance_actors(&mut w, &[Vec3::ZERO], &actors, 0.016)?;
@@ -603,6 +605,7 @@ fn identified_coarse_part_keeps_one_id_through_fine_pages_and_actor_migration() 
         regions: Some(Arc::new(index)),
         ..Default::default()
     };
+    crate::movement::register_scene_hooks();
     let mut rt = Residency::open(&w)?.unwrap();
     let id = FIRST + 18;
     let draws = |rt: &Residency| {
@@ -779,6 +782,7 @@ fn regional_actor_migrates_then_restores_by_destination_with_same_authored_id() 
         regions: Some(Arc::new(index)),
         ..Default::default()
     };
+    crate::movement::register_scene_hooks();
     let mut rt = Residency::open(&w)?.unwrap();
     let id = FIRST + 405;
     settle(&mut rt, &mut w, &[start], &[])?;
@@ -988,6 +992,7 @@ fn clean_roots_retire_together_and_publish_individual_structure_edits() -> Resul
         regions: Some(Arc::new(index)),
         ..Default::default()
     };
+    crate::movement::register_scene_hooks();
     let mut rt = Residency::open(&w)?.unwrap();
     settle(&mut rt, &mut w, &[], &[Vec3::ZERO])?;
     let roots = [FIRST, FIRST + 1, FIRST + 2, FIRST + 3];
@@ -1101,6 +1106,7 @@ fn custom_actor_checkpoints_animation_and_changes_ownership_without_a_builtin_mo
         regions: Some(Arc::new(index)),
         ..Default::default()
     };
+    crate::movement::register_scene_hooks();
     let mut rt = Residency::open(&w)?.unwrap();
     let actor = FIRST + 8;
     settle(&mut rt, &mut w, &[Vec3::ZERO], &[])?;
@@ -1179,6 +1185,7 @@ fn actor_at_simulation_boundary_does_not_wait_on_a_neighbour_outside_its_window(
         regions: Some(Arc::new(index)),
         ..Default::default()
     };
+    crate::movement::register_scene_hooks();
     let mut rt = Residency::open(&w)?.unwrap();
     rt.policy.actor_radius = 80.;
     rt.policy.activate_radius = 7.;
@@ -1733,6 +1740,7 @@ fn collision_only_templates_leave_shared_mesh_slots_stable_after_reopening() -> 
         regions: Some(Arc::new(index)),
         ..Default::default()
     };
+    crate::movement::register_scene_hooks();
     let mut rt = Residency::open(&w)?.unwrap();
     settle(&mut rt, &mut w, &[Vec3::ZERO], &[Vec3::ZERO])?;
     assert!(

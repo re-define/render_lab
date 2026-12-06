@@ -1,6 +1,7 @@
 //! Independent light producers attach named inputs to material bins after visibility.
 pub mod direct;
 pub mod ibl;
+pub mod restir;
 pub mod shadows;
 use crate::render::FrameGraph;
 use crate::{
@@ -33,6 +34,16 @@ pub fn enabled_in_world(world: &World, layer: &str) -> bool {
     )
 }
 
+pub fn light_revision(scene: &RenderScene, layer: &str) -> u64 {
+    scene
+        .setting(COMPOSITION_SETTING)
+        .and_then(|cfg| cfg["light_revisions"][layer].as_u64())
+        .unwrap_or(0)
+}
+
+/// Core lighting producers available to every world without experiment-host wiring.
+pub const BUILTIN_LIGHT_REGISTRY: &[Registration] = &[restir::REGISTRATION, ibl::REGISTRATION];
+
 pub type DeviceCheck = fn(&World, crate::rhi::RayCapabilities) -> Result<()>;
 
 pub struct Registration {
@@ -60,6 +71,7 @@ pub trait Producer: Send + Sync {
     fn needs_motion(&self, _: &Snapshot) -> bool {
         false
     }
+    fn prewarm_shaders(&self, _shaders: &mut Vec<crate::rdg::Shader>) {}
     fn prepare<'a>(
         &'a self,
         s: &'a Snapshot,
@@ -68,6 +80,7 @@ pub trait Producer: Send + Sync {
 }
 pub struct LightStack {
     producers: Vec<Layer>,
+    modules: crate::render::pipeline::PipelineModules,
     color_revision: ColorRevisionFn,
     overlay: OverlayFn,
 }
@@ -153,6 +166,7 @@ impl LightStack {
         Ok(Some((
             Self {
                 producers,
+                modules: crate::render::pipeline::PipelineModules::default(),
                 color_revision,
                 overlay,
             },
@@ -169,7 +183,13 @@ impl LightStack {
 }
 impl Technique for LightStack {
     fn prewarm_shaders(&self, shaders: &mut Vec<crate::rdg::Shader>) {
-        super::Forward::prewarm_visibility_shaders(shaders);
+        super::Forward::prewarm_base_shaders(shaders);
+        self.modules.prewarm_shaders(shaders);
+        for layer in &self.producers {
+            if let Some(producer) = layer.producer.get() {
+                producer.prewarm_shaders(shaders);
+            }
+        }
     }
     fn prepare_feature(
         &self,
@@ -195,8 +215,9 @@ impl Technique for LightStack {
     fn build(&self, s: &Snapshot) -> Result<FrameGraph> {
         let surfaces = Forward::default().posed_surfaces(s, |_| true)?;
         let layers = self.layers(s, &surfaces)?;
-        crate::render::pipeline::build_lit_surfaces(
+        crate::render::pipeline::build_lit_surfaces_with_pipeline(
             s,
+            &self.modules,
             surfaces,
             layers,
             self.uses_shadow_rays(s),

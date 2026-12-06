@@ -9,9 +9,15 @@ use std::{
 };
 mod changes;
 mod entity_rows;
+pub mod hooks;
+pub mod keys;
 pub(crate) use changes::{Cursor as ChangeCursor, PublishedPose, Write as EntityWrite};
 pub use changes::{Entities, LocalPose, PoseLayout};
 pub use entity_rows::{EntityRows, EntitySlot, SlotMeta, StorageGroup};
+pub use hooks::{
+    MotionPolicyHook, PlacementRebaseHook, ResourceRebaser, SpatialResource, WorldRebaseHook,
+    WorldValidator,
+};
 mod component_set;
 pub use component_set::ComponentSet;
 mod components;
@@ -400,6 +406,16 @@ pub struct World {
     pub(crate) clock_alpha: BTreeMap<&'static str, f32>,
     #[serde(skip)]
     pub(crate) simulation_resources: BTreeMap<&'static str, Arc<dyn std::any::Any + Send + Sync>>,
+    #[serde(skip)]
+    pub(crate) resource_rebasers: BTreeMap<&'static str, ResourceRebaser>,
+    #[serde(skip)]
+    pub(crate) validators: Vec<WorldValidator>,
+    #[serde(skip)]
+    pub(crate) motion_policy_hooks: Vec<MotionPolicyHook>,
+    #[serde(skip)]
+    pub(crate) world_rebase_hooks: Vec<WorldRebaseHook>,
+    #[serde(skip)]
+    pub(crate) placement_rebase_hooks: Vec<PlacementRebaseHook>,
 }
 impl Default for World {
     fn default() -> Self {
@@ -420,10 +436,67 @@ impl Default for World {
             substep_history: Default::default(),
             clock_alpha: Default::default(),
             simulation_resources: Default::default(),
+            resource_rebasers: Default::default(),
+            validators: Vec::new(),
+            motion_policy_hooks: Vec::new(),
+            world_rebase_hooks: Vec::new(),
+            placement_rebase_hooks: Vec::new(),
         }
     }
 }
 impl World {
+    pub fn register_validator(&mut self, hook: WorldValidator) {
+        if !self
+            .validators
+            .iter()
+            .any(|h| std::ptr::fn_addr_eq(*h, hook))
+        {
+            self.validators.push(hook);
+        }
+    }
+
+    pub fn register_motion_policy_hook(&mut self, hook: MotionPolicyHook) {
+        if !self
+            .motion_policy_hooks
+            .iter()
+            .any(|h| std::ptr::fn_addr_eq(*h, hook))
+        {
+            self.motion_policy_hooks.push(hook);
+        }
+    }
+
+    pub fn register_world_rebase(&mut self, hook: WorldRebaseHook) {
+        if !self
+            .world_rebase_hooks
+            .iter()
+            .any(|h| std::ptr::fn_addr_eq(*h, hook))
+        {
+            self.world_rebase_hooks.push(hook);
+        }
+    }
+
+    pub fn register_placement_rebase(&mut self, hook: PlacementRebaseHook) {
+        if !self
+            .placement_rebase_hooks
+            .iter()
+            .any(|h| std::ptr::fn_addr_eq(*h, hook))
+        {
+            self.placement_rebase_hooks.push(hook);
+        }
+    }
+
+    /// Insert a [`SpatialResource`] and register its type-erased floating-origin rebaser.
+    pub fn insert_spatial_resource<T: SpatialResource>(&mut self, key: &'static str, value: T) {
+        self.simulation_resources.insert(key, Arc::new(value));
+        self.resource_rebasers.insert(key, |raw, shift| {
+            Arc::new(
+                raw.downcast_ref::<T>()
+                    .expect("spatial resource type mismatch")
+                    .rebased(shift),
+            )
+        });
+    }
+
     pub fn time_seconds(&self) -> f64 {
         self.time_seconds
     }
@@ -472,11 +545,29 @@ impl World {
         let Some(&alpha) = self.clock_alpha.get(clock) else {
             return curr;
         };
-        let prev_trs = crate::animation::TransformTRS::from_mat4(prev_mat);
-        let curr_trs = crate::animation::TransformTRS::from_mat4(curr);
-        prev_trs.blend(curr_trs, alpha).to_mat4()
+        blend_local_mat4(prev_mat, curr, alpha)
     }
+}
 
+fn blend_local_mat4(prev: Mat4, curr: Mat4, alpha: f32) -> Mat4 {
+    let t = alpha.clamp(0., 1.);
+    if t <= 0. {
+        return prev;
+    }
+    if t >= 1. {
+        return curr;
+    }
+    let (ps, pr, pt) = prev.to_scale_rotation_translation();
+    let (cs, cr, ct) = curr.to_scale_rotation_translation();
+    let pr = pr.normalize();
+    let mut cr = cr.normalize();
+    if pr.dot(cr) < 0. {
+        cr = -cr;
+    }
+    Mat4::from_scale_rotation_translation(ps.lerp(cs, t), pr.slerp(cr, t), pt.lerp(ct, t))
+}
+
+impl World {
     /// Absent selects the default driver. Explicit null keeps input released, including in archives.
     pub(crate) fn control_selection(&self) -> Option<Option<Id>> {
         match self.control_target {
@@ -518,8 +609,10 @@ impl World {
             ensure!(!name.is_empty(), "empty simulation clock name");
             clock.validate()?;
         }
-        self.validate_motion_components()?;
-        self.validate_physics_components()?;
+        hooks::run_default_validators(self)?;
+        for validator in &self.validators {
+            validator(self)?;
+        }
         let transforms = self.transforms()?;
         for (&id, e) in &self.entities {
             if let Some(spec) = &e.texture_pages {

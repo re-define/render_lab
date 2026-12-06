@@ -7,17 +7,17 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use std::sync::{Arc, Mutex};
 
-pub(in crate::experiments) struct Packed {
+pub(crate) struct Packed {
     pub triangles: Arc<[u8]>,
     pub acceleration: Arc<[u8]>,
     pub count: u32,
 }
 
 #[derive(Default)]
-pub(in crate::experiments) struct Cache(Mutex<Option<Cached>>);
+pub(crate) struct Cache(Mutex<Option<Cached>>);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::experiments) enum Packing {
+pub(crate) enum Packing {
     Shadow,
     SoftwareLighting,
 }
@@ -48,7 +48,7 @@ impl Source {
 }
 
 impl Cache {
-    pub(in crate::experiments) fn clear(&self) {
+    pub(crate) fn clear(&self) {
         self.0.lock().unwrap().take();
     }
 
@@ -206,7 +206,7 @@ struct Triangle {
     pub material: [u32; 4],
 }
 
-pub(in crate::experiments) fn shadow_casters<'a, 'b>(
+pub(crate) fn shadow_casters<'a, 'b>(
     surfaces: &'a [PosedSurface<'b>],
 ) -> impl Iterator<Item = &'a PosedSurface<'b>> {
     surfaces.iter().filter(|surface| !surface.instance.emitter)

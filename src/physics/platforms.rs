@@ -12,8 +12,7 @@ use glam::{Mat4, Quat};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const TURNTABLE: &str = "lab.physics.turntable";
-pub const SPRING: &str = "lab.physics.spring_plate";
+pub use crate::scene::keys::{SPRING, TURNTABLE};
 
 fn default_plate_mass() -> f32 {
     crate::config::simulation::physics().spring.mass_kg
@@ -219,6 +218,8 @@ impl World {
             "unknown spring plate owner {id}"
         );
         spring.validate()?;
+        crate::physics::register_scene_hooks();
+        crate::movement::register_scene_hooks();
         self.set_typed_component(id, SPRING, spring);
         Ok(())
     }

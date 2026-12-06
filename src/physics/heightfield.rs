@@ -7,7 +7,7 @@ use glam::{Mat4, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-pub const HEIGHTFIELD: &str = "engine.physics.heightfield";
+pub use crate::scene::keys::HEIGHTFIELD;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct HeightField {
     /// Vertex counts, including both grid endpoints.
@@ -92,6 +92,7 @@ impl World {
             "unknown terrain owner {id}"
         );
         h.validate()?;
+        crate::physics::register_scene_hooks();
         self.set_typed_component(id, HEIGHTFIELD, h);
         Ok(())
     }

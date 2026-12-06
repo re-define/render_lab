@@ -113,10 +113,27 @@ impl CookedAsset {
 pub fn restore_world(world: &mut World) -> Result<()> {
     restore_with(world, |_| None)
 }
+/// Register the `.clod` cluster archive loader with `scene::regions` so visual streaming never
+/// imports `render`.
+pub fn register_scene_cluster_loader() {
+    crate::scene::regions::register_cluster_loader(|path| {
+        let cooked = load(path)?;
+        let weighted = cooked.plant.is_none() && !cooked.mesh.weights.is_empty();
+        Ok(crate::assets::registry::ClusterMesh {
+            mesh: cooked.mesh,
+            meshlets: cooked.meshlets,
+            hierarchy: cooked.hierarchy,
+            plant: cooked.plant,
+            weighted,
+        })
+    });
+}
+
 pub(crate) fn restore_with(
     world: &mut World,
     resolve: impl Fn(&str) -> Option<Result<CookedAsset>>,
 ) -> Result<()> {
+    register_scene_cluster_loader();
     let ids: Vec<Id> = world
         .entities
         .iter()
@@ -253,6 +270,7 @@ pub fn cook_and_save(
     plant: Option<PlantGeometry>,
     use_palette_attrs: bool,
 ) -> Result<CookedSummary> {
+    register_scene_cluster_loader();
     let mut temp = World::default();
     let mat_id = if use_palette_attrs {
         let pal = temp.spawn(Entity {
@@ -330,6 +348,7 @@ pub fn cook_and_save(
 /// Load a pre-cooked `.clod` asset from disk, verify its SHA-256 digest, and register its
 /// pre-baked resident root streams and optional companion `.pages` + `.index` virtual package.
 pub fn load(path: &Path) -> Result<CookedAsset> {
+    register_scene_cluster_loader();
     let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let len = file.metadata()?.len();
     ensure!(

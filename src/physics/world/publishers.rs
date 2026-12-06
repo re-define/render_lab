@@ -61,6 +61,7 @@ pub fn register_bound(
     schedule: &mut Schedule,
     spec: CollisionPublisherSpec,
 ) -> Result<()> {
+    crate::physics::register_scene_hooks();
     let mut systems = BoundSystems::<Arc<CollisionBinding>>::default();
     let indexes = schedule.shared_service::<super::SharedIndexes>();
     systems.register(move |b| BoundPublisher {
@@ -181,6 +182,7 @@ impl SimulationSystem for DynamicPublisher {
 
 /// Register a dynamically-bound `CollisionWorld` publisher (no `&World` needed at install time).
 pub fn register_dynamic(schedule: &mut Schedule, spec: CollisionPublisherSpec) -> Result<()> {
+    crate::physics::register_scene_hooks();
     let indexes = schedule.shared_service::<super::SharedIndexes>();
     schedule.add_fixed_system(
         spec.domain,

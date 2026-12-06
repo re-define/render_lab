@@ -134,6 +134,12 @@ impl BlackboardSlot for ParticleStatsSlot {
     const NAME: &'static str = "particle_stats";
 }
 
+pub struct BackdropSlot;
+impl BlackboardSlot for BackdropSlot {
+    type Value = bool;
+    const NAME: &'static str = "has_backdrop";
+}
+
 /// Ordered execution stage for scene-space RDG effects.
 #[derive(Clone, Copy, Debug, PartialOrd, Ord, PartialEq, Eq, Hash)]
 pub enum EffectStage {

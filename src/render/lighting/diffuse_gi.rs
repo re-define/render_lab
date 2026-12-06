@@ -74,8 +74,12 @@ impl RenderAlgorithm for Gi12ScreenProbeGi {
     }
 
     fn prewarm_shaders(&self, shaders: &mut Vec<Shader>) {
+        if self.mode == DiffuseGi::Direct {
+            return;
+        }
         shaders.extend([
             Shader::Compute(shader!("clear")),
+            Shader::Compute(shader!("trace")),
             Shader::Compute(shader!("cache")),
             Shader::Compute(shader!("probe")),
             Shader::Compute(shader!("uncached")),
@@ -91,36 +95,7 @@ impl GlobalIlluminationAlgorithm for Gi12ScreenProbeGi {
     }
 
     fn stage<'a>(&'a self, s: &'a Snapshot) -> super::AddLight<'a> {
-        use super::{AddLight, Contribution, Signal};
-        let mode = self.mode;
-        if mode == DiffuseGi::Direct {
-            return DisabledGi.stage(s);
-        }
-        AddLight::new(
-            "Diffuse GI",
-            &[Signal::Surfaces],
-            Signal::IndirectDiffuse,
-            move |g, _, products| {
-                let scene = products.surfaces()?;
-                let inputs = Inputs {
-                    scene: scene.material_hits.as_ref().unwrap_or(&scene.occluders),
-                    raster: scene.raster,
-                    surface: scene.current,
-                    surface_hits: scene.surface_hits,
-                    config: scene.config,
-                    lights: scene.lights,
-                    history: scene.history,
-                    old_pixels: scene.indices,
-                };
-                Ok(Contribution::IndirectDiffuse(build(
-                    g,
-                    s,
-                    mode,
-                    scene.history_key,
-                    inputs,
-                )?))
-            },
-        )
+        stage(s, self.mode)
     }
 }
 

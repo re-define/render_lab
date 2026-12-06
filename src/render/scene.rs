@@ -1,6 +1,7 @@
 mod view;
 pub use view::{
-    Camera, CameraControl, CameraInput, CameraMode, CameraRoute, Snapshot, perspective_reverse_rh,
+    Camera, CameraControl, CameraInput, CameraMode, CameraRoute, Snapshot, ViewId,
+    perspective_reverse_rh,
 };
 mod components;
 use components::{ComponentOutputs, ComponentOwner};
@@ -323,23 +324,7 @@ impl RenderInstance {
     }
 }
 
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub struct ExtractionStats {
-    pub full_rebuild: bool,
-    /// Distinct ECS entity records inspected while extracting this snapshot.
-    pub entities_visited: usize,
-    pub transforms_updated: usize,
-    pub palettes_updated: usize,
-    /// Per-actor pose records consumed from the journal since this reader's last snapshot.
-    pub pose_blocks_read: usize,
-    pub pose_locals_read: usize,
-    /// Palette entries actually inspected, including a dense scan when most joints changed.
-    pub palette_joints_examined: usize,
-    /// Distinct cosmetic actors retaining their last published presentation pose.
-    pub held_visual_actors: usize,
-    /// Live instance records constructed or changed; deleting a draw retires its slot.
-    pub instances_updated: usize,
-}
+pub use crate::rdg::ExtractionStats;
 
 #[derive(Clone)]
 pub struct RenderScene {
@@ -511,6 +496,10 @@ impl SceneExtractor {
         };
         Ok(Snapshot {
             region_origin: world.region_origin,
+            view_id: ViewId::PRIMARY,
+            world_epoch: 0,
+            delta_time: 1.0 / 60.0,
+            world_time: 0.0,
             stream_limits,
             secondary_view: false,
             selected: None,

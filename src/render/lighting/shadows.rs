@@ -53,7 +53,7 @@ pub const TILE: usize = 64;
 pub use crate::streaming::settings::VSM_PHYSICAL_SLOTS as SLOTS;
 pub const PAGES: usize = LEVELS * GRID * GRID;
 /// Mark an instance as a receiver when another representation already owns its sun shadow.
-pub const RECEIVER_ONLY: &str = "engine.vsm.receiver_only";
+pub use crate::scene::keys::RECEIVER_ONLY;
 
 /// Keep VSM page coordinates anchored across small floating-origin rebases to avoid cache flushes.
 #[derive(Default)]

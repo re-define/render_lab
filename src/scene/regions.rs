@@ -37,7 +37,7 @@ pub use archive::{Placement, Prototype, WorldIndex};
 pub use origin::RebaseRoot;
 pub use overlays::{Changes, Override};
 use terrain::DecodedPage;
-pub use visual::{VisualAsset, VisualPart, VisualSector};
+pub use visual::{ClusterLoader, VisualAsset, VisualPart, VisualSector, register_cluster_loader};
 
 pub(crate) const FIRST: Id = 1 << 48;
 const PAGE_ROWS: usize = 128;

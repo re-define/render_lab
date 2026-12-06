@@ -110,6 +110,11 @@ pub struct Inputs {
 
 /// Pluggable temporal reconstruction / anti-aliasing / upscaling algorithm over RDG.
 pub trait PostProcessAlgorithm: RenderAlgorithm {
+    /// Returns true if this backend can resolve from render `extent` to a different `output_extent`.
+    fn supports_upscaling(&self) -> bool {
+        false
+    }
+
     fn resolve(
         &self,
         graph: &mut FrameGraph,
@@ -120,7 +125,7 @@ pub trait PostProcessAlgorithm: RenderAlgorithm {
 
 /// Pluggable HDR-to-display tone-mapping algorithm over RDG.
 pub trait ToneMapAlgorithm: RenderAlgorithm {
-    fn apply(&self, graph: &mut FrameGraph, hdr_color: Resource) -> Resource;
+    fn apply(&self, graph: &mut FrameGraph, snapshot: &Snapshot, hdr_color: Resource) -> Resource;
 }
 
 /// Passthrough post-processing backend returning scene radiance unchanged.
@@ -310,10 +315,28 @@ impl TemporalFrame {
             .same_motion_geometry(prior_asset)
             .then_some((slot, model))
     }
-    pub(crate) fn generation_key(&self) -> u64 {
+    pub fn generation_key(&self) -> u64 {
         self.key
     }
-    pub(super) fn has_post(&self) -> bool {
+    pub fn color_generation(&self) -> u64 {
+        self.color_generation
+    }
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+    pub fn debug_view(&self) -> DebugView {
+        self.debug
+    }
+    pub fn is_reset(&self) -> bool {
+        self.reset
+    }
+    pub fn is_stationary_camera(&self) -> bool {
+        self.stationary_camera
+    }
+    pub fn output_extent(&self) -> [u32; 2] {
+        self.output_extent
+    }
+    pub fn has_post(&self) -> bool {
         self.mode != Mode::Off || self.debug != DebugView::Off
     }
 
@@ -818,7 +841,7 @@ mod tests {
                 .unwrap();
             let before = raw.passes[resolve].op.program().unwrap().bindings[3].0;
             raw.passes.truncate(resolve);
-            let display = AcesToneMapAlgorithm.apply(&mut raw, before);
+            let display = AcesToneMapAlgorithm.apply(&mut raw, &s, before);
             raw.set_output(display);
             let filtered = gpu.execute(graph.compile()?, &pool)?.pixels;
             let baseline = raw_gpu.execute(raw.compile()?, &pool)?.pixels;

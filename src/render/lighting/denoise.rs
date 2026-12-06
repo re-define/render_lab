@@ -8,7 +8,7 @@ use crate::{
 };
 use Access::{ComputeRead as R, ComputeReadWrite as RW, ComputeWrite as W};
 use serde::{Deserialize, Serialize};
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 #[repr(u32)]
 pub enum Denoise {
@@ -129,8 +129,7 @@ pub fn algorithm(mode: Denoise) -> Box<dyn DenoiserAlgorithm> {
     }
 }
 
-pub fn stage<'a>(mode: Denoise) -> AddLight<'a> {
-    let denoiser = algorithm(mode);
+pub fn stage_with<'a>(denoiser: std::sync::Arc<dyn DenoiserAlgorithm>) -> AddLight<'a> {
     AddLight::new(
         denoiser.meta().label,
         &[Signal::Surfaces, Signal::RawDirect],
@@ -144,6 +143,10 @@ pub fn stage<'a>(mode: Denoise) -> AddLight<'a> {
             ))
         },
     )
+}
+
+pub fn stage<'a>(mode: Denoise) -> AddLight<'a> {
+    stage_with(std::sync::Arc::from(algorithm(mode)))
 }
 
 fn resolve(

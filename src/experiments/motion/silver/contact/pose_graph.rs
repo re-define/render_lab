@@ -1,9 +1,13 @@
-//! Bind shared UAF `PoseGraph` (`TraitStack`) assets to Silver Wolf's motion bank.
+//! Bind shared UAF `PoseGraph` assets to Silver Wolf's motion bank, delegating caching and
+//! validation to [`crate::animation::runtime::pose_graph`].
 use super::*;
-use crate::animation::{EvaluationPlan, PoseGraph, PoseProgram, SampleCache, SyncGroupTable};
+pub(super) use crate::animation::runtime::pose_graph::{
+    EvalScratch as Scratch, POSE_GRAPH_ASSET as ASSET, PoseGraphCache, find_or_spawn_asset,
+    validate_operators,
+};
+use crate::animation::{PoseGraph, PoseProgram};
 use std::sync::LazyLock;
 
-pub(super) const ASSET: &str = "lab.animation.pose_graph.asset";
 static DEFAULT: LazyLock<PoseGraph> = LazyLock::new(|| {
     serde_json::from_str(include_str!(
         "../../../../../assets/motion/pose-graphs/default.json"
@@ -30,44 +34,19 @@ pub(super) fn at_start(t: &f64) -> bool {
     *t == 0.
 }
 
-pub(super) struct Programs {
-    default: Arc<PoseProgram>,
-    assets: BTreeMap<Id, Arc<PoseProgram>>,
-    version: Option<(Arc<()>, u64, u64)>,
-}
-
-fn validate_operators(w: &World, program: &PoseProgram) -> Result<()> {
-    use crate::animation::{
-        FOOT_PLACEMENT, HAND_IK, PHYSICAL_LIMBS, PROCEDURAL_REGISTRY, ProceduralRegistry,
-    };
-    let registry = w
-        .simulation_resources
-        .get(PROCEDURAL_REGISTRY)
-        .and_then(|r| r.downcast_ref::<ProceduralRegistry>());
-    program.validate_procedural(|name| {
-        matches!(name, FOOT_PLACEMENT | HAND_IK | PHYSICAL_LIMBS)
-            || registry.is_some_and(|r| r.get(name).is_some())
-    })
-}
+pub(super) struct Programs(PoseGraphCache);
 
 impl Programs {
     pub fn new(bank: &SilverMatcher) -> Result<Self> {
-        Ok(Self {
-            default: Arc::new(DEFAULT.compile(&bank.channels, &bank.clips)?),
-            assets: Default::default(),
-            version: None,
-        })
+        Ok(Self(PoseGraphCache::new(
+            &DEFAULT,
+            &bank.channels,
+            &bank.clips,
+        )?))
     }
 
     pub fn refresh(&mut self, w: &World) {
-        let generation = w.binding_version(ASSET);
-        let topology = w.entities.hierarchy_revision();
-        if self.version.as_ref().is_none_or(|(src, v, h)| {
-            *v != generation || *h != topology || !Arc::ptr_eq(src, w.entities.hierarchy_source())
-        }) {
-            self.assets.clear();
-            self.version = Some((w.entities.hierarchy_source().clone(), generation, topology));
-        }
+        self.0.refresh(w);
     }
 
     pub fn resolve(
@@ -76,33 +55,8 @@ impl Programs {
         id: Option<Id>,
         bank: &SilverMatcher,
     ) -> Result<Arc<PoseProgram>> {
-        let Some(id) = id else {
-            return Ok(self.default.clone());
-        };
-        if let Some(p) = self.assets.get(&id) {
-            return Ok(p.clone());
-        }
-        let graph = w
-            .typed_component::<PoseGraph>(id, ASSET)?
-            .with_context(|| format!("missing pose graph asset {id}"))?;
-        let p = Arc::new(
-            graph
-                .compile(&bank.channels, &bank.clips)
-                .with_context(|| format!("bind pose graph asset {id}"))?,
-        );
-        validate_operators(w, &p)?;
-        self.assets.insert(id, p.clone());
-        Ok(p)
+        self.0.resolve(w, id, &bank.channels, &bank.clips)
     }
-}
-
-#[derive(Default)]
-pub(super) struct Scratch {
-    pub pose: PoseScratch,
-    pub clips: SampleCache,
-    pub plan: EvaluationPlan,
-    pub sync: SyncGroupTable,
-    pub solid_boxes: Vec<Mat4>,
 }
 
 pub(super) fn command(w: &mut World, id: Id, arg: &str) -> Result<String> {
@@ -150,23 +104,7 @@ pub(super) fn command(w: &mut World, id: Id, arg: &str) -> Result<String> {
             if graph == *DEFAULT {
                 None
             } else {
-                let mut found = None;
-                for &asset in w.entities.component_owners(ASSET) {
-                    if w.typed_component::<PoseGraph>(asset, ASSET)?
-                        .is_some_and(|g| *g == graph)
-                    {
-                        found = Some(asset);
-                        break;
-                    }
-                }
-                Some(found.unwrap_or_else(|| {
-                    let asset = w.spawn(crate::scene::Entity {
-                        name: "Character pose graph".into(),
-                        ..Default::default()
-                    });
-                    w.set_typed_component(asset, ASSET, graph);
-                    asset
-                }))
+                Some(find_or_spawn_asset(w, "Character pose graph", graph)?)
             }
         }
     };

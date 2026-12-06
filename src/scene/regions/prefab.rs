@@ -143,7 +143,6 @@ fn resolve(entity: &mut Entity, root: Id, count: usize, hooks: &[PrefabReference
         }
         m.gi_hit.remap_textures(map);
     }
-    crate::animation::playback::remap_entity_references(entity, &map)?;
     if let Some(s) = &mut entity.skin {
         for j in &mut s.joints {
             *j = map(*j);
@@ -179,6 +178,7 @@ fn resolve(entity: &mut Entity, root: Id, count: usize, hooks: &[PrefabReference
     component!(RESOLVED, ResolvedMotion, |v: &mut ResolvedMotion| v
         .support =
         v.support.map(map));
+    crate::scene::hooks::run_default_prefab_references(entity, &map)?;
     for hook in hooks {
         hook(entity, &map)?;
     }

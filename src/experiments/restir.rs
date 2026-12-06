@@ -1,345 +1,25 @@
-use crate::render::FrameGraph;
-use crate::render::accel::Traversal;
-use crate::render::lighting::{
-    AddLight, Contribution, Producer, Registration, Signal,
-    denoise::{self, Denoise},
-    diffuse_gi::{self, DiffuseGi},
-};
-pub(super) mod geometry;
-pub(super) mod graph;
-mod ray_scene;
+//! Synthetic ReSTIR hall benchmark scene, 65k light bank, and experiment light registration.
+//!
+//! The core ReSTIR DI lighting runtime lives in [`crate::render::lighting::restir`].
 pub mod scene;
 
+#[cfg(test)]
+use crate::render::lighting::restir::graph;
+pub use crate::render::lighting::restir::{
+    LIGHT_MAX, LightSource, RayBackend, Restir, SETTING, Sampling, Settings, camera,
+    check_cluster_mode, color_revision, decode, read, validate_device,
+};
 use crate::{
-    engine::Engine,
-    render::{Camera, PosedSurface, Snapshot},
-    scene::{Id, World},
+    render::lighting::{Producer, Registration},
+    scene::World,
 };
-use anyhow::{Context, Result, bail, ensure};
-use glam::Vec3;
-use serde::{Deserialize, Serialize};
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
-
-pub const SETTING: &str = "lab.restir";
-const LIGHT_MAX: u32 = 65536;
-static GENERATION: AtomicU64 = AtomicU64::new(1);
-
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-#[repr(u32)]
-enum Sampling {
-    Uniform,
-    Ris,
-    Restir,
-    Reference,
-}
-
-#[derive(Clone, Copy, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum LightSource {
-    #[default]
-    Auto,
-    Scene,
-    Bank,
-}
-
-#[derive(Clone, Copy, Serialize, Deserialize)]
-pub(crate) struct Settings {
-    #[serde(default)]
-    gi: DiffuseGi,
-    #[serde(default)]
-    gi_revision: u64,
-    lights: u32,
-    candidates: u32,
-    reference_samples: u32,
-    ev: f32,
-    sampling: Sampling,
-    denoise: Denoise,
-    #[serde(default)]
-    light_source: LightSource,
-    #[serde(default)]
-    history_stats: bool,
-    #[serde(default)]
-    rays: RayBackend,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum RayBackend {
-    #[default]
-    Auto,
-    Hardware,
-    Inline,
-    Software,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            gi: DiffuseGi::Direct,
-            gi_revision: 0,
-            lights: 16384,
-            candidates: 16,
-            reference_samples: 256,
-            ev: 0.,
-            sampling: Sampling::Restir,
-            denoise: Denoise::Svgf,
-            light_source: LightSource::Auto,
-            history_stats: false,
-            rays: RayBackend::Auto,
-        }
-    }
-}
-
-impl Settings {
-    fn resolve_rays(self, caps: crate::rhi::RayCapabilities, mega: bool) -> Result<Traversal> {
-        if mega {
-            ensure!(
-                caps.pipeline && caps.clusters,
-                "selected forest clusters require VK_NV_cluster_acceleration_structure and a KHR ray pipeline"
-            );
-            ensure!(
-                matches!(self.rays, RayBackend::Auto | RayBackend::Hardware),
-                "selected forest clusters require pipeline traversal; select adaptive geometry for inline or software queries"
-            );
-            return Ok(Traversal::Pipeline);
-        }
-        match self.rays {
-            // Closest-hit GI uses the pipeline when available; ray queries remain
-            // useful for direct occlusion and adapters without a ray pipeline.
-            RayBackend::Auto if self.indirect() && caps.pipeline => Ok(Traversal::Pipeline),
-            RayBackend::Auto if caps.inline => Ok(Traversal::Inline),
-            RayBackend::Auto if caps.pipeline => Ok(Traversal::Pipeline),
-            RayBackend::Auto => Ok(Traversal::Software),
-            RayBackend::Hardware if !caps.pipeline => {
-                bail!("hardware pipeline requires VK_KHR_ray_tracing_pipeline")
-            }
-            RayBackend::Inline if !caps.inline => {
-                bail!("inline traversal requires VK_KHR_ray_query")
-            }
-            RayBackend::Hardware => Ok(Traversal::Pipeline),
-            RayBackend::Inline => Ok(Traversal::Inline),
-            RayBackend::Software => Ok(Traversal::Software),
-        }
-    }
-
-    pub(super) fn selected_rays(
-        self,
-        caps: crate::rhi::RayCapabilities,
-        vegetation: Option<&serde_json::Value>,
-    ) -> Result<Traversal> {
-        let force_mega = vegetation
-            .and_then(|v| v.get("mega_shadows"))
-            .and_then(|v| v.as_bool())
-            == Some(true);
-        let prefer_mega = !force_mega
-            && vegetation
-                .and_then(|v| v.get("prefer_mega_shadows"))
-                .and_then(|v| v.as_bool())
-                == Some(true)
-            && caps.pipeline
-            && caps.clusters
-            && matches!(self.rays, RayBackend::Auto | RayBackend::Hardware);
-        self.resolve_rays(caps, force_mega || prefer_mega)
-    }
-    pub(super) fn indirect(self) -> bool {
-        self.gi != DiffuseGi::Direct
-    }
-    pub(super) fn scene_lights(self, s: &Snapshot) -> bool {
-        match self.light_source {
-            LightSource::Auto => s.scene.lights.present,
-            LightSource::Scene => true,
-            LightSource::Bank => false,
-        }
-    }
-    fn uses_history(self) -> bool {
-        self.sampling == Sampling::Restir
-            || self.denoise == Denoise::Svgf
-            || matches!(self.gi, DiffuseGi::Single | DiffuseGi::Multi)
-    }
-    pub(crate) fn validate(self) -> Result<()> {
-        ensure!(
-            (1..=LIGHT_MAX).contains(&self.lights),
-            "lights must be in 1..={LIGHT_MAX}"
-        );
-        ensure!(
-            (1..=64).contains(&self.candidates),
-            "candidates must be in 1..=64"
-        );
-        ensure!(
-            (32..=512).contains(&self.reference_samples),
-            "reference samples must be in 32..=512"
-        );
-        ensure!((-6. ..=6.).contains(&self.ev), "EV must be in [-6, 6]");
-        Ok(())
-    }
-}
-
-pub(super) fn color_revision(raw: &serde_json::Value, composition: u64) -> u64 {
-    use std::hash::{DefaultHasher, Hash, Hasher};
-    let mut hash = DefaultHasher::new();
-    composition.hash(&mut hash);
-    for key in [
-        "gi",
-        "sampling",
-        "denoise",
-        "rays",
-        "ev",
-        "lights",
-        "candidates",
-        "reference_samples",
-        "light_source",
-    ] {
-        raw.get(key).hash(&mut hash);
-    }
-    hash.finish()
-}
-
-pub(super) fn read(world: &World) -> Result<(Id, Settings)> {
-    let (id, raw) = world
-        .first_raw_component(SETTING)
-        .context("scene has no ReSTIR experiment settings")?;
-    Ok((id, decode(raw)?))
-}
-
-pub(super) fn decode(raw: &serde_json::Value) -> Result<Settings> {
-    let cfg = Settings::deserialize(raw)?;
-    cfg.validate()?;
-    Ok(cfg)
-}
-
-pub(super) fn camera(view: &str) -> Result<Camera> {
-    let (target, distance, yaw, pitch) = match view {
-        "overview" => ([0., 1.48, -4.25], 13.6, 0.075, 0.14),
-        "contact" => ([0.2, 0.85, -1.6], 7.4, 0.48, 0.29),
-        _ => bail!("restir camera overview/contact"),
-    };
-    Ok(Camera {
-        target: Vec3::from_array(target),
-        distance,
-        yaw,
-        pitch,
-        near_floor: 0.,
-    })
-}
+use anyhow::Result;
 
 pub(super) fn open_producer(world: &World, _: &rayon::ThreadPool) -> Result<Box<dyn Producer>> {
     read(world)?;
-    Ok(Box::new(Restir::new()))
-}
-pub(super) fn check_cluster_mode(
-    raw: &serde_json::Value,
-    caps: crate::rhi::RayCapabilities,
-) -> Result<()> {
-    decode(raw)?.resolve_rays(caps, true)?;
-    Ok(())
-}
-pub(super) fn validate_device(world: &World, caps: crate::rhi::RayCapabilities) -> Result<()> {
-    read(world)?.1.selected_rays(
-        caps,
-        world
-            .first_raw_component(super::vegetation::SETTING)
-            .map(|(_, v)| v),
-    )?;
-    Ok(())
-}
-pub fn command(engine: &mut Engine, args: &str) -> Result<String> {
-    let (id, mut cfg) = read(&engine.world)?;
-    let previous_cfg = cfg;
-    let words: Vec<_> = args.split_whitespace().collect();
-    let mut selected = args;
-    match words.as_slice() {
-        ["gi", "direct"] => cfg.gi = DiffuseGi::Direct,
-        ["gi", "single"] => cfg.gi = DiffuseGi::Single,
-        ["gi", "uncached"] => cfg.gi = DiffuseGi::Uncached,
-        ["gi", "multi"] => cfg.gi = DiffuseGi::Multi,
-        ["uniform"] => cfg.sampling = Sampling::Uniform,
-        ["ris"] => cfg.sampling = Sampling::Ris,
-        ["reuse"] => cfg.sampling = Sampling::Restir,
-        ["rays", "hardware"] => cfg.rays = RayBackend::Hardware,
-        ["rays", "status"] => {
-            let caps = engine.ray_caps;
-            let active = cfg.selected_rays(
-                caps,
-                engine
-                    .world
-                    .first_raw_component(super::vegetation::SETTING)
-                    .map(|(_, v)| v),
-            )?;
-            return Ok(format!(
-                "requested {:?}, active {active:?}; KHR pipeline {}, inline query {}, NV clusters {}",
-                cfg.rays, caps.pipeline, caps.inline, caps.clusters
-            ));
-        }
-        ["rays", "auto"] => cfg.rays = RayBackend::Auto,
-        ["rays", "inline"] => cfg.rays = RayBackend::Inline,
-        ["rays", "software"] => cfg.rays = RayBackend::Software,
-        ["rays", "toggle"] => {
-            let vegetation = engine.world.first_raw_component(super::vegetation::SETTING);
-            (cfg.rays, selected) = if cfg
-                .selected_rays(engine.ray_caps, vegetation.map(|(_, value)| value))?
-                != Traversal::Software
-            {
-                (RayBackend::Software, "rays software")
-            } else if !engine.ray_caps.pipeline && engine.ray_caps.inline {
-                (RayBackend::Inline, "rays inline")
-            } else {
-                (RayBackend::Hardware, "rays hardware")
-            };
-        }
-        ["reference"] => cfg.sampling = Sampling::Reference,
-        ["denoise", "off"] => cfg.denoise = Denoise::Off,
-        ["denoise", "spatial"] => cfg.denoise = Denoise::Spatial,
-        ["denoise", "svgf"] => cfg.denoise = Denoise::Svgf,
-        ["lights", count] => cfg.lights = count.parse()?,
-        ["source", "auto"] => cfg.light_source = LightSource::Auto,
-        ["source", "scene"] => cfg.light_source = LightSource::Scene,
-        ["source", "bank"] => cfg.light_source = LightSource::Bank,
-        ["candidates", count] => cfg.candidates = count.parse()?,
-        ["samples", count] => cfg.reference_samples = count.parse()?,
-        ["ev", ev] => cfg.ev = ev.parse()?,
-        ["history-stats", "on"] => cfg.history_stats = true,
-        ["history-stats", "off"] => cfg.history_stats = false,
-        ["camera", view] => engine.camera = camera(view)?,
-        _ => bail!(
-            "restir gi direct/single/multi/uncached · restir rays auto/hardware/inline/software/toggle · restir uniform/ris/reuse/reference · restir denoise off/spatial/svgf · restir source auto/scene/bank · restir lights N · restir candidates N · restir samples N · restir ev EV · restir camera overview/contact · restir history-stats on/off"
-        ),
-    }
-    cfg.validate()?;
-    cfg.selected_rays(
-        engine.ray_caps,
-        engine
-            .world
-            .first_raw_component(super::vegetation::SETTING)
-            .map(|(_, v)| v),
-    )?;
-    if previous_cfg.gi != cfg.gi {
-        cfg.gi_revision = cfg.gi_revision.wrapping_add(1);
-    }
-    let settings = serde_json::to_value(cfg)?;
-    if settings != serde_json::to_value(previous_cfg)? {
-        Arc::make_mut(&mut engine.world).set_setting(id, SETTING, settings);
-    }
-    Ok(format!("restir {selected}"))
+    Ok(Box::new(Restir::with_light_bank(scene::lights())))
 }
 
-pub(super) struct Restir {
-    lights: crate::render::lights::LightTable,
-    generation: u64,
-    pub(super) shadow: graph::ShadowCache,
-}
-impl Restir {
-    pub(super) fn new() -> Self {
-        Self {
-            lights: scene::lights(),
-            generation: GENERATION.fetch_add(1, Ordering::Relaxed),
-            shadow: Default::default(),
-        }
-    }
-}
 pub(crate) const REGISTRATION: Registration = Registration {
     validate_device: Some(validate_device),
     key: SETTING,
@@ -347,77 +27,24 @@ pub(crate) const REGISTRATION: Registration = Registration {
     open: open_producer,
     camera: || camera("overview"),
 };
-impl Producer for Restir {
-    fn uses_shadow_rays(&self) -> bool {
-        true
-    }
-    fn needs_motion(&self, s: &Snapshot) -> bool {
-        s.scene
-            .setting(SETTING)
-            .and_then(|v| decode(v).ok())
-            .is_some_and(Settings::uses_history)
-    }
 
-    fn prepare<'a>(
-        &'a self,
-        s: &'a Snapshot,
-        surfaces: &[PosedSurface<'_>],
-    ) -> Result<Vec<AddLight<'a>>> {
-        let cfg = decode(
-            s.scene
-                .setting(SETTING)
-                .context("missing ReSTIR settings")?,
-        )?;
-        self.prepare_with(s, surfaces, cfg)
-    }
-}
-impl Restir {
-    fn prepare_with<'a>(
-        &'a self,
-        s: &'a Snapshot,
-        surfaces: &[PosedSurface<'_>],
-        cfg: Settings,
-    ) -> Result<Vec<AddLight<'a>>> {
-        let backend = cfg.selected_rays(s.ray_caps, s.scene.setting(super::vegetation::SETTING))?;
-        let rigid = (backend == Traversal::Software)
-            .then(|| self.shadow.get(&s.scene, surfaces, cfg.indirect()))
-            .transpose()?
-            .unwrap_or_default();
-        Ok(vec![
-            AddLight::new(
-                "Lighting surfaces",
-                &[],
-                Signal::Surfaces,
-                move |g, inputs, _| {
-                    Ok(Contribution::Surfaces(Box::new(graph::receivers(
-                        g, s, self, cfg, backend, inputs, rigid,
-                    )?)))
-                },
-            ),
-            AddLight::new(
-                "Many-light sampling",
-                &[Signal::Surfaces],
-                Signal::RawDirect,
-                move |g, _, products| {
-                    Ok(Contribution::RawDirect(graph::sample_direct(
-                        g,
-                        products.surfaces()?,
-                        cfg,
-                    )))
-                },
-            ),
-            denoise::stage(cfg.denoise),
-            diffuse_gi::stage(s, cfg.gi),
-        ])
-    }
-}
 #[cfg(test)]
 mod geometry_assets_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{render::MaterialPrograms, rhi::Backend};
+    use crate::{
+        render::{
+            FrameGraph, MaterialPrograms, Snapshot,
+            accel::Traversal,
+            lighting::{denoise::Denoise, diffuse_gi::DiffuseGi},
+        },
+        rhi::Backend,
+    };
+    use anyhow::ensure;
+    use glam::Vec3;
+    use std::sync::Arc;
 
     #[test]
     fn selects_only_enabled_ray_features() {
@@ -472,11 +99,7 @@ mod tests {
     #[test]
     fn declares_the_history_and_shader_dependencies() -> Result<()> {
         let mut snapshot = snapshot()?;
-        let technique = Restir {
-            lights: scene::lights(),
-            generation: 1,
-            shadow: Default::default(),
-        };
+        let technique = Restir::with_generation(scene::lights(), 1);
         let active = temporal_technique()?;
         crate::render::post::Sequence::default().assign(Default::default(), &active, &mut snapshot);
         assert_eq!(snapshot.temporal.as_ref().unwrap().jitter, [0.; 2]);
@@ -582,6 +205,7 @@ mod tests {
         }
         Ok(())
     }
+
     #[test]
     #[ignore = "requires Vulkan 1.4 and VK_EXT_descriptor_heap"]
     fn scene_lights_drive_restir_and_can_be_disabled() -> Result<()> {
@@ -596,7 +220,7 @@ mod tests {
             ..Default::default()
         });
         let mut materials = MaterialPrograms::default();
-        let technique = Restir::new();
+        let technique = Restir::with_light_bank(scene::lights());
         crate::render::lighting::LightStack::register_builtin(&mut materials);
         let materials = Arc::new(materials);
         let mut extractor = SceneExtractor::from_registry(crate::experiments::snapshot_registry());
@@ -677,7 +301,7 @@ mod tests {
         });
         world.validate()?;
         let mut materials = MaterialPrograms::default();
-        let technique = Restir::new();
+        let technique = Restir::with_light_bank(scene::lights());
         crate::render::lighting::LightStack::register_builtin(&mut materials);
         let materials = Arc::new(materials);
         let mut extractor = SceneExtractor::from_registry(crate::experiments::snapshot_registry());
@@ -767,16 +391,9 @@ mod tests {
     #[ignore = "requires Vulkan 1.4 and VK_EXT_descriptor_heap"]
     fn temporal_reuse_and_filter_approach_the_all_lights_reference() -> Result<()> {
         let mut snapshot = snapshot()?;
-        let technique = Restir {
-            lights: scene::lights(),
-            generation: 1,
-            shadow: Default::default(),
-        };
-        let restarted = Restir {
-            lights: technique.lights.clone(),
-            generation: 2,
-            shadow: Default::default(),
-        };
+        let bank = scene::lights();
+        let technique = Restir::with_generation(bank.clone(), 1);
+        let restarted = Restir::with_generation(bank, 2);
         let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build()?;
         let mut gpu = Backend::open()?;
         let active = temporal_technique()?;
@@ -920,6 +537,63 @@ mod tests {
         for (a, b) in [(0, 1), (0, 2), (1, 2), (2, 3)] {
             assert!(changed(a, b) > 32, "switch {a}->{b} changed too few pixels");
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan 1.4 and VK_EXT_descriptor_heap"]
+    fn core_engine_runs_restir_world_without_experiment_loader() -> Result<()> {
+        let mut world = World::demo();
+        world.spawn(crate::scene::Entity {
+            local: crate::scene::Light::aiming(Vec3::new(0.4, -1.0, -0.3))?,
+            light: Some(Box::new(crate::scene::Light::directional(
+                [1.0, 0.9, 0.8],
+                3.0,
+            ))),
+            ..Default::default()
+        });
+        world.spawn(crate::scene::Entity {
+            name: "Core ReSTIR settings".into(),
+            components: [(
+                SETTING.into(),
+                serde_json::to_value(Settings {
+                    sampling: Sampling::Reference,
+                    denoise: Denoise::Off,
+                    reference_samples: 32,
+                    ..Default::default()
+                })?,
+            )]
+            .into(),
+            ..Default::default()
+        });
+        world.validate()?;
+        let mut engine =
+            crate::engine::Engine::new(world, Arc::new(crate::render::Forward::default()))?;
+        engine.reconfigure_world((*engine.world).clone())?;
+        let mut console = crate::console::Console::default();
+        let reply = console.execute(&mut engine, &[], "restir rays status")?;
+        assert!(reply.contains("active"), "unexpected reply: {reply}");
+        engine.set_ordered_completions(true);
+        assert!(engine.tick(1. / 60., [128, 96])?);
+        let start = std::time::Instant::now();
+        let frame = loop {
+            if let Some(res) = engine.take_frame() {
+                break res.map_err(anyhow::Error::msg)?;
+            }
+            ensure!(
+                start.elapsed() < std::time::Duration::from_secs(15),
+                "core ReSTIR frame timeout"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        assert_eq!(frame.pixels.len(), 128 * 96 * 4);
+        ensure!(
+            frame
+                .passes
+                .iter()
+                .any(|p| p.name.contains("direct-light") || p.name.contains("shadow")),
+            "expected core ReSTIR direct-lighting pass in core Engine"
+        );
         Ok(())
     }
 }

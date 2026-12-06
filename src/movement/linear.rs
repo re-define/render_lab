@@ -14,7 +14,36 @@ pub use integrate::register;
 use serde::{Deserialize, Serialize};
 
 pub const CLOCK: &str = "movement";
-pub const LINEAR_BODY: &str = "engine.motion.linear_body";
+pub use crate::scene::keys::LINEAR_BODY;
+
+pub(super) fn validate_motion_hook(world: &World) -> Result<()> {
+    world.validate_motion_components().map(|_| ())
+}
+
+pub(crate) fn transfer_velocity_on_policy_change(
+    world: &mut World,
+    id: Id,
+    previous: MotionPolicy,
+    policy: MotionPolicy,
+) -> Result<()> {
+    use crate::scene::Mobility;
+    // Transfer the live parent-space velocity between the two movable linear solvers.
+    // Initial authoring and a static interval preserve the explicitly authored command.
+    if previous.mobility == Mobility::Movable
+        && policy.mobility == Mobility::Movable
+        && (previous.physics == PhysicsParticipation::Simulated)
+            != (policy.physics == PhysicsParticipation::Simulated)
+        && let Some(mut body) = world.linear_body(id)?
+    {
+        if policy.physics == PhysicsParticipation::Simulated {
+            body.momentum = body.target_velocity * body.mass;
+        } else {
+            body.target_velocity = body.momentum / body.mass;
+        }
+        world.set_linear_body(id, body)?;
+    }
+    Ok(())
+}
 
 /// Parameters and current momentum survive save/load. Kinematic velocity and gravity are independent.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -75,6 +104,7 @@ impl World {
             self.root_provider(id).is_none(),
             "entity {id} already has a root motion provider"
         );
+        crate::movement::register_scene_hooks();
         self.set_typed_component(id, LINEAR_BODY, body);
         Ok(())
     }
@@ -84,6 +114,8 @@ impl World {
         &mut self,
         providers: &'static [crate::scene::RootWriter],
     ) -> Result<()> {
+        crate::movement::register_scene_hooks();
+        crate::physics::register_scene_hooks();
         self.motion_writers = providers;
         self.check_conflicting_root_writers()?;
         // Stored JSON is decoded once before the policy and body validation passes.

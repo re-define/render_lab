@@ -6,10 +6,9 @@ use super::{
 };
 use crate::{
     animation::{
-        EvalTask, FOOT_PLACEMENT, HAND_IK, InertialState, MoverDataInterface, PHYSICAL_LIMBS,
-        PROCEDURAL_REGISTRY, ProceduralContext, ProceduralRegistry, SIM_LOD_CONFIG, SimLod,
-        SimLodConfig, TransformTRS, UpdateContext, apply_additive_rotations,
-        apply_masked_rotations, blend_rotation_layers,
+        EvalTask, MoverDataInterface, PHYSICAL_LIMBS, PROCEDURAL_REGISTRY, ProceduralRegistry,
+        SIM_LOD_CONFIG, SimLod, SimLodConfig, TransformTRS, UpdateContext,
+        runtime::{UafProceduralHooks, apply_lod_transition, execute_evaluation_plan},
     },
     engine::SimulationData::{Component, LocalTransformsById, Resource as SimResource},
     physics::{BoxSurface, CHARACTER_COLLISION, CollisionWorld, collision::Bounds},
@@ -288,124 +287,108 @@ fn evaluate_pose(
 
     let map = s.binding.rig.as_deref().unwrap_or(&profile::DEFAULT.rig);
 
-    // 3. UAF `IEvaluate` phase: execute compiled bytecode tasks in TRS space.
-    let mut ran_feet = false;
-    let mut ran_hand = false;
-    let mut ran_limbs = false;
-    let mut applied_inertialize = false;
+    // 3. UAF `IEvaluate` phase: execute compiled bytecode tasks in TRS space via core runtime.
+    struct SilverHooks<'a> {
+        rig: &'a HumanoidRig,
+        contact: &'a mut Contact,
+        mover: &'a MoverDataInterface,
+        gravity: Vec3,
+        surfaces: &'a [crate::physics::SupportFace],
+        solid_boxes: &'a [Mat4],
+        rail_contact: Option<(traversal::Playback, Mat4)>,
+        target: Vec3,
+    }
 
-    for task in &scratch.plan.tasks {
-        match task {
-            EvalTask::MaskedOverlay { source, channels } => {
-                apply_masked_rotations(&mut pose, map, source, channels, |frame, ch| {
-                    bank.poses[frame].rotations[ch]
-                });
+    impl UafProceduralHooks for SilverHooks<'_> {
+        fn run_physical_limbs(&mut self, pose: &mut RigPose<'_>, dt: f32) -> Result<()> {
+            if let Some(layer) = &mut self.contact.physical_pose
+                && layer.active()
+            {
+                Arc::make_mut(layer).apply(
+                    self.rig,
+                    pose,
+                    self.gravity,
+                    self.surfaces,
+                    self.solid_boxes,
+                    dt,
+                )?;
             }
-            EvalTask::BlendRun { blend_slot, layers } => {
-                blend_rotation_layers(
-                    &mut pose,
-                    map,
-                    s.program.blend_layers(*blend_slot),
-                    layers,
-                    &s.blend_joints[*blend_slot],
-                    &mut scratch.clips,
-                    |frame, ch| bank.poses[frame].rotations[ch],
-                );
-            }
-            EvalTask::Additive(add_task) => {
-                apply_additive_rotations(&mut pose, map, add_task, |frame, ch| {
-                    bank.poses[frame].rotations[ch]
-                });
-            }
-            EvalTask::Inertialize => {
-                if let Some(trans) = &mut c.lod_transition {
-                    if trans.advance(dt, pose.local.len()) {
-                        trans.apply(pose.local, r.hip);
-                        pose.forward();
-                    } else {
-                        c.lod_transition = None;
-                    }
-                    applied_inertialize = true;
-                }
-            }
-            EvalTask::Procedural { node } => match nodes[*node].as_str() {
-                PHYSICAL_LIMBS => {
-                    ran_limbs = true;
-                    if let Some(layer) = &mut c.physical_pose
-                        && layer.active()
-                    {
-                        Arc::make_mut(layer).apply(
-                            r,
-                            &mut pose,
-                            solved.gravity,
-                            &solved.surfaces,
-                            &scratch.solid_boxes,
-                            dt,
-                        )?;
-                    }
-                }
-                FOOT_PLACEMENT => {
-                    ran_feet = true;
-                    place_feet(r, &mut c, &mut pose, &mover, dt);
-                }
-                HAND_IK => {
-                    ran_hand = true;
-                    reach_hand(r, &mut c, &mut pose, rail_contact, target, dt);
-                }
-                custom => {
-                    let applied = if let Some(registry) = env.operators {
-                        let pctx = ProceduralContext {
-                            dt,
-                            mover: &mover,
-                            params: &c.parameters,
-                            defaults: s.program.defaults(),
-                        };
-                        registry.apply(custom, &mut pose, &pctx)?
-                    } else {
-                        false
-                    };
-                    anyhow::ensure!(
-                        applied || s.program.optional_node(*node),
-                        "missing required procedural animation node '{custom}'"
-                    );
-                }
-            },
+            Ok(())
+        }
+
+        fn run_foot_placement(&mut self, pose: &mut RigPose<'_>, dt: f32) {
+            place_feet(self.rig, self.contact, pose, self.mover, dt);
+        }
+
+        fn run_hand_ik(&mut self, pose: &mut RigPose<'_>, dt: f32) {
+            reach_hand(
+                self.rig,
+                self.contact,
+                pose,
+                self.rail_contact,
+                self.target,
+                dt,
+            );
         }
     }
 
-    if !ran_feet {
+    let mut lod_transition = c.lod_transition.take();
+    let params = c.parameters.clone();
+    let outcome = {
+        let mut hooks = SilverHooks {
+            rig: r,
+            contact: &mut c,
+            mover: &mover,
+            gravity: solved.gravity,
+            surfaces: &solved.surfaces,
+            solid_boxes: &scratch.solid_boxes,
+            rail_contact,
+            target,
+        };
+        execute_evaluation_plan(
+            &s.program,
+            &s.blend_joints,
+            &scratch.plan.tasks,
+            &mut pose,
+            map,
+            r.hip,
+            &mover,
+            &params,
+            env.operators,
+            &mut lod_transition,
+            &mut scratch.clips,
+            dt,
+            |frame, ch| bank.poses[frame].rotations[ch],
+            &mut hooks,
+        )?
+    };
+    c.lod_transition = lod_transition;
+
+    if !outcome.ran_feet {
         c.feet = Default::default();
         c.pelvis = 0.;
     }
-    if !ran_hand {
+    if !outcome.ran_hand {
         c.reach = 0.;
     }
-    if !ran_limbs && let Some(layer) = &mut c.physical_pose {
+    if !outcome.ran_limbs
+        && let Some(layer) = &mut c.physical_pose
+    {
         Arc::make_mut(layer).reset();
     }
 
     // Smooth LOD promotion (`Coarse/Medium -> Full`) with C1 Inertialization using the outgoing
     // pose velocity captured while below `Full` LOD.
-    if let Some(prev_trs) = previous_published_trs {
-        c.lod_transition = match prior_lod_pose {
-            Some((captured_step, prev_prev)) => {
-                let age = solved.step.saturating_sub(captured_step).max(1) as f32 * dt;
-                InertialState::from_pose_cut_c1(&prev_prev, &prev_trs, pose.local, r.hip, age)
-            }
-            None => InertialState::from_pose_cut(&prev_trs, pose.local, r.hip),
-        };
-        if let Some(trans) = &c.lod_transition {
-            trans.apply(pose.local, r.hip);
-            pose.forward();
-        }
-    } else if !applied_inertialize && let Some(trans) = &mut c.lod_transition {
-        if trans.advance(dt, pose.local.len()) {
-            trans.apply(pose.local, r.hip);
-            pose.forward();
-        } else {
-            c.lod_transition = None;
-        }
-    }
+    apply_lod_transition(
+        &mut c.lod_transition,
+        previous_published_trs,
+        prior_lod_pose,
+        solved.step,
+        dt,
+        outcome.applied_inertialize,
+        &mut pose,
+        r.hip,
+    );
 
     // Retain the previous pose only while below Full LOD so promotion has a real velocity sample
     // without allocating on Full-LOD actors.

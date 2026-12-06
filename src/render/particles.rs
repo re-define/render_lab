@@ -25,19 +25,19 @@ pub use settings::{
 };
 
 use crate::{
-    engine::Engine,
     rdg::{Access, Dispatch, Op, PassPhase, Shader},
     render::{
-        FrameGraph, SceneLayers, Snapshot,
+        FrameGraph, SceneLayers, Snapshot, ViewId,
         pipeline::modules::{
-            AlgorithmMeta, ParticleAlgorithm, ParticleStatsSlot, RenderAlgorithm, RenderModuleKind,
+            AlgorithmMeta, DepthSlot, HdrColorSlot, ParticleAlgorithm, ParticleStatsSlot,
+            RenderAlgorithm, RenderModuleKind,
         },
         spirv,
     },
-    scene::{Entity, Id},
+    scene::Id,
 };
 use Access::{ComputeRead as R, ComputeReadWrite as RW, ComputeSample as S, ComputeWrite as W};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use std::{
@@ -95,9 +95,13 @@ struct SimulationClock {
 }
 
 /// Default GPU compute particle algorithm implementing [`ParticleAlgorithm`].
+///
+/// Simulation state is strictly partitioned per `(world_epoch, ViewId)` so
+/// primary/secondary viewports and distinct worlds never collide or corrupt
+/// ping-pong history buffers.
 #[derive(Default)]
 pub struct GpuComputeParticleAlgorithm {
-    clock: Mutex<SimulationClock>,
+    views: Mutex<HashMap<(u64, ViewId), SimulationClock>>,
 }
 
 impl GpuComputeParticleAlgorithm {
@@ -155,7 +159,13 @@ impl ParticleAlgorithm for GpuComputeParticleAlgorithm {
             .sum::<u32>()
             .clamp(MIN_PARTICLE_CAPACITY, MAX_PARTICLE_CAPACITY);
 
-        let mut clock = self.clock.lock().unwrap();
+        let view_key = (s.world_epoch, s.view_id);
+        let mut views = self.views.lock().unwrap();
+        // Drop stale epochs when the world changes to bound memory.
+        if views.len() > 8 {
+            views.retain(|&(epoch, _), _| epoch == s.world_epoch);
+        }
+        let clock = views.entry(view_key).or_default();
         let mut needs_reset = clock.last_capacity != capacity;
         if needs_reset {
             clock.last_capacity = capacity;
@@ -167,8 +177,8 @@ impl ParticleAlgorithm for GpuComputeParticleAlgorithm {
             .iter()
             .map(|e| e.config.fixed_dt)
             .find(|&v| v > 0.0 && v.is_finite())
-            .unwrap_or(1.0 / 60.0)
-            .clamp(1.0 / 240.0, 0.1);
+            .unwrap_or(s.delta_time)
+            .clamp(0.0, 0.1);
 
         let rebase_shift = match clock.last_region_origin {
             Some(prev) if prev != s.region_origin => {
@@ -187,6 +197,8 @@ impl ParticleAlgorithm for GpuComputeParticleAlgorithm {
         let mut gpu_emitters = Vec::with_capacity(extracted.emitters.len());
         let mut total_spawn: u32 = 0;
         let mut history_hasher = DefaultHasher::new();
+        s.world_epoch.hash(&mut history_hasher);
+        s.view_id.hash(&mut history_hasher);
         capacity.hash(&mut history_hasher);
 
         for em in &extracted.emitters {
@@ -288,7 +300,18 @@ impl ParticleAlgorithm for GpuComputeParticleAlgorithm {
             });
             total_spawn = total_spawn.saturating_add(spawn_count);
         }
-        drop(clock);
+        drop(views);
+
+        let depth = g
+            .blackboard
+            .get::<DepthSlot>()
+            .copied()
+            .unwrap_or(layers.depth);
+        let hdr_color = g
+            .blackboard
+            .get::<HdrColorSlot>()
+            .copied()
+            .unwrap_or(layers.color);
 
         let [width, height] = s.extent;
         let tiles_x = width.div_ceil(TILE_SIZE);
@@ -322,21 +345,22 @@ impl ParticleAlgorithm for GpuComputeParticleAlgorithm {
             flags: [u32::from(needs_reset), MAX_PER_TILE, 0, 0],
         };
 
+        // Use resolution-independent geometry history so viewport resizes preserve live particles.
         let key_base = history_hasher.finish();
         let ping = (frame_index & 1) == 0;
         let state_bytes = (capacity as usize) * PARTICLE_STRIDE_BYTES;
-        let buf_a = g.history_buffer(
+        let buf_a = g.geometry_history(
             "GPU particles buffer A",
             key_base ^ 0x5041_5254_0000_0001,
             state_bytes,
         );
-        let buf_b = g.history_buffer(
+        let buf_b = g.geometry_history(
             "GPU particles buffer B",
             key_base ^ 0x5041_5254_0000_0002,
             state_bytes,
         );
         let (particles_src, particles_dst) = if ping { (buf_a, buf_b) } else { (buf_b, buf_a) };
-        let history_state = g.history_buffer(
+        let history_state = g.geometry_history(
             "GPU particle history state",
             key_base ^ 0x5041_5254_0000_0003,
             16,
@@ -376,7 +400,7 @@ impl ParticleAlgorithm for GpuComputeParticleAlgorithm {
                         (emitters_buf, R),
                         (history_state, R),
                         (particles_src, R),
-                        (layers.depth, S),
+                        (depth, S),
                         (particles_dst, W),
                         (counters_buf, RW),
                     ],
@@ -442,8 +466,8 @@ impl ParticleAlgorithm for GpuComputeParticleAlgorithm {
                         (projected_buf, R),
                         (tile_counts_buf, R),
                         (tile_lists_buf, R),
-                        (layers.depth, S),
-                        (layers.color, RW),
+                        (depth, S),
+                        (hdr_color, RW),
                     ],
                     push: Vec::new(),
                 },
@@ -462,123 +486,5 @@ impl ParticleAlgorithm for GpuComputeParticleAlgorithm {
         );
         g.blackboard.publish::<ParticleStatsSlot>(counters_buf);
         Ok(())
-    }
-}
-
-/// Interactive console command for spawning, tuning, and inspecting GPU particles at runtime.
-pub fn command(engine: &mut Engine, raw_args: &str) -> Result<String> {
-    let args: Vec<_> = raw_args.split_whitespace().collect();
-    let world = Arc::make_mut(&mut engine.world);
-    let existing = world
-        .entities
-        .component_owners(PARTICLE_EMITTER)
-        .first()
-        .copied();
-
-    let ensure_emitter = |w: &mut crate::scene::World| -> Result<(Id, ParticleEmitter)> {
-        if let Some(id) = existing {
-            let em = w
-                .typed_component::<ParticleEmitter>(id, PARTICLE_EMITTER)?
-                .context("missing particle emitter")?
-                .into_owned();
-            Ok((id, em))
-        } else {
-            let pos = engine.camera.target + Vec3::new(0.0, 1.5, 0.0);
-            let mut entity = Entity {
-                name: "GPU Particle Emitter".into(),
-                local: Mat4::from_translation(pos),
-                ..Default::default()
-            };
-            let emitter = ParticleEmitter::default();
-            entity
-                .components
-                .insert(PARTICLE_EMITTER.into(), serde_json::to_value(&emitter)?);
-            let id = w.spawn(entity);
-            Ok((id, emitter))
-        }
-    };
-
-    match args.as_slice() {
-        [] | ["status"] => {
-            let owners = world.entities.component_owners(PARTICLE_EMITTER);
-            if owners.is_empty() {
-                return Ok("GPU particles: no emitter in scene (try `particles preset fireflies|sparks|embers|snow|fountain`)".into());
-            }
-            let mut total_cap = 0u32;
-            let mut active = 0usize;
-            for &id in owners {
-                if let Some(em) = world.typed_component::<ParticleEmitter>(id, PARTICLE_EMITTER)? {
-                    total_cap = total_cap.saturating_add(em.max_particles);
-                    if em.enabled {
-                        active += 1;
-                    }
-                }
-            }
-            Ok(format!(
-                "GPU particles: {active}/{} emitters active, total capacity {total_cap}",
-                owners.len()
-            ))
-        }
-        ["preset", name] => {
-            let preset = ParticlePreset::parse(name).with_context(|| {
-                format!("unknown preset {name:?} (fireflies/sparks/embers/snow/fountain)")
-            })?;
-            let (id, prev) = ensure_emitter(world)?;
-            let mut next = ParticleEmitter::from_preset(preset);
-            next.reset_revision = prev.reset_revision.wrapping_add(1);
-            world.set_typed_component(id, PARTICLE_EMITTER, next);
-            Ok(format!("GPU particles preset -> {preset:?}"))
-        }
-        ["burst", count] => {
-            let n: u32 = count.parse().context("particles burst expects u32 count")?;
-            let (id, mut em) = ensure_emitter(world)?;
-            em.enabled = true;
-            em.burst = n.min(em.max_particles);
-            em.burst_revision = em.burst_revision.wrapping_add(1);
-            world.set_typed_component(id, PARTICLE_EMITTER, em);
-            Ok(format!("GPU particles burst {n}"))
-        }
-        ["rate", rate] => {
-            let r: f32 = rate.parse().context("particles rate expects f32")?;
-            ensure!(r.is_finite() && r >= 0.0, "particles rate must be >= 0");
-            let (id, mut em) = ensure_emitter(world)?;
-            em.enabled = true;
-            em.emit_rate = r;
-            world.set_typed_component(id, PARTICLE_EMITTER, em);
-            Ok(format!("GPU particles emit_rate = {r:.1}/s"))
-        }
-        ["count", cap] => {
-            let n: u32 = cap
-                .parse()
-                .context("particles count expects u32 capacity")?;
-            ensure!(
-                (MIN_PARTICLE_CAPACITY..=MAX_PARTICLE_CAPACITY).contains(&n),
-                "particles count must be in [{MIN_PARTICLE_CAPACITY}, {MAX_PARTICLE_CAPACITY}]"
-            );
-            let (id, mut em) = ensure_emitter(world)?;
-            em.max_particles = n;
-            em.reset_revision = em.reset_revision.wrapping_add(1);
-            world.set_typed_component(id, PARTICLE_EMITTER, em);
-            Ok(format!("GPU particles capacity = {n}"))
-        }
-        ["clear"] => {
-            let (id, mut em) = ensure_emitter(world)?;
-            em.reset_revision = em.reset_revision.wrapping_add(1);
-            world.set_typed_component(id, PARTICLE_EMITTER, em);
-            Ok("GPU particles cleared".into())
-        }
-        ["on"] | ["off"] => {
-            let enabled = args[0] == "on";
-            let (id, mut em) = ensure_emitter(world)?;
-            em.enabled = enabled;
-            world.set_typed_component(id, PARTICLE_EMITTER, em);
-            Ok(format!(
-                "GPU particles {}",
-                if enabled { "enabled" } else { "disabled" }
-            ))
-        }
-        _ => bail!(
-            "particles status | preset fireflies/sparks/embers/snow/fountain | burst N | rate R | count N | clear | on/off"
-        ),
     }
 }

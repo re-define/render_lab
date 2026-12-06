@@ -28,7 +28,12 @@ impl RenderAlgorithm for AcesToneMapAlgorithm {
 }
 
 impl ToneMapAlgorithm for AcesToneMapAlgorithm {
-    fn apply(&self, graph: &mut FrameGraph, hdr_color: Resource) -> Resource {
+    fn apply(
+        &self,
+        graph: &mut FrameGraph,
+        _snapshot: &crate::render::Snapshot,
+        hdr_color: Resource,
+    ) -> Resource {
         tone_map(graph, hdr_color)
     }
 }

@@ -72,7 +72,7 @@ impl World {
         original = root_template;
         let shape = contact_shape(&original)?;
         let cell = self.region_cell_at(entity.local.w_axis.truncate());
-        let has_spring = entity.components.contains_key(crate::physics::SPRING);
+        let has_spring = entity.components.contains_key(crate::scene::keys::SPRING);
         self.entities.insert_in_region(id, entity, Some(cell));
         let mut originals = Vec::with_capacity(members.len());
         for (child, entity, baseline) in members {
@@ -85,7 +85,11 @@ impl World {
                 if actor || has_spring || !self.partition.rebase_hooks.is_empty() {
                     self.rebase_root_components(id, shift)?;
                 }
-                let player = crate::animation::playback::rebase_placement_player(self, id, shift)?;
+                let mut player =
+                    crate::scene::hooks::run_default_placement_rebase(self, id, shift)?;
+                for hook in self.placement_rebase_hooks.clone() {
+                    player |= hook(self, id, shift)?;
+                }
                 if fresh
                     && (actor
                         || player
@@ -99,9 +103,12 @@ impl World {
                         .context("missing regional entity")?;
                 }
                 for (child, baseline) in &mut originals {
-                    if crate::animation::playback::rebase_placement_player(self, *child, shift)?
-                        && fresh
-                    {
+                    let mut child_changed =
+                        crate::scene::hooks::run_default_placement_rebase(self, *child, shift)?;
+                    for hook in self.placement_rebase_hooks.clone() {
+                        child_changed |= hook(self, *child, shift)?;
+                    }
+                    if child_changed && fresh {
                         *baseline = self
                             .entities
                             .export_entity(*child)?
@@ -508,7 +515,7 @@ impl Residency {
                     let mut e = prototype.entity.clone();
                     if let Some(field) = rows.fields.get(&row.prototype) {
                         e.components.insert(
-                            crate::physics::HEIGHTFIELD.into(),
+                            crate::scene::keys::HEIGHTFIELD.into(),
                             serde_json::to_value(field)?,
                         );
                     }

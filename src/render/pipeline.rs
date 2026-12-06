@@ -20,10 +20,10 @@ use anyhow::Result;
 pub use frame_graph::{FrameGraph, FramePlan, FrameProducts};
 use glam::{Mat4, Vec3};
 pub use modules::{
-    AlgorithmMeta, BlackboardSlot, DepthSlot, DisplayColorSlot, EffectAlgorithm, EffectStage,
-    FrameBlackboard, HdrColorSlot, MotionSlot, NullParticleAlgorithm, ParticleAlgorithm,
-    ParticleEffectAdapter, ParticleStatsSlot, PipelineModules, RenderAlgorithm, RenderModuleKind,
-    VisibilitySlot,
+    AlgorithmMeta, BackdropSlot, BlackboardSlot, DepthSlot, DisplayColorSlot, EffectAlgorithm,
+    EffectStage, FrameBlackboard, HdrColorSlot, MotionSlot, NullParticleAlgorithm,
+    ParticleAlgorithm, ParticleEffectAdapter, ParticleStatsSlot, PipelineModules, RenderAlgorithm,
+    RenderModuleKind, VisibilitySlot,
 };
 use std::cell::Cell;
 use std::sync::Arc;
@@ -70,33 +70,44 @@ pub trait Technique: Send + Sync {
 pub type Forward = VisibilityRenderer;
 pub struct VisibilityRenderer {
     pub selection: Arc<dyn GeometrySelection>,
+    pub modules: PipelineModules,
 }
 impl Default for VisibilityRenderer {
     fn default() -> Self {
         Self {
             selection: Arc::new(AllTriangles),
+            modules: PipelineModules::default(),
         }
     }
 }
 impl VisibilityRenderer {
+    pub fn with_modules(mut self, modules: PipelineModules) -> Self {
+        self.modules = modules;
+        self
+    }
+
     pub(crate) fn build_with_atlas(&self, s: &Snapshot, atlas: Arc<Atlas>) -> Result<FrameGraph> {
-        build_frame_with_post(
+        build_frame_with_modules(
             s,
             atlas,
+            &self.modules,
             |g, t| self.draw_subset(g, t, s, |_| true),
+            |_, _| Ok(FrameLighting::default()),
             |_, _| Ok(()),
             |_, _| Ok(()),
         )
     }
-}
 
-impl VisibilityRenderer {
-    pub(crate) fn prewarm_visibility_shaders(shaders: &mut Vec<Shader>) {
+    pub(crate) fn prewarm_base_shaders(shaders: &mut Vec<Shader>) {
         visibility::prewarm(shaders);
         transparency::prewarm(shaders);
         geometry::prewarm(shaders);
-        material::prewarm(shaders);
         post::prewarm(shaders);
+    }
+
+    pub(crate) fn prewarm_visibility_shaders(shaders: &mut Vec<Shader>) {
+        Self::prewarm_base_shaders(shaders);
+        material::prewarm(shaders);
         lighting::shadows::prewarm(shaders);
         particles::prewarm(shaders);
     }
@@ -104,7 +115,8 @@ impl VisibilityRenderer {
 
 impl Technique for VisibilityRenderer {
     fn prewarm_shaders(&self, shaders: &mut Vec<Shader>) {
-        Self::prewarm_visibility_shaders(shaders);
+        Self::prewarm_base_shaders(shaders);
+        self.modules.prewarm_shaders(shaders);
     }
     fn build(&self, s: &Snapshot) -> Result<FrameGraph> {
         self.build_with_atlas(s, Atlas::cached(&s.scene)?)
@@ -209,9 +221,8 @@ pub(crate) fn build_frame_with_lighting(
     scene: impl FnOnce(&mut FrameGraph, SceneLayers) -> Result<()>,
     display: impl FnOnce(&mut FrameGraph, DisplayLayers) -> Result<()>,
 ) -> Result<FrameGraph> {
-    static DEFAULT_MODULES: std::sync::LazyLock<PipelineModules> =
-        std::sync::LazyLock::new(PipelineModules::default);
-    build_frame_with_modules(s, atlas, &DEFAULT_MODULES, build, lighting, scene, display)
+    let modules = PipelineModules::default();
+    build_frame_with_modules(s, atlas, &modules, build, lighting, scene, display)
 }
 
 pub(crate) fn build_frame_with_modules(
@@ -220,6 +231,23 @@ pub(crate) fn build_frame_with_modules(
     modules: &PipelineModules,
     build: impl FnOnce(&mut FrameGraph, &mut DrawContext) -> Result<()>,
     lighting: impl FnOnce(&mut FrameGraph, ResolveInputs) -> Result<FrameLighting>,
+    scene: impl FnOnce(&mut FrameGraph, SceneLayers) -> Result<()>,
+    display: impl FnOnce(&mut FrameGraph, DisplayLayers) -> Result<()>,
+) -> Result<FrameGraph> {
+    build_frame_with_staged_modules(s, atlas, modules, build, lighting, None, scene, display)
+}
+
+type BackdropDraw = Box<dyn FnOnce(&mut FrameGraph, SceneLayers) -> bool>;
+type SkyBackdrop = (lighting::Backdrop, (Resource, Resource));
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_frame_with_staged_modules(
+    s: &Snapshot,
+    atlas: Arc<Atlas>,
+    modules: &PipelineModules,
+    build: impl FnOnce(&mut FrameGraph, &mut DrawContext) -> Result<()>,
+    lighting: impl FnOnce(&mut FrameGraph, ResolveInputs) -> Result<FrameLighting>,
+    backdrop: Option<BackdropDraw>,
     scene: impl FnOnce(&mut FrameGraph, SceneLayers) -> Result<()>,
     display: impl FnOnce(&mut FrameGraph, DisplayLayers) -> Result<()>,
 ) -> Result<FrameGraph> {
@@ -284,24 +312,80 @@ pub(crate) fn build_frame_with_modules(
     }
     g.products.depth = Some(depth);
     g.products.motion = inputs.motion;
-    let scene_layers = SceneLayers {
+    let mut scene_layers = SceneLayers {
         ids: inputs.ids,
         depth,
         color,
         has_backdrop: false,
     };
+    // Canonical ordered scene stages:
+    // 1. Shadows -> 2. Sky backdrop -> 3. Reflections -> 4. Particles -> 5. Atmosphere -> 6. Transparency
     for shadow in &modules.shadows {
         shadow.apply(&mut g, s, scene_layers)?;
     }
-    scene(&mut g, scene_layers)?;
-    for effect in &modules.effects {
+    for effect in modules
+        .effects
+        .iter()
+        .filter(|e| e.stage() == EffectStage::Shadows)
+    {
         effect.execute(&mut g, s, scene_layers)?;
     }
-    modules
-        .particles
-        .render_particles(&mut g, s, scene_layers)?;
+    if let Some(draw_backdrop) = backdrop {
+        scene_layers.has_backdrop = draw_backdrop(&mut g, scene_layers);
+    }
+    g.blackboard
+        .publish::<BackdropSlot>(scene_layers.has_backdrop);
+    for effect in modules
+        .effects
+        .iter()
+        .filter(|e| e.stage() == EffectStage::Reflections)
+    {
+        effect.execute(&mut g, s, scene_layers)?;
+    }
+    scene(&mut g, scene_layers)?;
+    let has_particle_effect = modules
+        .effects
+        .iter()
+        .any(|e| e.stage() == EffectStage::Particles);
+    for effect in modules
+        .effects
+        .iter()
+        .filter(|e| e.stage() == EffectStage::Particles)
+    {
+        effect.execute(&mut g, s, scene_layers)?;
+    }
+    if !has_particle_effect {
+        modules
+            .particles
+            .render_particles(&mut g, s, scene_layers)?;
+    }
+    for effect in modules
+        .effects
+        .iter()
+        .filter(|e| e.stage() == EffectStage::Atmosphere)
+    {
+        effect.execute(&mut g, s, scene_layers)?;
+    }
     transparency::composite(&mut g, s, inputs, color, atlas, &blended)?;
-    let reconstructed = if let Some((motion, frame)) = inputs
+    let reconstructed = if let Some(post_algo) = &modules.post_override {
+        anyhow::ensure!(
+            s.extent == s.output_extent() || post_algo.supports_upscaling(),
+            "post_override '{}' does not support upscaling from {:?} to {:?}",
+            post_algo.meta().id,
+            s.extent,
+            s.output_extent()
+        );
+        if let Some((motion, frame)) = inputs.motion.zip(s.temporal.as_ref()) {
+            let post_inputs = post::Inputs {
+                color,
+                depth,
+                motion,
+            };
+            post_algo.resolve(&mut g, frame, post_inputs)?
+        } else {
+            post::Output::SceneRadiance(color)
+        }
+    } else if let Some((motion, frame)) = inputs
         .motion
         .zip(s.temporal.as_ref())
         .filter(|(_, f)| f.has_post())
@@ -311,16 +395,12 @@ pub(crate) fn build_frame_with_modules(
             depth,
             motion,
         };
-        if let Some(post_algo) = &modules.post_override {
-            post_algo.resolve(&mut g, frame, post_inputs)?
-        } else {
-            post::resolve(&mut g, frame, post_inputs)?
-        }
+        post::resolve(&mut g, frame, post_inputs)?
     } else {
         post::Output::SceneRadiance(color)
     };
     let color = match reconstructed {
-        post::Output::SceneRadiance(radiance) => modules.tone_map.apply(&mut g, radiance),
+        post::Output::SceneRadiance(radiance) => modules.tone_map.apply(&mut g, s, radiance),
         post::Output::DisplayDebug(packed) => packed,
     };
     g.blackboard.publish::<DisplayColorSlot>(color);
@@ -359,6 +439,7 @@ pub(crate) fn build_frame_with_modules(
     Ok(g)
 }
 
+#[cfg(test)]
 pub(crate) fn build_lit_surfaces(
     s: &Snapshot,
     surfaces: Vec<PosedSurface<'_>>,
@@ -366,8 +447,21 @@ pub(crate) fn build_lit_surfaces(
     shadow_rays: bool,
     overlay: OverlayFn,
 ) -> Result<FrameGraph> {
-    build_modules(
+    let modules = PipelineModules::default();
+    build_lit_surfaces_with_pipeline(s, &modules, surfaces, layers, shadow_rays, overlay)
+}
+
+pub(crate) fn build_lit_surfaces_with_pipeline(
+    s: &Snapshot,
+    modules: &PipelineModules,
+    surfaces: Vec<PosedSurface<'_>>,
+    layers: Vec<AddLight<'_>>,
+    shadow_rays: bool,
+    overlay: OverlayFn,
+) -> Result<FrameGraph> {
+    build_modules_with_pipeline(
         s,
+        modules,
         |g, t| {
             g.accel.request_ray_proxies |= shadow_rays;
             g.geometry.instance_visits += surfaces.len();
@@ -387,30 +481,34 @@ pub(crate) fn build_modules_with_pipeline(
     display: impl FnOnce(&mut FrameGraph, crate::render::DisplayLayers) -> Result<()>,
 ) -> Result<FrameGraph> {
     let layers = lighting::order(layers, &s.materials)?;
-    let sky = Cell::new(None);
-    build_frame_with_modules(
+    let sky: std::rc::Rc<Cell<Option<SkyBackdrop>>> = std::rc::Rc::new(Cell::new(None));
+    let sky_read = sky.clone();
+    build_frame_with_staged_modules(
         s,
         Atlas::cached(&s.scene)?,
         modules,
         geometry,
-        |g, inputs| {
+        move |g, inputs| {
             let (light, environment) = lighting::evaluate(g, inputs, s, layers)?;
             if let Some((resources, Some(draw))) = environment {
                 sky.set(Some((draw, resources)));
             }
             Ok(light)
         },
-        |g, mut inputs| {
-            if let Some((draw, resources)) = sky.get() {
-                draw(g, inputs.ids, inputs.color, resources);
-                inputs.has_backdrop = true;
+        Some(Box::new(move |g, layers| {
+            if let Some((draw, resources)) = sky_read.get() {
+                draw(g, layers.ids, layers.color, resources);
+                true
+            } else {
+                false
             }
-            scene(g, inputs)
-        },
+        })),
+        scene,
         display,
     )
 }
 
+#[cfg(test)]
 pub(crate) fn build_modules(
     s: &Snapshot,
     geometry: impl FnOnce(&mut FrameGraph, &mut crate::render::DrawContext) -> Result<()>,
@@ -418,7 +516,6 @@ pub(crate) fn build_modules(
     scene: impl FnOnce(&mut FrameGraph, crate::render::SceneLayers) -> Result<()>,
     display: impl FnOnce(&mut FrameGraph, crate::render::DisplayLayers) -> Result<()>,
 ) -> Result<FrameGraph> {
-    static DEFAULT_MODULES: std::sync::LazyLock<PipelineModules> =
-        std::sync::LazyLock::new(PipelineModules::default);
-    build_modules_with_pipeline(s, &DEFAULT_MODULES, geometry, layers, scene, display)
+    let modules = PipelineModules::default();
+    build_modules_with_pipeline(s, &modules, geometry, layers, scene, display)
 }

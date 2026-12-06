@@ -43,11 +43,9 @@ pub(super) fn color_revision(scene: &crate::render::RenderScene) -> u64 {
         .map_or(layout, |raw| restir::color_revision(raw, layout))
 }
 
+#[cfg(test)]
 pub(super) fn light_revision(scene: &crate::render::RenderScene, layer: &str) -> u64 {
-    scene
-        .setting(SETTING)
-        .and_then(|cfg| cfg["light_revisions"][layer].as_u64())
-        .unwrap_or(0)
+    crate::render::lighting::light_revision(scene, layer)
 }
 
 pub(super) type Configured = (Arc<dyn Technique>, Camera);

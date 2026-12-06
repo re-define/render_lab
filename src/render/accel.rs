@@ -5,6 +5,10 @@ use crate::render::*;
 use anyhow::Context;
 pub mod interface;
 mod scene;
+pub use interface::{
+    AccelAlgorithm, HardwareRayPipelineAccel, InlineRayQueryAccel, RaySceneRequest,
+    SoftwareBvhAccel, accel_algorithm,
+};
 pub use scene::Traversal;
 pub(crate) use scene::{NativeScene, RayScene};
 #[derive(Clone, Copy, Debug)]

@@ -305,6 +305,49 @@ impl HumanoidRig {
         })
     }
 
+    /// Build a minimal general hierarchy rig (without humanoid IK limb bindings) for generic UAF actors.
+    pub fn simple_hierarchy(ids: Vec<Id>, parents: Vec<Option<usize>>) -> Result<Self> {
+        ensure!(
+            !ids.is_empty() && ids.len() == parents.len(),
+            "simple hierarchy requires non-empty matching ids and parents"
+        );
+        let n = ids.len();
+        let mut descendants = vec![Vec::new(); n];
+        for i in 0..n {
+            let mut parent = Some(i);
+            let mut steps = 0;
+            while let Some(p) = parent {
+                ensure!(p < n && steps <= n, "invalid or cyclic joint hierarchy");
+                descendants[p].push(i);
+                parent = parents[p];
+                steps += 1;
+            }
+        }
+        let corrected: Vec<usize> = (0..n).collect();
+        let source_slots: Vec<usize> = (0..n).collect();
+        let source_for_joint: Vec<Option<usize>> = (0..n).map(Some).collect();
+        let hip = parents.iter().position(Option::is_none).unwrap_or(0);
+        let published_joints = PoseLayout::new(ids.iter().copied())?;
+        Ok(Self {
+            ids,
+            parents,
+            descendants,
+            hip,
+            legs: [[0; 4]; 2],
+            arm: [0; 3],
+            secondary_arm: None,
+            finger: 0,
+            corrected,
+            published_joints,
+            source_slots,
+            source_for_joint,
+            fingertip: Vec3::ZERO,
+            palm_offset: Vec3::ZERO,
+            palm_frame: Mat3::IDENTITY,
+            has_non_uniform_scale: false,
+        })
+    }
+
     /// Affected joint indices in topological parent-before-child order for a set of modified channels.
     pub fn affected(&self, channels: impl Iterator<Item = usize>) -> Box<[usize]> {
         let mut dirty = vec![false; self.ids.len()];

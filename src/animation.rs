@@ -12,6 +12,7 @@ pub mod physical;
 pub mod playback;
 pub mod pose;
 pub mod rig;
+pub mod runtime;
 mod sampling;
 pub mod sync;
 pub mod traits;
@@ -31,6 +32,9 @@ pub use pose::TransformTRS;
 pub use rig::{
     ChannelBasis, FingerOverride, HumanoidRig, PalmMarker, PoseScratch, RigMap, RigPose,
     children_map,
+};
+pub use runtime::{
+    EvalScratch, POSE_GRAPH_ASSET, PoseGraphCache, UAF_POSE_GRAPH_ACTOR, UafPoseGraphActor,
 };
 pub use sync::SyncGroupTable;
 pub use traits::{BaseTrait, BlendSample1D, FOOT_PLACEMENT, HAND_IK, PHYSICAL_LIMBS, StackedTrait};

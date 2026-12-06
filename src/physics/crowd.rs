@@ -172,6 +172,12 @@ impl CrowdSnapshot {
     }
 }
 
+impl crate::scene::SpatialResource for CrowdSnapshot {
+    fn rebased(&self, shift: Vec3) -> Self {
+        CrowdSnapshot::rebased(self, shift)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -5,6 +5,19 @@ use crate::scene::{Id, Mobility, MotionPolicy, PhysicsParticipation, World};
 use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Quat, Vec2, Vec3};
 
+/// Register movement validation, policy-transition, and floating-origin rebase hooks with
+/// `scene::hooks` (idempotent, runs once per process).
+pub fn register_scene_hooks() {
+    static REGISTERED: std::sync::Once = std::sync::Once::new();
+    REGISTERED.call_once(|| {
+        crate::scene::hooks::register_default_region_rebase(rebase_root_motion);
+        crate::scene::hooks::register_default_validator(linear::validate_motion_hook);
+        crate::scene::hooks::register_default_motion_policy_hook(
+            linear::transfer_velocity_on_policy_change,
+        );
+    });
+}
+
 /// Shift persistent parent-space positions for a root entity during a floating-origin change.
 pub(crate) fn rebase_root_motion(world: &mut World, id: Id, shift: Vec3) -> Result<()> {
     if let Some(mut body) = world.character_body(id)? {

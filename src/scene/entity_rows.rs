@@ -512,13 +512,24 @@ impl<T: Clone> IdRows<T> {
         (chunk_idx, row_idx)
     }
 
-    /// Swap-remove one row from `(group_id, chunk_idx, row_idx)` and repair the moved neighbor's `SlotMeta`.
+    /// Swap-remove one row from `(group_id, chunk_idx, row_idx)` and repair the moved neighbor's
+    /// `SlotMeta` and per-row `dirty` bitmask.
     fn detach_from_chunk(&mut self, group_id: u32, chunk_idx: u32, row_idx: u16) -> T {
         let chunks = &mut self.group_chunks[group_id as usize];
         let chunk = Arc::make_mut(&mut chunks[chunk_idx as usize]);
+        let last_idx = chunk.rows.len() - 1;
+        let last_dirty = ((chunk.dirty >> (last_idx as u32 & 63)) & 1) != 0;
         let removed_row = chunk.rows.swap_remove(row_idx as usize);
         chunk.ids.swap_remove(row_idx as usize);
         chunk.slots.swap_remove(row_idx as usize);
+        if (row_idx as usize) < last_idx {
+            if last_dirty {
+                chunk.dirty |= 1u64 << (row_idx as u32 & 63);
+            } else {
+                chunk.dirty &= !(1u64 << (row_idx as u32 & 63));
+            }
+        }
+        chunk.dirty &= !(1u64 << (last_idx as u32 & 63));
         let moved_slot = chunk.slots.get(row_idx as usize).copied();
         let became_empty = chunk.rows.is_empty();
         let moved_chunk_slots: Option<(u32, Vec<u32>)> = if became_empty {
@@ -541,11 +552,6 @@ impl<T: Clone> IdRows<T> {
             self.reclaim_empty_group(group_id);
         }
         removed_row
-    }
-
-    pub(crate) fn insert(&mut self, id: Id, row: T) -> Option<T> {
-        let group = self.group_of(id).unwrap_or_default();
-        self.insert_in(id, row, group).0
     }
 
     pub(crate) fn insert_in(
@@ -874,8 +880,12 @@ impl<'de> Deserialize<'de> for EntityRows {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<EntityRows, A::Error> {
                 let mut rows = EntityRows::default();
-                while let Some((id, row)) = map.next_entry()? {
-                    rows.insert(id, row);
+                while let Some((id, row)) = map.next_entry::<Id, Entity>()? {
+                    let group = StorageGroup {
+                        region: None,
+                        signature: super::changes::raw_entity_signature(&row),
+                    };
+                    rows.insert_in(id, row, group);
                 }
                 Ok(rows)
             }
@@ -998,6 +1008,70 @@ mod tests {
             rows.group_chunks.len() <= 2,
             "expected empty group slots to be recycled, got {}",
             rows.group_chunks.len()
+        );
+    }
+
+    #[test]
+    fn swap_remove_preserves_moved_row_dirty_bit_and_clears_tail_bit() {
+        let group = StorageGroup {
+            region: None,
+            signature: 42,
+        };
+        let mut rows = EntityRows::default();
+        rows.insert_in(1, Entity::default(), group);
+        rows.insert_in(2, Entity::default(), group);
+        rows.insert_in(3, Entity::default(), group);
+        rows.clear_dirty();
+        assert!(rows.dirty_ids().is_empty());
+
+        // Case 1: Tail row (3) is dirty, removed row (1) is clean -> moved row (3) stays dirty at slot 0.
+        rows.mark_dirty(3);
+        assert_eq!(rows.dirty_ids(), vec![3]);
+        rows.remove(&1);
+        assert_eq!(
+            rows.dirty_ids(),
+            vec![3],
+            "swap-removing a clean row must carry the tail row's dirty bit to its new index"
+        );
+        assert!(rows.is_dirty(3));
+        assert!(!rows.is_dirty(2));
+
+        // Case 2: Removed row (3) is dirty, tail row (2) is clean -> slot 0 becomes clean.
+        rows.remove(&3);
+        assert!(
+            rows.dirty_ids().is_empty(),
+            "swap-removing a dirty row must not leak its dirty bit onto a clean tail row"
+        );
+        assert!(!rows.is_dirty(2));
+    }
+
+    #[test]
+    fn deserialized_entity_rows_preserve_archetype_signature_groups() {
+        let mut world = crate::scene::World::default();
+        let plain = world.spawn(Entity {
+            name: "Plain".into(),
+            ..Default::default()
+        });
+        let lit = world.spawn(Entity {
+            name: "Light".into(),
+            light: Some(Box::new(crate::scene::Light::directional([1., 1., 1.], 2.))),
+            ..Default::default()
+        });
+        let json = serde_json::to_string(&world).unwrap();
+        let loaded: crate::scene::World = serde_json::from_str(&json).unwrap();
+        let g_plain = loaded.entities.rows_storage_group(plain).unwrap();
+        let g_lit = loaded.entities.rows_storage_group(lit).unwrap();
+        assert_ne!(
+            g_plain.signature, g_lit.signature,
+            "deserialized entities with different archetypes must occupy distinct signature groups"
+        );
+        assert_eq!(
+            g_plain.signature,
+            super::super::changes::raw_entity_signature(&loaded.entities[&plain])
+        );
+        assert_eq!(
+            g_lit.signature,
+            super::super::changes::raw_entity_signature(&loaded.entities[&lit])
         );
     }
 }

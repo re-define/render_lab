@@ -563,33 +563,54 @@ impl Entities {
         Some((prior_typed, prior_raw))
     }
     pub(crate) fn entity_signature(e: &Entity, pool: &TypedPool, id: Id) -> u64 {
-        let mut h = 0xcbf2_9ce4_8422_2325u64;
-        let mix = |h: &mut u64, v: u64| {
-            *h = (*h ^ v).wrapping_mul(0x0000_0100_0000_01b3);
-        };
-        let structural = u64::from(e.instance.is_some())
-            | (u64::from(e.light.is_some()) << 1)
-            | (u64::from(e.mesh.is_some()) << 2)
-            | (u64::from(e.skin.is_some()) << 3)
-            | (u64::from(e.skin_binding.is_some()) << 4)
-            | (u64::from(e.plant.is_some()) << 5)
-            | (u64::from(e.has_material()) << 6)
-            | (u64::from(e.texture.is_some()) << 7);
-        mix(&mut h, structural);
+        let mut h = raw_entity_signature_prefix(e);
         let mut keys: Vec<&str> = e.components.keys().map(String::as_str).collect();
         if pool.has_any_for_entity(id) {
             keys.extend(pool.entity_keys(id).map(|k| k as &str));
             keys.sort_unstable();
             keys.dedup();
         }
-        for key in keys {
-            for &b in key.as_bytes() {
-                mix(&mut h, u64::from(b));
-            }
-            mix(&mut h, 0xff);
-        }
+        hash_component_keys(&mut h, keys);
         h
     }
+}
+
+#[inline]
+fn fnv_mix(h: &mut u64, v: u64) {
+    *h = (*h ^ v).wrapping_mul(0x0000_0100_0000_01b3);
+}
+
+fn raw_entity_signature_prefix(e: &Entity) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let structural = u64::from(e.instance.is_some())
+        | (u64::from(e.light.is_some()) << 1)
+        | (u64::from(e.mesh.is_some()) << 2)
+        | (u64::from(e.skin.is_some()) << 3)
+        | (u64::from(e.skin_binding.is_some()) << 4)
+        | (u64::from(e.plant.is_some()) << 5)
+        | (u64::from(e.has_material()) << 6)
+        | (u64::from(e.texture.is_some()) << 7);
+    fnv_mix(&mut h, structural);
+    h
+}
+
+fn hash_component_keys<'a>(h: &mut u64, keys: impl IntoIterator<Item = &'a str>) {
+    for key in keys {
+        for &b in key.as_bytes() {
+            fnv_mix(h, u64::from(b));
+        }
+        fnv_mix(h, 0xff);
+    }
+}
+
+/// Signature of a deserialized [`Entity`] prior to typed-component pool hydration.
+pub(super) fn raw_entity_signature(e: &Entity) -> u64 {
+    let mut h = raw_entity_signature_prefix(e);
+    hash_component_keys(&mut h, e.components.keys().map(String::as_str));
+    h
+}
+
+impl Entities {
     #[inline]
     pub fn mark_dirty(&mut self, id: Id) {
         if !self.rows.is_dirty(id) {
@@ -613,6 +634,10 @@ impl Entities {
     }
     pub fn slot_meta(&self, id: Id) -> Option<super::SlotMeta> {
         self.rows.slot_meta(id)
+    }
+    #[cfg(test)]
+    pub(super) fn rows_storage_group(&self, id: Id) -> Option<super::StorageGroup> {
+        self.rows.group_of(id)
     }
     pub(crate) fn relocate_region(&mut self, id: Id, region: Option<[i64; 2]>) -> bool {
         let Some(old) = self.rows.group_of(id) else {
@@ -666,15 +691,6 @@ impl Entities {
             self.journal.write(id, Write::Component(key));
         }
     }
-    const LEAF_ALLOWED_KEYS: [&'static str; 7] = [
-        super::MOTION_POLICY,
-        crate::movement::linear::LINEAR_BODY,
-        crate::physics::ANGULAR_BODY,
-        crate::physics::COLLIDER,
-        crate::render::lighting::shadows::RECEIVER_ONLY,
-        crate::scene::regions::REGIONAL_HLOD,
-        super::HIDDEN,
-    ];
     pub(crate) fn plain_leaf(e: &Entity) -> bool {
         let Entity {
             name: _,
@@ -698,10 +714,10 @@ impl Entities {
             plant,
             components,
         } = e;
-        (instance.is_some() || light.is_some() || components.contains_key(crate::physics::COLLIDER))
+        (instance.is_some() || light.is_some() || components.contains_key(super::keys::COLLIDER))
             && components
                 .keys()
-                .all(|k| Self::LEAF_ALLOWED_KEYS.contains(&k.as_str()))
+                .all(|k| super::keys::is_leaf_allowed_key(k.as_str()))
             && mesh.is_none()
             && surface_vertices.is_none()
             && geometry_assets.is_none()
@@ -758,13 +774,13 @@ impl Entities {
         }
         let writes = &mut self.journal.current().writes;
         writes.insert((id, Write::Structure));
-        for key in Self::LEAF_ALLOWED_KEYS {
+        super::keys::for_each_leaf_allowed_key(|key| {
             let before = old.is_some_and(|e| e.components.contains_key(key));
             let after = new.is_some_and(|e| e.components.contains_key(key));
             if before || after {
                 writes.insert((id, Write::Component(key)));
             }
-        }
+        });
     }
     pub(crate) fn incarnation(&self, id: Id) -> u64 {
         self.incarnations.get(&id).copied().unwrap_or(0)

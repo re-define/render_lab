@@ -45,7 +45,7 @@ pub use accel::Surface as RaySurface;
 pub(crate) use motion::MotionSource;
 pub use scene::{
     Camera, CameraControl, CameraInput, CameraMode, CameraRoute, ExtractionStats, GeometryPath,
-    MaterialId, MeshAsset, MeshId, RenderInstance, RenderScene, SceneExtractor, Snapshot,
+    MaterialId, MeshAsset, MeshId, RenderInstance, RenderScene, SceneExtractor, Snapshot, ViewId,
     perspective_reverse_rh,
 };
 pub use scene::{SnapshotComponent, SnapshotContext, SnapshotRegistry, SnapshotValue};

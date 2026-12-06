@@ -5,8 +5,7 @@ use anyhow::{Result, ensure};
 use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
 
-pub const COLLIDER: &str = "engine.physics.box";
-pub const CAPSULE: &str = "engine.physics.capsule";
+pub use crate::scene::keys::{CAPSULE, COLLIDER};
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -70,6 +69,7 @@ impl World {
             "unknown collider owner {id}"
         );
         collider.validate()?;
+        crate::physics::register_scene_hooks();
         self.set_typed_component(id, COLLIDER, collider);
         Ok(())
     }
@@ -80,6 +80,7 @@ impl World {
             "unknown capsule owner {id}"
         );
         capsule.validate()?;
+        crate::physics::register_scene_hooks();
         self.set_typed_component(id, CAPSULE, capsule);
         Ok(())
     }

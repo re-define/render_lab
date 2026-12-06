@@ -16,9 +16,9 @@
 
 | 模块 | 拥有的状态和决策 | 与相邻模块的交接 |
 | --- | --- | --- |
-| `scene` | 世界、实体、组件、序列化和变更日志 | 调度器通过世界 API 发布修改，提取器按日志更新不可变快照。[世界](../../src/scene.rs) |
+| `scene` | 世界、实体、组件、序列化、变更日志与跨模块钩子注册 | 调度器通过世界 API 发布修改，提取器按日志更新不可变快照；通过 `scene::keys` 与 `scene::hooks`（`SpatialResource`、`ClusterLoader`、`WorldValidator` 等）倒置对 `render`/`animation`/`physics`/`movement` 的上行依赖。[世界](../../src/scene.rs) · [组件键](../../src/scene/keys.rs) · [扩展钩子](../../src/scene/hooks.rs) |
 | `scene::regions` | CPU 分区目录、稳定放置 ID、兴趣范围、实体激活和休眠 | 向模拟提供活跃实体，向提取提供区域代理。图形细页驻留另由 Streamer 管理。[分区生命周期](entity-resource-streaming.md) |
-| `animation` | 动作求值、骨骼姿态、动画 LOD 与发布 | 向模拟和提取发布姿态。蒙皮几何绘制和 GPU 调色板由渲染端消费。[动画](../../src/animation.rs) · [角色运动](character-motion.md) |
+| `animation` | 动作求值、骨骼姿态、动画 LOD、通用 UAF 姿态图/动作搜索运行时与发布 | 向模拟和提取发布姿态，核心 `animation::runtime` 提供通用 `PoseGraphCache`、`MotionSearchIndex`、`PhysicalLimbs` 与独立 `UafPoseGraphActor`/`UafPoseGraphSystem`。蒙皮几何绘制和 GPU 调色板由渲染端消费。[动画](../../src/animation.rs) · [UAF 运行时](../../src/animation/runtime.rs) · [角色运动](character-motion.md) |
 | `movement`（Mover） | 移动意图、移动方式、角色根运动及当前线性刚体的时步集成 | 使用物理模块发布的碰撞场景，通过世界组件提交运动结果。根变换写入者由运动策略选定。[角色运动](character-motion.md) · [刚体集成](../../src/movement/linear/integrate.rs) |
 | `physics` | 碰撞形状、空间索引、查询、接触与姿态求解 | 向运动和模拟系统提供当步碰撞数据，并保留求解所需历史。[物理模块](../../src/physics.rs) · [碰撞发布](../../src/physics/world.rs) |
 | `audio` | 声部、混音、场景音效的播放状态 | 引擎在世界更新和切换时驱动音频。[音频生命周期](audio.md) |
@@ -29,10 +29,10 @@
 | `engine` | tick、时钟、线程间快照交接、帧槽准入和世界切换 | 验证候选配置后安装；同一快照携带该帧的世界与视图数据。场景策略由 `WorldLoader` 提供。[切换契约](../../src/engine/transition.rs) · [线程交接](../../src/engine/pipeline.rs) |
 | `render` | 提取不可变快照，按宿主装配的 `Technique` 声明绘制工作，输出颜色、深度等帧产品 | 消费世界与模拟发布的数据，把流送结果绑定到本帧资源，向 RDG 声明访问与复制依赖。[渲染流程与边界](#渲染模块的功能) |
 | `streaming` | 页文件读取、需求优先级、父级回退、预算、槽租约、上传许可和失败重试 | 交付细节选择、上传源与票据；根据从设备返回的完成状态及压力请求调整选择。[页策略](../../src/streaming.rs) · [准入](../../src/streaming/policy.rs) |
-| `rdg` | 逻辑资源、访问范围、复制的源和目标、依赖、裁剪与调度 | 编译时校验指定源恰好初始化一次，引入的写操作即使没有本帧读者也保留。页 ID、租约、反馈接收器、图集版本归帧绑定和设备端管理。[编译](../../src/rdg/compile.rs) · [裁剪](../../src/rdg/liveness.rs) |
-| `rhi` | Vulkan 分配、提交、队列时间线、物理图集复用与退役 | 根据绑定执行复制并发布设备完成状态，读取 GPU 反馈。设备压力可提出冷页驱逐请求，下一次选页时由 Streamer 消费。[队列](../../src/rhi/queues.rs) · [内存压力](../../src/rhi/streaming.rs) · [帧退役](../../src/rhi/retire.rs) |
+| `rdg` | 逻辑资源、访问范围、复制的源和目标、依赖、裁剪、调度与纯执行元数据 | 编译时校验指定源恰好初始化一次，引入的写操作即使没有本帧读者也保留；`rdg::execution` 定义与渲染层无关的帧戳、图集映射与遥测类型，页 ID、租约、反馈接收器归帧绑定和设备端管理。[编译](../../src/rdg/compile.rs) · [裁剪](../../src/rdg/liveness.rs) · [执行元数据](../../src/rdg/execution.rs) |
+| `rhi` | Vulkan 分配、提交、队列时间线、结构化槽位键、物理图集复用与退役 | 仅依赖 `rdg` 与 `streaming`（对 `render` 零反向依赖），通过 `FrameSubmission`/`FrameResidency` 接收帧计划并发布设备完成状态与 GPU 反馈；支持多视图 `HISTORY_GRACE_FRAMES` 历史宽限保留。[执行契约](../../src/rhi/execution.rs) · [队列](../../src/rhi/queues.rs) · [内存压力](../../src/rhi/streaming.rs) · [帧退役](../../src/rhi/retire.rs) |
 | CLI、UI | CLI 解析启动参数，UI 管理窗口、输入与可见巡游 | 通过引擎接口推进世界，消费帧与遥测。[CLI](../../src/cli.rs) · [窗口](../../src/ui.rs) |
-| `console` | 命令解析、分发和运行期交互状态 | 仅依赖核心引擎与 `WorldLoader`；实验命令通过 `CommandExtension` 注入，核心库对 `experiments`/`presets` 零反向依赖。[控制台](../../src/console.rs) |
+| `console` | 命令解析、分发和运行期交互状态（含核心 `ibl`、`restir`、`particles` 命令） | 仅依赖核心引擎与 `WorldLoader`，解除 `render -> engine` 反向依赖；实验命令通过 `CommandExtension` 注入，核心库对 `experiments`/`presets` 零反向依赖。[控制台](../../src/console.rs) |
 | `recording` | 捕获默认值、帧采样、编码器和导出 | 消费帧输出或回读像素，离线路线的推进由启动入口负责。[录制](../../src/recording.rs) · [离线入口](../../src/main.rs) |
 | `config` | 模块配置文件的读取与覆盖规则 | 各模块定义字段、默认值和校验约束。[配置索引](../configuration.md) |
 
@@ -52,15 +52,15 @@
 | `visibility` | 持有可见性 ID、深度和表面登记表，将普通绘制与簇绘制的实例、几何地址和前帧引用整理为 `ResolveInputs`。需要时生成表面运动矢量。只写轮廓或不透明批次的绘制函数可以单独取得可见性附件。[可见性](../../src/render/visibility.rs) · [表面记录](../../src/render/visibility/tables.rs) |
 | `lights` | 按世界实体 ID 提取活动点光源和方向光，发布只读灯表、辐射值与直接光算法需要的签名。普通着色、透明合成和 ReSTIR 通过同一入口绑定灯表。同一张表在一个帧图中只登记一次。[光源与绑定](../../src/render/lights.rs) |
 | `accel` | 收集当前几何和遮挡代理，准备软件光追 BVH 或硬件 BLAS/TLAS，并在同一帧复用索引与 BLAS。向 GI、阴影等查询方提供遍历资源。设备端分配、实际构建命令与退役归 RHI。[光追几何](../../src/render/accel.rs) · [查询场景](../../src/render/accel/scene.rs) · [设备执行](../../src/rhi/ray.rs) |
-| `lighting` | 按声明的依赖运行直接光、间接漫反射及环境光贡献，输出材质需要的光照资源。`lighting::shadows` 管虚拟阴影页、预算与缓存，并向几何发布需要保留投影体的空间范围。算法历史由各自的生产者维护。[光照信号](../../src/render/lighting/stages.rs) · [虚拟阴影](../../src/render/lighting/shadows.rs) |
+| `lighting` | 按声明的依赖运行直接光（含核心 ReSTIR DI）、间接漫反射及环境光贡献，输出材质需要的光照资源。`lighting::shadows` 管虚拟阴影页、预算与缓存，并向几何发布需要保留投影体的空间范围。算法历史由各自的生产者维护。[光照信号](../../src/render/lighting/stages.rs) · [ReSTIR DI](../../src/render/lighting/restir.rs) · [虚拟阴影](../../src/render/lighting/shadows.rs) |
 | `post` | 管理视图的时序状态，消费场景颜色、深度和运动矢量，按配置完成 TAA、DLSS 或 DLAA，线性 HDR 路径另做色调映射。[时序重建](../../src/render/post.rs) · [色调映射](../../src/render/post/tone_map.rs) |
-| `pipeline` | 装配几何、光照、粒子和后处理阶段，通过 `FrameBlackboard` 与 `PipelineModules` 组合各子系统算法接口，安排透明与显示空间叠加，指定最终颜色和呈现或读回。`FrameProducts` 发布最终颜色、可见性、深度和运动句柄。[模块接口与黑板](../../src/render/pipeline/modules.rs) · [组合](../../src/render/pipeline/composition.rs) · [帧产品](../../src/render/pipeline/frame_graph.rs) · [驻留绑定](../../src/render/pipeline/stream_resources.rs) |
+| `pipeline` | 统一帧编排骨架（`build_frame_with_staged_modules`），装配几何、光照、粒子、天空背景（`BackdropSlot`）和后处理阶段；各渲染器独立持有 `PipelineModules`（零全局有状态单例），通过 `FrameBlackboard` 与 `ViewId` 组合算法接口并发布 `FrameProducts`。[帧编排](../../src/render/pipeline.rs) · [模块接口与黑板](../../src/render/pipeline/modules.rs) · [组合](../../src/render/pipeline/composition.rs) · [帧产品](../../src/render/pipeline/frame_graph.rs) · [驻留绑定](../../src/render/pipeline/stream_resources.rs) |
 | `particles` | 基于 4-pass Slang Compute 的 GPU 计算粒子系统（模拟/curl 噪声/深度碰撞、发射、16×16 屏幕分块裁剪、软深度 HDR 合成），通过 `ParticleAlgorithm` 接口接入 RDG。[GPU 粒子模块](../../src/render/particles.rs) · [架构说明](slang-modules-particles.md) |
 | `outline` | 共享几何轮廓（`edges`、`hull`、`quad`）的拓扑构建与蒙皮后外扩，以及显示阶段屏幕空间 `image` 描边与视图选中轮廓渲染。[描边模块](../../src/render/outline.rs) |
 
 `render::clusters` 和 `render::ibl` 保留为公开导出路径，分别指向几何和光照内部的同一个实现。外部技术仍可通过 `Technique` 构建帧图；内置组合器及其写入接口由引擎内部使用。普通网格、蒙皮、Cluster LOD 三角簇、`4×4×4` 稀疏体素砖与区域代理在可见性缓冲、表面重建、阴影和光追上的完整统一机制及当前接缝见[多几何统一管线](unified-geometry.md)。[公开入口](../../src/render.rs) · [技术接口](../../src/render/pipeline.rs)
 
-**光源跨分区。** 同一世界内，`SceneLights` 按稳定实体 ID 排序维护活动光源并发布只读 GPU 灯表与哈希签名（增删其他灯造成的 GPU 槽位变化不影响实体身份）。当前 VSM 的太阳方向来自投影配置，ReSTIR 以灯表签名维护算法历史。[光源与绑定](../../src/render/lights.rs) · [ReSTIR](../../src/experiments/restir/graph.rs) · [阴影配置](../../src/render/lighting/shadows.rs)
+**光源跨分区。** 同一世界内，`SceneLights` 按稳定实体 ID 排序维护活动光源并发布只读 GPU 灯表与哈希签名（增删其他灯造成的 GPU 槽位变化不影响实体身份）。当前 VSM 的太阳方向来自投影配置，ReSTIR 以灯表签名维护算法历史。[光源与绑定](../../src/render/lights.rs) · [ReSTIR](../../src/render/lighting/restir/graph.rs) · [阴影配置](../../src/render/lighting/shadows.rs)
 
 **描边**跨越可见性与显示两个阶段。共享几何模块在当前姿态上分类轮廓边，或用 `Hull`、`Quad` 追加轮廓几何，写入可见性和深度。显示阶段的 `Image` 按可见对象筛选参与像素，并将墨线合入输出。每个视图独立保存选择。卡通模块给角色提供画法、线宽和面部阴影的默认设置。[共享几何描边](../../src/render/outline.rs) · [显示阶段](../../src/render/pipeline.rs) · [角色装配](../../src/experiments/cartoon/renderer.rs)
 

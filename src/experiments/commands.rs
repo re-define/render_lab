@@ -1,5 +1,5 @@
 //! Scene-specific diagnostics registered by the experiment package.
-use super::{cartoon, composition, effects, motion, restir, vegetation};
+use super::{cartoon, composition, effects, motion, vegetation};
 use crate::{console::CommandExtension, engine::Engine};
 use anyhow::{Context, Result, ensure};
 use std::sync::Arc;
@@ -22,10 +22,8 @@ const HELP: &[&str] = &[
     "motionbudget N/off",
     "contact status/physics/auto/manual/target/hand/grip/limbs/feet/view/action/graph/param/inject · contact mode free/contact · contact gravity G · contact impulse J · contact spin DEG/S",
     "toon outline/width/light/threshold/sdf/view",
-    "restir gi/uniform/ris/reuse/reference/rays/denoise/source/lights/candidates/samples/ev/camera/history-stats",
     "effect restart/time SECONDS",
     "feature forest/water/actor/ibl/restir on/off",
-    "particles status/preset/burst/rate/count/clear/on/off",
 ];
 
 const COMMANDS: &[Command] = &[
@@ -59,19 +57,11 @@ const COMMANDS: &[Command] = &[
     },
     Command {
         usage: HELP[7],
-        handler: Handler::Query(restir::command),
-    },
-    Command {
-        usage: HELP[8],
         handler: Handler::Query(effects::command),
     },
     Command {
-        usage: HELP[9],
+        usage: HELP[8],
         handler: Handler::Query(composition::command),
-    },
-    Command {
-        usage: HELP[10],
-        handler: Handler::Query(crate::render::particles::command),
     },
 ];
 

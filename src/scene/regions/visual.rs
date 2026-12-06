@@ -5,7 +5,19 @@ use crate::assets::registry::{
 };
 use crate::scene::{Instance, Mesh};
 use crate::streaming::settings::Regions;
+use std::sync::OnceLock;
 const VISUAL_BASE: Id = 0xa000_0000_0000_0000;
+
+/// Injectable loader decoding a cooked `.clod` cluster archive into a [`ClusterMesh`].
+/// Registered by `render::clusters::archive` so `scene` never imports `render`.
+pub type ClusterLoader = fn(&Path) -> Result<ClusterMesh>;
+
+static CLUSTER_LOADER: OnceLock<ClusterLoader> = OnceLock::new();
+
+/// Register the backend loader used when streaming `VisualAsset::Cluster` sectors.
+pub fn register_cluster_loader(loader: ClusterLoader) {
+    let _ = CLUSTER_LOADER.set(loader);
+}
 
 fn parse_digest(hex: &str) -> Result<AssetDigest> {
     ensure!(hex.len() == 64, "invalid visual asset digest length");
@@ -182,15 +194,11 @@ impl VisualAsset {
             Self::Shared(_) => Ok(None),
             Self::Cluster(key) => {
                 let path = dir.join(key).with_extension("clod");
-                let cooked = crate::render::clusters::archive::load(&path)?;
-                let weighted = cooked.plant.is_none() && !cooked.mesh.weights.is_empty();
-                Ok(Some(VisualPayload::Cluster(Arc::new(ClusterMesh {
-                    mesh: cooked.mesh,
-                    meshlets: cooked.meshlets,
-                    hierarchy: cooked.hierarchy,
-                    plant: cooked.plant,
-                    weighted,
-                }))))
+                let loader = CLUSTER_LOADER.get().context(
+                    "missing visual cluster loader; register via render::clusters::archive",
+                )?;
+                let cluster = loader(&path)?;
+                Ok(Some(VisualPayload::Cluster(Arc::new(cluster))))
             }
             Self::Mesh(key) => {
                 let data = fs::read(dir.join(key))?;

@@ -1,13 +1,15 @@
 use super::geometry;
 use super::*;
-use crate::render::lighting::{Samples, SurfaceLighting, pass, pixel_buffer};
 use crate::{
     rdg::{Access, Op, PassPhase},
-    render::{ResolveInputs, accel::RayScene},
+    render::{
+        FrameGraph, ResolveInputs,
+        accel::{RayScene, RaySceneRequest, accel_algorithm},
+        lighting::{Samples, SurfaceLighting, light_revision, pass, pixel_buffer},
+    },
 };
 use Access::{ComputeRead as R, ComputeReadWrite as RW, ComputeWrite as W};
 use bytemuck::{Pod, Zeroable};
-
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 macro_rules! spirv {
@@ -29,7 +31,7 @@ struct Uniform {
 }
 
 #[cfg(test)]
-pub(super) fn build(s: &Snapshot, technique: &Restir, cfg: Settings) -> Result<FrameGraph> {
+pub(crate) fn build(s: &Snapshot, technique: &Restir, cfg: Settings) -> Result<FrameGraph> {
     let surfaces = crate::render::Forward::default().posed_surfaces(s, |_| true)?;
     let layer = technique.prepare_with(s, &surfaces, cfg)?;
     crate::render::pipeline::build_lit_surfaces(
@@ -42,7 +44,7 @@ pub(super) fn build(s: &Snapshot, technique: &Restir, cfg: Settings) -> Result<F
 }
 
 #[derive(Default)]
-pub(in crate::experiments) struct ShadowCache {
+pub(crate) struct ShadowCache {
     rigid: geometry::Cache,
     visual: geometry::Cache,
 }
@@ -132,11 +134,15 @@ pub(super) fn receivers(
         .ray_surfaces()
         .iter()
         .any(|surface| surface.shadow_proxy.is_some());
-    let scene = if separate {
-        RayScene::occluders(g, backend, packed(rigid.occlusion))?
-    } else {
-        RayScene::build(g, backend, cfg.indirect(), packed(rigid.occlusion))?
-    };
+    let accel = accel_algorithm(backend);
+    let scene = accel.build_ray_scene(
+        g,
+        &RaySceneRequest {
+            hit_attributes: !separate && cfg.indirect(),
+            occlusion_only: separate,
+            rigid_bvh: packed(rigid.occlusion),
+        },
+    )?;
     let config = Uniform {
         reprojection: [jitter[0], jitter[1], 1.2, 0.],
         options: [
@@ -207,7 +213,7 @@ pub(super) fn receivers(
         (
             technique.generation,
             s.scene.geometry_revision,
-            crate::experiments::composition::light_revision(&s.scene, "restir"),
+            light_revision(&s.scene, "restir"),
         ),
         motion.and(s.temporal.as_ref()).map(|f| f.generation_key()),
         cfg.sampling as u32,
@@ -217,7 +223,7 @@ pub(super) fn receivers(
         amount,
         authored.then_some(s.scene.lights.signature),
         s.scene
-            .setting(crate::experiments::vegetation::SETTING)
+            .setting(VEGETATION_SETTING)
             .and_then(|v| v.get("coarse_shadows"))
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false),
@@ -285,7 +291,7 @@ pub(super) fn receivers(
     (
         technique.generation,
         s.scene.geometry_revision,
-        crate::experiments::composition::light_revision(&s.scene, "restir"),
+        light_revision(&s.scene, "restir"),
         motion.and(s.temporal.as_ref()).map(|f| f.generation_key()),
         cfg.gi_revision,
         backend,
@@ -296,7 +302,17 @@ pub(super) fn receivers(
     )
         .hash(&mut gi_key);
     let material_hits = (cfg.indirect() && separate)
-        .then(|| scene.material_hits(g, backend, packed(rigid.visual)))
+        .then(|| {
+            accel.build_material_hits(
+                g,
+                &scene,
+                &RaySceneRequest {
+                    hit_attributes: true,
+                    occlusion_only: false,
+                    rigid_bvh: packed(rigid.visual),
+                },
+            )
+        })
         .transpose()?;
     Ok(SurfaceLighting {
         current,

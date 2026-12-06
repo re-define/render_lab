@@ -28,6 +28,16 @@ pub use world::{
     LINEAR_COLLISION,
 };
 
+/// Register physics validation hooks with `scene::hooks` (idempotent, runs once per process).
+pub fn register_scene_hooks() {
+    static REGISTERED: std::sync::Once = std::sync::Once::new();
+    REGISTERED.call_once(|| {
+        crate::scene::hooks::register_default_validator(
+            crate::scene::World::validate_physics_components,
+        );
+    });
+}
+
 impl crate::scene::World {
     pub(crate) fn validate_physics_components(&self) -> anyhow::Result<()> {
         use anyhow::{Context, ensure};
