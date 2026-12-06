@@ -1,6 +1,6 @@
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env, fs,
     path::{Path, PathBuf},
     process::Command,
@@ -9,6 +9,55 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
+
+struct ShaderTarget<'a> {
+    out: &'a str,
+    source: &'a str,
+    stage: &'a str,
+    defines: &'a [&'a str],
+    per_primitive_locations: &'a [u32],
+}
+
+const fn target<'a>(out: &'a str, source: &'a str, stage: &'a str) -> ShaderTarget<'a> {
+    ShaderTarget {
+        out,
+        source,
+        stage,
+        defines: &[],
+        per_primitive_locations: &[],
+    }
+}
+
+const fn variant<'a>(
+    out: &'a str,
+    source: &'a str,
+    stage: &'a str,
+    defines: &'a [&'a str],
+) -> ShaderTarget<'a> {
+    ShaderTarget {
+        out,
+        source,
+        stage,
+        defines,
+        per_primitive_locations: &[],
+    }
+}
+
+const fn frag_per_prim<'a>(
+    out: &'a str,
+    source: &'a str,
+    defines: &'a [&'a str],
+    per_primitive_locations: &'a [u32],
+) -> ShaderTarget<'a> {
+    ShaderTarget {
+        out,
+        source,
+        stage: "fragment",
+        defines,
+        per_primitive_locations,
+    }
+}
+
 fn main() {
     export_builtin_presets();
     build_storage();
@@ -18,297 +67,783 @@ fn main() {
         println!("cargo:rerun-if-changed=windows.manifest");
         println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:windows.manifest");
     }
-    println!("cargo:rerun-if-env-changed=GLSLC");
+    println!("cargo:rerun-if-env-changed=SLANGC");
     let mut shader_sources = HashMap::new();
     collect_shader_files(Path::new("shaders"), &mut shader_sources);
-    let shaders = [
-        "atlas_sample_probe.comp",
-        "vsm_mark.comp",
-        "vsm_allocate.comp",
-        "vsm_clear.comp",
-        "vsm_probe.comp",
-        "vsm_raster.comp",
-        "vsm_skin_bounds.comp",
-        "vsm_skin_jobs.comp",
-        "vsm_raster_skinned.comp",
-        "skinned_vsm_resolve.comp",
-        "regional_vsm_resolve.comp",
-        "plain.mesh",
-        "alpha_mask.frag",
-        "retained_buffer_probe.comp",
-        "blend_bins.comp",
-        "blend_resolve.comp",
-        "ordinary_cull.comp",
-        "ordinary_work.comp",
-        "ordinary.mesh",
-        "skin.comp",
-        "outline_edges.comp",
-        "visibility.frag",
-        "classify.comp",
-        "count_region_visibility.comp",
-        "tone_map.comp",
-        "taa.comp",
-        "allocate.comp",
-        "pbr.comp",
-        "material_feedback.comp",
-        "ibl_sky.comp",
-        "mixed_material.comp",
-        "restir_reproject.comp",
-        "gi12_trace.comp",
-        "gi12_cache.comp",
-        "gi12_probe.comp",
-        "gi12_uncached.comp",
-        "gi12_resolve.comp",
-        "gi12_store.comp",
-        "restir_surface.comp",
-        "restir_initial.comp",
-        "restir_spatial.comp",
-        "restir_light.comp",
-        "restir_temporal_filter.comp",
-        "restir_atrous.comp",
-        "restir_commit.comp",
-        "mega_clusters.comp",
-        "mega_shadow.rgen",
-        "mega_shadow.rahit",
-        "gi12_mega.rgen",
-        "gi12_hit.rmiss",
-        "gi12_hit.rchit",
-        "mega_shadow.rmiss",
-        "opaque_shadow.rchit",
-        "ray_preview.rgen",
-        "ray_preview.rmiss",
-        "ray_preview.rchit",
-        "character.comp",
-        "outline_hull.mesh",
-        "outline_quad.mesh",
-        "outline_image.comp",
-        "motion_trajectory.comp",
-        "toon.comp",
-        "instances.comp",
-        "cluster_tables.comp",
-        "surface_tail.comp",
-        "ordinary_slots.comp",
-        "ray_gather.comp",
-        "ray_indices.comp",
-        "ray_inspect.comp",
-        "ray_refit.comp",
-        "plant_proxy.comp",
-        "bvh.comp",
-        "cluster_cull.comp",
-        "occlusion.comp",
-        "hiz.comp",
-        "cluster.mesh",
-        "brick.mesh",
-        "brick.frag",
-        "brick_seed.comp",
-        "brick_raster.comp",
-        "brick_bin_prefix.comp",
-        "brick_bin_scatter.comp",
-        "brick_resolve.comp",
-        "brick_resolve_job.comp",
-        "brick_compare.comp",
-        "brick_clas.comp",
-        "shadow_cut_cost.comp",
-        "shadow_cut_priority.comp",
-        "shadow_cut_admit.comp",
-        "plants.comp",
-        "surface_motion.comp",
-        "motion_view.comp",
-        "vegetation_material.comp",
-        "vegetation_sky.comp",
-        "water_integrate.comp",
-        "water_surface.comp",
-        "river_surface.comp",
-        "river_material.comp",
-        "river_reflections.comp",
-    ];
-    let variants: &[(&str, &str, &[&str])] = &[
-        (
-            "regional_cluster_tables.comp",
-            "cluster_tables.comp",
-            &["-DREGIONAL_SLOTS"],
+
+    let targets: &[ShaderTarget<'_>] = &[
+        // Tests
+        target(
+            "atlas_sample_probe.comp",
+            "tests/atlas_sample_probe.slang",
+            "compute",
         ),
-        (
-            "retained_buffer_append.comp",
+        target(
             "retained_buffer_probe.comp",
+            "tests/retained_buffer_probe.slang",
+            "compute",
+        ),
+        variant(
+            "retained_buffer_append.comp",
+            "tests/retained_buffer_probe.slang",
+            "compute",
             &["-DAPPEND_PROBE"],
         ),
-        (
-            "character_gi.comp",
-            "character.comp",
-            &["-DMATERIAL_INDIRECT"],
+        // Post-processing
+        target("tone_map.comp", "post/tone_map.slang", "compute"),
+        target("taa.comp", "post/taa.slang", "compute"),
+        variant("taa_store.comp", "post/taa.slang", "compute", &["-DSTORE"]),
+        variant(
+            "taa_debug.comp",
+            "post/taa.slang",
+            "compute",
+            &["-DVISUALIZE"],
         ),
-        ("ordinary_placed.comp", "ordinary_slots.comp", &["-DPLACED"]),
-        ("vsm_actor_mark.comp", "vsm_mark.comp", &["-DACTOR_DEPTH"]),
-        (
-            "skeletal_proxy.comp",
-            "plant_proxy.comp",
-            &["-DSKELETAL_PROXY"],
+        target("dlss_input.comp", "post/dlss.slang", "compute"),
+        target("motion_view.comp", "post/motion_view.slang", "compute"),
+        target(
+            "motion_trajectory.comp",
+            "post/motion_trajectory.slang",
+            "compute",
         ),
-        (
-            "plant_proxy_indexed.comp",
-            "plant_proxy.comp",
-            &["-DINDEXED"],
+        // Effects
+        target(
+            "water_integrate.comp",
+            "effects/water_integrate.slang",
+            "compute",
         ),
-        (
-            "plant_shadow_detail.comp",
-            "plant_proxy.comp",
-            &["-DINDEXED", "-DDETAIL"],
+        target(
+            "water_surface.comp",
+            "effects/water_surface.slang",
+            "compute",
         ),
-        ("gi12_clear.comp", "gi12_cache.comp", &["-DCLEAR_BATCH"]),
-        (
-            "gi_woodland_soil.comp",
-            "vegetation_material.comp",
-            &["-DGI_STUDY", "-DGROUND", "-DKARST_SOIL"],
+        target(
+            "river_surface.comp",
+            "effects/river_surface.slang",
+            "compute",
         ),
-        (
-            "gi_limestone.comp",
-            "vegetation_material.comp",
-            &["-DGI_STUDY", "-DGROUND", "-DLIMESTONE"],
+        variant(
+            "river_previous.comp",
+            "effects/river_surface.slang",
+            "compute",
+            &["-DPREVIOUS"],
         ),
-        (
-            "gi_foliage.comp",
-            "vegetation_material.comp",
-            &["-DGI_STUDY"],
+        target(
+            "river_reflections.comp",
+            "effects/river_reflections.slang",
+            "compute",
         ),
-        (
-            "gi_bark.comp",
-            "vegetation_material.comp",
-            &["-DGI_STUDY", "-DBARK"],
+        // GPU Compute Particles
+        target(
+            "particle_simulate.comp",
+            "particles/particle_simulate.slang",
+            "compute",
         ),
-        ("alpha_mask.mesh", "plain.mesh", &["-DALPHA_MASK"]),
-        ("district.mesh", "plain.mesh", &["-DDISTRICT_HLOD"]),
-        (
+        target(
+            "particle_emit.comp",
+            "particles/particle_emit.slang",
+            "compute",
+        ),
+        target(
+            "particle_bin.comp",
+            "particles/particle_bin.slang",
+            "compute",
+        ),
+        target(
+            "particle_shade.comp",
+            "particles/particle_shade.slang",
+            "compute",
+        ),
+        // Geometry: Plain, Ordinary, Skin, Outlines, Plants & Visibility
+        target("plain.mesh", "geometry/plain_mesh.slang", "mesh"),
+        variant(
+            "alpha_mask.mesh",
+            "geometry/plain_mesh.slang",
+            "mesh",
+            &["-DALPHA_MASK"],
+        ),
+        variant(
+            "district.mesh",
+            "geometry/plain_mesh.slang",
+            "mesh",
+            &["-DDISTRICT_HLOD"],
+        ),
+        variant(
             "district_partial.mesh",
-            "plain.mesh",
+            "geometry/plain_mesh.slang",
+            "mesh",
             &["-DDISTRICT_HLOD", "-DPARTIAL_COVERAGE"],
         ),
-        (
-            "blend_resolve_motion.comp",
-            "blend_resolve.comp",
-            &["-DMOTION_OUTPUT"],
+        frag_per_prim(
+            "alpha_mask.frag",
+            "geometry/alpha_mask_frag.slang",
+            &[],
+            &[0],
         ),
-        ("river_previous.comp", "river_surface.comp", &["-DPREVIOUS"]),
-        (
-            "river_ground.comp",
-            "vegetation_material.comp",
-            &["-DRIVER_GROUND", "-DGROUND"],
+        frag_per_prim(
+            "visibility.frag",
+            "geometry/visibility_frag.slang",
+            &[],
+            &[0],
         ),
-        (
-            "river_ground_scene.comp",
-            "vegetation_material.comp",
-            &["-DRIVER_GROUND", "-DGROUND", "-DSCENE_LIGHTING"],
+        frag_per_prim(
+            "visibility_plant.frag",
+            "geometry/visibility_frag.slang",
+            &["-DPLANTS"],
+            &[0, 1],
         ),
-        ("water_material.comp", "effect_material.comp", &["-DWATER"]),
-        ("stone_material.comp", "effect_material.comp", &["-DSTONE"]),
-        ("skin_previous.comp", "skin.comp", &["-DPOSITION_ONLY"]),
-        ("visibility_plant.frag", "visibility.frag", &["-DPLANTS"]),
-        (
-            "brick_raster_measure.comp",
-            "brick_raster.comp",
-            &["-DMEASURE"],
+        target(
+            "ordinary_cull.comp",
+            "geometry/ordinary_cull.slang",
+            "compute",
         ),
-        ("taa_store.comp", "taa.comp", &["-DSTORE"]),
-        ("dlss_input.comp", "dlss.comp", &[]),
-        ("taa_debug.comp", "taa.comp", &["-DVISUALIZE"]),
-        ("scatter.comp", "classify.comp", &["-DSCATTER"]),
-        ("pbr_scene.comp", "pbr.comp", &["-DSCENE_LIGHTING"]),
-        (
-            "restir_reproject_stats.comp",
-            "restir_reproject.comp",
-            &["-DREPROJECTION_STATS"],
+        target(
+            "ordinary_work.comp",
+            "geometry/ordinary_work.slang",
+            "compute",
         ),
-        ("mixed_toon.comp", "mixed_material.comp", &["-DCEL"]),
-        ("toon_scene.comp", "toon.comp", &["-DSCENE_LIGHTING"]),
-        ("mega_finalize.comp", "mega_clusters.comp", &["-DFINALIZE"]),
-        ("shadow_cut_roots.comp", "brick_clas.comp", &["-DROOT_CUT"]),
-        ("mega_gi.rahit", "mega_shadow.rahit", &["-DGI_SHADOW"]),
-        (
-            "proxy_shadow.rgen",
-            "mega_shadow.rgen",
-            &["-DPROXY_SHADOWS"],
+        target("ordinary.mesh", "geometry/ordinary_mesh.slang", "mesh"),
+        target(
+            "ordinary_slots.comp",
+            "geometry/ordinary_slots.slang",
+            "compute",
         ),
-        (
-            "inline_shadow.comp",
-            "mega_shadow.rgen",
-            &[
-                "-fshader-stage=compute",
-                "-DPROXY_SHADOWS",
-                "-DSCENE_RAY_INLINE",
-            ],
+        variant(
+            "ordinary_placed.comp",
+            "geometry/ordinary_slots.slang",
+            "compute",
+            &["-DPLACED"],
         ),
-        (
-            "gi12_inline.comp",
-            "gi12_trace.comp",
-            &["-DPROXY_SHADOWS", "-DSCENE_RAY_INLINE"],
+        target("skin.comp", "geometry/skin.slang", "compute"),
+        variant(
+            "skin_previous.comp",
+            "geometry/skin.slang",
+            "compute",
+            &["-DPOSITION_ONLY"],
         ),
-        ("gi12_proxy.rgen", "gi12_mega.rgen", &["-DPROXY_SHADOWS"]),
-        (
-            "gi12_cluster.rchit",
-            "gi12_hit.rchit",
-            &["-DGI_CLUSTER_HIT"],
+        target(
+            "outline_edges.comp",
+            "geometry/outline_edges.slang",
+            "compute",
         ),
-        ("bvh_last.comp", "bvh.comp", &["-DLAST_LEVEL"]),
-        ("occlusion_post.comp", "occlusion.comp", &["-DPOST"]),
-        ("hiz_depth.comp", "hiz.comp", &["-DSOURCE_DEPTH"]),
-        ("hiz_winners.comp", "hiz.comp", &["-DSOURCE_WINNERS"]),
-        ("cluster_plant.mesh", "cluster.mesh", &["-DPLANTS"]),
-        ("occlusion_bricks.comp", "occlusion.comp", &["-DBRICKS"]),
-        (
+        target(
+            "outline_hull.mesh",
+            "geometry/outline_hull_mesh.slang",
+            "mesh",
+        ),
+        target(
+            "outline_quad.mesh",
+            "geometry/outline_quad_mesh.slang",
+            "mesh",
+        ),
+        target(
+            "outline_image.comp",
+            "geometry/outline_image.slang",
+            "compute",
+        ),
+        target("plants.comp", "geometry/plants.slang", "compute"),
+        variant(
+            "plants_previous.comp",
+            "geometry/plants.slang",
+            "compute",
+            &["-DPREVIOUS"],
+        ),
+        target("plant_proxy.comp", "geometry/plant_proxy.slang", "compute"),
+        variant(
+            "skeletal_proxy.comp",
+            "geometry/plant_proxy.slang",
+            "compute",
+            &["-DSKELETAL_PROXY"],
+        ),
+        variant(
+            "plant_proxy_indexed.comp",
+            "geometry/plant_proxy.slang",
+            "compute",
+            &["-DINDEXED"],
+        ),
+        variant(
+            "plant_shadow_detail.comp",
+            "geometry/plant_proxy.slang",
+            "compute",
+            &["-DINDEXED", "-DDETAIL"],
+        ),
+        target(
+            "surface_motion.comp",
+            "geometry/surface_motion.slang",
+            "compute",
+        ),
+        target(
+            "surface_tail.comp",
+            "geometry/surface_tail.slang",
+            "compute",
+        ),
+        target(
+            "count_region_visibility.comp",
+            "geometry/count_region_visibility.slang",
+            "compute",
+        ),
+        // Geometry: Cluster LOD
+        target("instances.comp", "geometry/instances.slang", "compute"),
+        target(
+            "cluster_tables.comp",
+            "geometry/cluster_tables.slang",
+            "compute",
+        ),
+        variant(
+            "regional_cluster_tables.comp",
+            "geometry/cluster_tables.slang",
+            "compute",
+            &["-DREGIONAL_SLOTS"],
+        ),
+        target("bvh.comp", "geometry/bvh.slang", "compute"),
+        variant(
+            "bvh_last.comp",
+            "geometry/bvh.slang",
+            "compute",
+            &["-DLAST_LEVEL"],
+        ),
+        target(
+            "cluster_cull.comp",
+            "geometry/cluster_cull.slang",
+            "compute",
+        ),
+        target("occlusion.comp", "geometry/occlusion.slang", "compute"),
+        variant(
+            "occlusion_post.comp",
+            "geometry/occlusion.slang",
+            "compute",
+            &["-DPOST"],
+        ),
+        variant(
+            "occlusion_bricks.comp",
+            "geometry/occlusion.slang",
+            "compute",
+            &["-DBRICKS"],
+        ),
+        variant(
             "occlusion_bricks_post.comp",
-            "occlusion.comp",
+            "geometry/occlusion.slang",
+            "compute",
             &["-DBRICKS", "-DPOST"],
         ),
-        ("plants_previous.comp", "plants.comp", &["-DPREVIOUS"]),
-        (
-            "vegetation_scene.comp",
-            "vegetation_material.comp",
+        target("hiz.comp", "geometry/hiz.slang", "compute"),
+        variant(
+            "hiz_depth.comp",
+            "geometry/hiz.slang",
+            "compute",
+            &["-DSOURCE_DEPTH"],
+        ),
+        variant(
+            "hiz_winners.comp",
+            "geometry/hiz.slang",
+            "compute",
+            &["-DSOURCE_WINNERS"],
+        ),
+        target("cluster.mesh", "geometry/cluster_mesh.slang", "mesh"),
+        variant(
+            "cluster_plant.mesh",
+            "geometry/cluster_mesh.slang",
+            "mesh",
+            &["-DPLANTS"],
+        ),
+        // Geometry: Voxel Bricks
+        target("brick.mesh", "geometry/brick_mesh.slang", "mesh"),
+        frag_per_prim(
+            "brick.frag",
+            "geometry/brick_frag.slang",
+            &[],
+            &[0, 1, 2, 3, 4, 5, 6, 7, 8],
+        ),
+        target("brick_seed.comp", "geometry/brick_seed.slang", "compute"),
+        target(
+            "brick_raster.comp",
+            "geometry/brick_raster.slang",
+            "compute",
+        ),
+        variant(
+            "brick_raster_measure.comp",
+            "geometry/brick_raster.slang",
+            "compute",
+            &["-DMEASURE"],
+        ),
+        target(
+            "brick_bin_prefix.comp",
+            "geometry/brick_bin_prefix.slang",
+            "compute",
+        ),
+        target(
+            "brick_bin_scatter.comp",
+            "geometry/brick_bin_scatter.slang",
+            "compute",
+        ),
+        target(
+            "brick_resolve.comp",
+            "geometry/brick_resolve.slang",
+            "compute",
+        ),
+        target(
+            "brick_resolve_job.comp",
+            "geometry/brick_resolve_job.slang",
+            "compute",
+        ),
+        target(
+            "brick_compare.comp",
+            "geometry/brick_compare.slang",
+            "compute",
+        ),
+        target("brick_clas.comp", "geometry/brick_clas.slang", "compute"),
+        variant(
+            "shadow_cut_roots.comp",
+            "geometry/brick_clas.slang",
+            "compute",
+            &["-DROOT_CUT"],
+        ),
+        // Materials & Visibility Classification
+        target("classify.comp", "materials/classify.slang", "compute"),
+        variant(
+            "scatter.comp",
+            "materials/classify.slang",
+            "compute",
+            &["-DSCATTER"],
+        ),
+        target("allocate.comp", "materials/allocate.slang", "compute"),
+        target(
+            "material_feedback.comp",
+            "materials/material_feedback.slang",
+            "compute",
+        ),
+        target("pbr.comp", "materials/pbr.slang", "compute"),
+        variant(
+            "pbr_scene.comp",
+            "materials/pbr.slang",
+            "compute",
             &["-DSCENE_LIGHTING"],
         ),
-        (
-            "vegetation_bark.comp",
+        target("toon.comp", "materials/toon.slang", "compute"),
+        variant(
+            "toon_scene.comp",
+            "materials/toon.slang",
+            "compute",
+            &["-DSCENE_LIGHTING"],
+        ),
+        target(
+            "mixed_material.comp",
+            "materials/mixed_material.slang",
+            "compute",
+        ),
+        variant(
+            "mixed_toon.comp",
+            "materials/mixed_material.slang",
+            "compute",
+            &["-DCEL"],
+        ),
+        target("character.comp", "materials/character.slang", "compute"),
+        variant(
+            "character_gi.comp",
+            "materials/character.slang",
+            "compute",
+            &["-DMATERIAL_INDIRECT"],
+        ),
+        variant(
+            "water_material.comp",
+            "materials/effect_material.slang",
+            "compute",
+            &["-DWATER"],
+        ),
+        variant(
+            "stone_material.comp",
+            "materials/effect_material.slang",
+            "compute",
+            &["-DSTONE"],
+        ),
+        target(
+            "river_material.comp",
+            "materials/river_material.slang",
+            "compute",
+        ),
+        target(
             "vegetation_material.comp",
+            "materials/vegetation_material.slang",
+            "compute",
+        ),
+        variant(
+            "vegetation_scene.comp",
+            "materials/vegetation_material.slang",
+            "compute",
+            &["-DSCENE_LIGHTING"],
+        ),
+        variant(
+            "vegetation_bark.comp",
+            "materials/vegetation_material.slang",
+            "compute",
             &["-DBARK"],
         ),
-        (
+        variant(
             "vegetation_bark_scene.comp",
-            "vegetation_material.comp",
+            "materials/vegetation_material.slang",
+            "compute",
             &["-DBARK", "-DSCENE_LIGHTING"],
         ),
-        (
+        variant(
             "vegetation_ground.comp",
-            "vegetation_material.comp",
+            "materials/vegetation_material.slang",
+            "compute",
             &["-DGROUND"],
         ),
-        (
+        variant(
             "vegetation_ground_scene.comp",
-            "vegetation_material.comp",
+            "materials/vegetation_material.slang",
+            "compute",
             &["-DGROUND", "-DSCENE_LIGHTING"],
         ),
+        variant(
+            "river_ground.comp",
+            "materials/vegetation_material.slang",
+            "compute",
+            &["-DRIVER_GROUND", "-DGROUND"],
+        ),
+        variant(
+            "river_ground_scene.comp",
+            "materials/vegetation_material.slang",
+            "compute",
+            &["-DRIVER_GROUND", "-DGROUND", "-DSCENE_LIGHTING"],
+        ),
+        variant(
+            "gi_woodland_soil.comp",
+            "materials/vegetation_material.slang",
+            "compute",
+            &["-DGI_STUDY", "-DGROUND", "-DKARST_SOIL"],
+        ),
+        variant(
+            "gi_limestone.comp",
+            "materials/vegetation_material.slang",
+            "compute",
+            &["-DGI_STUDY", "-DGROUND", "-DLIMESTONE"],
+        ),
+        variant(
+            "gi_foliage.comp",
+            "materials/vegetation_material.slang",
+            "compute",
+            &["-DGI_STUDY"],
+        ),
+        variant(
+            "gi_bark.comp",
+            "materials/vegetation_material.slang",
+            "compute",
+            &["-DGI_STUDY", "-DBARK"],
+        ),
+        target("blend_bins.comp", "materials/blend_bins.slang", "compute"),
+        target(
+            "blend_resolve.comp",
+            "materials/blend_resolve.slang",
+            "compute",
+        ),
+        variant(
+            "blend_resolve_motion.comp",
+            "materials/blend_resolve.slang",
+            "compute",
+            &["-DMOTION_OUTPUT"],
+        ),
+        // Lighting: IBL
+        target("ibl_sky.comp", "lighting/ibl/ibl_sky.slang", "compute"),
+        target(
+            "vegetation_sky.comp",
+            "lighting/ibl/vegetation_sky.slang",
+            "compute",
+        ),
+        // Lighting: Shadows (VSM, Shadow Cut & MegaGeometry RT)
+        target(
+            "vsm_mark.comp",
+            "lighting/shadows/vsm_mark.slang",
+            "compute",
+        ),
+        variant(
+            "vsm_actor_mark.comp",
+            "lighting/shadows/vsm_mark.slang",
+            "compute",
+            &["-DACTOR_DEPTH"],
+        ),
+        target(
+            "vsm_allocate.comp",
+            "lighting/shadows/vsm_allocate.slang",
+            "compute",
+        ),
+        target(
+            "vsm_clear.comp",
+            "lighting/shadows/vsm_clear.slang",
+            "compute",
+        ),
+        target(
+            "vsm_probe.comp",
+            "lighting/shadows/vsm_probe.slang",
+            "compute",
+        ),
+        target(
+            "vsm_raster.comp",
+            "lighting/shadows/vsm_raster.slang",
+            "compute",
+        ),
+        target(
+            "vsm_skin_bounds.comp",
+            "lighting/shadows/vsm_skin_bounds.slang",
+            "compute",
+        ),
+        target(
+            "vsm_skin_jobs.comp",
+            "lighting/shadows/vsm_skin_jobs.slang",
+            "compute",
+        ),
+        target(
+            "vsm_raster_skinned.comp",
+            "lighting/shadows/vsm_raster_skinned.slang",
+            "compute",
+        ),
+        target(
+            "skinned_vsm_resolve.comp",
+            "lighting/shadows/skinned_vsm_resolve.slang",
+            "compute",
+        ),
+        target(
+            "regional_vsm_resolve.comp",
+            "lighting/shadows/regional_vsm_resolve.slang",
+            "compute",
+        ),
+        target(
+            "shadow_cut_cost.comp",
+            "lighting/shadows/shadow_cut_cost.slang",
+            "compute",
+        ),
+        target(
+            "shadow_cut_priority.comp",
+            "lighting/shadows/shadow_cut_priority.slang",
+            "compute",
+        ),
+        target(
+            "shadow_cut_admit.comp",
+            "lighting/shadows/shadow_cut_admit.slang",
+            "compute",
+        ),
+        target(
+            "mega_clusters.comp",
+            "lighting/shadows/mega_clusters.slang",
+            "compute",
+        ),
+        variant(
+            "mega_finalize.comp",
+            "lighting/shadows/mega_clusters.slang",
+            "compute",
+            &["-DFINALIZE"],
+        ),
+        target(
+            "mega_shadow.rgen",
+            "lighting/shadows/mega_shadow_rgen.slang",
+            "raygeneration",
+        ),
+        variant(
+            "proxy_shadow.rgen",
+            "lighting/shadows/mega_shadow_rgen.slang",
+            "raygeneration",
+            &["-DPROXY_SHADOWS"],
+        ),
+        variant(
+            "inline_shadow.comp",
+            "lighting/shadows/mega_shadow_rgen.slang",
+            "compute",
+            &["-DPROXY_SHADOWS", "-DSCENE_RAY_INLINE"],
+        ),
+        target(
+            "mega_shadow.rahit",
+            "lighting/shadows/mega_shadow_rahit.slang",
+            "anyhit",
+        ),
+        variant(
+            "mega_gi.rahit",
+            "lighting/shadows/mega_shadow_rahit.slang",
+            "anyhit",
+            &["-DGI_SHADOW"],
+        ),
+        target(
+            "mega_shadow.rmiss",
+            "lighting/shadows/mega_shadow_rmiss.slang",
+            "miss",
+        ),
+        target(
+            "opaque_shadow.rchit",
+            "lighting/shadows/opaque_shadow_rchit.slang",
+            "closesthit",
+        ),
+        // Lighting: Ray Acceleration & Preview
+        target(
+            "ray_gather.comp",
+            "lighting/accel/ray_gather.slang",
+            "compute",
+        ),
+        target(
+            "ray_indices.comp",
+            "lighting/accel/ray_indices.slang",
+            "compute",
+        ),
+        target(
+            "ray_inspect.comp",
+            "lighting/accel/ray_inspect.slang",
+            "compute",
+        ),
+        target(
+            "ray_refit.comp",
+            "lighting/accel/ray_refit.slang",
+            "compute",
+        ),
+        target(
+            "ray_preview.rgen",
+            "lighting/accel/ray_preview_rgen.slang",
+            "raygeneration",
+        ),
+        target(
+            "ray_preview.rmiss",
+            "lighting/accel/ray_preview_rmiss.slang",
+            "miss",
+        ),
+        target(
+            "ray_preview.rchit",
+            "lighting/accel/ray_preview_rchit.slang",
+            "closesthit",
+        ),
+        // Lighting: ReSTIR DI & SVGF
+        target(
+            "restir_surface.comp",
+            "lighting/restir/restir_surface.slang",
+            "compute",
+        ),
+        target(
+            "restir_reproject.comp",
+            "lighting/restir/restir_reproject.slang",
+            "compute",
+        ),
+        variant(
+            "restir_reproject_stats.comp",
+            "lighting/restir/restir_reproject.slang",
+            "compute",
+            &["-DREPROJECTION_STATS"],
+        ),
+        target(
+            "restir_initial.comp",
+            "lighting/restir/restir_initial.slang",
+            "compute",
+        ),
+        target(
+            "restir_spatial.comp",
+            "lighting/restir/restir_spatial.slang",
+            "compute",
+        ),
+        target(
+            "restir_light.comp",
+            "lighting/restir/restir_light.slang",
+            "compute",
+        ),
+        target(
+            "restir_temporal_filter.comp",
+            "lighting/restir/restir_temporal_filter.slang",
+            "compute",
+        ),
+        target(
+            "restir_atrous.comp",
+            "lighting/restir/restir_atrous.slang",
+            "compute",
+        ),
+        target(
+            "restir_commit.comp",
+            "lighting/restir/restir_commit.slang",
+            "compute",
+        ),
+        // Lighting: GI-1.2 Screen Probes & World Radiance Cache
+        target("gi12_trace.comp", "lighting/gi/gi12_trace.slang", "compute"),
+        variant(
+            "gi12_inline.comp",
+            "lighting/gi/gi12_trace.slang",
+            "compute",
+            &["-DPROXY_SHADOWS", "-DSCENE_RAY_INLINE"],
+        ),
+        target("gi12_cache.comp", "lighting/gi/gi12_cache.slang", "compute"),
+        variant(
+            "gi12_clear.comp",
+            "lighting/gi/gi12_cache.slang",
+            "compute",
+            &["-DCLEAR_BATCH"],
+        ),
+        target("gi12_probe.comp", "lighting/gi/gi12_probe.slang", "compute"),
+        target(
+            "gi12_uncached.comp",
+            "lighting/gi/gi12_uncached.slang",
+            "compute",
+        ),
+        target(
+            "gi12_resolve.comp",
+            "lighting/gi/gi12_resolve.slang",
+            "compute",
+        ),
+        target("gi12_store.comp", "lighting/gi/gi12_store.slang", "compute"),
+        target(
+            "gi12_mega.rgen",
+            "lighting/gi/gi12_mega_rgen.slang",
+            "raygeneration",
+        ),
+        variant(
+            "gi12_proxy.rgen",
+            "lighting/gi/gi12_mega_rgen.slang",
+            "raygeneration",
+            &["-DPROXY_SHADOWS"],
+        ),
+        target(
+            "gi12_hit.rchit",
+            "lighting/gi/gi12_hit_rchit.slang",
+            "closesthit",
+        ),
+        variant(
+            "gi12_cluster.rchit",
+            "lighting/gi/gi12_hit_rchit.slang",
+            "closesthit",
+            &["-DGI_CLUSTER_HIT"],
+        ),
+        target("gi12_hit.rmiss", "lighting/gi/gi12_hit_rmiss.slang", "miss"),
     ];
-    let compiler = env::var_os("GLSLC").unwrap_or_else(|| "glslc".into());
+
+    let compiler = env::var_os("SLANGC").unwrap_or_else(|| "slangc".into());
     let compiler_id = Command::new(&compiler)
-        .arg("--version")
+        .arg("-v")
         .output()
         .map(|out| {
             let mut id = out.stdout;
             id.extend_from_slice(&out.stderr);
             id
         })
-        .expect("install Vulkan SDK glslc or set GLSLC");
+        .expect("install Vulkan SDK slangc or set SLANGC");
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let mut jobs = Vec::new();
-    for (file, source, defines) in shaders
-        .into_iter()
-        .map(|name| (name, name, &[][..]))
-        .chain(variants.iter().copied())
-    {
-        jobs.push(ShaderJob {
-            out_name: format!("{file}.spv"),
-            source,
-            defines,
-        });
+    let jobs: Vec<ShaderJob<'_>> = targets
+        .iter()
+        .map(|t| ShaderJob {
+            out_name: format!("{}.spv", t.out),
+            source: t.source,
+            stage: t.stage,
+            defines: t.defines,
+            per_primitive_locations: t.per_primitive_locations,
+        })
+        .collect();
+
+    // Prune stale .spv/.meta files left over from removed shaders so OUT_DIR stays exact.
+    let expected: HashSet<&str> = jobs.iter().map(|j| j.out_name.as_str()).collect();
+    if let Ok(entries) = fs::read_dir(&out_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("spv")
+                && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && !expected.contains(name)
+            {
+                let _ = fs::remove_file(&path);
+                let _ = fs::remove_file(out_dir.join(format!("{name}.meta")));
+            }
+        }
     }
+
     compile_shaders_parallel(&compiler, &compiler_id, &out_dir, &shader_sources, &jobs);
 }
 
@@ -334,12 +869,25 @@ fn export_builtin_presets() {
 struct ShaderJob<'a> {
     out_name: String,
     source: &'a str,
+    stage: &'a str,
     defines: &'a [&'a str],
+    per_primitive_locations: &'a [u32],
 }
 
 fn normalize_shader_path(path: &Path) -> String {
     let text = path.to_string_lossy().replace('\\', "/");
-    text.strip_prefix("./").unwrap_or(&text).to_owned()
+    let text = text.strip_prefix("./").unwrap_or(&text);
+    if let Ok(cwd) = env::current_dir() {
+        let cwd_norm = cwd.to_string_lossy().replace('\\', "/");
+        let prefix = format!("{}/", cwd_norm.trim_end_matches('/'));
+        if let Some(rel) = text.strip_prefix(&prefix) {
+            return rel.to_owned();
+        }
+        if text.len() > prefix.len() && text[..prefix.len()].eq_ignore_ascii_case(&prefix) {
+            return text[prefix.len()..].to_owned();
+        }
+    }
+    text.to_owned()
 }
 
 fn collect_shader_files(dir: &Path, files: &mut HashMap<String, Vec<u8>>) {
@@ -368,9 +916,14 @@ fn digest_shader_job(
     files: &HashMap<String, Vec<u8>>,
 ) -> Option<String> {
     let mut hasher = Sha256::new();
-    hasher.update(b"render-lab-spv-v1\0");
+    hasher.update(b"render-lab-slang-spv-v3\0");
     hasher.update((compiler_id.len() as u64).to_le_bytes());
     hasher.update(compiler_id);
+    hasher.update(job.stage.as_bytes());
+    hasher.update((job.per_primitive_locations.len() as u64).to_le_bytes());
+    for &loc in job.per_primitive_locations {
+        hasher.update(loc.to_le_bytes());
+    }
     hasher.update((job.defines.len() as u64).to_le_bytes());
     for def in job.defines {
         hasher.update((def.len() as u64).to_le_bytes());
@@ -400,13 +953,33 @@ fn digest_shader_job(
 
 fn parse_depfile(raw: &str) -> Vec<String> {
     let joined = raw.replace("\\\r\n", " ").replace("\\\n", " ");
-    let body = joined.strip_prefix("spv:").unwrap_or(&joined);
+    let bytes = joined.as_bytes();
+    let mut body_start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b':' {
+            body_start = i + 1;
+            break;
+        }
+        i += 1;
+    }
+    let body = &joined[body_start..];
     let mut deps = Vec::new();
     let mut token = String::new();
     let mut chars = body.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '\\' && chars.peek().copied() == Some(' ') {
-            token.push(chars.next().unwrap());
+        if c == '\\' {
+            if let Some(&next) = chars.peek()
+                && matches!(next, ' ' | ':' | '\\')
+            {
+                token.push(chars.next().unwrap());
+                continue;
+            }
+            token.push(c);
         } else if c.is_whitespace() {
             if !token.is_empty() {
                 let norm = normalize_shader_path(Path::new(&token));
@@ -456,6 +1029,142 @@ fn shader_cache_valid(
     digest_shader_job(compiler_id, job, &deps, files).as_deref() == Some(saved_hash)
 }
 
+/// Inject `OpCapability MeshShadingEXT`, `OpExtension "SPV_EXT_mesh_shader"`, and
+/// `OpDecorate %inVar PerPrimitiveEXT` on fragment shader inputs whose `Location`
+/// is listed in `locations` (required by Slang 2026.17 for mesh-paired fragment inputs).
+fn inject_per_primitive_ext(bytes: &[u8], locations: &[u32]) -> Result<Vec<u8>, String> {
+    if locations.is_empty() {
+        return Ok(bytes.to_vec());
+    }
+    if bytes.len() < 20 || !bytes.len().is_multiple_of(4) {
+        return Err("invalid SPIR-V byte length".into());
+    }
+    let words: Vec<u32> = bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    if words[0] != 0x0723_0203 {
+        return Err("invalid SPIR-V magic".into());
+    }
+    const OP_CAPABILITY: u16 = 17;
+    const OP_EXTENSION: u16 = 10;
+    const OP_EXT_INST_IMPORT: u16 = 11;
+    const OP_MEMORY_MODEL: u16 = 14;
+    const OP_DECORATE: u16 = 71;
+    const OP_VARIABLE: u16 = 59;
+    const CAP_MESH_SHADING_EXT: u32 = 5283;
+    const DEC_LOCATION: u32 = 30;
+    const DEC_PER_PRIMITIVE_EXT: u32 = 5271;
+    const STORAGE_INPUT: u32 = 1;
+
+    let mut has_cap = false;
+    let mut has_ext = false;
+    let mut input_vars = HashSet::new();
+    let mut var_location = HashMap::<u32, u32>::new();
+    let mut already_per_prim = HashSet::new();
+
+    let mut i = 5usize;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        let op = (words[i] & 0xFFFF) as u16;
+        if wc == 0 || i + wc > words.len() {
+            return Err("corrupt SPIR-V stream".into());
+        }
+        let args = &words[i + 1..i + wc];
+        match op {
+            OP_CAPABILITY if args.first() == Some(&CAP_MESH_SHADING_EXT) => has_cap = true,
+            OP_EXTENSION => {
+                let mut raw = Vec::new();
+                'ext: for &w in args {
+                    for b in w.to_le_bytes() {
+                        if b == 0 {
+                            break 'ext;
+                        }
+                        raw.push(b);
+                    }
+                }
+                if raw == b"SPV_EXT_mesh_shader" {
+                    has_ext = true;
+                }
+            }
+            OP_VARIABLE if args.len() >= 3 && args[2] == STORAGE_INPUT => {
+                input_vars.insert(args[1]);
+            }
+            OP_DECORATE if args.len() >= 3 && args[1] == DEC_LOCATION => {
+                var_location.insert(args[0], args[2]);
+            }
+            OP_DECORATE if args.len() >= 2 && args[1] == DEC_PER_PRIMITIVE_EXT => {
+                already_per_prim.insert(args[0]);
+            }
+            _ => {}
+        }
+        i += wc;
+    }
+
+    let mut targets: Vec<u32> = input_vars
+        .into_iter()
+        .filter(|id| {
+            var_location
+                .get(id)
+                .is_some_and(|loc| locations.contains(loc))
+                && !already_per_prim.contains(id)
+        })
+        .collect();
+    targets.sort_unstable();
+    if targets.is_empty() {
+        return Ok(bytes.to_vec());
+    }
+
+    let mut out = Vec::with_capacity(words.len() + 16 + targets.len() * 3);
+    out.extend_from_slice(&words[..5]);
+    let mut cap_emitted = has_cap;
+    let mut ext_emitted = has_ext;
+    let mut dec_emitted = false;
+    let emit_ext = |dst: &mut Vec<u32>| {
+        let name = b"SPV_EXT_mesh_shader\0";
+        let word_len = name.len().div_ceil(4);
+        dst.push((((1 + word_len) as u32) << 16) | u32::from(OP_EXTENSION));
+        for chunk in name.chunks(4) {
+            let mut buf = [0u8; 4];
+            buf[..chunk.len()].copy_from_slice(chunk);
+            dst.push(u32::from_le_bytes(buf));
+        }
+    };
+
+    i = 5;
+    while i < words.len() {
+        let wc = (words[i] >> 16) as usize;
+        let op = (words[i] & 0xFFFF) as u16;
+        if !cap_emitted && op != OP_CAPABILITY {
+            out.push((2u32 << 16) | u32::from(OP_CAPABILITY));
+            out.push(CAP_MESH_SHADING_EXT);
+            cap_emitted = true;
+        }
+        if !ext_emitted && matches!(op, OP_EXT_INST_IMPORT | OP_MEMORY_MODEL) {
+            emit_ext(&mut out);
+            ext_emitted = true;
+        }
+        if !dec_emitted && op == OP_DECORATE {
+            for &id in &targets {
+                out.push((3u32 << 16) | u32::from(OP_DECORATE));
+                out.push(id);
+                out.push(DEC_PER_PRIMITIVE_EXT);
+            }
+            dec_emitted = true;
+        }
+        out.extend_from_slice(&words[i..i + wc]);
+        i += wc;
+    }
+    if !dec_emitted {
+        return Err("SPIR-V missing OpDecorate section for PerPrimitiveEXT".into());
+    }
+    let mut patched = Vec::with_capacity(out.len() * 4);
+    for w in out {
+        patched.extend_from_slice(&w.to_le_bytes());
+    }
+    Ok(patched)
+}
+
 fn compile_shaders_parallel(
     compiler: &std::ffi::OsStr,
     compiler_id: &[u8],
@@ -489,11 +1198,25 @@ fn compile_shaders_parallel(
                     let dep_path = out_dir.join(format!("{}.d", job.out_name));
                     let meta_path = out_dir.join(format!("{}.meta", job.out_name));
                     let output = Command::new(compiler)
-                        .args(job.defines)
-                        .args(["--target-env=vulkan1.2", "-O", "-MD", "-MF"])
-                        .arg(&dep_path)
-                        .args(["-MT", "spv"])
                         .arg(Path::new("shaders").join(job.source))
+                        .args([
+                            "-target",
+                            "spirv",
+                            "-profile",
+                            "spirv_1_5",
+                            "-entry",
+                            "main",
+                            "-stage",
+                            job.stage,
+                            "-fvk-use-entrypoint-name",
+                            "-matrix-layout-column-major",
+                            "-I",
+                            "shaders",
+                            "-O3",
+                        ])
+                        .args(job.defines)
+                        .arg("-depfile")
+                        .arg(&dep_path)
                         .arg("-o")
                         .arg(&tmp_spv)
                         .output();
@@ -506,6 +1229,31 @@ fn compile_shaders_parallel(
                                 deps.push(normalize_shader_path(
                                     &Path::new("shaders").join(job.source),
                                 ));
+                            }
+                            if !job.per_primitive_locations.is_empty() {
+                                match fs::read(&tmp_spv).map_err(|e| e.to_string()).and_then(
+                                    |raw| {
+                                        inject_per_primitive_ext(&raw, job.per_primitive_locations)
+                                    },
+                                ) {
+                                    Ok(patched) => {
+                                        if let Err(err) = fs::write(&tmp_spv, patched) {
+                                            errors.lock().unwrap().push(format!(
+                                                "failed to write patched {}: {err}",
+                                                job.out_name
+                                            ));
+                                            continue;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        let _ = fs::remove_file(&tmp_spv);
+                                        errors.lock().unwrap().push(format!(
+                                            "failed to patch PerPrimitiveEXT for {}: {err}",
+                                            job.out_name
+                                        ));
+                                        continue;
+                                    }
+                                }
                             }
                             if let Err(err) = fs::rename(&tmp_spv, &spv_path) {
                                 errors
@@ -527,14 +1275,15 @@ fn compile_shaders_parallel(
                             let _ = fs::remove_file(&tmp_spv);
                             let _ = fs::remove_file(&dep_path);
                             errors.lock().unwrap().push(format!(
-                                "shader compilation failed for {}:\n{}",
+                                "Slang compilation failed for {}:\n{}{}",
                                 job.out_name,
+                                String::from_utf8_lossy(&out.stdout),
                                 String::from_utf8_lossy(&out.stderr)
                             ));
                         }
                         Err(err) => {
                             errors.lock().unwrap().push(format!(
-                                "failed to invoke glslc for {}: {err}",
+                                "failed to invoke slangc for {}: {err}",
                                 job.out_name
                             ));
                         }

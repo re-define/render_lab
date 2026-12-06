@@ -18,7 +18,7 @@ RHI 为图资源准备内存、描述符堆和管线。瞬态缓冲和图像按�
 
 设备只写且满足容量门槛的临时缓冲从跨帧槽堆分配子区间。RDG 的向量时钟决定帧内哪些资源可共享区间，帧间的最后一个引用随提交退役后归还。最优平铺图像按内存类型进入独立堆，图像绑定同时满足内存要求和别名区间对齐。同一帧槽再次使用同一描述与绑定时复用图像及视图。[区间分配](../../src/rhi/transient_heap.rs) · [生命周期规划](../../src/rhi/transient.rs)
 
-簇追加列表在跨槽共享的可映射缓冲堆中获得互不重叠的区间，每次使用只初始化 16 字节的计数头。消费者的描述符始终绑定本帧的逻辑范围，旧帧在队列完成前持有原区间。工作缓冲的大小由当帧任务决定。静态轮廓、区域模型和材质行按页上传，GPU 通过页地址和页内索引读取，修改一页时可以复用其余页。[图接口](../../src/rdg.rs) · [帧槽](../../src/rhi/slot.rs) · [分页表寻址](../../shaders/paged_table.glsl) · [RHI 配置](../configuration.md)
+簇追加列表在跨槽共享的可映射缓冲堆中获得互不重叠的区间，每次使用只初始化 16 字节的计数头。消费者的描述符始终绑定本帧的逻辑范围，旧帧在队列完成前持有原区间。工作缓冲的大小由当帧任务决定。静态轮廓、区域模型和材质行按页上传，GPU 通过页地址和页内索引读取，修改一页时可以复用其余页。[图接口](../../src/rdg.rs) · [帧槽](../../src/rhi/slot.rs) · [分页表寻址](../../shaders/common/paged_table.slang) · [RHI 配置](../configuration.md)
 
 队列成本估计使用 GPU 各 pass 的时间戳和 RHI 线程提交 Vulkan 批次的实测耗时。额外批次的 CPU 开销按视图平滑，单队列运行期间逐步回到初始估计，以便后续负载重新尝试并行。调度器比较独立计算带来的收益和交接开销，按显式依赖生成信号量等待与屏障。设备支持决定能否使用独立队列、内联查询、光追管线与硬件簇加速结构。Vulkan 后端检查网格着色器、描述符堆等必需特性，ReSTIR 在设备已启用的遍历方式中选择。[设备能力](../../src/rhi/device.rs) · [队列](../../src/rhi/queues.rs) · [光线策略](../../src/experiments/restir.rs)
 
@@ -31,9 +31,9 @@ RHI 为图资源准备内存、描述符堆和管线。瞬态缓冲和图像按�
 
 ## 几何、透明和显示输出
 
-网格着色器写入整数可见性附件和 Reverse-Z 深度。材质解析生成线性 RGBA32F 场景色，透明片元在线性空间合成，时域处理后由显示通道执行一次 ACES 曲线与 sRGB 编码。选择高亮等显示叠加使用最终显示色。自定义材质的场景色输出需要匹配浮点四分量 ABI。[几何管线](../../src/render/pipeline.rs) · [透明合成](../../shaders/blend_resolve.comp) · [显示转换](../../shaders/tone_map.comp)
+网格着色器写入整数可见性附件和 Reverse-Z 深度。材质解析生成线性 RGBA32F 场景色，透明片元在线性空间合成，时域处理后由显示通道执行一次 ACES 曲线与 sRGB 编码。选择高亮等显示叠加使用最终显示色。自定义材质的场景色输出需要匹配浮点四分量 ABI。[几何管线](../../src/render/pipeline.rs) · [透明合成](../../shaders/materials/blend_resolve.slang) · [显示转换](../../shaders/post/tone_map.slang)
 
-从提交 `68912c8` 至今，构建目标持续收敛（移除双轨 HDR/LDR 变体及已退役的 `forest_stream` 着色器）。当前场景层与时域输入固定采用线性浮点缓冲，调试视图可以直接返回显示色。单帧内同一流送器的 64 KiB 页拷贝合并为单个 `Op::CopyImportedBuffers` 传输 pass，减少屏障与提交开销；命令录制并行执行于交换链 `acquire` 之前，NGX 句柄与旧交换链按时间线延迟退役，单帧槽合并单一查询池读回。[着色器清单](../../build.rs) · [时域输出](../../src/render/post.rs) · [批量拷页](../../src/render/pipeline/stream_resources.rs)
+从提交 `68912c8` 至今，构建目标持续收敛，并已全面迁移为纯 Slang（`slangc`，统一存放在 `shaders/` 分类目录，共 166 个 `.slang` 源文件产出 157 个 SPIR-V 变体，全部通过 `spirv-val --target-env vulkan1.2` 与纯 Rust 反射校验）。各子系统算法通过 `FrameBlackboard` 与 `PipelineModules` 统一接入 RDG。单帧内同一流送器的 64 KiB 页拷贝合并为单个 `Op::CopyImportedBuffers` 传输 pass，命令录制并行执行于交换链 `acquire` 之前，NGX 句柄与旧交换链按时间线延迟退役，单帧槽合并单一查询池读回。[着色器清单](../../build.rs) · [Slang 与模块化接口架构](slang-modules-particles.md) · [时域输出](../../src/render/post.rs) · [批量拷页](../../src/render/pipeline/stream_resources.rs)
 
 ## 观察一帧
 

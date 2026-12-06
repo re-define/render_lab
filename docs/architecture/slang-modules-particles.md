@@ -1,0 +1,87 @@
+# 统一 Slang 着色器、模块化 RDG 接口与 GPU 计算粒子系统
+
+本文记录 Render Lab 的三项核心架构升级：全量着色器统一迁移至 Slang、全渲染子系统 RDG 友好算法接口化，以及基于 GPU Compute 的粒子系统实现。
+
+---
+
+## 1. 统一 Slang 着色器目录与构建管线
+
+所有着色器（Compute、Mesh、Fragment、RayGeneration、ClosestHit、AnyHit、Miss）均已从 GLSL 迁移至纯 **Slang (`.slang`)**，按职责统一存放在 `shaders/` 下（共 166 个 `.slang` 源文件，零遗留 GLSL 文件）：
+
+```text
+shaders/
+├── common/             # 共享数学/矩阵约定、视锥裁剪、分页表、流送反馈、可见性、运动矢量、PBR/光源公共函数
+├── geometry/           # 普通/蒙皮网格、Cluster LOD、4×4×4 体素砖、植物形变、几何/屏幕描边与可见性片元
+├── materials/          # 可见性分箱、材质解析与着色核（PBR、Toon、混合材质、角色、植被、水/河道、透明合成）
+├── lighting/
+│   ├── accel/          # 软件 BVH 构建/Refit、光追索引与射线查询抽象、硬件光追预览
+│   ├── restir/         # ReSTIR DI 表面重构、时空重采样、SVGF 时域积累与 À-Trous 滤波
+│   ├── gi/             # GI-1.2 屏幕探针、世界辐射度哈希缓存、硬件/内联/软件光线追踪与命中着色
+│   ├── shadows/        # Virtual Shadow Map (VSM) 剪裁图、Shadow Cut、MegaGeometry CLAS 光追阴影
+│   └── ibl/            # 烘焙 HDR 环境光（漫反射辐照度、GGX 预过滤、BRDF LUT）与天空背景
+├── post/               # TAA、DLSS 输入准备、ACES 色调映射、运动矢量/轨迹调试视图
+├── effects/            # 程序化水瀑积分/表面、河道表面与屏幕空间反射
+├── particles/          # GPU 计算粒子（simulate、emit、project & tile bin、soft HDR shade）
+└── tests/              # 单元测试探针着色器
+```
+
+### 构建与 ABI 约束（[build.rs](../../build.rs)）
+
+- **编译器**：统一使用 `slangc`（可通过环境变量 `SLANGC` 覆盖），以 `-target spirv -profile spirv_1_5 -entry main -stage <stage> -fvk-use-entrypoint-name -matrix-layout-column-major -I shaders -O3 -depfile <d>` 并行编译全部 157 个 SPIR-V 目标，并通过 SHA-256 依赖摘要缓存跳过未变更目标。
+- **矩阵约定**：统一开启 `-matrix-layout-column-major`，与 CPU 侧 `glam::Mat4`/`Mat3` 及 `std430` 列主序内存布局字节对齐；`mul(M, v)` 等价于列向量右乘，列提取统一通过 [common/math.slang](../../shaders/common/math.slang) 的 `matCol` / `mat3FromCols` 完成。
+- **描述符堆与 Push Constant**：所有绑定均位于 `[[vk::binding(N, 0)]]`，Push Constant 首字段通过 `[[vk::offset(4 * bindings)]] ` 避让 `VK_EXT_descriptor_heap` 索引区间，全部 157 个编译产物均通过 `spirv-val --target-env vulkan1.2` 与 [src/rdg/spirv.rs](../../src/rdg/spirv.rs) 反射校验。
+- **`PerPrimitiveEXT` 片元输入修补**：对于与 Mesh Shader 配对的 4 个片元变体（`visibility.frag`、`visibility_plant.frag`、`alpha_mask.frag`、`brick.frag`），`build.rs` 的纯 Rust SPIR-V 修补器自动为声明的按图元输入 Location 注入 `OpCapability MeshShadingEXT`、`OpExtension "SPV_EXT_mesh_shader"` 与 `OpDecorate PerPrimitiveEXT`。
+
+---
+
+## 2. 全模块 RDG 友好算法接口化
+
+为方便在不同 GI、阴影、直接光、降噪、后处理、粒子与几何算法之间自由切换而不破坏 RDG 依赖跟踪，所有子系统均通过统一基础契约 [`RenderAlgorithm`](../../src/render/pipeline/modules.rs) 暴露元数据（`AlgorithmMeta`）和管线预热入口（`prewarm_shaders`），并通过挂载于 [`FrameGraph`](../../src/render/pipeline/frame_graph.rs) 的类型安全黑板 [`FrameBlackboard`](../../src/render/pipeline/modules.rs) 交换 RDG `Resource` 句柄：
+
+```mermaid
+flowchart LR
+    G["GeometryAlgorithm<br/>Ordinary / Cluster LOD"] --> V["Visibility + FrameBlackboard<br/>VisibilitySlot / DepthSlot / MotionSlot"]
+    V --> A["AccelAlgorithm<br/>Hardware RT / Inline / Software BVH"]
+    V --> L["Lighting Stack<br/>Direct / GI / Denoiser / Environment"]
+    A --> L
+    L --> M["MaterialAlgorithm<br/>VisibilityBinMaterialShading"]
+    M --> S["ShadowAlgorithm<br/>Regional VSM / Skinned VSM / Null"]
+    S --> E["EffectAlgorithm & ParticleAlgorithm<br/>GPU Compute Particles / Reflections"]
+    E --> P["PostProcessAlgorithm<br/>TAA / DLSS / Passthrough"]
+    P --> T["ToneMapAlgorithm<br/>ACES Filmic"]
+```
+
+| 渲染模块 | 核心 Trait 接口 | 内建具体算法实现 | 源码位置 |
+| --- | --- | --- | --- |
+| 通用帧总线与装配 | `RenderAlgorithm`, `FrameBlackboard`, `PipelineModules` | 强类型 RDG 槽位（`VisibilitySlot`、`DepthSlot`、`MotionSlot`、`HdrColorSlot`、`DisplayColorSlot`、`ParticleStatsSlot`） | [modules.rs](../../src/render/pipeline/modules.rs) |
+| 几何前端 | `GeometryAlgorithm` | `OrdinaryMeshGeometry`, `ClusterLodGeometry` | [geometry/interface.rs](../../src/render/geometry/interface.rs) |
+| 光追加速结构 | `AccelAlgorithm` | `HardwareRayPipelineAccel`, `InlineRayQueryAccel`, `SoftwareBvhAccel` | [accel/interface.rs](../../src/render/accel/interface.rs) |
+| 材质着色 | `MaterialAlgorithm` | `VisibilityBinMaterialShading` | [material/interface.rs](../../src/render/material/interface.rs) |
+| 阴影 | `ShadowAlgorithm` | `RegionalVsmShadowAlgorithm`, `SkinnedVsmShadowAlgorithm`, `NullShadowAlgorithm` | [shadows/interface.rs](../../src/render/lighting/shadows/interface.rs) |
+| 直接光 | `DirectLightAlgorithm` | `DisabledDirectAlgorithm`（及 `LightStack` / ReSTIR DI 扩展接入） | [lighting/direct.rs](../../src/render/lighting/direct.rs) |
+| 全局光照 (GI) | `GlobalIlluminationAlgorithm` | `Gi12ScreenProbeGi`（Single / Multi / Uncached）, `DisabledGi` | [lighting/diffuse_gi.rs](../../src/render/lighting/diffuse_gi.rs) |
+| 降噪 | `DenoiserAlgorithm` | `SvgfDenoiser`, `SpatialAtrousDenoiser`, `PassthroughDenoiser` | [lighting/denoise.rs](../../src/render/lighting/denoise.rs) |
+| 环境光 / IBL | `EnvironmentAlgorithm` | `BakedIblEnvironment`, `DisabledEnvironment` | [lighting/ibl.rs](../../src/render/lighting/ibl.rs) |
+| 后处理与色调映射 | `PostProcessAlgorithm`, `ToneMapAlgorithm` | `TaaPostAlgorithm`, `DlssPostAlgorithm`, `PassthroughPostAlgorithm`, `AcesToneMapAlgorithm` | [post.rs](../../src/render/post.rs) |
+| 场景特效与粒子 | `EffectAlgorithm`, `ParticleAlgorithm` | `GpuComputeParticleAlgorithm`, `NullParticleAlgorithm`, `ParticleEffectAdapter`, `ShadowEffectAdapter` | [particles.rs](../../src/render/particles.rs) |
+
+新算法只需实现对应模块的 Trait 并通过 `PipelineModules` / `GeometryModules` 替换，即可自动接入 RDG 屏障、跨帧历史、死 Pass 裁剪与管线预热。
+
+---
+
+## 3. GPU 计算粒子系统
+
+GPU 粒子系统（[src/render/particles.rs](../../src/render/particles.rs)）完全基于 4 个 Slang Compute Pass 与 RDG 历史双缓冲实现，零 CPU 逐粒子循环，默认通过 `ParticleAlgorithm` 接口自动挂入所有渲染场景（位于线性 HDR 着色之后、透明与 TAA/DLSS/ACES 色调映射之前）：
+
+1. **`particle_simulate.slang`**（[源码](../../shaders/particles/particle_simulate.slang)）：读取上一帧存活粒子双缓冲，执行浮动原点重基准位移（`rebaseShift`）、重力、风场耦合、3D 无散度 Curl-Noise 湍流、指数阻力与可选 Reverse-Z 深度缓冲屏幕空间碰撞反弹，丢弃过期粒子并原子压缩写入目标缓冲。
+2. **`particle_emit.slang`**（[源码](../../shaders/particles/particle_emit.slang)）：按所有启用发射器（`Point` / `Sphere` / `Box` / `Cone`）的速率与 Burst 切片，使用确定性 PCG 哈希在 GPU 上并行生成粒子并追加至存活列表。
+3. **`particle_bin.slang`**（[源码](../../shaders/particles/particle_bin.slang)）：发布当帧存活数至持久历史状态与主机可读 `Op::Counters`（`"Active particles"`），执行视锥裁剪、世界半径到像素半径投影与速度拉伸胶囊计算，将可见粒子写入 16×16 屏幕瓦片列表。
+4. **`particle_shade.slang`**（[源码](../../shaders/particles/particle_shade.slang)）：按 8×8 线程组遍历所属瓦片粒子（空瓦片零带宽早退），读取场景 Reverse-Z 深度完成遮挡剔除与线性深度软粒子边缘淡出，将 Additive / Alpha HDR 辐射度直接合入线性 HDR 场景缓冲。
+
+### 场景组件与控制台命令
+
+- **ECS 组件**：在任意实体上挂载组件键 `engine.particles.emitter`（[`ParticleEmitter`](../../src/render/particles/settings.rs)），内置 `fireflies`、`sparks`、`embers`、`snow`、`fountain` 五种预设，支持增量快照提取与实体变换跟踪。
+- **控制台命令**：
+  - `particles status` — 查看当前场景活跃发射器数量与总容量
+  - `particles preset fireflies|sparks|embers|snow|fountain` — 切换或创建预设粒子发射器
+  - `particles burst N` / `particles rate R` / `particles count N` / `particles clear` / `particles on|off`

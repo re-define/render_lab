@@ -1,5 +1,10 @@
 //! General-purpose receiver-driven Virtual Shadow Map (VSM) clipmaps for proxy and triangle casters.
+pub mod interface;
 mod regional;
+pub use interface::{
+    NullShadowAlgorithm, RegionalVsmShadowAlgorithm, ShadowAlgorithm, ShadowEffectAdapter,
+    SkinnedVsmShadowAlgorithm,
+};
 
 pub(in crate::render) fn prewarm(shaders: &mut Vec<crate::rdg::Shader>) {
     use crate::{rdg::Shader, render::spirv};
@@ -21,8 +26,8 @@ mod skinned;
 #[cfg(test)]
 mod tests;
 
-pub use regional::{REGIONAL_VSM, RegionalVsmSettings};
-pub(crate) use regional::{ShadowCasters, receiver_only};
+pub(crate) use regional::receiver_only;
+pub use regional::{REGIONAL_VSM, RegionalVsmSettings, ShadowCasters};
 
 use crate::{
     rdg::{Access, Dispatch, Op, PassPhase, Resource, Shader},

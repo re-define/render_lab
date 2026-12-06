@@ -1,10 +1,11 @@
 //! Public render entry points and module ownership.
 pub mod accel;
 pub mod geometry;
-pub(crate) mod lighting;
+pub mod lighting;
 pub mod lights;
 pub mod material;
 pub(crate) mod outline;
+pub mod particles;
 pub mod pipeline;
 pub mod post;
 pub mod scene;

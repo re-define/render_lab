@@ -22,6 +22,7 @@ pub struct FrameGraph {
     pub(crate) geometry: GeometryFrame,
     pub(crate) accel: AccelerationFrame,
     pub(crate) products: FrameProducts,
+    pub blackboard: super::modules::FrameBlackboard,
     pub(crate) build_stages_us: std::collections::BTreeMap<&'static str, u64>,
     present: Option<Resource>,
 }
@@ -48,6 +49,7 @@ impl FrameGraph {
             geometry: Default::default(),
             accel: Default::default(),
             products: FrameProducts::default(),
+            blackboard: Default::default(),
             build_stages_us: Default::default(),
             present: None,
         }

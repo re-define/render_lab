@@ -6,7 +6,10 @@ use crate::render::Snapshot;
 use crate::render::accel::RayScene;
 use crate::{
     rdg::{Access, Dispatch, Op, PassPhase, Resource, Shader},
-    render::{Atlas, accel},
+    render::{
+        Atlas, accel,
+        pipeline::modules::{AlgorithmMeta, RenderAlgorithm, RenderModuleKind},
+    },
 };
 use Access::{ComputeRead as R, ComputeReadWrite as RW, ComputeWrite as W};
 use anyhow::Result;
@@ -23,6 +26,146 @@ pub enum DiffuseGi {
     Uncached,
 }
 
+macro_rules! shader {
+    ($name:literal) => {
+        include_bytes!(concat!(env!("OUT_DIR"), "/gi12_", $name, ".comp.spv"))
+    };
+}
+
+/// Pluggable global-illumination algorithm interface publishing [`super::Signal::IndirectDiffuse`].
+///
+/// Alternative GI pipelines (e.g., GI-1.2 screen probes + world radiance cache,
+/// DDGI, ReSTIR GI, or voxel cone tracing) implement this trait and plug directly
+/// into the RDG lighting DAG without touching callers or material shaders.
+pub trait GlobalIlluminationAlgorithm: RenderAlgorithm {
+    fn mode(&self) -> DiffuseGi;
+    fn stage<'a>(&'a self, s: &'a Snapshot) -> super::AddLight<'a>;
+}
+
+/// GI-1.2 screen-probe + two-bounce world radiance hash cache algorithm.
+#[derive(Clone, Copy, Debug)]
+pub struct Gi12ScreenProbeGi {
+    pub mode: DiffuseGi,
+}
+
+impl Gi12ScreenProbeGi {
+    pub const fn new(mode: DiffuseGi) -> Self {
+        Self { mode }
+    }
+}
+
+impl RenderAlgorithm for Gi12ScreenProbeGi {
+    fn meta(&self) -> AlgorithmMeta {
+        AlgorithmMeta {
+            id: match self.mode {
+                DiffuseGi::Direct => "gi.disabled",
+                DiffuseGi::Single => "gi.gi12.single_bounce",
+                DiffuseGi::Multi => "gi.gi12.multi_bounce",
+                DiffuseGi::Uncached => "gi.gi12.uncached",
+            },
+            label: match self.mode {
+                DiffuseGi::Direct => "Disabled Diffuse GI",
+                DiffuseGi::Single => "GI-1.2 Screen Probes (Single Bounce)",
+                DiffuseGi::Multi => "GI-1.2 Screen Probes + World Cache (Multi Bounce)",
+                DiffuseGi::Uncached => "GI-1.2 Uncached Screen Probes",
+            },
+            module: RenderModuleKind::GlobalIllumination,
+        }
+    }
+
+    fn prewarm_shaders(&self, shaders: &mut Vec<Shader>) {
+        shaders.extend([
+            Shader::Compute(shader!("clear")),
+            Shader::Compute(shader!("cache")),
+            Shader::Compute(shader!("probe")),
+            Shader::Compute(shader!("uncached")),
+            Shader::Compute(shader!("resolve")),
+            Shader::Compute(shader!("store")),
+        ]);
+    }
+}
+
+impl GlobalIlluminationAlgorithm for Gi12ScreenProbeGi {
+    fn mode(&self) -> DiffuseGi {
+        self.mode
+    }
+
+    fn stage<'a>(&'a self, s: &'a Snapshot) -> super::AddLight<'a> {
+        use super::{AddLight, Contribution, Signal};
+        let mode = self.mode;
+        if mode == DiffuseGi::Direct {
+            return DisabledGi.stage(s);
+        }
+        AddLight::new(
+            "Diffuse GI",
+            &[Signal::Surfaces],
+            Signal::IndirectDiffuse,
+            move |g, _, products| {
+                let scene = products.surfaces()?;
+                let inputs = Inputs {
+                    scene: scene.material_hits.as_ref().unwrap_or(&scene.occluders),
+                    raster: scene.raster,
+                    surface: scene.current,
+                    surface_hits: scene.surface_hits,
+                    config: scene.config,
+                    lights: scene.lights,
+                    history: scene.history,
+                    old_pixels: scene.indices,
+                };
+                Ok(Contribution::IndirectDiffuse(build(
+                    g,
+                    s,
+                    mode,
+                    scene.history_key,
+                    inputs,
+                )?))
+            },
+        )
+    }
+}
+
+/// Neutral disabled GI implementation publishing zeroed indirect diffuse irradiance.
+#[derive(Default)]
+pub struct DisabledGi;
+
+impl RenderAlgorithm for DisabledGi {
+    fn meta(&self) -> AlgorithmMeta {
+        AlgorithmMeta {
+            id: "gi.disabled",
+            label: "Disabled Diffuse GI",
+            module: RenderModuleKind::GlobalIllumination,
+        }
+    }
+}
+
+impl GlobalIlluminationAlgorithm for DisabledGi {
+    fn mode(&self) -> DiffuseGi {
+        DiffuseGi::Direct
+    }
+
+    fn stage<'a>(&'a self, _s: &'a Snapshot) -> super::AddLight<'a> {
+        use super::{AddLight, Contribution, Signal};
+        AddLight::new(
+            "Disabled indirect diffuse",
+            &[],
+            Signal::IndirectDiffuse,
+            |g, _, _| {
+                Ok(Contribution::IndirectDiffuse(
+                    g.input("Disabled indirect diffuse", vec![0; 16]),
+                ))
+            },
+        )
+    }
+}
+
+/// Construct the concrete [`GlobalIlluminationAlgorithm`] for a requested [`DiffuseGi`] mode.
+pub fn algorithm(mode: DiffuseGi) -> Box<dyn GlobalIlluminationAlgorithm> {
+    match mode {
+        DiffuseGi::Direct => Box::new(DisabledGi),
+        other => Box::new(Gi12ScreenProbeGi::new(other)),
+    }
+}
+
 struct Inputs<'a> {
     pub scene: &'a RayScene,
     pub raster: [Resource; 3],
@@ -32,11 +175,6 @@ struct Inputs<'a> {
     pub lights: Resource,
     pub history: Resource,
     pub old_pixels: Resource,
-}
-macro_rules! shader {
-    ($name:literal) => {
-        include_bytes!(concat!(env!("OUT_DIR"), "/gi12_", $name, ".comp.spv"))
-    };
 }
 #[cfg(test)]
 mod tests;
@@ -63,44 +201,37 @@ fn dispatch(
     );
 }
 pub fn stage(s: &Snapshot, mode: DiffuseGi) -> super::AddLight<'_> {
-    use super::{AddLight, Contribution, Signal};
-    if mode == DiffuseGi::Direct {
-        return AddLight::new(
-            "Disabled indirect diffuse",
-            &[],
-            Signal::IndirectDiffuse,
-            |g, _, _| {
-                Ok(Contribution::IndirectDiffuse(
-                    g.input("Disabled indirect diffuse", vec![0; 16]),
-                ))
-            },
-        );
+    match mode {
+        DiffuseGi::Direct => DisabledGi.stage(s),
+        other => {
+            use super::{AddLight, Contribution, Signal};
+            AddLight::new(
+                "Diffuse GI",
+                &[Signal::Surfaces],
+                Signal::IndirectDiffuse,
+                move |g, _, products| {
+                    let scene = products.surfaces()?;
+                    let inputs = Inputs {
+                        scene: scene.material_hits.as_ref().unwrap_or(&scene.occluders),
+                        raster: scene.raster,
+                        surface: scene.current,
+                        surface_hits: scene.surface_hits,
+                        config: scene.config,
+                        lights: scene.lights,
+                        history: scene.history,
+                        old_pixels: scene.indices,
+                    };
+                    Ok(Contribution::IndirectDiffuse(build(
+                        g,
+                        s,
+                        other,
+                        scene.history_key,
+                        inputs,
+                    )?))
+                },
+            )
+        }
     }
-    AddLight::new(
-        "Diffuse GI",
-        &[Signal::Surfaces],
-        Signal::IndirectDiffuse,
-        move |g, _, products| {
-            let scene = products.surfaces()?;
-            let inputs = Inputs {
-                scene: scene.material_hits.as_ref().unwrap_or(&scene.occluders),
-                raster: scene.raster,
-                surface: scene.current,
-                surface_hits: scene.surface_hits,
-                config: scene.config,
-                lights: scene.lights,
-                history: scene.history,
-                old_pixels: scene.indices,
-            };
-            Ok(Contribution::IndirectDiffuse(build(
-                g,
-                s,
-                mode,
-                scene.history_key,
-                inputs,
-            )?))
-        },
-    )
 }
 
 fn build(

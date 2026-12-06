@@ -26,7 +26,7 @@ pub(crate) struct SurfaceInstance {
 }
 impl SurfaceInstance {
     pub(in crate::render) const MATERIAL_OFFSET: usize = std::mem::offset_of!(Self, color);
-    /// Bit in tex.w shared with shaders/cluster.glsl.
+    /// Bit in tex.w shared with shaders/geometry/cluster.slang.
     pub(crate) const TEMPORAL_REACTIVE: u32 = 1024;
     pub(crate) const LIGHT_EMITTER: u32 = 8192;
 }

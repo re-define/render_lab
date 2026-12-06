@@ -2,9 +2,27 @@ use super::*;
 use crate::rdg::PassPhase;
 use crate::rdg::{Access, Dispatch, Dlss, ImageDesc, ImageFormat, Op, Shader, Storage};
 
-pub(super) struct Nvidia;
+#[derive(Default)]
+pub struct DlssPostAlgorithm;
 
-impl Backend for Nvidia {
+impl RenderAlgorithm for DlssPostAlgorithm {
+    fn meta(&self) -> AlgorithmMeta {
+        AlgorithmMeta {
+            id: "post.dlss",
+            label: "NVIDIA DLSS / DLAA",
+            module: RenderModuleKind::PostProcess,
+        }
+    }
+
+    fn prewarm_shaders(&self, shaders: &mut Vec<Shader>) {
+        shaders.push(Shader::Compute(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/dlss_input.comp.spv"
+        ))));
+    }
+}
+
+impl PostProcessAlgorithm for DlssPostAlgorithm {
     fn resolve(
         &self,
         graph: &mut FrameGraph,

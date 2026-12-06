@@ -14,13 +14,13 @@ Citadel 已让两个蒙皮池、五个簇工作列表、当帧/前帧风动关�
 
 **Unreal 的 Lumen 给远场射线单独准备几何。** 硬件光追可以使用近场的细几何或光追代理，启用 Far Field 后用 World Partition 的 HLOD1 延续远场 GI 和反射。Epic 提醒近场裁剪距离要与远场起点衔接，否则中间会失去覆盖。Nanite Foliage 的远景体素用于主视图表达细碎叶片，它的光栅流程与这里把体素拆回多个光追三角页的成本不同。Unity 也提供按球域、投影立体角和 LOD 过滤光追结构内实例的接口。[Lumen 技术细节](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-technical-details-in-unreal-engine) · [Nanite Foliage](https://dev.epicgames.com/documentation/en-us/unreal-engine/nanite-foliage) · [Unity 光追实例筛选](https://docs.unity.com/en-us/engine/6000.5/script-reference/unityengine/rendering/raytracingaccelerationstructure/cullinstances)
 
-**Citadel 现在给光追单独分配细化预算。** 旧路径在第 80 帧有 455,779 个候选页，队列只能容纳 163,840 页。现在按实际页数、顶点数和三角形数预留完整投影物，再按包围球投影大小分配余量。原生根放得下时保留其形状；紧预算下，混合植被还能退回资产里的整套三角根。在这两种情况下，实例都能随预算提高恢复到当帧目标细节。主视图继续按细化组的屏幕误差和驻留状态选层；光追按实例切档。若最便宜的表示仍无法容纳，单独计数遗漏实例。[光追调度](../shaders/shadow_cut_admit.comp) · [运行数据](algorithms/cluster-voxels.md#预算对照)
+**Citadel 现在给光追单独分配细化预算。** 旧路径在第 80 帧有 455,779 个候选页，队列只能容纳 163,840 页。现在按实际页数、顶点数和三角形数预留完整投影物，再按包围球投影大小分配余量。原生根放得下时保留其形状；紧预算下，混合植被还能退回资产里的整套三角根。在这两种情况下，实例都能随预算提高恢复到当帧目标细节。主视图继续按细化组的屏幕误差和驻留状态选层；光追按实例切档。若最便宜的表示仍无法容纳，单独计数遗漏实例。[光追调度](../shaders/lighting/shadows/shadow_cut_admit.slang) · [运行数据](algorithms/cluster-voxels.md#预算对照)
 
 验收应同时检查近景角色投影、屏外树冠投影、远场间接光遮挡以及镜头切换后的跳变。记录逻辑簇、请求页、完整细化组、回退父组、无表示组、缓存复用和实际构建项。优先指标是预算内还有多少重要投影物缺少任何表示，以及静止镜头是否稳定。只要有粗表示，减少细页就可能是合理的 LOD 决策。
 
 ## 风动和角色：按变化来源分配更新量
 
-**先把刚体变换和局部形变分开。** NVIDIA 的动画簇样例支持通过 TLAS 实例变换放置刚体，变形簇则使用新顶点位置构建。Citadel 当前直接把变形或刚性局部点乘上实例矩阵，写入世界空间 CLAS。可先选重复出现、不会变形的树干或石件做小范围试验，共享对象空间几何，仅更新实例变换。比较总 GPU 跨度时要包含新增实例的 TLAS 成本以及射线遍历成本。远景冠层可先用已经存在的阴影代理；近景保留逐姿态更新。[NVIDIA 动画簇样例](https://github.com/nvpro-samples/vk_animated_clusters#introduction) · [Citadel 的变换和缓存键](../shaders/mega_clusters.comp) · [Citadel CLAS 回归](../src/experiments/citadel.rs)
+**先把刚体变换和局部形变分开。** NVIDIA 的动画簇样例支持通过 TLAS 实例变换放置刚体，变形簇则使用新顶点位置构建。Citadel 当前直接把变形或刚性局部点乘上实例矩阵，写入世界空间 CLAS。可先选重复出现、不会变形的树干或石件做小范围试验，共享对象空间几何，仅更新实例变换。比较总 GPU 跨度时要包含新增实例的 TLAS 成本以及射线遍历成本。远景冠层可先用已经存在的阴影代理；近景保留逐姿态更新。[NVIDIA 动画簇样例](https://github.com/nvpro-samples/vk_animated_clusters#introduction) · [Citadel 的变换和缓存键](../shaders/lighting/shadows/mega_clusters.slang) · [Citadel CLAS 回归](../src/experiments/citadel.rs)
 
 更远期的实验是 AMD 的四面体笼方案。它只更新低分辨率变形笼，把入射光线变换到静止姿态空间，复用细几何的小型 BLAS。代价是额外相交工作和分片线性形变误差。对本场景，应先量清粗代理与对象空间共享的上限，再判断近景风动是否值得引入这套表示。[AMD 研究与限制](https://gpuopen.com/learn/ray-tracing-massive-amounts-animated-geometry/)
 

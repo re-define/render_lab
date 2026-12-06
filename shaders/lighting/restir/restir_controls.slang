@@ -1,0 +1,24 @@
+#pragma once
+
+struct RestirConfigData {
+    float4 reprojection;     // .xy: previous minus current jitter in render pixels; .z: screen pre-trace max distance (m)
+    uint4 options;           // sampling mode, point lights, initial candidates, reference samples
+    uint4 viewport;
+    float4 controls;         // exposure, denoiser, light normalization, indirect estimator
+    float4 canopySky;        // summed diffuse sky irradiance of active scene lights, linear RGB
+    float4x4 viewProjection; // current camera view-projection for short-range screen-space ray march
+    int4 worldVoxelOrigin;   // wrapped (region_origin * 200) for rebase-invariant 0.16m GI-1.2 world cells
+};
+
+[[vk::binding(RESTIR_CONFIG, 0)]] StructuredBuffer<RestirConfigData> restirConfigBuf;
+
+#define restirCfg (restirConfigBuf[0])
+#define screenSize (restirConfigBuf[0].viewport.xy)
+
+inline uint indexAt(uint2 xy) {
+    return xy.y * screenSize.x + xy.x;
+}
+
+inline bool inScreen(int2 xy) {
+    return all(xy >= int2(0, 0)) && all(xy < int2(screenSize));
+}

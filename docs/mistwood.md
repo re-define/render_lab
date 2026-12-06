@@ -39,7 +39,7 @@ RTX 5070，Release 构建，8 名 NPC，880 米原生植被视距，2.8 像素�
 四轮急转窗口的五个主要簇列表分配次数和同步释放时间都为零。历史颜色与深度绑定耗时上界为 0.006 ms。另跑一次 1620 × 895 窗口呈现，急转窗口最慢 19.66 ms。三轮巡游均无视觉分区缺口或失败页，GPU span P95 为 15.16 / 15.57 / 14.31 ms。最后一轮巡游的帧间隔 P99 为 25.09 ms。帧间隔 P95 仍超过 60 Hz 的 16.67 ms 预算。
 
 - 渲染端按区域批次的最近可能距离和已驻留组的投影误差计算列表上界。屏外批次提供物理容量提示。RHI 可在预算内预留空间，描述符和间接命令按可见工作量设置。[簇列表](../src/render/geometry/clusters/gpu.rs) · [区域边界](../src/render/geometry/clusters/gpu/regions.rs)
-- RHI 轮换已退役帧槽。大型工作缓冲可跨过一次生产者缺席，预算压力下可回收。急转时 TAA 的颜色、深度和标签复用原存储，着色器检查 GPU 历史代次。[帧槽](../src/rhi/slot.rs) · [TAA](../shaders/taa.comp)
+- RHI 轮换已退役帧槽。大型工作缓冲可跨过一次生产者缺席，预算压力下可回收。急转时 TAA 的颜色、深度和标签复用原存储，着色器检查 GPU 历史代次。[帧槽](../src/rhi/slot.rs) · [TAA](../shaders/post/taa.slang)
 - 相同资源改动下，旧队列估计器的巡游 P95 为 29.77 / 29.83 ms。强制单队列对照得到 22.21 ms。当前自动选择把驱动提交额外批次的实测成本计入预计收益，仍支持显式队列设置。[队列成本估计](../src/rhi/queues.rs)
 
 复测急转时打开逐资源计时。巡游时关闭该选项，保留主线程和 GPU pass 统计。
@@ -55,7 +55,7 @@ cargo run --release --locked --example windward_pacing -- --mistwood --gpu-only 
 
 ## 体素出现的条件
 
-只有烘出了体素替代层的植物部件才有这条路径。烘焙时比较三角简化误差、体素尺度、覆盖和砖块容量；同一原型可以包含三角簇和体素簇。运行时每簇用世界误差乘以焦距（像素），除以镜头到包围球近侧的距离，得到屏幕投影误差。默认阈值为 2.8 px，细化权重在 2.30–3.30 px 间平滑变化。已驻留的细层可接替粗层；细页未到时，粗层继续覆盖。叶片的单个体素在屏幕上的宽度没有 2.8 px 的硬上限。控制台 `vegetation view paths` 以蓝色标记实际命中的体素、橙色标记参加调试着色的三角形，`vegetation view beauty` 恢复材质。[细化权重](../shaders/cluster.glsl) · [驻留判断](../shaders/cluster_cull.comp) · [路径着色](../shaders/resolve.glsl)
+只有烘出了体素替代层的植物部件才有这条路径。烘焙时比较三角简化误差、体素尺度、覆盖和砖块容量；同一原型可以包含三角簇和体素簇。运行时每簇用世界误差乘以焦距（像素），除以镜头到包围球近侧的距离，得到屏幕投影误差。默认阈值为 2.8 px，细化权重在 2.30–3.30 px 间平滑变化。已驻留的细层可接替粗层；细页未到时，粗层继续覆盖。叶片的单个体素在屏幕上的宽度没有 2.8 px 的硬上限。控制台 `vegetation view paths` 以蓝色标记实际命中的体素、橙色标记参加调试着色的三角形，`vegetation view beauty` 恢复材质。[细化权重](../shaders/geometry/cluster.slang) · [驻留判断](../shaders/geometry/cluster_cull.slang) · [路径着色](../shaders/materials/resolve.slang)
 
 在相同的 4K 镜头、零风、160 帧预热下，完整 Island Tree 01 的自动模式发出 29,732 个植物体素簇与 43,336 个植物三角簇。切换 `vegetation triangles` 后体素簇为 0、植物三角簇为 1,502,543。前景叶冠在自动模式下可见方块，纯三角模式能够分辨细枝和叶缘。这一强制模式还会收紧三角细节误差，适合做外观对照。[两种表示与调试着色](../captures/mistwood/foliage-path-comparison.png)
 
@@ -63,7 +63,7 @@ cargo run --release --locked --example windward_pacing -- --mistwood --gpu-only 
 
 核对 Epic 的 UE 5.7 分支（提交 `0bcfaffa`）及 UE 5.8.4 源码，`UHLODBuilderInstancing` 将源组件交给实例批处理器，`UHLODBuilderMeshSimplify` 用源组件包围范围和最近可见距离估算代理占屏大小，再创建代理网格。子系统随源格显隐切换 HLOD，对要求预热的对象可提前请求 Nanite 和虚拟纹理资源。Nanite Foliage 另有资产内层级，构建时在子簇的简化误差和体素尺度之间取舍，运行时按视图投影选择簇。分区大小和叶片细节分别由这两层控制。[Epic HLOD Layers](https://dev.epicgames.com/documentation/unreal-engine/world-partition-hierarchical-level-of-detail-in-unreal-engine) · [UE 5.7 代理生成](https://github.com/EpicGames/UnrealEngine/blob/0bcfaffa52e9557258dbd388835ac7668fe864a4/Engine/Plugins/Editor/WorldPartitionHLODUtilities/Source/Private/WorldPartition/HLOD/Builders/HLODBuilderMeshSimplify.cpp#L76-L111) · [UE 5.7 体素选择](https://github.com/EpicGames/UnrealEngine/blob/0bcfaffa52e9557258dbd388835ac7668fe864a4/Engine/Source/Developer/NaniteBuilder/Private/ClusterDAG.cpp#L1004-L1040) · [Epic Nanite Foliage](https://dev.epicgames.com/documentation/unreal-engine/nanite-foliage)
 
-雾溪的扫描树保留 117,998 个三角形，云杉和宽冠树使用程序化原型和固定基色；树叶使用 PBR 材质。`leaf_transmission` 控制叶片、蕨与草的薄片漫透射，默认 0.35；原型三角面和体素表面都走同一材质。直接透射使用反侧光照余弦，环境漫反射按透射比例在正反面之间分配，树干与地面保持零透射。区域 VSM 使用简化轮廓，场景雾按观察距离混色。要呈现秋季阔叶林，还需要可见的单叶与枝组、连续草层、树冠透光投影和贴地受光雾。[扫描资产](../assets/environments/mistwood/README.md) · [PBR 直接光](../shaders/materials/pbr_scene.glsl) · [区域阴影](../src/render/lighting/shadows/regional.rs) · [距离雾](../shaders/vegetation_sky.comp)
+雾溪的扫描树保留 117,998 个三角形，云杉和宽冠树使用程序化原型和固定基色；树叶使用 PBR 材质。`leaf_transmission` 控制叶片、蕨与草的薄片漫透射，默认 0.35；原型三角面和体素表面都走同一材质。直接透射使用反侧光照余弦，环境漫反射按透射比例在正反面之间分配，树干与地面保持零透射。区域 VSM 使用简化轮廓，场景雾按观察距离混色。要呈现秋季阔叶林，还需要可见的单叶与枝组、连续草层、树冠透光投影和贴地受光雾。[扫描资产](../assets/environments/mistwood/README.md) · [PBR 直接光](../shaders/materials/pbr_scene_impl.slang) · [区域阴影](../src/render/lighting/shadows/regional.rs) · [距离雾](../shaders/lighting/ibl/vegetation_sky.slang)
 
 ## 参考与资产
 

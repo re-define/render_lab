@@ -1,7 +1,8 @@
 //! Composition of geometry providers, lighting and ordered scene/display contributions.
 use crate::render::{
     DrawContext, Forward, FrameGraph, PosedSurface, RenderInstance, Snapshot, Technique, clusters,
-    lighting::{self as light_stack, LightStack},
+    lighting::{self as light_stack, LightStack, shadows::ShadowAlgorithm},
+    pipeline::modules::{EffectAlgorithm, ParticleAlgorithm, PipelineModules},
 };
 use crate::scene::World;
 use anyhow::{Result, bail, ensure};
@@ -24,6 +25,7 @@ pub(crate) struct GeometryModules<O> {
     routes: Vec<SurfaceRoute<O>>,
     ordinary: Option<Box<OrdinaryDraw>>,
     providers: Vec<Arc<dyn Technique>>,
+    pub modules: PipelineModules,
     pub layers: Contributors<O>,
     pub scene_shaders: Vec<crate::rdg::Shader>,
 }
@@ -65,7 +67,6 @@ impl<O: Default> GeometryModules<O> {
 }
 #[derive(Clone, Copy, PartialOrd, Ord, PartialEq, Eq)]
 pub(crate) enum SceneStage {
-    Shadows,
     Reflections,
     Atmosphere,
 }
@@ -99,14 +100,18 @@ impl<O: Default + 'static> GeometryModules<O> {
             cluster,
             routes,
             ordinary,
+            modules,
             mut layers,
             mut providers,
             scene_shaders,
             shared_pager: _,
         } = self;
         layers.scene.sort_by_key(|(stage, _)| *stage);
-        let has_contributors =
-            !layers.geometry.is_empty() || !layers.scene.is_empty() || !layers.display.is_empty();
+        let has_contributors = !layers.geometry.is_empty()
+            || !layers.scene.is_empty()
+            || !layers.display.is_empty()
+            || !modules.shadows.is_empty()
+            || !modules.effects.is_empty();
         match (providers.len(), lights) {
             (0, Some(lights)) if !has_contributors => Arc::new(lights),
             (0, None) if !has_contributors => Arc::new(Forward::default()),
@@ -114,6 +119,7 @@ impl<O: Default + 'static> GeometryModules<O> {
             (_, lights) => {
                 let mut shaders = scene_shaders;
                 Forward::prewarm_visibility_shaders(&mut shaders);
+                modules.prewarm_shaders(&mut shaders);
                 for provider in &providers {
                     provider.prewarm_shaders(&mut shaders);
                 }
@@ -125,6 +131,7 @@ impl<O: Default + 'static> GeometryModules<O> {
                     cluster,
                     routes,
                     ordinary,
+                    modules,
                     lights,
                     layers,
                     shaders,
@@ -139,6 +146,7 @@ struct SceneRenderer<O> {
     cluster: Option<Arc<clusters::ClusterLod>>,
     routes: Vec<SurfaceRoute<O>>,
     ordinary: Option<Box<OrdinaryDraw>>,
+    modules: PipelineModules,
     lights: Option<LightStack>,
     layers: Contributors<O>,
 }
@@ -208,8 +216,9 @@ impl<O: Default + 'static> Technique for SceneRenderer<O> {
             .transpose()?
             .unwrap_or_default();
         let outputs = std::cell::RefCell::new(O::default());
-        super::build_modules(
+        super::build_modules_with_pipeline(
             s,
+            &self.modules,
             |g, t| {
                 g.geometry.skinned_shadow_views = Some(self.layers.skinned_shadow_views.clone());
                 g.accel.request_ray_proxies |=
@@ -255,39 +264,32 @@ impl<O: Default + 'static> Technique for SceneRenderer<O> {
     }
 }
 impl<O: 'static> GeometryModules<O> {
+    /// Register any pluggable [`ShadowAlgorithm`] (VSM, ray-traced, etc.) into this pipeline.
+    pub(crate) fn install_shadow(&mut self, shadow: Arc<dyn ShadowAlgorithm>) {
+        if let Some(coverage) = shadow.caster_coverage() {
+            self.layers.skinned_shadow_views.push(coverage);
+        }
+        self.modules.add_shadow(shadow);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn install_effect(&mut self, effect: Arc<dyn EffectAlgorithm>) {
+        self.modules.add_effect(effect);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_particles(&mut self, particles: Arc<dyn ParticleAlgorithm>) {
+        self.modules.particles = particles;
+    }
+
     pub(crate) fn install_skinned_vsm(
         &mut self,
         cfg: crate::render::lighting::shadows::VsmConfig,
         height_range: Option<[f32; 2]>,
     ) -> Result<()> {
-        use crate::render::lighting::shadows;
-        let casters =
-            shadows::ShadowCasters::new(cfg, Default::default(), Default::default(), 256)?;
-        self.layers.skinned_shadow_views.push(cfg.caster_coverage());
-        self.layers.scene.push((
-            SceneStage::Shadows,
-            Box::new(move |g, s, layers, _| {
-                if !s.scene.instances.iter().any(|inst| inst.is_skinned()) {
-                    return Ok(());
-                }
-                let map = casters.project_map(
-                    g,
-                    s,
-                    (layers.depth, None),
-                    None,
-                    shadows::Casters::Skinned,
-                )?;
-                map.resolve(
-                    g,
-                    s,
-                    layers,
-                    shadows::SunReceivers::Skinned {
-                        height_range: height_range.unwrap_or([f32::MIN, f32::MAX]),
-                    },
-                );
-                Ok(())
-            }),
-        ));
+        let algo =
+            crate::render::lighting::shadows::SkinnedVsmShadowAlgorithm::new(cfg, height_range)?;
+        self.install_shadow(Arc::new(algo));
         Ok(())
     }
 }

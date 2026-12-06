@@ -134,14 +134,8 @@ impl SceneConfiguration {
                 serde_json::from_value(raw.clone())?;
             let casters =
                 crate::render::lighting::shadows::ShadowCasters::from_world(world, settings)?;
-            a.visibility
-                .layers
-                .skinned_shadow_views
-                .push(casters.coverage());
-            a.visibility.layers.scene.push((
-                composition::SceneStage::Shadows,
-                Box::new(move |g, s, layers, _| casters.draw(g, s, layers)),
-            ));
+            let shadow = crate::render::lighting::shadows::RegionalVsmShadowAlgorithm::new(casters);
+            a.visibility.install_shadow(Arc::new(shadow));
         }
         for m in active {
             (m.install)(world, &mut a)?;

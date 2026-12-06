@@ -1,4 +1,5 @@
 pub(in crate::render) mod atlas;
+pub mod interface;
 pub(in crate::render) mod streamed;
 use super::*;
 /// Shader resource order after the shared visibility-resolve bindings.
@@ -26,7 +27,7 @@ impl LightingInput {
     ];
 }
 
-/// Each entry is a compute kernel with the per-pixel resolve ABI in shaders/resolve.glsl.
+/// Each entry is a compute kernel with the per-pixel resolve ABI in shaders/materials/resolve.slang.
 /// A frame snapshot retains the registry used to assign its GPU bin indices.
 #[derive(Clone)]
 pub struct MaterialPrograms {

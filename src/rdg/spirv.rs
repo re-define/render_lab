@@ -687,8 +687,8 @@ mod tests {
             count += 1;
         }
         assert!(
-            count >= 200,
-            "expected >= 200 compiled SPIR-V shaders, found {count}"
+            count >= 156,
+            "expected >= 156 compiled Slang SPIR-V shaders, found {count}"
         );
         Ok(())
     }

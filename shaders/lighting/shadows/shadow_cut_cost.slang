@@ -1,0 +1,86 @@
+#include "geometry/cluster_scene.slang"
+
+struct CostEntry {
+    uint x;
+    uint y;
+    uint z;
+    uint w;
+};
+
+// Layout: [0..1] = uvec4 head, [2 + i] = uvec2 jobs[i]
+[[vk::binding(2, 0)]] StructuredBuffer<uint2> desiredBuf;
+[[vk::binding(3, 0)]] RWStructuredBuffer<CostEntry> costs;
+[[vk::binding(4, 0)]] RWStructuredBuffer<uint> stats;
+
+groupshared uint pages;
+groupshared uint triangleClusters;
+groupshared uint voxelClusters;
+groupshared uint voxelPages;
+groupshared uint vertices;
+groupshared uint triangles;
+groupshared uint activeInstances;
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID, uint groupIndex : SV_GroupIndex) {
+    if (groupIndex == 0u) {
+        pages = 0u;
+        triangleClusters = 0u;
+        voxelClusters = 0u;
+        voxelPages = 0u;
+        vertices = 0u;
+        triangles = 0u;
+        activeInstances = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint i = workIndex(groupID, groupThreadID);
+    uint dummy;
+    if (i < desiredBuf[0].x) {
+        uint2 job = desiredBuf[2u + i];
+        Asset asset = assets[instances[job.x].routing.z];
+        Cluster* clusters = assetClusters(asset);
+        Cluster c = clusters[job.y];
+        bool voxel = (c.meta.w & VOXEL_CLUSTER) != 0u;
+        uint3 cost = uint3(1u, c.span.y, c.span.w);
+        if (voxel) {
+            cost = uint3(c.span.y, 0u, 0u);
+            for (uint p = 0u; p < c.span.y; ++p) {
+                cost.yz += clusters[c.span.z + p].span.yw;
+            }
+            InterlockedAdd(voxelClusters, 1u, dummy);
+            InterlockedAdd(voxelPages, cost.x, dummy);
+        } else {
+            InterlockedAdd(triangleClusters, 1u, dummy);
+        }
+        InterlockedAdd(pages, cost.x, dummy);
+        // An oversized asset cannot become admissible through uint wraparound.
+        uint v, t, prevPages;
+        InterlockedAdd(costs[job.x].y, cost.y, v);
+        InterlockedAdd(costs[job.x].z, cost.z, t);
+        if (v > 0xffffffffu - cost.y || t > 0xffffffffu - cost.z) {
+            InterlockedOr(costs[job.x].w, 1u, dummy);
+        }
+        InterlockedAdd(costs[job.x].x, cost.x, prevPages);
+        if (prevPages == 0u) InterlockedAdd(activeInstances, 1u, dummy);
+        InterlockedAdd(vertices, cost.y, dummy);
+        InterlockedAdd(triangles, cost.z, dummy);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (groupIndex == 0u) {
+        InterlockedAdd(stats[10], pages, dummy);
+        InterlockedAdd(stats[15], triangleClusters, dummy);
+        InterlockedAdd(stats[16], voxelClusters, dummy);
+        InterlockedAdd(stats[17], voxelPages, dummy);
+        InterlockedAdd(stats[21], activeInstances, dummy);
+        uint costLen, costStride;
+        costs.GetDimensions(costLen, costStride);
+        uint total = costLen - 2u;
+        uint pp, vv, tt;
+        InterlockedAdd(costs[total].x, pages, pp);
+        InterlockedAdd(costs[total].y, vertices, vv);
+        InterlockedAdd(costs[total].z, triangles, tt);
+        if (pp > 0xffffffffu - pages || vv > 0xffffffffu - vertices || tt > 0xffffffffu - triangles) {
+            InterlockedOr(costs[total].w, 1u, dummy);
+        }
+    }
+}

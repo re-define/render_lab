@@ -1,5 +1,6 @@
 pub(crate) mod composition;
 pub(in crate::render) mod frame_graph;
+pub mod modules;
 pub(crate) mod stream_resources;
 pub(in crate::render) mod transparency;
 use crate::render::lighting::{AddLight, OverlayFn};
@@ -10,7 +11,7 @@ use crate::{
         geometry::{self, AllTriangles, GeometrySelection, PosedSurface, SurfaceBuffers},
         lighting::{self, FrameLighting},
         material::{self, MaterialBindings, atlas::Atlas},
-        post,
+        particles, post,
         scene::{Camera, RenderScene, Snapshot},
         visibility::{self, ResolveInputs, SurfaceRecords, VisibilityTargets, raster_plain},
     },
@@ -18,11 +19,17 @@ use crate::{
 use anyhow::Result;
 pub use frame_graph::{FrameGraph, FramePlan, FrameProducts};
 use glam::{Mat4, Vec3};
+pub use modules::{
+    AlgorithmMeta, BlackboardSlot, DepthSlot, DisplayColorSlot, EffectAlgorithm, EffectStage,
+    FrameBlackboard, HdrColorSlot, MotionSlot, NullParticleAlgorithm, ParticleAlgorithm,
+    ParticleEffectAdapter, ParticleStatsSlot, PipelineModules, RenderAlgorithm, RenderModuleKind,
+    VisibilitySlot,
+};
 use std::cell::Cell;
 use std::sync::Arc;
 
 /// Mutable inputs used together only while submitting geometry.
-pub(crate) struct DrawContext {
+pub struct DrawContext {
     pub(in crate::render) outlines: Vec<(super::MeshId, SurfaceBuffers, crate::scene::InkStyle)>,
     pub(crate) targets: VisibilityTargets,
     pub(crate) records: SurfaceRecords,
@@ -91,6 +98,7 @@ impl VisibilityRenderer {
         material::prewarm(shaders);
         post::prewarm(shaders);
         lighting::shadows::prewarm(shaders);
+        particles::prewarm(shaders);
     }
 }
 
@@ -105,7 +113,7 @@ impl Technique for VisibilityRenderer {
 
 /// Scene-space effects operate at render resolution and must honor the color encoding.
 #[derive(Clone, Copy)]
-pub(crate) struct SceneLayers {
+pub struct SceneLayers {
     pub ids: Resource,
     pub depth: Resource,
     pub color: Resource,
@@ -201,6 +209,20 @@ pub(crate) fn build_frame_with_lighting(
     scene: impl FnOnce(&mut FrameGraph, SceneLayers) -> Result<()>,
     display: impl FnOnce(&mut FrameGraph, DisplayLayers) -> Result<()>,
 ) -> Result<FrameGraph> {
+    static DEFAULT_MODULES: std::sync::LazyLock<PipelineModules> =
+        std::sync::LazyLock::new(PipelineModules::default);
+    build_frame_with_modules(s, atlas, &DEFAULT_MODULES, build, lighting, scene, display)
+}
+
+pub(crate) fn build_frame_with_modules(
+    s: &Snapshot,
+    atlas: Arc<Atlas>,
+    modules: &PipelineModules,
+    build: impl FnOnce(&mut FrameGraph, &mut DrawContext) -> Result<()>,
+    lighting: impl FnOnce(&mut FrameGraph, ResolveInputs) -> Result<FrameLighting>,
+    scene: impl FnOnce(&mut FrameGraph, SceneLayers) -> Result<()>,
+    display: impl FnOnce(&mut FrameGraph, DisplayLayers) -> Result<()>,
+) -> Result<FrameGraph> {
     let mut g = FrameGraph::for_scene(s)?;
     g.display_extent = (s.output_extent() != s.extent).then(|| s.output_extent());
     let mut t = DrawContext {
@@ -246,45 +268,62 @@ pub(crate) fn build_frame_with_lighting(
     let atlas = t.materials.texture;
     let blended = std::mem::take(&mut t.blended);
     let inputs = visibility::resolve(&mut g, t.records, &t.targets, &mut t.materials, s)?;
+    g.blackboard.publish::<VisibilitySlot>(inputs);
+    g.blackboard.publish::<DepthSlot>(depth);
+    if let Some(motion) = inputs.motion {
+        g.blackboard.publish::<MotionSlot>(motion);
+    }
     let lighting = lighting(&mut g, inputs)?;
-    let color = material::shade(&mut g, s, inputs, atlas, t.background, &lighting)?;
+    let color = modules
+        .material
+        .shade(&mut g, s, inputs, atlas, t.background, &lighting)?;
+    g.blackboard.publish::<HdrColorSlot>(color);
     g.products.visibility = Some(inputs.ids);
     if let Some(counted) = g.geometry.counted_region_surfaces.take() {
         counted.count(&mut g, inputs.ids);
     }
     g.products.depth = Some(depth);
     g.products.motion = inputs.motion;
-    scene(
-        &mut g,
-        SceneLayers {
-            ids: inputs.ids,
-            depth,
-            color,
-            has_backdrop: false,
-        },
-    )?;
+    let scene_layers = SceneLayers {
+        ids: inputs.ids,
+        depth,
+        color,
+        has_backdrop: false,
+    };
+    for shadow in &modules.shadows {
+        shadow.apply(&mut g, s, scene_layers)?;
+    }
+    scene(&mut g, scene_layers)?;
+    for effect in &modules.effects {
+        effect.execute(&mut g, s, scene_layers)?;
+    }
+    modules
+        .particles
+        .render_particles(&mut g, s, scene_layers)?;
     transparency::composite(&mut g, s, inputs, color, atlas, &blended)?;
     let reconstructed = if let Some((motion, frame)) = inputs
         .motion
         .zip(s.temporal.as_ref())
         .filter(|(_, f)| f.has_post())
     {
-        post::resolve(
-            &mut g,
-            frame,
-            post::Inputs {
-                color,
-                depth,
-                motion,
-            },
-        )?
+        let post_inputs = post::Inputs {
+            color,
+            depth,
+            motion,
+        };
+        if let Some(post_algo) = &modules.post_override {
+            post_algo.resolve(&mut g, frame, post_inputs)?
+        } else {
+            post::resolve(&mut g, frame, post_inputs)?
+        }
     } else {
         post::Output::SceneRadiance(color)
     };
     let color = match reconstructed {
-        post::Output::SceneRadiance(radiance) => post::tone_map(&mut g, radiance),
+        post::Output::SceneRadiance(radiance) => modules.tone_map.apply(&mut g, radiance),
         post::Output::DisplayDebug(packed) => packed,
     };
+    g.blackboard.publish::<DisplayColorSlot>(color);
     let output = DisplayLayers {
         ids: inputs.ids,
         objects: inputs.objects,
@@ -339,8 +378,9 @@ pub(crate) fn build_lit_surfaces(
         |g, view| overlay(g, s, view.ids, view.color),
     )
 }
-pub(crate) fn build_modules(
+pub(crate) fn build_modules_with_pipeline(
     s: &Snapshot,
+    modules: &PipelineModules,
     geometry: impl FnOnce(&mut FrameGraph, &mut crate::render::DrawContext) -> Result<()>,
     layers: Vec<AddLight<'_>>,
     scene: impl FnOnce(&mut FrameGraph, crate::render::SceneLayers) -> Result<()>,
@@ -348,9 +388,10 @@ pub(crate) fn build_modules(
 ) -> Result<FrameGraph> {
     let layers = lighting::order(layers, &s.materials)?;
     let sky = Cell::new(None);
-    build_frame_with_lighting(
+    build_frame_with_modules(
         s,
         Atlas::cached(&s.scene)?,
+        modules,
         geometry,
         |g, inputs| {
             let (light, environment) = lighting::evaluate(g, inputs, s, layers)?;
@@ -368,4 +409,16 @@ pub(crate) fn build_modules(
         },
         display,
     )
+}
+
+pub(crate) fn build_modules(
+    s: &Snapshot,
+    geometry: impl FnOnce(&mut FrameGraph, &mut crate::render::DrawContext) -> Result<()>,
+    layers: Vec<AddLight<'_>>,
+    scene: impl FnOnce(&mut FrameGraph, crate::render::SceneLayers) -> Result<()>,
+    display: impl FnOnce(&mut FrameGraph, crate::render::DisplayLayers) -> Result<()>,
+) -> Result<FrameGraph> {
+    static DEFAULT_MODULES: std::sync::LazyLock<PipelineModules> =
+        std::sync::LazyLock::new(PipelineModules::default);
+    build_modules_with_pipeline(s, &DEFAULT_MODULES, geometry, layers, scene, display)
 }

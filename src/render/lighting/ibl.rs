@@ -1,6 +1,7 @@
 use crate::rdg::PassPhase;
 use crate::render::FrameGraph;
 use crate::render::lighting::{AddLight, Contribution, Producer, Registration, Signal};
+use crate::render::pipeline::modules::{AlgorithmMeta, RenderAlgorithm, RenderModuleKind};
 mod bake;
 
 use crate::{
@@ -186,6 +187,91 @@ fn backdrop(
             groups: [w.div_ceil(8), h.div_ceil(8), 1],
         },
     );
+}
+
+/// Pluggable environment/sky lighting algorithm publishing [`Signal::Environment`].
+pub trait EnvironmentAlgorithm: RenderAlgorithm {
+    fn stage<'a>(&'a self, s: &'a Snapshot) -> Result<AddLight<'a>>;
+}
+
+/// Cooked HDR cubemap diffuse irradiance + GGX prefilter + BRDF LUT environment.
+pub struct BakedIblEnvironment(Ibl);
+
+impl BakedIblEnvironment {
+    pub fn new(tasks: &rayon::ThreadPool) -> Result<Self> {
+        Ok(Self(Ibl::new(tasks)?))
+    }
+}
+
+impl RenderAlgorithm for BakedIblEnvironment {
+    fn meta(&self) -> AlgorithmMeta {
+        AlgorithmMeta {
+            id: "environment.baked_ibl",
+            label: "Baked Split-Sum HDR IBL",
+            module: RenderModuleKind::Environment,
+        }
+    }
+
+    fn prewarm_shaders(&self, shaders: &mut Vec<Shader>) {
+        shaders.push(Shader::Compute(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/ibl_sky.comp.spv"
+        ))));
+    }
+}
+
+impl EnvironmentAlgorithm for BakedIblEnvironment {
+    fn stage<'a>(&'a self, s: &'a Snapshot) -> Result<AddLight<'a>> {
+        let cfg = decode(
+            s.scene
+                .setting(SETTING)
+                .context("scene has no IBL settings")?,
+        )?;
+        Ok(AddLight::new(
+            "IBL",
+            &[],
+            Signal::Environment,
+            move |g, _, _| {
+                Ok(Contribution::Environment(
+                    self.0.resources(g, s, cfg),
+                    cfg.sky.then_some(backdrop),
+                ))
+            },
+        ))
+    }
+}
+
+/// Neutral disabled environment algorithm.
+#[derive(Default)]
+pub struct DisabledEnvironment;
+
+impl RenderAlgorithm for DisabledEnvironment {
+    fn meta(&self) -> AlgorithmMeta {
+        AlgorithmMeta {
+            id: "environment.disabled",
+            label: "Disabled Environment",
+            module: RenderModuleKind::Environment,
+        }
+    }
+}
+
+impl EnvironmentAlgorithm for DisabledEnvironment {
+    fn stage<'a>(&'a self, _s: &'a Snapshot) -> Result<AddLight<'a>> {
+        Ok(AddLight::new(
+            "Disabled environment",
+            &[],
+            Signal::Environment,
+            |g, _, _| {
+                Ok(Contribution::Environment(
+                    (
+                        g.input("Disabled environment tables", vec![0; 16]),
+                        g.input("Disabled environment controls", vec![0; 144]),
+                    ),
+                    None,
+                ))
+            },
+        ))
+    }
 }
 
 pub(crate) const REGISTRATION: Registration = Registration {

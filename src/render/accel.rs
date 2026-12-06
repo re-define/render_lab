@@ -3,8 +3,10 @@
 use crate::rdg::PassPhase;
 use crate::render::*;
 use anyhow::Context;
+pub mod interface;
 mod scene;
-pub(crate) use scene::{NativeScene, RayScene, Traversal};
+pub use scene::Traversal;
+pub(crate) use scene::{NativeScene, RayScene};
 #[derive(Clone, Copy, Debug)]
 pub struct Surface {
     pub geometry: SurfaceBuffers,
@@ -63,10 +65,10 @@ pub(crate) struct ClusterShadow {
     pub proxy_end: usize,
 }
 #[derive(Clone, Copy)]
-pub(crate) struct Software {
-    pub triangles: Resource,
-    pub nodes: Resource,
-    pub count: u32,
+pub struct Software {
+    pub(crate) triangles: Resource,
+    pub(crate) nodes: Resource,
+    pub(crate) count: u32,
 }
 pub(crate) fn buffer(g: &mut FrameGraph, name: &str, bytes: usize) -> Resource {
     g.local_buffer(name, bytes.max(16))

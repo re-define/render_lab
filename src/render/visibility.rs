@@ -13,7 +13,7 @@ use crate::{
 use Access::{ComputeRead as R, ComputeReadWrite as RW};
 use anyhow::Result;
 #[derive(Clone, Copy)]
-pub(crate) struct ResolveInputs {
+pub struct ResolveInputs {
     pub ids: Resource,
     pub objects: Resource,
     pub addresses: Resource,

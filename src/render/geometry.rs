@@ -1,5 +1,6 @@
 pub mod clusters;
 pub(crate) mod draw_list;
+pub mod interface;
 use super::*;
 use crate::rdg::PassPhase;
 use std::sync::{Mutex, Weak};
@@ -147,9 +148,9 @@ impl MeshCache {
     }
 }
 
-pub(crate) struct PosedSurface<'a> {
-    pub instance: &'a RenderInstance,
-    pub geometry: SurfaceGeometry<'a>,
+pub struct PosedSurface<'a> {
+    pub(crate) instance: &'a RenderInstance,
+    pub(crate) geometry: SurfaceGeometry<'a>,
 }
 
 impl<'a> PosedSurface<'a> {
@@ -1014,7 +1015,7 @@ pub(crate) fn draw_surfaces(
 
 /// A camera-relative region in which offscreen geometry can still cast a visible shadow.
 #[derive(Clone, Copy)]
-pub(crate) struct CasterCoverage {
+pub struct CasterCoverage {
     pub(crate) basis: Mat4,
     pub(crate) half_width: f32,
 }

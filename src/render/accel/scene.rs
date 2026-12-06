@@ -2,12 +2,12 @@
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Traversal {
+pub enum Traversal {
     Software,
     Pipeline,
     Inline,
 }
-pub(crate) enum RayScene {
+pub enum RayScene {
     Software {
         nodes: Resource,
         triangles: Resource,
@@ -16,7 +16,7 @@ pub(crate) enum RayScene {
     Hardware(NativeScene),
 }
 
-pub(crate) struct NativeScene {
+pub struct NativeScene {
     pub(crate) inline_queries: bool,
     tlas: Resource,
     blases: Vec<Resource>,

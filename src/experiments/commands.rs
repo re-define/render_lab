@@ -25,6 +25,7 @@ const HELP: &[&str] = &[
     "restir gi/uniform/ris/reuse/reference/rays/denoise/source/lights/candidates/samples/ev/camera/history-stats",
     "effect restart/time SECONDS",
     "feature forest/water/actor/ibl/restir on/off",
+    "particles status/preset/burst/rate/count/clear/on/off",
 ];
 
 const COMMANDS: &[Command] = &[
@@ -67,6 +68,10 @@ const COMMANDS: &[Command] = &[
     Command {
         usage: HELP[9],
         handler: Handler::Query(composition::command),
+    },
+    Command {
+        usage: HELP[10],
+        handler: Handler::Query(crate::render::particles::command),
     },
 ];
 

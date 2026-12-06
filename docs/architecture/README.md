@@ -54,7 +54,8 @@
 | `accel` | 收集当前几何和遮挡代理，准备软件光追 BVH 或硬件 BLAS/TLAS，并在同一帧复用索引与 BLAS。向 GI、阴影等查询方提供遍历资源。设备端分配、实际构建命令与退役归 RHI。[光追几何](../../src/render/accel.rs) · [查询场景](../../src/render/accel/scene.rs) · [设备执行](../../src/rhi/ray.rs) |
 | `lighting` | 按声明的依赖运行直接光、间接漫反射及环境光贡献，输出材质需要的光照资源。`lighting::shadows` 管虚拟阴影页、预算与缓存，并向几何发布需要保留投影体的空间范围。算法历史由各自的生产者维护。[光照信号](../../src/render/lighting/stages.rs) · [虚拟阴影](../../src/render/lighting/shadows.rs) |
 | `post` | 管理视图的时序状态，消费场景颜色、深度和运动矢量，按配置完成 TAA、DLSS 或 DLAA，线性 HDR 路径另做色调映射。[时序重建](../../src/render/post.rs) · [色调映射](../../src/render/post/tone_map.rs) |
-| `pipeline` | 装配几何、光照和后处理阶段，安排透明与显示空间叠加，指定最终颜色和呈现或读回。`FrameProducts` 只发布最终颜色、可见性、深度和运动句柄。驻留绑定随帧计划传给 RHI。[组合](../../src/render/pipeline/composition.rs) · [帧产品](../../src/render/pipeline/frame_graph.rs) · [驻留绑定](../../src/render/pipeline/stream_resources.rs) |
+| `pipeline` | 装配几何、光照、粒子和后处理阶段，通过 `FrameBlackboard` 与 `PipelineModules` 组合各子系统算法接口，安排透明与显示空间叠加，指定最终颜色和呈现或读回。`FrameProducts` 发布最终颜色、可见性、深度和运动句柄。[模块接口与黑板](../../src/render/pipeline/modules.rs) · [组合](../../src/render/pipeline/composition.rs) · [帧产品](../../src/render/pipeline/frame_graph.rs) · [驻留绑定](../../src/render/pipeline/stream_resources.rs) |
+| `particles` | 基于 4-pass Slang Compute 的 GPU 计算粒子系统（模拟/curl 噪声/深度碰撞、发射、16×16 屏幕分块裁剪、软深度 HDR 合成），通过 `ParticleAlgorithm` 接口接入 RDG。[GPU 粒子模块](../../src/render/particles.rs) · [架构说明](slang-modules-particles.md) |
 | `outline` | 共享几何轮廓（`edges`、`hull`、`quad`）的拓扑构建与蒙皮后外扩，以及显示阶段屏幕空间 `image` 描边与视图选中轮廓渲染。[描边模块](../../src/render/outline.rs) |
 
 `render::clusters` 和 `render::ibl` 保留为公开导出路径，分别指向几何和光照内部的同一个实现。外部技术仍可通过 `Technique` 构建帧图；内置组合器及其写入接口由引擎内部使用。普通网格、蒙皮、Cluster LOD 三角簇、`4×4×4` 稀疏体素砖与区域代理在可见性缓冲、表面重建、阴影和光追上的完整统一机制及当前接缝见[多几何统一管线](unified-geometry.md)。[公开入口](../../src/render.rs) · [技术接口](../../src/render/pipeline.rs)

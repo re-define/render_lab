@@ -73,7 +73,7 @@ flowchart TD
 
 ### 3.1 64 位可见性缓冲（`RG32UI` / `uvec2`）编码规范
 
-主可见性附件每个像素存放一个 64 位无符号整数对 `(vis.x, vis.y)`，所有写入主可见性缓冲的几何路径遵守同一套解码约定：[可见性目标](../../src/render/visibility.rs) · [着色重建](../../shaders/surface.glsl) · [分类分箱](../../shaders/classify.comp)
+主可见性附件每个像素存放一个 64 位无符号整数对 `(vis.x, vis.y)`，所有写入主可见性缓冲的几何路径遵守同一套解码约定：[可见性目标](../../src/render/visibility.rs) · [着色重建](../../shaders/materials/surface.slang) · [分类分箱](../../shaders/materials/classify.slang)
 
 | 写入者 | `vis.x` | `vis.y` | 写入目标 |
 | --- | --- | --- | --- |
@@ -87,7 +87,7 @@ flowchart TD
 
 ### 3.2 统一表面表 `ShadeItem`（176 字节）与 `SurfaceInstance`（144 字节）
 
-每帧构建的 `ResolveInputs` 包含六个核心绑定：`ids`、`objects`（`ShadeItem[]`）、`addresses`（`u64[]` 缓冲设备地址表）、`camera`、`depth`、`motion`。[表面表实现](../../src/render/visibility/tables.rs) · [材质绑定结构](../../src/render/material/bindings.rs) · [GLSL 定义](../../shaders/cluster.glsl)
+每帧构建的 `ResolveInputs` 包含六个核心绑定：`ids`、`objects`（`ShadeItem[]`）、`addresses`（`u64[]` 缓冲设备地址表）、`camera`、`depth`、`motion`。[表面表实现](../../src/render/visibility/tables.rs) · [材质绑定结构](../../src/render/material/bindings.rs) · [GLSL 定义](../../shaders/geometry/cluster.slang)
 
 - **`SurfaceInstance`（144 B，GLSL `Instance`）**：
   - `model: mat4`（64 B）：世界变换矩阵（GPU 池化蒙皮因已输出世界顶点，设为单位矩阵）。
@@ -112,7 +112,7 @@ flowchart TD
 
 ### 3.3 统一表面重建：`surfaceTriangle(...)`
 
-所有着色器、运动矢量、ReSTIR 接收面、虚拟纹理反馈与 GI-1.2 簇光追命中都调用 [shaders/surface.glsl](../../shaders/surface.glsl) 中的 `surfaceTriangleWithPalette(...)`，按三分支完成世界空间三角形与属性重建：
+所有着色器、运动矢量、ReSTIR 接收面、虚拟纹理反馈与 GI-1.2 簇光追命中都调用 [shaders/materials/surface.slang](../../shaders/materials/surface.slang) 中的 `surfaceTriangleWithPalette(...)`，按三分支完成世界空间三角形与属性重建：
 
 1. **普通几何分支（`item.refs.w == 0`）**：从 `addr[refs.y]` 直接读取 `uvec4(v0, v1, v2, edgeMask)`，按 `WEIGHTED_VERTICES` / `PLANT` / 默认 32 B `Vertex` 读取顶点并乘以 `obj.model`。
 2. **簇三角分支（`item.refs.w != 0` 且 `(c.meta.w & VOXEL_CLUSTER) == 0`）**：通过 `c = Meshlets(addr[refs.z]).v[primitive >> 6]` 取簇头；若 `pageSlot = c.meta.z >> 8` 非零，则从 `SurfacePageTable(addr[refs.w - 2]).pages[pageSlot - 1]` 重定向顶点与索引地址；解包簇内 3 个字节局部索引，再经同一顶点提取路径完成静态变换、植物风动（`plantMatrix`）或加权蒙皮（`skeletalTransform`）。
@@ -143,7 +143,7 @@ flowchart TD
 
 ### 4.4 下游消费者、VSM 阴影与光追 / MegaGeometry CLAS
 - **材质分箱与着色**：`classify.comp` 按 `items[vis.x-1].obj.routing.x` 统计各材质像素数 → `allocate.comp` 分配紧凑工作队列偏移 → `scatter.comp` 散布像素坐标 → 各注册材质核以 `Op::ComputeIndirect` 调用 `resolve.glsl` 完成表面重建与着色。[着色分发](../../src/render/material/shading.rs)
-- **运动矢量**：`surface_motion.comp` 根据 `PreviousSurface.info.z` 分 6 种运动源重建上一帧位置（`0=Camera`、`1=Rigid`、`2=OrdinarySkin/Water`、`3=PlantWind`、`4=Unavailable`、`5=ClusterSkin`），并将 `SURFACE_ORDINARY(1)` / `SURFACE_CLUSTER_TRIANGLE(2)` / `SURFACE_VOXEL(3)` 编入表面标签低位，避免三角↔体素切换产生拖影。[运动矢量](../../shaders/surface_motion.comp)
+- **运动矢量**：`surface_motion.comp` 根据 `PreviousSurface.info.z` 分 6 种运动源重建上一帧位置（`0=Camera`、`1=Rigid`、`2=OrdinarySkin/Water`、`3=PlantWind`、`4=Unavailable`、`5=ClusterSkin`），并将 `SURFACE_ORDINARY(1)` / `SURFACE_CLUSTER_TRIANGLE(2)` / `SURFACE_VOXEL(3)` 编入表面标签低位，避免三角↔体素切换产生拖影。[运动矢量](../../shaders/geometry/surface_motion.slang)
 - **VSM 太阳阴影**：静态与区域投影体由 CPU 预简化轮廓（或 6×5×6 八面体叶冠包络）分箱后经 `vsm_raster.comp` 软件光栅；蒙皮投影体经 `vsm_skin_bounds.comp` → `vsm_skin_jobs.comp` → `vsm_raster_skinned.comp` 更新脏页。解析阶段读取主深度与 `vis.x != 0` 反向投影，在着色后直接乘入场景颜色。[VSM](../../src/render/lighting/shadows.rs)
 - **光追与 MegaGeometry CLAS**：
   - 普通网格与水面注册为 `accel::Surface`，走软件 BVH、硬件内联查询或 RT 管线 BLAS/TLAS（支持 `GeometryAssets::shadow_proxy` 替换遮挡网格）。

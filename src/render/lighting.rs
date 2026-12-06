@@ -1,6 +1,7 @@
 //! Independent light producers attach named inputs to material bins after visibility.
+pub mod direct;
 pub mod ibl;
-pub(crate) mod shadows;
+pub mod shadows;
 use crate::render::FrameGraph;
 use crate::{
     rdg::{Access, Resource},
@@ -314,6 +315,6 @@ pub(crate) struct MaterialInputs {
 }
 
 #[derive(Default)]
-pub(crate) struct FrameLighting {
-    pub materials: Vec<MaterialInputs>,
+pub struct FrameLighting {
+    pub(crate) materials: Vec<MaterialInputs>,
 }

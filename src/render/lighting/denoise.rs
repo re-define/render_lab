@@ -1,7 +1,10 @@
 use super::{AddLight, Contribution, Samples, Signal, SurfaceLighting, pass, pixel_buffer};
 use crate::{
-    rdg::{Access, PassPhase, Resource},
-    render::FrameGraph,
+    rdg::{Access, PassPhase, Resource, Shader},
+    render::{
+        FrameGraph,
+        pipeline::modules::{AlgorithmMeta, RenderAlgorithm, RenderModuleKind},
+    },
 };
 use Access::{ComputeRead as R, ComputeReadWrite as RW, ComputeWrite as W};
 use serde::{Deserialize, Serialize};
@@ -20,16 +23,123 @@ macro_rules! spirv {
     };
 }
 
+/// Pluggable spatiotemporal denoiser transforming [`Signal::RawDirect`] into [`Signal::Direct`].
+pub trait DenoiserAlgorithm: RenderAlgorithm {
+    fn denoise(&self, g: &mut FrameGraph, scene: &SurfaceLighting, samples: Samples) -> Resource;
+
+    fn stage<'a>(&'a self) -> AddLight<'a> {
+        AddLight::new(
+            self.meta().label,
+            &[Signal::Surfaces, Signal::RawDirect],
+            Signal::Direct,
+            move |g, _, products| {
+                let samples = products.samples()?;
+                let scene = products.surfaces()?;
+                Ok(Contribution::Direct(
+                    self.denoise(g, scene, *samples),
+                    scene.config,
+                ))
+            },
+        )
+    }
+}
+
+/// Spatiotemporal Variance-Guided Filtering (temporal accumulation + 3-step À-trous).
+#[derive(Default)]
+pub struct SvgfDenoiser;
+
+impl RenderAlgorithm for SvgfDenoiser {
+    fn meta(&self) -> AlgorithmMeta {
+        AlgorithmMeta {
+            id: "denoise.svgf",
+            label: "SVGF Spatiotemporal Denoiser",
+            module: RenderModuleKind::Denoiser,
+        }
+    }
+    fn prewarm_shaders(&self, shaders: &mut Vec<Shader>) {
+        shaders.extend([
+            Shader::Compute(spirv!("restir_temporal_filter")),
+            Shader::Compute(spirv!("restir_commit")),
+            Shader::Compute(spirv!("restir_atrous")),
+        ]);
+    }
+}
+
+impl DenoiserAlgorithm for SvgfDenoiser {
+    fn denoise(&self, g: &mut FrameGraph, scene: &SurfaceLighting, samples: Samples) -> Resource {
+        resolve(g, scene, samples, Denoise::Svgf)
+    }
+}
+
+/// Spatial-only 2-step edge-stopping À-trous denoiser.
+#[derive(Default)]
+pub struct SpatialAtrousDenoiser;
+
+impl RenderAlgorithm for SpatialAtrousDenoiser {
+    fn meta(&self) -> AlgorithmMeta {
+        AlgorithmMeta {
+            id: "denoise.spatial_atrous",
+            label: "Spatial À-Trous Denoiser",
+            module: RenderModuleKind::Denoiser,
+        }
+    }
+    fn prewarm_shaders(&self, shaders: &mut Vec<Shader>) {
+        shaders.extend([
+            Shader::Compute(spirv!("restir_commit")),
+            Shader::Compute(spirv!("restir_atrous")),
+        ]);
+    }
+}
+
+impl DenoiserAlgorithm for SpatialAtrousDenoiser {
+    fn denoise(&self, g: &mut FrameGraph, scene: &SurfaceLighting, samples: Samples) -> Resource {
+        resolve(g, scene, samples, Denoise::Spatial)
+    }
+}
+
+/// Passthrough denoiser committing history without spatial or temporal filtering.
+#[derive(Default)]
+pub struct PassthroughDenoiser;
+
+impl RenderAlgorithm for PassthroughDenoiser {
+    fn meta(&self) -> AlgorithmMeta {
+        AlgorithmMeta {
+            id: "denoise.passthrough",
+            label: "Passthrough (Unfiltered)",
+            module: RenderModuleKind::Denoiser,
+        }
+    }
+    fn prewarm_shaders(&self, shaders: &mut Vec<Shader>) {
+        shaders.push(Shader::Compute(spirv!("restir_commit")));
+    }
+}
+
+impl DenoiserAlgorithm for PassthroughDenoiser {
+    fn denoise(&self, g: &mut FrameGraph, scene: &SurfaceLighting, samples: Samples) -> Resource {
+        resolve(g, scene, samples, Denoise::Off)
+    }
+}
+
+/// Construct the concrete [`DenoiserAlgorithm`] for a selected [`Denoise`] mode.
+pub fn algorithm(mode: Denoise) -> Box<dyn DenoiserAlgorithm> {
+    match mode {
+        Denoise::Off => Box::new(PassthroughDenoiser),
+        Denoise::Spatial => Box::new(SpatialAtrousDenoiser),
+        Denoise::Svgf => Box::new(SvgfDenoiser),
+    }
+}
+
 pub fn stage<'a>(mode: Denoise) -> AddLight<'a> {
+    let denoiser = algorithm(mode);
     AddLight::new(
-        "Direct-light resolve",
+        denoiser.meta().label,
         &[Signal::Surfaces, Signal::RawDirect],
         Signal::Direct,
         move |g, _, products| {
             let samples = products.samples()?;
             let scene = products.surfaces()?;
             Ok(Contribution::Direct(
-                resolve(g, scene, *samples, mode),
+                denoiser.denoise(g, scene, *samples),
                 scene.config,
             ))
         },

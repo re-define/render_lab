@@ -4,7 +4,7 @@ Render Lab 是 Windows x64 上基于 Rust 2024 和 Vulkan 1.4 的渲染实验框
 
 ## 构建与启动
 
-安装 Rust MSVC 工具链、C++ 构建工具、带有 `glslc` 的 Vulkan SDK，以及支持项目所需描述符堆、网格着色器、缓冲设备地址、时间线信号量、动态渲染和 synchronization2 的驱动。可通过 `GLSLC` 指定着色器编译器路径。NGX、DirectStorage 与硬件光追按构建配置和设备能力启用。[构建入口](build.rs) · [设备选择](src/rhi/device.rs)
+安装 Rust MSVC 工具链、C++ 构建工具、带有 `slangc` 的 Vulkan SDK，以及支持项目所需描述符堆、网格着色器、缓冲设备地址、时间线信号量、动态渲染和 synchronization2 的驱动。所有着色器统一使用 Slang（`.slang`）存放在 `shaders/` 分类目录下，可通过 `SLANGC` 指定着色器编译器路径。NGX、DirectStorage 与硬件光追按构建配置和设备能力启用。[构建入口](build.rs) · [Slang / 模块接口 / GPU 粒子架构](docs/architecture/slang-modules-particles.md) · [设备选择](src/rhi/device.rs)
 
 ```powershell
 cargo build --release --locked

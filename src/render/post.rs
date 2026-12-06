@@ -1,15 +1,16 @@
 //! The frame builder supplies typed inputs. A backend declares its own RDG passes.
 use super::{Camera, RenderInstance, RenderScene, Snapshot, Technique};
 use crate::render::FrameGraph;
+use crate::render::pipeline::modules::{AlgorithmMeta, RenderAlgorithm, RenderModuleKind};
 use crate::{rdg::Resource, scene::Id};
 use anyhow::Result;
 use std::sync::Arc;
 mod ngx;
 mod taa;
 mod tone_map;
-use ngx::Nvidia;
-use taa::Taa;
-pub(crate) use tone_map::tone_map;
+pub use ngx::DlssPostAlgorithm;
+pub use taa::TaaPostAlgorithm;
+pub use tone_map::AcesToneMapAlgorithm;
 
 pub const POST_MODE: &str = "engine.post_mode";
 
@@ -94,20 +95,21 @@ impl Settings {
     }
 }
 
-pub(crate) enum Output {
+pub enum Output {
     SceneRadiance(Resource),
     DisplayDebug(Resource),
 }
 
-pub(crate) struct Inputs {
+pub struct Inputs {
     /// Linear RGBA32F at render resolution.
     pub color: Resource,
     pub depth: Resource,
-    /// See motion.glsl. Vectors are current to previous in unjittered render pixels.
+    /// See motion.slang. Vectors are current to previous in unjittered render pixels.
     pub motion: Resource,
 }
 
-trait Backend {
+/// Pluggable temporal reconstruction / anti-aliasing / upscaling algorithm over RDG.
+pub trait PostProcessAlgorithm: RenderAlgorithm {
     fn resolve(
         &self,
         graph: &mut FrameGraph,
@@ -116,19 +118,60 @@ trait Backend {
     ) -> Result<Output>;
 }
 
+/// Pluggable HDR-to-display tone-mapping algorithm over RDG.
+pub trait ToneMapAlgorithm: RenderAlgorithm {
+    fn apply(&self, graph: &mut FrameGraph, hdr_color: Resource) -> Resource;
+}
+
+/// Passthrough post-processing backend returning scene radiance unchanged.
+#[derive(Default)]
+pub struct PassthroughPostAlgorithm;
+
+impl RenderAlgorithm for PassthroughPostAlgorithm {
+    fn meta(&self) -> AlgorithmMeta {
+        AlgorithmMeta {
+            id: "post.passthrough",
+            label: "Passthrough Post-Process",
+            module: RenderModuleKind::PostProcess,
+        }
+    }
+}
+
+impl PostProcessAlgorithm for PassthroughPostAlgorithm {
+    fn resolve(
+        &self,
+        _graph: &mut FrameGraph,
+        _frame: &TemporalFrame,
+        inputs: Inputs,
+    ) -> Result<Output> {
+        Ok(Output::SceneRadiance(inputs.color))
+    }
+}
+
+/// Construct the concrete [`PostProcessAlgorithm`] matching a configured [`Mode`].
+pub fn algorithm(mode: Mode) -> Box<dyn PostProcessAlgorithm> {
+    if mode.uses_ngx() {
+        Box::new(DlssPostAlgorithm)
+    } else if mode == Mode::Taa {
+        Box::new(TaaPostAlgorithm)
+    } else {
+        Box::new(PassthroughPostAlgorithm)
+    }
+}
+
 pub(crate) fn resolve(
     graph: &mut FrameGraph,
     frame: &TemporalFrame,
     inputs: Inputs,
 ) -> Result<Output> {
     if frame.mode.uses_ngx() {
-        Nvidia.resolve(graph, frame, inputs)
+        DlssPostAlgorithm.resolve(graph, frame, inputs)
     } else {
-        Taa.resolve(graph, frame, inputs)
+        TaaPostAlgorithm.resolve(graph, frame, inputs)
     }
 }
 
-pub(crate) struct TemporalFrame {
+pub struct TemporalFrame {
     regions: Arc<RegionHistory>,
     previous_regions: Option<Arc<RegionHistory>>,
     changed_region_assets: std::collections::BTreeSet<Id>,
@@ -775,7 +818,7 @@ mod tests {
                 .unwrap();
             let before = raw.passes[resolve].op.program().unwrap().bindings[3].0;
             raw.passes.truncate(resolve);
-            let display = tone_map(&mut raw, before);
+            let display = AcesToneMapAlgorithm.apply(&mut raw, before);
             raw.set_output(display);
             let filtered = gpu.execute(graph.compile()?, &pool)?.pixels;
             let baseline = raw_gpu.execute(raw.compile()?, &pool)?.pixels;

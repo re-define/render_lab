@@ -49,7 +49,7 @@ struct Shape {
     signature: u32,
 }
 
-pub(crate) struct ShadowCasters {
+pub struct ShadowCasters {
     cfg: VsmConfig,
     triangle_target: usize,
     generation: u64,

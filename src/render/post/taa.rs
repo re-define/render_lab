@@ -4,7 +4,27 @@ use crate::rdg::{Access, Dispatch, Op, Shader};
 use anyhow::ensure;
 use bytemuck::{Pod, Zeroable};
 
-pub(super) struct Taa;
+#[derive(Default)]
+pub struct TaaPostAlgorithm;
+
+impl RenderAlgorithm for TaaPostAlgorithm {
+    fn meta(&self) -> AlgorithmMeta {
+        AlgorithmMeta {
+            id: "post.taa",
+            label: "Temporal Anti-Aliasing (TAA)",
+            module: RenderModuleKind::PostProcess,
+        }
+    }
+
+    fn prewarm_shaders(&self, shaders: &mut Vec<Shader>) {
+        shaders.extend([
+            Shader::Compute(super::super::spirv!("taa.comp")),
+            Shader::Compute(super::super::spirv!("taa_store.comp")),
+            Shader::Compute(super::super::spirv!("taa_debug.comp")),
+            Shader::Compute(super::super::spirv!("motion_view.comp")),
+        ]);
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -14,7 +34,7 @@ struct View {
     history_stamp: [u32; 4],
 }
 
-impl Backend for Taa {
+impl PostProcessAlgorithm for TaaPostAlgorithm {
     fn resolve(
         &self,
         graph: &mut FrameGraph,

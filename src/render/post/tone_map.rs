@@ -1,8 +1,38 @@
 use crate::{
     rdg::{Access, Dispatch, Op, PassPhase, Resource, Shader, Storage},
-    render::{FrameGraph, spirv},
+    render::{
+        FrameGraph,
+        pipeline::modules::{AlgorithmMeta, RenderAlgorithm, RenderModuleKind},
+        post::ToneMapAlgorithm,
+        spirv,
+    },
 };
 use Access::{ComputeRead as R, ComputeWrite as W};
+
+/// ACES filmic HDR-to-sRGB BGRA tone-mapping algorithm.
+#[derive(Default)]
+pub struct AcesToneMapAlgorithm;
+
+impl RenderAlgorithm for AcesToneMapAlgorithm {
+    fn meta(&self) -> AlgorithmMeta {
+        AlgorithmMeta {
+            id: "tonemap.aces",
+            label: "ACES Filmic Tone Mapping",
+            module: RenderModuleKind::ToneMap,
+        }
+    }
+
+    fn prewarm_shaders(&self, shaders: &mut Vec<Shader>) {
+        shaders.push(Shader::Compute(spirv!("tone_map.comp")));
+    }
+}
+
+impl ToneMapAlgorithm for AcesToneMapAlgorithm {
+    fn apply(&self, graph: &mut FrameGraph, hdr_color: Resource) -> Resource {
+        tone_map(graph, hdr_color)
+    }
+}
+
 pub(crate) fn tone_map(g: &mut FrameGraph, output: Resource) -> Resource {
     let [w, h] = g.output_extent();
     let ldr = g.resource(
