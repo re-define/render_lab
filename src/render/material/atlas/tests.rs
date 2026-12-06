@@ -41,7 +41,7 @@ fn hit_region(view: &Snapshot, material: Id) -> Result<(u64, [u32; 3])> {
     let (resource, revision) = Atlas::gi_hit_table(&view.scene, &mut graph)?;
     let header =
         super::gi::HEADER_ROWS * 4 * view.scene.routes.material_slots[&MaterialId(material)] + 8;
-    let rows = &graph.tables[&resource];
+    let rows = graph.table_rows(resource).unwrap();
     Ok((
         revision,
         std::array::from_fn(|i| u32::from_ne_bytes(rows.record(header + i).try_into().unwrap())),

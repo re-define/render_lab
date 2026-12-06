@@ -10,6 +10,7 @@ pub(super) struct RecordInput<'a> {
     pub(super) base_rank: usize,
     pub(super) query_pool: vk::QueryPool,
     pub(super) res: &'a [Physical],
+    pub(super) storage_slots: &'a [u32],
     pub(super) heap: &'a vk::BindHeapInfoEXT,
     pub(super) pipes: &'a HashMap<(Shader, usize), Arc<Pipeline>>,
     pub(super) image: Option<present::Acquired>,
@@ -55,6 +56,8 @@ pub(super) fn scope(a: Access) -> (S, A, L) {
     use Access::*;
     match a {
         Indirect => (S::DRAW_INDIRECT, A::INDIRECT_COMMAND_READ, L::UNDEFINED),
+        Vertex => (S::VERTEX_SHADER, A::SHADER_STORAGE_READ, L::UNDEFINED),
+        Task => (S::TASK_SHADER_EXT, A::SHADER_STORAGE_READ, L::UNDEFINED),
         Mesh => (S::MESH_SHADER_EXT, A::SHADER_STORAGE_READ, L::UNDEFINED),
         MeshFragment => (
             S::MESH_SHADER_EXT | S::FRAGMENT_SHADER,
@@ -62,6 +65,11 @@ pub(super) fn scope(a: Access) -> (S, A, L) {
             L::UNDEFINED,
         ),
         Fragment => (S::FRAGMENT_SHADER, A::SHADER_STORAGE_READ, L::UNDEFINED),
+        FragmentSample => (
+            S::FRAGMENT_SHADER,
+            A::SHADER_SAMPLED_READ,
+            L::SHADER_READ_ONLY_OPTIMAL,
+        ),
         ComputeRead => (S::COMPUTE_SHADER, A::SHADER_STORAGE_READ, L::UNDEFINED),
         ComputeSample => (
             S::COMPUTE_SHADER,
@@ -69,6 +77,12 @@ pub(super) fn scope(a: Access) -> (S, A, L) {
             L::SHADER_READ_ONLY_OPTIMAL,
         ),
         ComputeWrite => (S::COMPUTE_SHADER, A::SHADER_STORAGE_WRITE, L::UNDEFINED),
+        ComputeImageWrite => (S::COMPUTE_SHADER, A::SHADER_STORAGE_WRITE, L::GENERAL),
+        ComputeImageReadWrite => (
+            S::COMPUTE_SHADER,
+            A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE,
+            L::GENERAL,
+        ),
         SdkImageRead => (S::ALL_COMMANDS, A::MEMORY_READ, L::GENERAL),
         SdkImageWrite => (S::ALL_COMMANDS, A::MEMORY_WRITE, L::GENERAL),
         ComputeWriteThenRead | ComputeReadWrite => (
@@ -139,6 +153,7 @@ pub(super) fn scope(a: Access) -> (S, A, L) {
 struct RecordContext<'a> {
     plan: &'a Plan,
     res: &'a [Physical],
+    storage_slots: &'a [u32],
     heap: &'a vk::BindHeapInfoEXT,
     pipes: &'a HashMap<(Shader, usize), Arc<Pipeline>>,
     image: Option<present::Acquired>,
@@ -251,6 +266,7 @@ impl Recorder {
             base_rank,
             query_pool,
             res,
+            storage_slots,
             heap,
             pipes,
             image,
@@ -268,6 +284,7 @@ impl Recorder {
         let cx = RecordContext {
             plan,
             res,
+            storage_slots,
             heap,
             pipes,
             image,
@@ -289,6 +306,7 @@ impl Recorder {
         let RecordContext {
             plan,
             res,
+            storage_slots,
             heap,
             pipes,
             image,
@@ -305,7 +323,9 @@ impl Recorder {
         let op = &plan.graph.passes[step.index].op;
         if let Some(p) = op.program() {
             let point = match p.shader {
-                Shader::Mesh(..) => vk::PipelineBindPoint::GRAPHICS,
+                Shader::Mesh(..) | Shader::TaskMesh(..) | Shader::VertexFragment(..) => {
+                    vk::PipelineBindPoint::GRAPHICS
+                }
                 Shader::RayTracing(..) | Shader::ClusterShadows(..) | Shader::ClusterRays(..) => {
                     vk::PipelineBindPoint::RAY_TRACING_KHR
                 }
@@ -316,7 +336,14 @@ impl Recorder {
             let mut data = p
                 .bindings
                 .iter()
-                .flat_map(|(r, _)| (r.0 as u32).to_ne_bytes())
+                .flat_map(|&(r, access)| {
+                    let slot = if access.is_storage_image() {
+                        storage_slots[r.0]
+                    } else {
+                        r.0 as u32
+                    };
+                    slot.to_ne_bytes()
+                })
                 .collect::<Vec<_>>();
             data.extend(&p.push);
             if let Op::TraceRays { tlas, .. } | Op::RayQuery { tlas, .. } = *op {
@@ -397,6 +424,12 @@ impl Recorder {
                 );
                 d.cmd_set_scissor(cmd, 0, &[rect]);
                 match count {
+                    DrawCount::Vertices {
+                        vertices,
+                        instances,
+                        first_vertex,
+                        first_instance,
+                    } => d.cmd_draw(cmd, vertices, instances, first_vertex, first_instance),
                     DrawCount::Mesh([x, y, z]) => d.cmd_draw_mesh_tasks_ext(cmd, x, y, z),
                     DrawCount::MeshIndirect { args, offset } => d.cmd_draw_mesh_tasks_indirect_ext(
                         cmd,

@@ -856,16 +856,30 @@ impl Image {
 
     pub fn create_info(desc: ImageDesc, usage: vk::ImageUsageFlags) -> vk::ImageCreateInfo {
         let (format, _) = Self::format_aspect(desc.format);
+        let (image_type, depth, flags) = match desc.dimension {
+            ImageViewDimension::D2 | ImageViewDimension::D2Array => {
+                (vk::ImageType::_2D, 1, vk::ImageCreateFlags::empty())
+            }
+            ImageViewDimension::D3 => (
+                vk::ImageType::_3D,
+                desc.depth.max(1),
+                vk::ImageCreateFlags::empty(),
+            ),
+            ImageViewDimension::Cube => {
+                (vk::ImageType::_2D, 1, vk::ImageCreateFlags::CUBE_COMPATIBLE)
+            }
+        };
         vk::ImageCreateInfo::builder()
-            .image_type(vk::ImageType::_2D)
+            .flags(flags)
+            .image_type(image_type)
             .format(format)
             .extent(vk::Extent3D {
                 width: desc.extent[0],
                 height: desc.extent[1],
-                depth: 1,
+                depth,
             })
-            .mip_levels(1)
-            .array_layers(1)
+            .mip_levels(desc.mip_levels.max(1))
+            .array_layers(desc.array_layers.max(1))
             .samples(vk::SampleCountFlags::_1)
             .usage(usage)
             .build()
@@ -925,10 +939,15 @@ impl Image {
             let raw = gpu.dev.create_image(&create, None)?;
             let range = vk::ImageSubresourceRange::builder()
                 .aspect_mask(aspect)
-                .level_count(1)
-                .layer_count(1)
+                .level_count(desc.mip_levels.max(1))
+                .layer_count(desc.array_layers.max(1))
                 .build();
-            let view_type = vk::ImageViewType::_2D;
+            let view_type = match desc.dimension {
+                ImageViewDimension::D2 => vk::ImageViewType::_2D,
+                ImageViewDimension::D2Array => vk::ImageViewType::_2D_ARRAY,
+                ImageViewDimension::D3 => vk::ImageViewType::_3D,
+                ImageViewDimension::Cube => vk::ImageViewType::CUBE,
+            };
             let (arena, alias_offset, backing, allocation) = match arena {
                 Some((arena, offset)) => {
                     let allocation = AllocationInfo {

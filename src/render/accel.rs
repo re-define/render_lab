@@ -286,8 +286,7 @@ pub(crate) fn native_scene(
                 cached
             } else {
                 let resident_faces = g
-                    .resident_inputs
-                    .contains(&surface.faces)
+                    .is_resident_input(surface.faces)
                     .then(|| match &g.resources[surface.faces.0].1 {
                         Storage::Buffer {
                             initial: Some(raw), ..
@@ -329,7 +328,7 @@ pub(crate) fn native_scene(
                 }),
             );
             if let Some(owner) = source.owner {
-                g.scratch_owners.insert(blas, owner);
+                g.set_scratch_owner(blas, owner);
             }
             pending_builds.push(crate::rdg::BlasBuild {
                 vertices: surface.vertices,

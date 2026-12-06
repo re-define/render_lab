@@ -1043,6 +1043,7 @@ impl ClusterLod {
             let post = &pair[1];
             post.order(g);
             if let Some(raster) = software {
+                raster.merge_post_depth(g, &t.targets);
                 raster.trace(g, &scene, post);
                 raster.finish(g, &t.targets, &scene, pair);
             } else {
@@ -1111,10 +1112,13 @@ impl Technique for ClusterLod {
             ),
             Shader::Mesh(spirv!("brick.mesh"), spirv!("brick.frag")),
             Shader::Compute(spirv!("brick_seed.comp")),
+            Shader::Compute(spirv!("brick_seed_merge.comp")),
             Shader::Compute(spirv!("brick_raster.comp")),
             Shader::Compute(spirv!("brick_raster_measure.comp")),
             Shader::Compute(spirv!("brick_resolve.comp")),
+            Shader::Compute(spirv!("brick_resolve_direct.comp")),
             Shader::Compute(spirv!("brick_resolve_job.comp")),
+            Shader::Compute(spirv!("brick_resolve_job_direct.comp")),
             Shader::Compute(spirv!("brick_compare.comp")),
             Shader::Compute(spirv!("plants.comp")),
             Shader::Compute(spirv!("plants_previous.comp")),

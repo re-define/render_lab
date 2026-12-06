@@ -803,7 +803,11 @@ mod tests {
                 "Tone-mapped BGRA pixels"
             );
             let history = plan.graph().passes[resolve].op.program().unwrap().bindings[4].0;
-            Ok((frame.key, frame.jitter, plan.graph().histories[&history]))
+            Ok((
+                frame.key,
+                frame.jitter,
+                plan.graph().history_key(history).unwrap(),
+            ))
         };
         let camera = Camera::default();
         let first = build(camera, [128, 80])?;
@@ -1024,8 +1028,7 @@ mod tests {
                     })
                     .unwrap();
                 graph.passes.truncate(index);
-                graph.resources.truncate(output.0);
-                graph.local_buffers.retain(|r| r.0 < output.0);
+                graph.truncate_resources(output.0);
                 let readback = graph.resource(
                     "NGX motion image readback",
                     crate::rdg::Storage::Buffer {
@@ -1126,13 +1129,21 @@ mod tests {
                 .unwrap()
         };
         let eval = pass("NVIDIA DLSS Quality");
+        let prepare = pass("Prepare DLSS color and motion");
         assert!(
-            pass("Prepare DLSS color and motion")
+            prepare
                 .parents
                 .contains(&pass("Resolve visibility motion").index)
         );
-        assert!(eval.parents.contains(&pass("Copy DLSS color image").index));
-        assert!(eval.parents.contains(&pass("Copy DLSS motion image").index));
+        // DLSS input images are written directly via STORAGE_IMAGE (no WritePixels staging copies).
+        assert!(eval.parents.contains(&prepare.index));
+        assert!(
+            !plan
+                .graph()
+                .passes
+                .iter()
+                .any(|p| matches!(p.op, crate::rdg::Op::WritePixels { .. }))
+        );
         assert!(
             pass("Copy DLSS output to frame color")
                 .parents

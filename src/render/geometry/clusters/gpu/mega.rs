@@ -234,7 +234,7 @@ pub(super) fn publish(
     );
     let versions = accel::buffer(g, "CLAS cache versions", count as usize * 32);
     let parameters = g.input("CLAS cache parameters", vec![0; 32]);
-    g.cluster_caches.insert(
+    g.set_cluster_cache(
         versions,
         crate::rdg::ClusterCache {
             output: clusters,

@@ -22,10 +22,8 @@ impl Graph {
                     | Op::Present(_)
                     | Op::Dlss(_)
             ) || plan.pass_uses[i].iter().any(|(r, access)| {
-                let root = *r;
-                access.writes()
-                    && (graph.histories.contains_key(&root)
-                        || graph.cluster_caches.contains_key(&root))
+                let meta = &graph.resource_meta[r.0];
+                access.writes() && (meta.history_key.is_some() || meta.cluster_cache.is_some())
             });
             if live[i] {
                 for &parent in &step.parents {
@@ -65,8 +63,10 @@ impl Graph {
             plan.pass_uses.retain(|_| *alive.next().unwrap());
             // Range descriptors refer to the construction order; the backend only needs the set of split resources.
             graph.subranges.remap_passes(&live, &remap);
+            compile::rebuild_barriers_and_usage(&mut plan);
         }
 
+        let graph = &mut plan.graph;
         let mut used = vec![false; graph.resources.len()];
         for pass in &plan.pass_uses {
             for &(r, _) in pass {
@@ -81,22 +81,38 @@ impl Graph {
                 }
             }
         }
-        for (version, cache) in &graph.cluster_caches {
-            if used[version.0] || used[cache.output.0] {
-                for r in [*version, cache.output, cache.parameters] {
+        for &version in &graph.index.cluster_caches {
+            if let Some(cache) = graph.resource_meta[version.0].cluster_cache.as_ref()
+                && (used[version.0] || used[cache.output.0])
+            {
+                for r in [version, cache.output, cache.parameters] {
                     used[r.0] = true;
                 }
             }
         }
-        for (table, refs) in graph.addresses.iter().rev() {
-            if used[table.0] {
+        for &table in graph.index.addresses.iter().rev() {
+            if used[table.0]
+                && let Some(refs) = graph.resource_meta[table.0].addresses.as_ref()
+            {
                 for e in &refs.entries {
                     used[e.resource.0] = true;
                 }
             }
         }
-        graph.addresses.retain(|r, _| used[r.0]);
-        graph.cluster_caches.retain(|r, _| used[r.0]);
+        graph.index.addresses.retain(|r| {
+            let keep = used[r.0];
+            if !keep {
+                graph.resource_meta[r.0].addresses = None;
+            }
+            keep
+        });
+        graph.index.cluster_caches.retain(|r| {
+            let keep = used[r.0];
+            if !keep {
+                graph.resource_meta[r.0].cluster_cache = None;
+            }
+            keep
+        });
         plan.unused.extend(
             used.iter()
                 .enumerate()
@@ -110,6 +126,7 @@ impl Graph {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     fn compute(graph: &mut Graph, label: &str, resource: Resource, access: Access) -> usize {
         graph.pass(
@@ -277,6 +294,72 @@ mod tests {
                 .unwrap()
                 .to_string()
                 .contains("uninitialized")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn culling_dead_image_reader_restores_layout_transition_for_live_reader() -> Result<()> {
+        let mut g = Graph::new([4, 4]);
+        let img = g.resource(
+            "img",
+            Storage::Image(ImageDesc::new([4, 4], ImageFormat::Rgba32Float)),
+        );
+        let dead_out = g.local_buffer("dead out", 64);
+        let live_out = g.local_buffer("live out", 64);
+        let upload = g.input("src", vec![0; 4 * 4 * 16]);
+        g.pass(
+            "upload",
+            Op::WritePixels {
+                buffer: upload,
+                image: img,
+            },
+        );
+        // Dead reader runs first and originally owned the CopyDst -> ComputeSample barrier.
+        g.pass(
+            "dead sample",
+            Op::Compute {
+                program: Dispatch {
+                    shader: Shader::Compute(&[]),
+                    bindings: vec![
+                        (img, Access::ComputeSample),
+                        (dead_out, Access::ComputeWrite),
+                    ],
+                    push: vec![],
+                },
+                groups: [1; 3],
+            },
+        );
+        // Live reader runs second and originally inherited the layout with zero barriers.
+        let live_sample = g.pass(
+            "live sample",
+            Op::Compute {
+                program: Dispatch {
+                    shader: Shader::Compute(&[]),
+                    bindings: vec![
+                        (img, Access::ComputeSample),
+                        (live_out, Access::ComputeWrite),
+                    ],
+                    push: vec![],
+                },
+                groups: [1; 3],
+            },
+        );
+        g.pass("export", Op::ExportBuffer(live_out));
+        let _ = live_sample;
+        let plan = g.compile_frame()?;
+        assert_eq!(plan.culled_passes, 1);
+        let live_step = plan
+            .steps
+            .iter()
+            .find(|s| plan.graph.passes[s.index].name == "live sample")
+            .expect("live sample survived");
+        assert!(
+            live_step
+                .barriers
+                .iter()
+                .any(|b| b.resource == img && b.to == Access::ComputeSample),
+            "live reader must receive CopyDst -> ComputeSample barrier after dead reader is culled"
         );
         Ok(())
     }

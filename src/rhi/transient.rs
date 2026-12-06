@@ -128,14 +128,22 @@ impl Reuse {
         let mut forbidden = BTreeSet::from([output]);
         forbidden.extend(
             plan.graph
+                .index
                 .addresses
-                .values()
+                .iter()
+                .filter_map(|r| plan.graph.resource_meta[r.0].addresses.as_ref())
                 .flat_map(|table| &table.entries)
                 .map(|e| e.resource),
         );
-        forbidden.extend(plan.graph.histories.keys().copied());
-        forbidden.extend(plan.graph.scratch_owners.keys().copied());
-        forbidden.extend(plan.graph.cluster_caches.keys().copied());
+        forbidden.extend(plan.graph.index.histories.iter().copied());
+        forbidden.extend(
+            plan.graph
+                .resource_meta
+                .iter()
+                .enumerate()
+                .filter_map(|(i, m)| m.scratch_owner.map(|_| Resource(i))),
+        );
+        forbidden.extend(plan.graph.index.cluster_caches.iter().copied());
         for pass in &plan.graph.passes {
             if let Op::UploadAtlas { image, .. } = pass.op {
                 forbidden.insert(image);
@@ -210,7 +218,7 @@ impl Reuse {
         for (start, r, bytes, first_access) in starts {
             let index = plan.steps[start].index;
             let q = physical_queue(plan.graph.passes[index].queue, queues);
-            let pool = &mut pools[usize::from(plan.graph.local_buffers.contains(&r))];
+            let pool = &mut pools[usize::from(plan.graph.resource_meta[r.0].flags.prefer_local)];
             let mut seen = clocks[index];
             seen[q] = start; // Resources touched by one pass overlap.
             // Best fit. Limit the search to the next size octave to preserve larger allocations.
@@ -276,6 +284,7 @@ impl Reuse {
                 first_access @ (Access::ColorClear
                 | Access::DepthClear
                 | Access::CopyDst
+                | Access::ComputeImageWrite
                 | Access::SdkImageWrite),
             )) = intervals[index].first
             else {
@@ -455,7 +464,7 @@ mod tests {
     #[test]
     fn scratch_has_a_private_allocation_and_requires_a_gpu_write() -> Result<()> {
         let mut plan = graph(Queue::Compute, false, false)?;
-        plan.commands.graph.scratch_owners.insert(Resource(0), 7);
+        plan.commands.graph.set_scratch_owner(Resource(0), 7);
         assert!(Reuse::plan(&mut plan, 1).groups.is_empty());
         let mut graph = Graph::new([1, 1]);
         let scratch = graph.scratch_buffer("test rays", 7, 64);
@@ -485,7 +494,7 @@ mod tests {
     #[test]
     fn persistent_cluster_version_table_cannot_back_a_temporary() -> Result<()> {
         let mut plan = graph(Queue::Compute, false, false)?;
-        plan.commands.graph.cluster_caches.insert(
+        plan.commands.graph.set_cluster_cache(
             Resource(0),
             ClusterCache {
                 output: Resource(2),
@@ -510,7 +519,7 @@ mod tests {
                 },
             );
             let out = frame.input("output", vec![0; 16]);
-            frame.cluster_caches.insert(
+            frame.set_cluster_cache(
                 versions,
                 ClusterCache {
                     output: out,

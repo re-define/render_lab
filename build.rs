@@ -89,6 +89,17 @@ fn main() {
             "compute",
             &["-DAPPEND_PROBE"],
         ),
+        target(
+            "storage_image_write.comp",
+            "tests/storage_image_probe.slang",
+            "compute",
+        ),
+        variant(
+            "storage_image_accum.comp",
+            "tests/storage_image_probe.slang",
+            "compute",
+            &["-DACCUMULATE"],
+        ),
         // Post-processing
         target("tone_map.comp", "post/tone_map.slang", "compute"),
         target("taa.comp", "post/taa.slang", "compute"),
@@ -355,6 +366,12 @@ fn main() {
             &[0, 1, 2, 3, 4, 5, 6, 7, 8],
         ),
         target("brick_seed.comp", "geometry/brick_seed.slang", "compute"),
+        variant(
+            "brick_seed_merge.comp",
+            "geometry/brick_seed.slang",
+            "compute",
+            &["-DMERGE"],
+        ),
         target(
             "brick_raster.comp",
             "geometry/brick_raster.slang",
@@ -381,10 +398,22 @@ fn main() {
             "geometry/brick_resolve.slang",
             "compute",
         ),
+        variant(
+            "brick_resolve_direct.comp",
+            "geometry/brick_resolve.slang",
+            "compute",
+            &["-DDIRECT_IMAGE"],
+        ),
         target(
             "brick_resolve_job.comp",
             "geometry/brick_resolve_job.slang",
             "compute",
+        ),
+        variant(
+            "brick_resolve_job_direct.comp",
+            "geometry/brick_resolve_job.slang",
+            "compute",
+            &["-DDIRECT_IMAGE"],
         ),
         target(
             "brick_compare.comp",

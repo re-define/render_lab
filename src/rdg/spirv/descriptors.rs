@@ -50,6 +50,7 @@ pub(super) enum Kind {
     StorageBuffer,
     Image {
         sampled: bool,
+        dim: u32,
         arrayed: bool,
         scalar: ScalarKind,
         format: u32,
@@ -72,7 +73,7 @@ impl Kind {
             }
             Some(SpvType::Image {
                 elem,
-                dim: 1,
+                dim: dim @ 1..=3,
                 arrayed,
                 multisampled: false,
                 sampled: sampled @ (1 | 2),
@@ -83,13 +84,14 @@ impl Kind {
                 };
                 Ok(Self::Image {
                     sampled: *sampled == 1,
+                    dim: *dim,
                     arrayed: *arrayed,
                     scalar: *kind,
                     format: *format,
                 })
             }
             _ => bail!(
-                "the descriptor heap accepts storage buffers, sampled 2D images and storage 2D images"
+                "the descriptor heap accepts storage buffers, sampled images (2D/2DArray/3D/Cube), and storage images"
             ),
         }
     }
@@ -111,8 +113,10 @@ impl Descriptor {
     ) -> Result<()> {
         use Access::*;
         let stage_matches = match model {
+            0 => matches!(access, Vertex),
+            5267 | 5364 => matches!(access, Task | Mesh | MeshFragment),
             5268 | 5365 => matches!(access, Mesh | MeshFragment),
-            4 => matches!(access, Fragment | MeshFragment),
+            4 => matches!(access, Fragment | MeshFragment | FragmentSample),
             5 => matches!(
                 access,
                 ComputeRead
@@ -120,6 +124,8 @@ impl Descriptor {
                     | ComputeWriteThenRead
                     | ComputeReadWrite
                     | ComputeSample
+                    | ComputeImageWrite
+                    | ComputeImageReadWrite
             ),
             _ => matches!(access, RayRead | RayWrite | RayReadWrite),
         };
@@ -130,7 +136,10 @@ impl Descriptor {
         let type_matches = match self.kind {
             Kind::StorageBuffer => matches!(
                 access,
-                Mesh | Fragment
+                Vertex
+                    | Task
+                    | Mesh
+                    | Fragment
                     | MeshFragment
                     | ComputeRead
                     | ComputeWrite
@@ -140,8 +149,12 @@ impl Descriptor {
                     | RayWrite
                     | RayReadWrite
             ),
-            Kind::Image { sampled: true, .. } => access == ComputeSample,
-            Kind::Image { sampled: false, .. } => false,
+            Kind::Image { sampled: true, .. } => {
+                matches!(access, ComputeSample | FragmentSample)
+            }
+            Kind::Image { sampled: false, .. } => {
+                matches!(access, ComputeImageWrite | ComputeImageReadWrite)
+            }
         };
         ensure!(
             type_matches,
@@ -167,6 +180,7 @@ impl Descriptor {
             ),
             Kind::Image {
                 sampled,
+                dim,
                 arrayed,
                 scalar,
                 format,
@@ -174,7 +188,21 @@ impl Descriptor {
                 let image = graph
                     .image_desc(resource)
                     .context("expected a graph image or image view")?;
-                ensure!(!arrayed, "shader array dimension does not match image view");
+                let dim_ok = match image.dimension {
+                    ImageViewDimension::D2 => dim == 1 && !arrayed,
+                    ImageViewDimension::D2Array => dim == 1 && arrayed,
+                    ImageViewDimension::D3 => dim == 2 && !arrayed,
+                    ImageViewDimension::Cube => dim == 3 && !arrayed,
+                };
+                ensure!(
+                    dim_ok,
+                    "shader image dimension (dim={dim}, arrayed={arrayed}) does not match graph image {:?}",
+                    image.dimension
+                );
+                ensure!(
+                    sampled || image.format != ImageFormat::Depth,
+                    "depth images cannot be bound as storage images"
+                );
                 let (image_scalar, image_format) = match image.format {
                     ImageFormat::Visibility => (ScalarKind::Unsigned, 35), // Rg32ui
                     ImageFormat::Depth => (ScalarKind::Float, 0),

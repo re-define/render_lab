@@ -149,7 +149,7 @@ impl MaterialPrograms {
             "duplicate or empty shading program name"
         );
         for spirv in std::iter::once(shader).chain(scene_lit) {
-            crate::rdg::validate_material_spirv(spirv)?;
+            validate_material_spirv(spirv)?;
         }
         let id = Shading::Custom(name.into());
         self.kernels.push(MaterialKernel {
@@ -183,4 +183,30 @@ pub(in crate::render) fn prewarm(shaders: &mut Vec<crate::rdg::Shader>) {
         Shader::Compute(spirv!("scatter.comp")),
         Shader::Compute(spirv!("classify.comp")),
     ]);
+}
+
+/// Validate the visibility-resolve material ABI (GLCompute, entry `main`, set 0 only,
+/// and binding 6 holding a linear `vec4<f32>[]` pixel output buffer).
+/// Kept in `render::material` rather than `rdg` so the render graph remains domain-agnostic.
+fn validate_material_spirv(bytes: &[u8]) -> Result<()> {
+    let stage = crate::rdg::reflect_spirv(bytes)?;
+    ensure!(
+        stage.execution_model == 5 && stage.entry_point == "main",
+        "material SPIR-V must be GLCompute with entry point main"
+    );
+    ensure!(
+        stage.runtime_array_layout(0, 6)
+            == Some(crate::rdg::RuntimeArrayLayout {
+                stride: 16,
+                components: 4,
+                scalar_bytes: 4,
+                scalar: crate::rdg::ScalarKind::Float,
+            }),
+        "material binding 6 must hold a linear RGBA32F pixel array"
+    );
+    ensure!(
+        stage.descriptor_sets().all(|set| set == 0),
+        "material SPIR-V must only use descriptor set 0"
+    );
+    Ok(())
 }

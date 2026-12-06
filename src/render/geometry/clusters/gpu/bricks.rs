@@ -62,6 +62,26 @@ impl SoftwareRaster {
         }
     }
 
+    pub fn merge_post_depth(
+        &self,
+        g: &mut FrameGraph,
+        t: &crate::render::visibility::VisibilityTargets,
+    ) {
+        let [w, h] = g.extent;
+        g.pass_in(
+            PassPhase::Raster,
+            "Merge post triangle depth into voxel winners",
+            Op::Compute {
+                program: compute(
+                    spirv!("brick_seed_merge.comp"),
+                    &[(t.depth, Access::ComputeSample), (self.winners, RW)],
+                    vec![],
+                ),
+                groups: [w.div_ceil(8), h.div_ceil(8), 1],
+            },
+        );
+    }
+
     pub fn trace(&self, g: &mut FrameGraph, scene: &ClusterScene, jobs: &BrickJobs) {
         let palette = scene.palette.expect("brick assets carry a plant skeleton");
         let mut bindings = vec![
@@ -110,50 +130,50 @@ impl SoftwareRaster {
         let [w, h] = g.extent;
         let pixels = w as usize * h as usize;
         let grid = [w.div_ceil(8), h.div_ceil(8), 1];
-        let ids = g.local_buffer("Resolved voxel visibility", pixels * 8);
         let depth = g.local_buffer("Resolved voxel depth", pixels * 4);
         let sample = Access::ComputeSample;
-        let resolve = if !self.job_hits {
-            compute(
-                spirv!("brick_resolve.comp"),
-                &[
-                    (t.ids, sample),
-                    (self.winners, R),
-                    (self.ranges, R),
-                    (scene.instances, R),
-                    (ids, W),
-                    (depth, W),
-                    (t.depth, sample),
-                ],
-                vec![],
-            )
-        } else {
-            compute(
-                spirv!("brick_resolve_job.comp"),
-                &[
-                    (scene.assets, R),
-                    (scene.instances, R),
-                    (scene.view, R),
-                    (jobs[0].items, R),
-                    (scene.palette.expect("brick assets have a palette"), R),
-                    (self.winners, R),
-                    (t.ids, sample),
-                    (t.depth, sample),
-                    (ids, W),
-                    (depth, W),
-                ],
-                vec![],
-            )
-        };
-        g.pass_in(
-            PassPhase::Raster,
-            "Final voxel brick visibility resolve",
-            Op::Compute {
-                program: resolve,
-                groups: grid,
-            },
-        );
         if let Some(metrics) = self.metrics {
+            let ids = g.local_buffer("Resolved voxel visibility", pixels * 8);
+            let resolve = if !self.job_hits {
+                compute(
+                    spirv!("brick_resolve.comp"),
+                    &[
+                        (t.ids, sample),
+                        (self.winners, R),
+                        (self.ranges, R),
+                        (scene.instances, R),
+                        (ids, W),
+                        (depth, W),
+                        (t.depth, sample),
+                    ],
+                    vec![],
+                )
+            } else {
+                compute(
+                    spirv!("brick_resolve_job.comp"),
+                    &[
+                        (scene.assets, R),
+                        (scene.instances, R),
+                        (scene.view, R),
+                        (jobs[0].items, R),
+                        (scene.palette.expect("brick assets have a palette"), R),
+                        (self.winners, R),
+                        (t.ids, sample),
+                        (t.depth, sample),
+                        (ids, W),
+                        (depth, W),
+                    ],
+                    vec![],
+                )
+            };
+            g.pass_in(
+                PassPhase::Raster,
+                "Final voxel brick visibility resolve",
+                Op::Compute {
+                    program: resolve,
+                    groups: grid,
+                },
+            );
             // Replay the identical combined list against the same opaque triangles.
             let before = g.local_buffer("Pre-brick visibility IDs", pixels * 8);
             g.pass(
@@ -193,13 +213,63 @@ impl SoftwareRaster {
                     labels: METRICS.to_vec(),
                 },
             );
+            for (name, buffer, image) in [
+                ("Final voxel brick visibility publish IDs", ids, t.ids),
+                ("Final voxel brick visibility publish depth", depth, t.depth),
+            ] {
+                g.pass_in(PassPhase::Raster, name, Op::WritePixels { buffer, image });
+            }
+            return;
         }
-        for (name, buffer, image) in [
-            ("Final voxel brick visibility publish IDs", ids, t.ids),
-            ("Final voxel brick visibility publish depth", depth, t.depth),
-        ] {
-            g.pass_in(PassPhase::Raster, name, Op::WritePixels { buffer, image });
-        }
+        // Fast path: write winning voxel IDs directly into the RG32UI visibility storage image,
+        // eliminating the 8 Bpp staging buffer and full-screen WritePixels ID copy.
+        let img_rw = Access::ComputeImageReadWrite;
+        let resolve = if !self.job_hits {
+            compute(
+                spirv!("brick_resolve_direct.comp"),
+                &[
+                    (t.ids, img_rw),
+                    (self.winners, R),
+                    (self.ranges, R),
+                    (scene.instances, R),
+                    (depth, W),
+                    (t.depth, sample),
+                ],
+                vec![],
+            )
+        } else {
+            compute(
+                spirv!("brick_resolve_job_direct.comp"),
+                &[
+                    (scene.assets, R),
+                    (scene.instances, R),
+                    (scene.view, R),
+                    (jobs[0].items, R),
+                    (scene.palette.expect("brick assets have a palette"), R),
+                    (self.winners, R),
+                    (t.ids, img_rw),
+                    (t.depth, sample),
+                    (depth, W),
+                ],
+                vec![],
+            )
+        };
+        g.pass_in(
+            PassPhase::Raster,
+            "Final voxel brick visibility resolve",
+            Op::Compute {
+                program: resolve,
+                groups: grid,
+            },
+        );
+        g.pass_in(
+            PassPhase::Raster,
+            "Final voxel brick visibility publish depth",
+            Op::WritePixels {
+                buffer: depth,
+                image: t.depth,
+            },
+        );
     }
 }
 

@@ -456,6 +456,7 @@ impl Backend {
         let query_pool = slot.prepare_queries(plan.steps.len())?;
         let recording_start = Instant::now();
         let dirs = &slot.resources;
+        let storage_slots = &slot.storage_slots;
         let heap = slot.heap.bind;
         let pipelines = &self.pipes;
         let recorders = &mut slot.recorders[..layout.chunks.len()];
@@ -478,6 +479,7 @@ impl Backend {
                     base_rank: range.start,
                     query_pool,
                     res: dirs,
+                    storage_slots,
                     heap: &heap,
                     pipes: pipelines,
                     image: acquired,

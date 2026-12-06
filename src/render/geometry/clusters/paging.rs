@@ -702,12 +702,15 @@ mod tests {
         let cold_frame = pool.begin_frame(&mut cold, &snap, std::slice::from_ref(&asset))?;
         assert!(cold.residency.roots.is_empty());
         let &(table, _) = cold_frame.asset_binding(&asset).unwrap();
-        assert_eq!(cold.addresses[&table][0].resource, cold_frame.placeholder);
+        assert_eq!(
+            cold.address_entries(table).unwrap()[0].resource,
+            cold_frame.placeholder
+        );
         pool.active.as_mut().unwrap().streamer.set_minimum(0, 1)?;
         let mut hot = FrameGraph::new([16, 16]);
         let hot_frame = pool.begin_frame(&mut hot, &snap, std::slice::from_ref(&asset))?;
         let &(table, _) = hot_frame.asset_binding(&asset).unwrap();
-        let page = &hot.addresses[&table][0];
+        let page = &hot.address_entries(table).unwrap()[0];
         assert!(hot.residency.roots.contains(&page.resource));
         assert_eq!(page.byte_offset, 16);
         Ok(())

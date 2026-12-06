@@ -62,7 +62,7 @@ pub struct Plan {
     pub(crate) culled_passes: usize,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ImageUsage {
     pub color_attachment: bool,
     pub sampled: bool,
@@ -70,6 +70,116 @@ pub(crate) struct ImageUsage {
     pub copy_destination: bool,
     pub storage: bool,
     pub descriptor_sampled: bool,
+    pub descriptor_storage: bool,
+}
+
+pub(super) fn collect_image_usage(
+    graph: &Graph,
+    pass_uses: &[Vec<(Resource, Access)>],
+) -> Vec<ImageUsage> {
+    let mut image_usage = vec![ImageUsage::default(); graph.resources.len()];
+    for uses in pass_uses {
+        for &(handle, a) in uses {
+            if graph.image_desc(handle).is_some() {
+                let u = &mut image_usage[handle.0];
+                u.descriptor_sampled |= a.is_sampled_image();
+                u.descriptor_storage |= a.is_storage_image();
+                u.sampled |= a.is_sampled_image() || a == Access::SdkImageRead;
+                u.copy_source |= a == Access::CopySrc;
+                u.color_attachment |= matches!(a, Access::ColorClear | Access::ColorLoad);
+                u.copy_destination |= matches!(a, Access::CopyDst | Access::SdkImageWrite);
+                u.storage |= a.is_storage_image() || a == Access::SdkImageWrite;
+            }
+        }
+    }
+    image_usage
+}
+
+/// Recompute per-step barriers, written flags, and image usage strictly over surviving passes
+/// after dead-pass liveness culling so culled passes leave zero phantom or dropped transitions.
+pub(super) fn rebuild_barriers_and_usage(plan: &mut Plan) {
+    let graph = &plan.graph;
+    plan.image_usage = collect_image_usage(graph, &plan.pass_uses);
+    let expanded = (!graph.subranges.split.is_empty())
+        .then(|| ranges::Expansion::build(graph, &plan.pass_uses));
+    let unpartitioned;
+    let (physical, track_uses) = match expanded.as_ref() {
+        Some(ranges) => (&ranges.physical, &ranges.uses),
+        None => {
+            unpartitioned = (0..graph.resources.len()).map(Resource).collect();
+            (&unpartitioned, &plan.pass_uses)
+        }
+    };
+    let mut reads_only = vec![true; physical.len()];
+    let mut written = vec![false; graph.resources.len()];
+    for &(r, access) in track_uses.iter().flatten() {
+        if access.writes() {
+            reads_only[r.0] = false;
+            written[physical[r.0].0] = true;
+        }
+    }
+    let mut history: Vec<AccessHistory> = (0..physical.len())
+        .map(|_| AccessHistory::default())
+        .collect();
+    for &r in &graph.index.histories {
+        history[r.0].uses = vec![(Access::CopyDst, None), (Access::ComputeWrite, None)];
+    }
+    for &versions in &graph.index.cluster_caches {
+        if let Some(cache) = graph.resource_meta[versions.0].cluster_cache.as_ref() {
+            history[versions.0].uses = vec![(Access::ComputeWrite, None)];
+            history[cache.output.0].uses = vec![
+                (Access::AccelerationWrite, None),
+                (Access::RayAcceleration, None),
+            ];
+        }
+    }
+    for (i, source) in physical.iter().enumerate().skip(graph.resources.len()) {
+        history[i].uses = history[source.0].uses.clone();
+    }
+    for (track, &resource) in physical.iter().enumerate() {
+        reads_only[track] &= history[track].uses.is_empty() && graph.image_desc(resource).is_none();
+    }
+    let mut layout_owner: Vec<Option<(Access, usize)>> = vec![None; physical.len()];
+    for step in &mut plan.steps {
+        let i = step.index;
+        let queue = graph.passes[i].queue;
+        let mut barriers = Vec::new();
+        for &(track, a) in &track_uses[i] {
+            if reads_only[track.0] {
+                continue;
+            }
+            let r = physical[track.0];
+            let image = graph.image_desc(r).is_some();
+            if image {
+                match layout_owner[track.0] {
+                    Some((access, owner)) if access == a && !a.writes() => {
+                        if graph.passes[owner].queue != queue && !step.parents.contains(&owner) {
+                            step.parents.push(owner);
+                        }
+                    }
+                    _ => layout_owner[track.0] = Some((a, i)),
+                }
+            }
+            if let Some(barrier) = history[track.0].dependency(r, a, queue, image) {
+                if !image
+                    && graph.split_buffer(r)
+                    && let Some(same) = barriers
+                        .iter_mut()
+                        .find(|b: &&mut Barrier| b.resource == r && b.to == a)
+                {
+                    for prior in barrier.from {
+                        if !same.from.contains(&prior) {
+                            same.from.push(prior);
+                        }
+                    }
+                } else {
+                    barriers.push(barrier);
+                }
+            }
+        }
+        step.barriers = barriers;
+    }
+    plan.written = written;
 }
 
 impl Plan {
@@ -97,27 +207,33 @@ impl Graph {
             "empty viewport"
         );
         ensure!(
-            self.histories
-                .values()
-                .copied()
+            self.index
+                .histories
+                .iter()
+                .filter_map(|r| self.resource_meta[r.0].history_key)
                 .collect::<BTreeSet<_>>()
                 .len()
-                == self.histories.len(),
+                == self.index.histories.len(),
             "a history key may be declared only once per graph"
         );
         ensure!(
-            self.local_buffers
+            self.resource_meta
                 .iter()
-                .all(|r| { matches!(self.resources.get(r.0), Some((_, Storage::Buffer { .. }))) }),
+                .enumerate()
+                .all(|(i, m)| !m.flags.prefer_local
+                    || matches!(self.resources.get(i), Some((_, Storage::Buffer { .. })))),
             "only buffers can request device-local placement"
         );
-        if !self.upload_targets.is_empty() {
+        if !self.index.upload_sources.is_empty() {
             let mut destinations = BTreeSet::new();
             for pass in &self.passes {
                 if let Op::CopyImportedBuffers { copies } = &pass.op {
                     for copy in copies {
                         ensure!(
-                            self.upload_targets.get(&copy.src) == Some(&copy.dst)
+                            self.resource_meta
+                                .get(copy.src.0)
+                                .and_then(|m| m.upload_target)
+                                == Some(copy.dst)
                                 && destinations.insert(copy.dst),
                             "imported buffer requires its unique declared copy"
                         );
@@ -125,9 +241,12 @@ impl Graph {
                 }
             }
             ensure!(
-                destinations.len() == self.upload_targets.len(),
+                destinations.len() == self.index.upload_sources.len(),
                 "missing imported buffer copy"
             );
+        }
+        for validator in &self.validators {
+            validator(&self)?;
         }
         let mut defined = self
             .resources
@@ -142,10 +261,18 @@ impl Graph {
                 )
             })
             .collect::<Vec<_>>();
-        for r in self.histories.keys().chain(self.cluster_caches.keys()) {
+        for &r in self
+            .index
+            .histories
+            .iter()
+            .chain(&self.index.cluster_caches)
+        {
             defined[r.0] = true;
         }
-        for refs in self.addresses.values() {
+        for &table in &self.index.addresses {
+            let Some(refs) = self.resource_meta[table.0].addresses.as_ref() else {
+                continue;
+            };
             for e in &refs.entries {
                 ensure!(
                     matches!(
@@ -167,7 +294,12 @@ impl Graph {
                 }
                 Storage::Image(desc) => {
                     ensure!(
-                        desc.extent.iter().all(|&d| d > 0),
+                        desc.extent.iter().all(|&d| d > 0)
+                            && desc.depth > 0
+                            && desc.mip_levels > 0
+                            && desc.array_layers > 0
+                            && (!matches!(desc.dimension, ImageViewDimension::Cube)
+                                || desc.array_layers >= 6),
                         "invalid image dimensions"
                     );
                 }
@@ -203,22 +335,7 @@ impl Graph {
             return Ok(plan);
         }
         let pass_uses = self.expanded_uses()?;
-        let mut image_usage = vec![ImageUsage::default(); self.resources.len()];
-        for uses in &pass_uses {
-            for &(handle, a) in uses {
-                if self.image_desc(handle).is_some() {
-                    image_usage[handle.0].descriptor_sampled |= a == Access::ComputeSample;
-                    image_usage[handle.0].sampled |=
-                        matches!(a, Access::ComputeSample | Access::SdkImageRead);
-                    image_usage[handle.0].copy_source |= a == Access::CopySrc;
-                    image_usage[handle.0].color_attachment |=
-                        matches!(a, Access::ColorClear | Access::ColorLoad);
-                    image_usage[handle.0].copy_destination |=
-                        matches!(a, Access::CopyDst | Access::SdkImageWrite);
-                    image_usage[handle.0].storage |= a == Access::SdkImageWrite;
-                }
-            }
-        }
+        let image_usage = collect_image_usage(&self, &pass_uses);
         let expanded =
             (!self.subranges.split.is_empty()).then(|| ranges::Expansion::build(&self, &pass_uses));
         let unpartitioned;
@@ -257,7 +374,7 @@ impl Graph {
                 visited[r.0] = i;
                 ensure!(s.permits(a), "incompatible access to {name}");
                 ensure!(
-                    !a.writes() || !self.tables.contains_key(&physical),
+                    !a.writes() || self.resource_meta[physical.0].table.is_none(),
                     "write to read-only scene table {name}"
                 );
                 ensure!(
@@ -304,16 +421,18 @@ impl Graph {
         let mut history: Vec<AccessHistory> = (0..physical.len())
             .map(|_| AccessHistory::default())
             .collect();
-        for r in self.histories.keys() {
+        for &r in &self.index.histories {
             history[r.0].uses = vec![(Access::CopyDst, None), (Access::ComputeWrite, None)];
         }
         // Each version table belongs to its retired frame-slot CLAS allocation.
-        for (versions, cache) in &self.cluster_caches {
-            history[versions.0].uses = vec![(Access::ComputeWrite, None)];
-            history[cache.output.0].uses = vec![
-                (Access::AccelerationWrite, None),
-                (Access::RayAcceleration, None),
-            ];
+        for &versions in &self.index.cluster_caches {
+            if let Some(cache) = self.resource_meta[versions.0].cluster_cache.as_ref() {
+                history[versions.0].uses = vec![(Access::ComputeWrite, None)];
+                history[cache.output.0].uses = vec![
+                    (Access::AccelerationWrite, None),
+                    (Access::RayAcceleration, None),
+                ];
+            }
         }
         for (i, source) in physical.iter().enumerate().skip(self.resources.len()) {
             history[i].uses = history[source.0].uses.clone();
@@ -416,7 +535,7 @@ impl Graph {
             written[physical[track].0] |= writer.is_some();
         }
         ensure!(
-            self.resident_inputs.iter().all(|r| !written[r.0]),
+            self.index.resident_inputs.iter().all(|r| !written[r.0]),
             "resident input may not be written by a pass"
         );
         let mut plan = Plan {

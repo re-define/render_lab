@@ -198,3 +198,118 @@ fn cross_slot_transient_heap_reduces_working_buffer_peak_over_dual_slot_dedicate
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Vulkan 1.4 mesh shaders and descriptor heaps"]
+fn storage_image_write_rmw_and_mixed_sampled_descriptor_slots_work_on_gpu() -> Result<()> {
+    let mut gpu = Backend::open()?;
+    let workers = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
+    let extent = [4u32, 4u32];
+    let pixels = (extent[0] * extent[1]) as usize;
+    let first_vals: Vec<[f32; 4]> = vec![[0.25, 0.5, 0.75, 1.0]; pixels];
+    let delta_vals: Vec<[f32; 4]> = vec![[0.125, 0.25, 0.125, 0.0]; pixels];
+
+    let mut graph = Graph::new(extent);
+    let img = graph.resource(
+        "storage + sampled rgba32f",
+        Storage::Image(ImageDesc::new(extent, ImageFormat::Rgba32Float)),
+    );
+    let src_a = graph.input("initial", bytemuck::cast_slice(&first_vals).to_vec());
+    let src_b = graph.input("delta", bytemuck::cast_slice(&delta_vals).to_vec());
+    let sampled_probe = graph.resource(
+        "sampled probe",
+        Storage::Buffer {
+            bytes: 64,
+            initial: None,
+        },
+    );
+    let output = graph.resource(
+        "image readback",
+        Storage::Buffer {
+            bytes: pixels * 16,
+            initial: None,
+        },
+    );
+
+    graph.pass(
+        "Write storage image",
+        Op::Compute {
+            program: Dispatch {
+                shader: Shader::Compute(include_bytes!(concat!(
+                    env!("OUT_DIR"),
+                    "/storage_image_write.comp.spv"
+                ))),
+                bindings: vec![
+                    (img, Access::ComputeImageWrite),
+                    (src_a, Access::ComputeRead),
+                ],
+                push: bytemuck::bytes_of(&extent).to_vec(),
+            },
+            groups: [1, 1, 1],
+        },
+    );
+    graph.pass(
+        "Accumulate storage image",
+        Op::Compute {
+            program: Dispatch {
+                shader: Shader::Compute(include_bytes!(concat!(
+                    env!("OUT_DIR"),
+                    "/storage_image_accum.comp.spv"
+                ))),
+                bindings: vec![
+                    (img, Access::ComputeImageReadWrite),
+                    (src_b, Access::ComputeRead),
+                ],
+                push: bytemuck::bytes_of(&extent).to_vec(),
+            },
+            groups: [1, 1, 1],
+        },
+    );
+    // Also bind the exact same image as a SAMPLED_IMAGE in the same frame,
+    // exercising FrameSlot::storage_slots auxiliary heap descriptors + GENERAL -> SHADER_READ_ONLY_OPTIMAL barrier.
+    graph.pass(
+        "Sample same image",
+        Op::Compute {
+            program: Dispatch {
+                shader: Shader::Compute(include_bytes!(concat!(
+                    env!("OUT_DIR"),
+                    "/atlas_sample_probe.comp.spv"
+                ))),
+                bindings: vec![
+                    (img, Access::ComputeSample),
+                    (sampled_probe, Access::ComputeWrite),
+                ],
+                push: vec![],
+            },
+            groups: [1, 1, 1],
+        },
+    );
+    graph.pass("Keep sample live", Op::HostRead(sampled_probe));
+    graph.pass(
+        "Readback image",
+        Op::ReadPixels {
+            image: img,
+            buffer: output,
+        },
+    );
+
+    let sub = FrameSubmission::from_graph(graph, FrameResidency::default(), output)?;
+    assert!(sub.image_usage[img.0].descriptor_storage);
+    assert!(sub.image_usage[img.0].descriptor_sampled);
+    let frame = gpu.execute(sub, &workers)?;
+    assert!(
+        gpu.slots[0].storage_slots[img.0] as usize >= gpu.slots[0].resources.len(),
+        "mixed storage+sampled image must receive an auxiliary storage descriptor slot"
+    );
+    let readback: &[[f32; 4]] = bytemuck::cast_slice(&frame.pixels);
+    for (idx, px) in readback.iter().enumerate() {
+        assert!(
+            (px[0] - 0.375).abs() < 1e-5
+                && (px[1] - 0.75).abs() < 1e-5
+                && (px[2] - 0.875).abs() < 1e-5
+                && (px[3] - 1.0).abs() < 1e-5,
+            "pixel {idx} mismatch: {px:?}"
+        );
+    }
+    Ok(())
+}

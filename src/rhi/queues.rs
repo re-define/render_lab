@@ -551,14 +551,14 @@ impl Timelines {
                     {
                         require(src, point, wait_stage(a));
                     }
-                    if let Some(key) = p.graph.histories.get(&r) {
-                        if let Some(prior) = previous.get(key) {
+                    if let Some(key) = p.graph.resource_meta[r.0].history_key {
+                        if let Some(prior) = previous.get(&key) {
                             for (src, &point) in prior.iter().enumerate() {
                                 require(src, point, wait_stage(a));
                             }
                         }
                         self.histories
-                            .entry(*key)
+                            .entry(key)
                             .or_insert_with(|| vec![0; g.queues.len()])[q] = value;
                     }
                 }

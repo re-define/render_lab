@@ -1,6 +1,9 @@
 //! Per-view reuse of dependency order and barriers. Frame data and operations stay in the graph.
 use super::*;
-use std::{collections::BTreeMap, mem::Discriminant};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    mem::Discriminant,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Order {
@@ -36,13 +39,13 @@ impl Compiler {
         )
     }
 
-    pub(super) fn lookup(&mut self, graph: &Graph) -> Option<&Template> {
+    pub(super) fn lookup(&mut self, graph: &Graph) -> Option<Arc<Template>> {
         let index = self.entries.iter().position(|entry| entry.matches(graph))?;
         if index != 0 {
             let entry = self.entries.remove(index)?;
             self.entries.push_front(entry);
         }
-        Some(&self.entries.front()?.template)
+        Some(self.entries.front()?.template.clone())
     }
 
     pub(super) fn describe_miss(&self, g: &Graph) -> Option<serde_json::Value> {
@@ -98,15 +101,19 @@ impl Compiler {
                 })
                 .map(|(_, p)| p.0.as_str()),
             "addresses" => g
+                .index
                 .addresses
                 .iter()
-                .find(|(k, v)| {
-                    prev.addresses.get(k).is_none_or(|a| {
+                .find(|&&r| {
+                    let Some(v) = g.resource_meta[r.0].addresses.as_ref() else {
+                        return false;
+                    };
+                    prev.addresses.get(&r).is_none_or(|a| {
                         a.follow_pointees != v.follow_pointees
                             || !a.iter().copied().eq(v.iter().map(|b| b.resource))
                     })
                 })
-                .map(|(r, _)| g.resources[r.0].0.as_str()),
+                .map(|r| g.resources[r.0].0.as_str()),
             _ => None,
         };
         Some(
@@ -129,7 +136,14 @@ impl Compiler {
                 .map(|s| s.parents.len() + s.barriers.len())
                 .sum::<usize>()
                 > 131072
-            || graph.addresses.values().map(|t| t.len()).sum::<usize>() > 65536
+            || graph
+                .index
+                .addresses
+                .iter()
+                .filter_map(|r| graph.resource_meta[r.0].addresses.as_ref())
+                .map(|t| t.len())
+                .sum::<usize>()
+                > 65536
         {
             return;
         }
@@ -157,35 +171,41 @@ impl Compiler {
                 .collect(),
             bindings: graph.passes.iter().map(|p| p.op.uses()).collect(),
             addresses: graph
+                .index
                 .addresses
                 .iter()
-                .map(|(&table, refs)| {
-                    (
+                .filter_map(|&table| {
+                    let refs = graph.resource_meta[table.0].addresses.as_ref()?;
+                    Some((
                         table,
                         AddressTable {
                             entries: refs.iter().map(|e| e.resource).collect(),
                             follow_pointees: refs.follow_pointees,
                         },
-                    )
+                    ))
                 })
                 .collect(),
-            children: graph.cluster_children.clone(),
+            children: graph.index.cluster_children.clone(),
             ranges: graph.subranges.clone(),
             range_sizes: graph.range_sizes().collect(),
-            histories: graph.histories.keys().copied().collect(),
+            histories: graph.index.histories.clone(),
             versions: graph
+                .index
                 .cluster_caches
                 .iter()
-                .map(|(&v, c)| (v, c.output))
+                .filter_map(|&v| {
+                    let c = graph.resource_meta[v.0].cluster_cache.as_ref()?;
+                    Some((v, c.output))
+                })
                 .collect(),
-            tables: graph.tables.keys().copied().collect(),
-            resident: graph.resident_inputs.clone(),
-            template: Template {
+            tables: graph.index.tables.clone(),
+            resident: graph.index.resident_inputs.clone(),
+            template: Arc::new(Template {
                 uses: plan.pass_uses.clone(),
                 steps: plan.steps.clone(),
                 written: plan.written.clone(),
                 images: plan.image_usage.clone(),
-            },
+            }),
         });
     }
 }
@@ -224,14 +244,14 @@ struct Entry {
     passes: Vec<(Queue, Discriminant<Op>, Vec<usize>)>,
     bindings: Vec<Vec<(Resource, Access)>>,
     addresses: BTreeMap<Resource, AddressTable<Resource>>,
-    children: BTreeMap<Resource, Resource>,
+    children: Vec<(Resource, Resource)>,
     ranges: ranges::Declarations,
     range_sizes: Vec<[usize; 2]>,
     histories: Vec<Resource>,
     versions: Vec<(Resource, Resource)>,
     tables: Vec<Resource>,
-    resident: BTreeSet<Resource>,
-    template: Template,
+    resident: Vec<Resource>,
+    template: Arc<Template>,
 }
 impl Entry {
     fn matches(&self, g: &Graph) -> bool {
@@ -256,14 +276,17 @@ impl Entry {
         if !self.range_sizes.iter().copied().eq(g.range_sizes()) {
             return Some("range sizes");
         }
-        if self.addresses.len() != g.addresses.len() {
+        if self.addresses.len() != g.index.addresses.len() {
             return Some("addresses");
         }
         if !self
             .addresses
             .iter()
-            .zip(&g.addresses)
-            .all(|((ka, va), (kb, vb))| {
+            .zip(&g.index.addresses)
+            .all(|((ka, va), kb)| {
+                let Some(vb) = g.resource_meta[kb.0].addresses.as_ref() else {
+                    return false;
+                };
                 ka == kb
                     && va.follow_pointees == vb.follow_pointees
                     && va.len() == vb.len()
@@ -272,23 +295,23 @@ impl Entry {
         {
             return Some("addresses");
         }
-        if self.children != g.cluster_children {
+        if self.children != g.index.cluster_children {
             return Some("cluster children");
         }
-        if self.resident != g.resident_inputs {
+        if self.resident != g.index.resident_inputs {
             return Some("resident inputs");
         }
-        if !self.histories.iter().eq(g.histories.keys()) {
+        if self.histories != g.index.histories {
             return Some("histories");
         }
-        if !self.tables.iter().eq(g.tables.keys()) {
+        if self.tables != g.index.tables {
             return Some("tables");
         }
-        if !self
-            .versions
+        if !self.versions.iter().copied().eq(g
+            .index
+            .cluster_caches
             .iter()
-            .copied()
-            .eq(g.cluster_caches.iter().map(|(&v, c)| (v, c.output)))
+            .filter_map(|&v| Some((v, g.resource_meta[v.0].cluster_cache.as_ref()?.output))))
         {
             return Some("cluster caches");
         }

@@ -115,15 +115,64 @@ impl ImageFormat {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ImageViewDimension {
+    #[default]
+    D2,
+    D2Array,
+    D3,
+    Cube,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ImageDesc {
     pub extent: [u32; 2],
     pub format: ImageFormat,
+    pub dimension: ImageViewDimension,
+    pub depth: u32,
+    pub mip_levels: u32,
+    pub array_layers: u32,
 }
 
 impl ImageDesc {
     pub const fn new(extent: [u32; 2], format: ImageFormat) -> Self {
-        Self { extent, format }
+        Self {
+            extent,
+            format,
+            dimension: ImageViewDimension::D2,
+            depth: 1,
+            mip_levels: 1,
+            array_layers: 1,
+        }
+    }
+
+    pub const fn with_mip_levels(mut self, mip_levels: u32) -> Self {
+        self.mip_levels = mip_levels;
+        self
+    }
+
+    pub const fn with_array_layers(mut self, array_layers: u32) -> Self {
+        self.array_layers = array_layers;
+        if array_layers > 1 && matches!(self.dimension, ImageViewDimension::D2) {
+            self.dimension = ImageViewDimension::D2Array;
+        }
+        self
+    }
+
+    pub const fn with_dimension(mut self, dimension: ImageViewDimension) -> Self {
+        self.dimension = dimension;
+        if matches!(dimension, ImageViewDimension::Cube) && self.array_layers < 6 {
+            self.array_layers = 6;
+        }
+        self
+    }
+
+    pub const fn with_depth(mut self, depth: u32) -> Self {
+        self.depth = depth;
+        if depth > 1 {
+            self.dimension = ImageViewDimension::D3;
+        }
+        self
     }
 }
 
@@ -140,15 +189,22 @@ impl Storage {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Access {
+    Vertex,
+    Task,
     Mesh,
     MeshFragment,
     Fragment,
+    FragmentSample,
     ComputeRead,
     ComputeSample,
     ComputeWrite,
     /// The dispatch initializes each location before it reads it. No prior contents are consumed.
     ComputeWriteThenRead,
     ComputeReadWrite,
+    /// Compute shader overwrites storage image texels without reading prior contents.
+    ComputeImageWrite,
+    /// Compute shader reads and/or partially updates storage image texels, preserving untouched pixels.
+    ComputeImageReadWrite,
     SdkImageRead,
     SdkImageWrite,
     Indirect,
@@ -178,6 +234,8 @@ impl Access {
             Self::ComputeWrite
                 | Self::ComputeWriteThenRead
                 | Self::ComputeReadWrite
+                | Self::ComputeImageWrite
+                | Self::ComputeImageReadWrite
                 | Self::SdkImageWrite
                 | Self::ColorClear
                 | Self::ColorLoad
@@ -195,6 +253,7 @@ impl Access {
             self,
             Self::ComputeWrite
                 | Self::ComputeWriteThenRead
+                | Self::ComputeImageWrite
                 | Self::SdkImageWrite
                 | Self::ColorClear
                 | Self::DepthClear
@@ -203,11 +262,87 @@ impl Access {
                 | Self::RayWrite
         )
     }
+
+    pub const fn is_storage_image(self) -> bool {
+        matches!(self, Self::ComputeImageWrite | Self::ComputeImageReadWrite)
+    }
+
+    pub const fn is_sampled_image(self) -> bool {
+        matches!(self, Self::ComputeSample | Self::FragmentSample)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PolygonMode {
+    #[default]
+    Fill,
+    Line,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CullMode {
+    #[default]
+    None,
+    Front,
+    Back,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BlendMode {
+    #[default]
+    Opaque,
+    AlphaBlend,
+    Additive,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CompareOp {
+    Never,
+    Less,
+    Equal,
+    LessOrEqual,
+    Greater,
+    NotEqual,
+    #[default]
+    GreaterOrEqual,
+    Always,
+}
+
+/// Declarative graphics pipeline state carried by `Op::Draw` passes so RHI can key
+/// pipelines by attachment formats, rasterization, depth, and blending rather than
+/// hardcoding visibility-buffer state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GraphicsPipelineDesc {
+    pub color_format: ImageFormat,
+    pub depth_format: Option<ImageFormat>,
+    pub polygon_mode: PolygonMode,
+    pub cull_mode: CullMode,
+    pub blend_mode: BlendMode,
+    pub depth_test: bool,
+    pub depth_write: bool,
+    pub depth_compare: CompareOp,
+}
+
+impl Default for GraphicsPipelineDesc {
+    fn default() -> Self {
+        Self {
+            color_format: ImageFormat::Visibility,
+            depth_format: Some(ImageFormat::Depth),
+            polygon_mode: PolygonMode::Fill,
+            cull_mode: CullMode::None,
+            blend_mode: BlendMode::Opaque,
+            depth_test: true,
+            depth_write: true,
+            depth_compare: CompareOp::GreaterOrEqual,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Shader {
     Compute(&'static [u8]),
+    VertexFragment(&'static [u8], &'static [u8]),
+    TaskMesh(&'static [u8], &'static [u8], &'static [u8]),
     Mesh(&'static [u8], &'static [u8]),
     ClusterShadows(&'static [u8], &'static [u8], &'static [u8]),
     /// Generation, miss, cluster coverage any-hit, and material closest-hit.
@@ -218,6 +353,13 @@ pub enum Shader {
 impl Shader {
     pub(crate) fn supports_clusters(self) -> bool {
         matches!(self, Self::ClusterShadows(..) | Self::ClusterRays(..))
+    }
+
+    pub const fn is_graphics(self) -> bool {
+        matches!(
+            self,
+            Self::VertexFragment(..) | Self::TaskMesh(..) | Self::Mesh(..)
+        )
     }
 }
 
@@ -231,8 +373,17 @@ pub struct Dispatch {
 
 #[derive(Clone, Copy, Debug)]
 pub enum DrawCount {
+    Vertices {
+        vertices: u32,
+        instances: u32,
+        first_vertex: u32,
+        first_instance: u32,
+    },
     Mesh([u32; 3]),
-    MeshIndirect { args: Resource, offset: u64 },
+    MeshIndirect {
+        args: Resource,
+        offset: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -561,9 +712,15 @@ pub struct Pass {
     pub phase: PassPhase,
     pub queue: Queue,
     pub name: String,
+    pub scope: Vec<String>,
+    pub pipeline_desc: Option<GraphicsPipelineDesc>,
     pub op: Op,
     pub after: Vec<usize>,
 }
+
+/// Custom validation hook invoked during `Graph::compile` so higher layers (e.g. `render`)
+/// can enforce domain-specific contracts without embedding them inside `rdg`.
+pub type GraphValidator = fn(&super::Graph) -> anyhow::Result<()>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Barrier {

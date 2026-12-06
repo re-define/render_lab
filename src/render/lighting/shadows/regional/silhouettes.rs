@@ -131,7 +131,7 @@ mod tests {
         let old = stream.bind(&mut old_frame, &prefix);
         let row = original[0] as usize * 4;
         let x = |frame: &FrameGraph, table: Resource| {
-            let page = frame.addresses[&table][row / 16384].resource;
+            let page = frame.address_entries(table).unwrap()[row / 16384].resource;
             let crate::rdg::Storage::Buffer {
                 initial: Some(bytes),
                 ..

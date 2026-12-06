@@ -9,6 +9,14 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
     hardwareDepth.GetDimensions(width, height);
     uint2 size = uint2(width, height);
     if (any(xy >= size)) return;
-    float depth = hardwareDepth.Load(int3(int2(xy), 0));
-    winners[xy.x + xy.y * size.x] = uint2(0u, asuint(depth));
+    uint pixel = xy.x + xy.y * size.x;
+    uint opaque = asuint(hardwareDepth.Load(int3(int2(xy), 0)));
+#ifdef MERGE
+    uint2 win = winners[pixel];
+    if (opaque > win.y) {
+        winners[pixel] = uint2(0u, opaque);
+    }
+#else
+    winners[pixel] = uint2(0u, opaque);
+#endif
 }

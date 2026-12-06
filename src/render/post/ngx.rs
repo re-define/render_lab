@@ -33,7 +33,7 @@ impl PostProcessAlgorithm for DlssPostAlgorithm {
         frame: &TemporalFrame,
         inputs: Inputs,
     ) -> Result<Output> {
-        use Access::{ComputeRead as R, ComputeWrite as W};
+        use Access::{ComputeImageWrite as IW, ComputeRead as R};
         let input_extent = graph.extent;
         let output_extent = graph.output_extent();
         let image = |g: &mut FrameGraph, name, format, extent| {
@@ -42,8 +42,6 @@ impl PostProcessAlgorithm for DlssPostAlgorithm {
         let buffer = |g: &mut FrameGraph, name, [width, height]: [u32; 2], stride| {
             g.local_buffer(name, width as usize * height as usize * stride)
         };
-        let packed = buffer(graph, "DLSS packed input color", input_extent, 16);
-        let vectors = buffer(graph, "DLSS motion vectors", input_extent, 4);
         let color = image(
             graph,
             "DLSS input color",
@@ -75,26 +73,12 @@ impl PostProcessAlgorithm for DlssPostAlgorithm {
                     bindings: vec![
                         (inputs.color, R),
                         (inputs.motion, R),
-                        (packed, W),
-                        (vectors, W),
+                        (color, IW),
+                        (motion, IW),
                     ],
                     push: bytemuck::bytes_of(&input_extent).to_vec(),
                 },
                 groups: groups(input_extent),
-            },
-        );
-        graph.pass(
-            "Copy DLSS color image",
-            Op::WritePixels {
-                buffer: packed,
-                image: color,
-            },
-        );
-        graph.pass(
-            "Copy DLSS motion image",
-            Op::WritePixels {
-                buffer: vectors,
-                image: motion,
             },
         );
         graph.pass_in(

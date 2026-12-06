@@ -14,15 +14,18 @@ pub use compile::Plan;
 pub use execution::*;
 use rows::Rows;
 pub(crate) use schedule_cache::Compiler;
-pub(crate) use spirv::validate_material_spirv;
+pub use spirv::{RuntimeArrayLayout, ScalarKind, StageReflection, reflect_spirv};
 pub use types::*;
 
 use anyhow::{Context, Result, ensure};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
 };
 
+static NEXT_GRAPH_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone)]
 pub(crate) struct ClusterCache {
     pub output: Resource,
     pub parameters: Resource,
@@ -42,32 +45,118 @@ impl<T> std::ops::Deref for AddressTable<T> {
         &self.entries
     }
 }
+
+/// Consolidated per-resource boolean placement and residency flags.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ResourceFlags {
+    pub prefer_local: bool,
+    pub resident_input: bool,
+    pub append_list: bool,
+    pub imported_buffer: bool,
+    pub extent_independent: bool,
+    pub is_asset_table: bool,
+    pub allow_table_growth: bool,
+}
+
+/// Unified per-resource metadata stored 1:1 with `Graph::resources` (replacing 14 scattered maps/sets).
+#[derive(Clone, Default)]
+pub struct ResourceMeta {
+    pub flags: ResourceFlags,
+    /// Optional explicit structural slot key for physical recycling independent of debug labels.
+    pub explicit_key: Option<u64>,
+    /// Persistent history key if this resource survives across frames.
+    pub history_key: Option<u64>,
+    /// Stable owner for matching scratch/work resources when graph layout shifts.
+    pub scratch_owner: Option<u64>,
+    /// Destination imported buffer if this resource is a transfer-only staging source.
+    pub upload_target: Option<Resource>,
+    /// Associated CLAS child for a cluster BLAS resource.
+    pub cluster_child: Option<Resource>,
+    pub(crate) table: Option<Rows>,
+    pub(crate) addresses: Option<AddressTable<AddressEntry>>,
+    pub(crate) cluster_cache: Option<ClusterCache>,
+}
+
+/// Compact sorted indices of special resource subsets so iteration is O(K) instead of O(N).
+#[derive(Default)]
+pub(crate) struct ResourceIndex {
+    pub histories: Vec<Resource>,
+    pub addresses: Vec<Resource>,
+    pub cluster_caches: Vec<Resource>,
+    pub cluster_children: Vec<(Resource, Resource)>,
+    pub tables: Vec<Resource>,
+    pub upload_sources: Vec<Resource>,
+    pub imported_buffers: Vec<Resource>,
+    pub resident_inputs: Vec<Resource>,
+}
+
+impl ResourceIndex {
+    fn insert_sorted(list: &mut Vec<Resource>, r: Resource) {
+        if let Err(pos) = list.binary_search(&r) {
+            list.insert(pos, r);
+        }
+    }
+
+    #[cfg(test)]
+    fn truncate(&mut self, len: usize) {
+        self.histories.retain(|r| r.0 < len);
+        self.addresses.retain(|r| r.0 < len);
+        self.cluster_caches.retain(|r| r.0 < len);
+        self.cluster_children
+            .retain(|(a, b)| a.0 < len && b.0 < len);
+        self.tables.retain(|r| r.0 < len);
+        self.upload_sources.retain(|r| r.0 < len);
+        self.imported_buffers.retain(|r| r.0 < len);
+        self.resident_inputs.retain(|r| r.0 < len);
+    }
+}
+
 pub struct Graph {
-    pub(crate) cluster_caches: BTreeMap<Resource, ClusterCache>,
-    cluster_children: BTreeMap<Resource, Resource>,
-    pub(crate) tables: BTreeMap<Resource, Rows>,
-    pub(crate) asset_tables: BTreeMap<Resource, bool>,
+    graph_id: u64,
     pub extent: [u32; 2],
     pub(crate) display_extent: Option<[u32; 2]>,
-    pub(crate) local_buffers: BTreeSet<Resource>,
-    /// Stable owner for matching work resources when a graph changes layout.
-    pub(crate) scratch_owners: BTreeMap<Resource, u64>,
-    /// Optional explicit structural slot keys for physical resource recycling independent of debug labels.
-    pub(crate) resource_keys: BTreeMap<Resource, u64>,
-    // Imported buffers can only be initialized from their designated transfer source.
-    imported_buffers: BTreeSet<Resource>,
-    upload_targets: BTreeMap<Resource, Resource>,
-    pub(crate) resident_inputs: BTreeSet<Resource>,
     pub resources: Vec<(String, Storage)>,
+    pub(crate) resource_meta: Vec<ResourceMeta>,
+    pub(crate) index: ResourceIndex,
     pub passes: Vec<Pass>,
-    pub(crate) addresses: BTreeMap<Resource, AddressTable<AddressEntry>>,
-    pub(crate) append_lists: BTreeSet<Resource>,
-    pub(crate) histories: BTreeMap<Resource, u64>,
-    extent_independent: BTreeSet<Resource>,
+    scope_stack: Vec<String>,
+    validators: Vec<GraphValidator>,
     subranges: ranges::Declarations,
 }
 
 impl Graph {
+    /// Monotonic identifier distinguishing this graph instance from any other built graph.
+    pub fn id(&self) -> u64 {
+        self.graph_id
+    }
+
+    /// Look up the unified metadata descriptor for `resource` in O(1).
+    pub fn resource_meta(&self, resource: Resource) -> Option<&ResourceMeta> {
+        self.resource_meta.get(resource.0)
+    }
+
+    /// Push a hierarchical debug/profiling scope onto the pass stack (e.g. an algorithm ID).
+    pub fn begin_scope(&mut self, scope: impl Into<String>) {
+        self.scope_stack.push(scope.into());
+    }
+
+    /// Pop the innermost hierarchical pass scope.
+    pub fn end_scope(&mut self) {
+        self.scope_stack.pop();
+    }
+
+    /// Register a domain-specific validation hook executed during `Graph::compile`.
+    pub fn add_validator(&mut self, validator: GraphValidator) {
+        self.validators.push(validator);
+    }
+
+    /// Attach explicit graphics pipeline state (formats, culling, blending, depth test) to a draw pass.
+    pub fn set_pass_pipeline(&mut self, pass: usize, desc: GraphicsPipelineDesc) {
+        if let Some(p) = self.passes.get_mut(pass) {
+            p.pipeline_desc = Some(desc);
+        }
+    }
+
     pub fn output_extent(&self) -> [u32; 2] {
         self.display_extent.unwrap_or(self.extent)
     }
@@ -78,39 +167,73 @@ impl Graph {
 
     pub fn new(extent: [u32; 2]) -> Self {
         Self {
+            graph_id: NEXT_GRAPH_ID.fetch_add(1, Ordering::Relaxed),
             extent,
-            cluster_children: Default::default(),
-            cluster_caches: Default::default(),
-            tables: Default::default(),
-            asset_tables: Default::default(),
             display_extent: None,
-            local_buffers: Default::default(),
-            scratch_owners: Default::default(),
-            resource_keys: Default::default(),
-            imported_buffers: Default::default(),
-            upload_targets: Default::default(),
-            resident_inputs: Default::default(),
             resources: vec![],
+            resource_meta: vec![],
+            index: Default::default(),
             passes: vec![],
-            histories: Default::default(),
-            extent_independent: Default::default(),
+            scope_stack: vec![],
+            validators: vec![],
             subranges: Default::default(),
-            append_lists: Default::default(),
-            addresses: Default::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn history_key(&self, resource: Resource) -> Option<u64> {
+        self.resource_meta.get(resource.0)?.history_key
+    }
+
+    pub(crate) fn is_resident_input(&self, resource: Resource) -> bool {
+        self.resource_meta
+            .get(resource.0)
+            .is_some_and(|m| m.flags.resident_input)
+    }
+
+    pub(crate) fn set_scratch_owner(&mut self, resource: Resource, owner: u64) {
+        if let Some(meta) = self.resource_meta.get_mut(resource.0) {
+            meta.scratch_owner = Some(owner);
+        }
+    }
+
+    pub(crate) fn set_cluster_cache(&mut self, resource: Resource, cache: ClusterCache) {
+        if let Some(meta) = self.resource_meta.get_mut(resource.0) {
+            meta.cluster_cache = Some(cache);
+            ResourceIndex::insert_sorted(&mut self.index.cluster_caches, resource);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn address_entries(&self, resource: Resource) -> Option<&[AddressEntry]> {
+        self.resource_meta.get(resource.0)?.addresses.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn table_rows(&self, resource: Resource) -> Option<&Rows> {
+        self.resource_meta.get(resource.0)?.table.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn truncate_resources(&mut self, len: usize) {
+        self.resources.truncate(len);
+        self.resource_meta.truncate(len);
+        self.index.truncate(len);
     }
 
     pub(crate) fn host_readable_buffer(&self, resource: Resource) -> bool {
         matches!(
             self.resources.get(resource.0),
             Some((_, Storage::Buffer { .. }))
-        ) && !self.imported_buffers.contains(&resource)
-            && !self.upload_targets.contains_key(&resource)
-            && !self.histories.contains_key(&resource)
-            && !self.resident_inputs.contains(&resource)
-            && !self.tables.contains_key(&resource)
-            && !self.cluster_caches.contains_key(&resource)
-            && !self.scratch_owners.contains_key(&resource)
+        ) && self.resource_meta.get(resource.0).is_some_and(|m| {
+            !m.flags.imported_buffer
+                && m.upload_target.is_none()
+                && m.history_key.is_none()
+                && !m.flags.resident_input
+                && m.table.is_none()
+                && m.cluster_cache.is_none()
+                && m.scratch_owner.is_none()
+        })
     }
 
     /// Each immutable page owns an independent GPU binding. An older submitted
@@ -132,7 +255,8 @@ impl Graph {
                 initial: Some(Arc::from([])),
             },
         );
-        self.tables.insert(r, rows.clone());
+        self.resource_meta[r.0].table = Some(rows.clone());
+        self.index.tables.push(r);
         self.prefer_local_buffer(r);
         r
     }
@@ -145,8 +269,11 @@ impl Graph {
                 initial: Some(Arc::from([])),
             },
         );
-        self.tables.insert(r, rows.clone());
-        self.asset_tables.insert(r, allow_growth);
+        let meta = &mut self.resource_meta[r.0];
+        meta.table = Some(rows.clone());
+        meta.flags.is_asset_table = true;
+        meta.flags.allow_table_growth = allow_growth;
+        self.index.tables.push(r);
         self.prefer_local_buffer(r);
         r
     }
@@ -154,13 +281,14 @@ impl Graph {
     pub fn resource(&mut self, name: &str, storage: Storage) -> Resource {
         let r = Resource(self.resources.len());
         self.resources.push((name.into(), storage));
+        self.resource_meta.push(ResourceMeta::default());
         r
     }
 
     /// Declare a logical resource with an explicit stable structural key for physical slot recycling.
     pub fn keyed_resource(&mut self, key: u64, name: &str, storage: Storage) -> Resource {
         let r = self.resource(name, storage);
-        self.resource_keys.insert(r, key);
+        self.resource_meta[r.0].explicit_key = Some(key);
         r
     }
 
@@ -172,7 +300,8 @@ impl Graph {
                 initial: Some(Arc::from([])),
             },
         );
-        self.imported_buffers.insert(r);
+        self.resource_meta[r.0].flags.imported_buffer = true;
+        self.index.imported_buffers.push(r);
         r
     }
 
@@ -184,7 +313,8 @@ impl Graph {
                 initial: Some(Arc::from([])),
             },
         );
-        self.upload_targets.insert(r, dst);
+        self.resource_meta[r.0].upload_target = Some(dst);
+        self.index.upload_sources.push(r);
         r
     }
 
@@ -230,18 +360,21 @@ impl Graph {
     /// Only the declared byte range is visible to shaders. The contents start undefined each frame.
     pub(crate) fn scratch_buffer(&mut self, name: &str, owner: u64, bytes: usize) -> Resource {
         let r = self.local_buffer(name, bytes.max(16));
-        self.scratch_owners.insert(r, owner);
+        self.resource_meta[r.0].scratch_owner = Some(owner);
         r
     }
 
     /// Prefer mapped device-local memory for buffers that receive many GPU accesses.
     pub(crate) fn prefer_local_buffer(&mut self, buffer: Resource) {
-        self.local_buffers.insert(buffer);
+        if let Some(meta) = self.resource_meta.get_mut(buffer.0) {
+            meta.flags.prefer_local = true;
+        }
     }
 
     pub(crate) fn resident_input(&mut self, name: &str, data: Arc<[u8]>) -> Resource {
         let resource = self.frame_input(name, data);
-        self.resident_inputs.insert(resource);
+        self.resource_meta[resource.0].flags.resident_input = true;
+        self.index.resident_inputs.push(resource);
         resource
     }
 
@@ -255,7 +388,7 @@ impl Graph {
                 initial: Some(vec![0; 16].into()),
             },
         );
-        self.append_lists.insert(r);
+        self.resource_meta[r.0].flags.append_list = true;
         r
     }
 
@@ -273,20 +406,22 @@ impl Graph {
             },
         );
         self.prefer_local_buffer(r);
-        self.addresses.insert(
-            r,
-            AddressTable {
-                entries: refs,
-                follow_pointees: true,
-            },
-        );
+        self.resource_meta[r.0].addresses = Some(AddressTable {
+            entries: refs,
+            follow_pointees: true,
+        });
+        self.index.addresses.push(r);
         r
     }
 
     /// This pass copies address values into native indirect records. Consumers declare the eventual accesses.
     pub(crate) fn build_addresses(&mut self, refs: Vec<Resource>) -> Resource {
         let table = self.address_table(refs);
-        self.addresses.get_mut(&table).unwrap().follow_pointees = false;
+        self.resource_meta[table.0]
+            .addresses
+            .as_mut()
+            .unwrap()
+            .follow_pointees = false;
         table
     }
 
@@ -314,16 +449,18 @@ impl Graph {
                         }
                         Ok(())
                     };
-                    if access == Access::RayAcceleration
-                        && let Some(&child) = self.cluster_children.get(&r)
-                    {
-                        append(child, access)?;
-                    }
-                    if let Some(refs) = self.addresses.get(&r)
-                        && refs.follow_pointees
-                    {
-                        for entry in &refs.entries {
-                            append(entry.resource, access)?;
+                    if let Some(meta) = self.resource_meta.get(r.0) {
+                        if access == Access::RayAcceleration
+                            && let Some(child) = meta.cluster_child
+                        {
+                            append(child, access)?;
+                        }
+                        if let Some(refs) = &meta.addresses
+                            && refs.follow_pointees
+                        {
+                            for entry in &refs.entries {
+                                append(entry.resource, access)?;
+                            }
                         }
                     }
                 }
@@ -338,12 +475,16 @@ impl Graph {
     /// Particle and geometry state survives viewport resolution changes.
     pub fn geometry_history(&mut self, name: &str, key: u64, bytes: usize) -> Resource {
         let r = self.history_buffer(name, key, bytes);
-        self.extent_independent.insert(r);
+        self.resource_meta[r.0].flags.extent_independent = true;
         r
     }
 
     pub(crate) fn history_extent(&self, r: Resource) -> [u32; 2] {
-        if self.extent_independent.contains(&r) {
+        if self
+            .resource_meta
+            .get(r.0)
+            .is_some_and(|m| m.flags.extent_independent)
+        {
             [0; 2]
         } else {
             self.extent
@@ -359,7 +500,8 @@ impl Graph {
             },
         );
         self.prefer_local_buffer(r);
-        self.histories.insert(r, key);
+        self.resource_meta[r.0].history_key = Some(key);
+        self.index.histories.push(r);
         r
     }
 
@@ -391,8 +533,23 @@ impl Graph {
         if let Op::BuildClusterBottom {
             output, clusters, ..
         } = op
+            && let Some(meta) = self.resource_meta.get_mut(output.0)
         {
-            self.cluster_children.insert(output, clusters);
+            meta.cluster_child = Some(clusters);
+            if let Some(existing) = self
+                .index
+                .cluster_children
+                .iter_mut()
+                .find(|(k, _)| *k == output)
+            {
+                existing.1 = clusters;
+            } else {
+                let pos = self
+                    .index
+                    .cluster_children
+                    .partition_point(|(k, _)| *k < output);
+                self.index.cluster_children.insert(pos, (output, clusters));
+            }
         }
         let queue = match &op {
             Op::Draw { .. } | Op::Present(..) | Op::ExportBuffer(_) | Op::Dlss(_) => {
@@ -413,6 +570,8 @@ impl Graph {
             phase,
             queue,
             name: name.into(),
+            scope: self.scope_stack.clone(),
+            pipeline_desc: None,
             op,
             after: vec![],
         });

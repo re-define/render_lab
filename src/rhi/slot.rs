@@ -53,6 +53,17 @@ fn shader_fingerprint(shader: Shader) -> u64 {
             hash_slice_ptr(m, &mut h);
             hash_slice_ptr(f, &mut h);
         }
+        Shader::VertexFragment(v, f) => {
+            6u8.hash(&mut h);
+            hash_slice_ptr(v, &mut h);
+            hash_slice_ptr(f, &mut h);
+        }
+        Shader::TaskMesh(t, m, f) => {
+            7u8.hash(&mut h);
+            hash_slice_ptr(t, &mut h);
+            hash_slice_ptr(m, &mut h);
+            hash_slice_ptr(f, &mut h);
+        }
         Shader::ClusterShadows(g, m, a) => {
             3u8.hash(&mut h);
             hash_slice_ptr(g, &mut h);
@@ -78,13 +89,16 @@ fn shader_fingerprint(shader: Shader) -> u64 {
 
 fn storage_kind(graph: &Graph, resource: Resource, storage: &Storage) -> StorageKind {
     match storage {
-        Storage::Buffer { .. } => StorageKind::Buffer {
-            prefer_local: graph.local_buffers.contains(&resource),
-            is_table: graph.tables.contains_key(&resource),
-            is_resident: graph.resident_inputs.contains(&resource),
-            is_address_table: graph.addresses.contains_key(&resource),
-            is_append_list: graph.append_lists.contains(&resource),
-        },
+        Storage::Buffer { .. } => {
+            let meta = &graph.resource_meta[resource.0];
+            StorageKind::Buffer {
+                prefer_local: meta.flags.prefer_local,
+                is_table: meta.table.is_some(),
+                is_resident: meta.flags.resident_input,
+                is_address_table: meta.addresses.is_some(),
+                is_append_list: meta.flags.append_list,
+            }
+        }
         Storage::Color => StorageKind::Color,
         Storage::Depth => StorageKind::Depth,
         Storage::Image(desc) => StorageKind::Image(desc.format),
@@ -268,16 +282,17 @@ fn compute_identities(graph: &Graph) -> Vec<ResourceIdentity> {
         .enumerate()
         .map(|(i, (_, storage))| {
             let r = Resource(i);
-            if let Some(&key) = graph.resource_keys.get(&r) {
+            let meta = &graph.resource_meta[i];
+            if let Some(key) = meta.explicit_key {
                 return ResourceIdentity::Explicit(key);
             }
-            if let Some(&key) = graph.histories.get(&r) {
+            if let Some(key) = meta.history_key {
                 return ResourceIdentity::History(key);
             }
-            if let Some(&owner) = graph.scratch_owners.get(&r) {
+            if let Some(owner) = meta.scratch_owner {
                 return ResourceIdentity::Scratch(owner);
             }
-            if let Some(cache) = graph.cluster_caches.get(&r) {
+            if let Some(cache) = meta.cluster_cache.as_ref() {
                 let mut h = DefaultHasher::new();
                 for src in &cache.sources {
                     (src.as_ptr() as usize, src.len()).hash(&mut h);
@@ -303,6 +318,10 @@ pub(super) struct FrameSlot {
     pub query_pool: vk::QueryPool,
     query_capacity: u32,
     pub resources: Vec<Physical>,
+    /// Heap descriptor index for `STORAGE_IMAGE` bindings of each resource.
+    /// Reuses `r.0` when an image is not also bound as `SAMPLED_IMAGE`, or allocates an
+    /// auxiliary slot at `resources.len() + k` when both descriptor types are needed.
+    pub storage_slots: Vec<u32>,
     pub image_arenas: Vec<Arc<device::ImageArena>>,
     pub address_scratch: Vec<u64>,
     layout: Vec<SlotKey>,
@@ -316,6 +335,7 @@ impl FrameSlot {
             query_pool: vk::QueryPool::null(),
             query_capacity: 0,
             resources: Vec::new(),
+            storage_slots: Vec::new(),
             image_arenas: Vec::new(),
             recorders: Vec::new(),
             address_scratch: Vec::new(),
@@ -352,13 +372,31 @@ impl FrameSlot {
 
     pub fn clear(&mut self) {
         self.resources.clear();
+        self.storage_slots.clear();
         self.image_arenas.clear();
         self.layout.clear();
         self.heap.clear();
     }
 
-    pub fn prepare_layout(&mut self, g: &Arc<Gpu>, graph: &Graph, index: usize) -> Result<()> {
-        if self.heap.slots.len() < graph.resources.len() {
+    pub fn prepare_layout(
+        &mut self,
+        g: &Arc<Gpu>,
+        graph: &Graph,
+        image_usage: &[ImageUsage],
+        index: usize,
+    ) -> Result<()> {
+        let mut next_aux = graph.resources.len();
+        self.storage_slots.clear();
+        self.storage_slots.reserve(graph.resources.len());
+        for (i, usage) in image_usage.iter().enumerate() {
+            if usage.descriptor_storage && usage.descriptor_sampled {
+                self.storage_slots.push(next_aux as u32);
+                next_aux += 1;
+            } else {
+                self.storage_slots.push(i as u32);
+            }
+        }
+        if self.heap.slots.len() < next_aux {
             // A descriptor heap reservation stays bound even after timeline retirement.
             // Release every recording, including passes absent from the new graph,
             // before the allocator can reuse the old heap's address for either self.
@@ -370,7 +408,7 @@ impl FrameSlot {
             }
             // Streaming changes the resource count near every upload. Grow in tiers so
             // adding one page does not replace the slot's hardware heap each time.
-            let needed = graph.resources.len();
+            let needed = next_aux;
             let capacity = needed.checked_next_power_of_two().unwrap_or(needed);
             self.heap = Heap::new(g, capacity, index).or_else(|err| {
                 if capacity == needed {

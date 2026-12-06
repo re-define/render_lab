@@ -113,7 +113,10 @@ fn release_and_bind(
 
 fn write_addresses(slot: &mut FrameSlot, graph: &Graph) -> Result<u64> {
     let mut dynamic_bytes = 0;
-    for cache in graph.cluster_caches.values() {
+    for &versions in &graph.index.cluster_caches {
+        let Some(cache) = graph.resource_meta[versions.0].cluster_cache.as_ref() else {
+            continue;
+        };
         let Physical::Clusters(owner) = &mut slot.resources[cache.output.0] else {
             unreachable!()
         };
@@ -127,7 +130,10 @@ fn write_addresses(slot: &mut FrameSlot, graph: &Graph) -> Result<u64> {
         })?;
         dynamic_bytes += 32;
     }
-    for (table, refs) in &graph.addresses {
+    for &table in &graph.index.addresses {
+        let Some(refs) = graph.resource_meta[table.0].addresses.as_ref() else {
+            continue;
+        };
         let addresses = &mut slot.address_scratch;
         addresses.clear();
         addresses.extend(
@@ -154,7 +160,7 @@ fn resident_source(plan: &FrameSubmission, r: Resource) -> Option<&Arc<[u8]>> {
     let graph = &plan.graph;
     match &graph.resources[r.0].1 {
         Storage::Buffer { initial, .. }
-            if graph.resident_inputs.contains(&r) && !plan.written[r.0] =>
+            if graph.resource_meta[r.0].flags.resident_input && !plan.written[r.0] =>
         {
             initial.as_ref()
         }
@@ -186,8 +192,10 @@ fn resource_requirements<'a>(
     );
     let mut requirements = vec![ResourceRequirements::default(); graph.resources.len()];
     let mut needs_acceleration = false;
-    for cache in graph.cluster_caches.values() {
-        requirements[cache.parameters.0].host_read = true;
+    for &versions in &graph.index.cluster_caches {
+        if let Some(cache) = graph.resource_meta[versions.0].cluster_cache.as_ref() {
+            requirements[cache.parameters.0].host_read = true;
+        }
     }
     for pass in &graph.passes {
         match &pass.op {
@@ -271,8 +279,9 @@ impl UploadBytes {
     ) -> Result<()> {
         let graph = &plan.graph;
         let i = resource.0;
+        let meta = &graph.resource_meta[i];
         let s = &graph.resources[i].1;
-        if let Some(table) = graph.tables.get(&resource) {
+        if let Some(table) = meta.table.as_ref() {
             ensure!(!plan.written[i], "snapshot table is immutable");
             if !b.table.as_ref().is_some_and(|t| t.identical(table)) {
                 let old = b.table.take();
@@ -299,11 +308,11 @@ impl UploadBytes {
             initial: Some(data),
             bytes,
         } = s
-            && !graph.addresses.contains_key(&resource)
+            && meta.addresses.is_none()
         {
             b.table = None;
             let source = Arc::downgrade(data);
-            let initialized = if graph.append_lists.contains(&resource) {
+            let initialized = if meta.flags.append_list {
                 data.len()
             } else {
                 *bytes
@@ -355,9 +364,10 @@ impl PhysicalRequest<'_> {
     }
 
     fn exact_size(&self) -> bool {
+        let meta = &self.plan.graph.resource_meta[self.resource.0];
         self.resource == self.plan.output
-            || self.plan.graph.histories.contains_key(&self.resource)
-            || self.plan.graph.cluster_caches.contains_key(&self.resource)
+            || meta.history_key.is_some()
+            || meta.cluster_cache.is_some()
     }
 
     fn matches(&self, entry: &Physical, timing: &mut Option<&mut BufferPreparation>) -> bool {
@@ -468,14 +478,15 @@ impl Backend {
         let graph = &plan.graph;
         let slot = &mut self.slots[index];
         let requirements = resource_requirements(g, plan)?;
-        slot.prepare_layout(g, graph, index)?;
+        slot.prepare_layout(g, graph, &plan.image_usage, index)?;
         self.paged_assets
             .retain(|_, entry| entry.strong_count() > 0);
         self.resident
             .retain(|_, resource| resource.owner.is_alive());
         let frame_now = self.submitted_frames;
-        for (&r, &key) in &graph.histories {
-            if let Storage::Buffer { bytes, .. } = graph.resources[r.0].1
+        for &r in &graph.index.histories {
+            if let Some(key) = graph.resource_meta[r.0].history_key
+                && let Storage::Buffer { bytes, .. } = graph.resources[r.0].1
                 && let Some(entry) = self
                     .histories
                     .get_mut(&(key, bytes, graph.history_extent(r)))
@@ -484,10 +495,10 @@ impl Backend {
             }
         }
         self.histories.retain(|(key, _, extent), entry| {
-            let active = graph
-                .histories
-                .iter()
-                .any(|(&r, &current)| current == *key && *extent == graph.history_extent(r));
+            let active = graph.index.histories.iter().any(|&r| {
+                graph.resource_meta[r.0].history_key == Some(*key)
+                    && *extent == graph.history_extent(r)
+            });
             active || frame_now.saturating_sub(entry.last_used_frame) <= HISTORY_GRACE_FRAMES
         });
         self.timelines
@@ -534,9 +545,14 @@ impl Backend {
                 }
             }
             let resource = Resource(i);
+            let meta = &graph.resource_meta[i];
+            let storage_slot = slot.storage_slots[i] as usize;
             if plan.unused.contains(&resource) {
                 slot.resources[i] = Physical::Vacant;
                 slot.heap.slots[i] = None;
+                if storage_slot != i {
+                    slot.heap.slots[storage_slot] = None;
+                }
                 continue;
             }
             let tag = Purpose {
@@ -546,21 +562,21 @@ impl Backend {
                 } else {
                     Class::Transient
                 },
-                owner: graph.scratch_owners.get(&resource).copied(),
+                owner: meta.scratch_owner,
                 slot: Some(index),
             };
-            let prefer_local = graph.local_buffers.contains(&resource);
+            let prefer_local = meta.flags.prefer_local;
             // Trace transient buffers only. The generic per-name timer above includes all assets.
             let mut timing = None;
             if detailed
                 && let Storage::Buffer { bytes, .. } = s
                 && *bytes >= 1 << 20
-                && !graph.resident_inputs.contains(&resource)
-                && !graph.histories.contains_key(&resource)
-                && !graph.cluster_caches.contains_key(&resource)
+                && !meta.flags.resident_input
+                && meta.history_key.is_none()
+                && meta.cluster_cache.is_none()
                 && !plan.residency.upload_sources.contains_key(&resource)
                 && !plan.residency.physical_pages.contains_key(&resource)
-                && !graph.asset_tables.contains_key(&resource)
+                && !meta.flags.is_asset_table
             {
                 let sample = buffers.entry(name).or_default();
                 sample.requests += 1;
@@ -650,18 +666,18 @@ impl Backend {
             }
             let leader = reuse.groups.get(&resource).copied().unwrap_or(resource);
             if let Storage::Buffer { bytes, initial } = s
-                && (initial.is_none() || graph.append_lists.contains(&resource))
+                && (initial.is_none() || meta.flags.append_list)
                 && prefer_local
                 && let Storage::Buffer {
                     bytes: capacity, ..
                 } = graph.resources[leader.0].1
-                && (capacity >= 256 << 10 || graph.scratch_owners.contains_key(&resource))
+                && (capacity >= 256 << 10 || meta.scratch_owner.is_some())
                 && resource != plan.output
                 && !requirements[i].host_read
-                && !graph.histories.contains_key(&resource)
-                && !graph.tables.contains_key(&resource)
-                && !graph.addresses.contains_key(&resource)
-                && !graph.cluster_caches.contains_key(&resource)
+                && meta.history_key.is_none()
+                && meta.table.is_none()
+                && meta.addresses.is_none()
+                && meta.cluster_cache.is_none()
             {
                 let range = match ranges.entry(leader) {
                     std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
@@ -685,7 +701,7 @@ impl Backend {
                 slot.resources[i] = Physical::Range(range.clone());
                 continue;
             }
-            let shared = if let Some(cache) = graph.cluster_caches.get(&resource) {
+            let shared = if let Some(cache) = meta.cluster_cache.as_ref() {
                 let Physical::Clusters(owner) = &slot.resources[cache.output.0] else {
                     anyhow::bail!("CLAS version table requires its preceding triangle allocation")
                 };
@@ -695,7 +711,7 @@ impl Backend {
                         .clone()
                         .context("missing CLAS version table")?,
                 )
-            } else if let Some(&key) = graph.histories.get(&resource) {
+            } else if let Some(key) = meta.history_key {
                 let Storage::Buffer { bytes, .. } = *s else {
                     unreachable!()
                 };
@@ -784,8 +800,9 @@ impl Backend {
                     }
                 };
                 Some(buffer.clone())
-            } else if let Some(&allow_growth) = graph.asset_tables.get(&resource) {
-                let table = &graph.tables[&resource];
+            } else if meta.flags.is_asset_table {
+                let allow_growth = meta.flags.allow_table_growth;
+                let table = meta.table.as_ref().unwrap();
                 let key = (table.version(), usage.bits());
                 if let Some(buffer) = self.paged_assets.get(&key).and_then(Weak::upgrade) {
                     Some(buffer)
@@ -827,7 +844,7 @@ impl Backend {
                     self.paged_assets.insert(key, Arc::downgrade(&b));
                     Some(b)
                 }
-            } else if graph.resident_inputs.contains(&resource) {
+            } else if meta.flags.resident_input {
                 let Storage::Buffer {
                     bytes,
                     initial: Some(source),
@@ -903,6 +920,9 @@ impl Backend {
             };
             if !physical.matches(&slot.resources[i], &mut timing) {
                 slot.heap.slots[i] = None;
+                if storage_slot != i {
+                    slot.heap.slots[storage_slot] = None;
+                }
                 // Destroy any prior aliased VkImage before creating a replacement on the arena.
                 release_and_bind(&mut timing, &mut slot.resources[i], Physical::Vacant);
                 let item = profiled(
@@ -928,10 +948,13 @@ impl Backend {
                 b.use_bytes(*bytes as u64);
                 write_buffer_binding(&mut timing, &mut slot.heap, i, b, *bytes as u64);
             }
-            if let Physical::Image(image, ..) = &slot.resources[i]
-                && plan.image_usage[i].descriptor_sampled
-            {
-                slot.heap.write_image(i, image, false);
+            if let Physical::Image(image, ..) = &slot.resources[i] {
+                if plan.image_usage[i].descriptor_sampled {
+                    slot.heap.write_image(i, image, false);
+                }
+                if plan.image_usage[i].descriptor_storage {
+                    slot.heap.write_image(storage_slot, image, true);
+                }
             }
         }
         slot.heap.flush(g)?;

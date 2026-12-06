@@ -488,10 +488,9 @@ impl Backend {
             .filter(|r| !plan.unused.contains(r))
         {
             let atlas = slot.resources[r.0].buffer();
-            memory.atlas_buffer_bytes = plan
-                .graph
-                .tables
-                .get(&r)
+            memory.atlas_buffer_bytes = plan.graph.resource_meta[r.0]
+                .table
+                .as_ref()
                 .map_or(atlas.size, |t| t.bytes() as u64);
             memory.atlas = Some(atlas.allocation.clone());
         }

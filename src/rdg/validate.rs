@@ -1,6 +1,6 @@
 //! Validate per-pass resource contracts before scheduling or Vulkan recording.
 use super::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 impl Graph {
     pub(super) fn validate_pass(
@@ -14,25 +14,41 @@ impl Graph {
             ensure!(
                 matches!(
                     (&p.op, d.shader),
-                    (Op::Draw { .. }, Shader::Mesh(..))
-                        | (
-                            Op::Compute { .. } | Op::ComputeIndirect { .. } | Op::RayQuery { .. },
-                            Shader::Compute(_)
-                        )
-                        | (
-                            Op::TraceRays { .. },
-                            Shader::RayTracing(..)
-                                | Shader::ClusterShadows(..)
-                                | Shader::ClusterRays(..)
-                        )
+                    (
+                        Op::Draw {
+                            count: DrawCount::Vertices { .. },
+                            ..
+                        },
+                        Shader::VertexFragment(..)
+                    ) | (
+                        Op::Draw {
+                            count: DrawCount::Mesh(..) | DrawCount::MeshIndirect { .. },
+                            ..
+                        },
+                        Shader::Mesh(..) | Shader::TaskMesh(..)
+                    ) | (
+                        Op::Compute { .. } | Op::ComputeIndirect { .. } | Op::RayQuery { .. },
+                        Shader::Compute(_)
+                    ) | (
+                        Op::TraceRays { .. },
+                        Shader::RayTracing(..)
+                            | Shader::ClusterShadows(..)
+                            | Shader::ClusterRays(..)
+                    )
                 ),
                 "shader kind differs from pass"
             );
             ensure!(
                 d.bindings.iter().all(|(_, a)| match p.op {
-                    Op::Draw { .. } => {
-                        matches!(a, Access::Mesh | Access::MeshFragment | Access::Fragment)
-                    }
+                    Op::Draw { .. } => matches!(
+                        a,
+                        Access::Vertex
+                            | Access::Task
+                            | Access::Mesh
+                            | Access::MeshFragment
+                            | Access::Fragment
+                            | Access::FragmentSample
+                    ),
                     Op::TraceRays { .. } =>
                         matches!(a, Access::RayRead | Access::RayWrite | Access::RayReadWrite),
                     _ => matches!(
@@ -42,6 +58,8 @@ impl Graph {
                             | Access::ComputeWrite
                             | Access::ComputeWriteThenRead
                             | Access::ComputeReadWrite
+                            | Access::ComputeImageWrite
+                            | Access::ComputeImageReadWrite
                     ),
                 }),
                 "invalid shader binding access"
@@ -59,17 +77,18 @@ impl Graph {
             _ => None,
         };
         let fits = |r: Resource, bytes: u64| matches!(self.resources.get(r.0),Some((_,Storage::Buffer{bytes:size,..})) if *size as u64>=bytes);
-        if !self.imported_buffers.is_empty() || !self.upload_targets.is_empty() {
+        if !self.index.imported_buffers.is_empty() || !self.index.upload_sources.is_empty() {
             for &(r, a) in uses {
+                let meta = self.resource_meta.get(r.0);
                 ensure!(
                     !a.writes()
-                        || !self.imported_buffers.contains(&r)
+                        || !meta.is_some_and(|m| m.flags.imported_buffer)
                         || matches!(&p.op, Op::CopyImportedBuffers { copies } if copies.iter().any(|c| c.dst == r)),
                     "stream pages are immutable after upload"
                 );
                 ensure!(
-                    self.upload_targets.is_empty()
-                        || !self.upload_targets.contains_key(&r)
+                    self.index.upload_sources.is_empty()
+                        || meta.is_none_or(|m| m.upload_target.is_none())
                         || matches!(&p.op, Op::CopyImportedBuffers { copies } if copies.iter().any(|c| c.src == r)),
                     "page staging is transfer-only"
                 );
@@ -113,8 +132,15 @@ impl Graph {
                     ensure!(
                         copy.bytes > 0
                             && copy.bytes.is_multiple_of(4)
-                            && self.upload_targets.get(&copy.src) == Some(&copy.dst)
-                            && self.imported_buffers.contains(&copy.dst)
+                            && self
+                                .resource_meta
+                                .get(copy.src.0)
+                                .and_then(|m| m.upload_target)
+                                == Some(copy.dst)
+                            && self
+                                .resource_meta
+                                .get(copy.dst.0)
+                                .is_some_and(|m| m.flags.imported_buffer)
                             && matches!(
                                 self.resources.get(copy.src.0),
                                 Some((_, Storage::Buffer { bytes: size, .. })) if *size == copy.bytes
@@ -285,7 +311,7 @@ impl Graph {
             );
         }
         if let Op::Draw {
-            program: _,
+            ref program,
             color,
             depth,
             ..
@@ -296,10 +322,32 @@ impl Graph {
             ensure!(
                 color.extent == depth.extent
                     && color.extent.iter().all(|&n| n > 0)
-                    && color.format == ImageFormat::Visibility
+                    && color.format != ImageFormat::Depth
                     && depth.format == ImageFormat::Depth,
                 "incompatible draw attachments"
             );
+            if let Some(desc) = p.pipeline_desc {
+                ensure!(
+                    desc.color_format == color.format
+                        && desc.depth_format.is_none_or(|f| f == depth.format),
+                    "graphics pipeline description disagrees with draw attachment formats"
+                );
+            }
+            if let Some(output_kind) = super::spirv::fragment_color_output(program.shader)? {
+                let expected = match color.format {
+                    ImageFormat::Visibility => ScalarKind::Unsigned,
+                    ImageFormat::Rgba8 | ImageFormat::Rgba32Float | ImageFormat::Rg16Float => {
+                        ScalarKind::Float
+                    }
+                    ImageFormat::Depth => unreachable!(),
+                };
+                ensure!(
+                    output_kind == expected,
+                    "fragment location 0 scalar kind {:?} does not match color attachment {:?}",
+                    output_kind,
+                    color.format
+                );
+            }
         }
         if let Op::Present(r) | Op::ExportBuffer(r) = p.op {
             ensure!(
@@ -346,6 +394,9 @@ impl Storage {
                     | Access::CopySrc
                     | Access::CopyDst
                     | Access::ComputeSample
+                    | Access::FragmentSample
+                    | Access::ComputeImageWrite
+                    | Access::ComputeImageReadWrite
                     | Access::SdkImageRead
             ),
             Storage::Depth
@@ -359,18 +410,20 @@ impl Storage {
                     | Access::CopySrc
                     | Access::CopyDst
                     | Access::ComputeSample
+                    | Access::FragmentSample
                     | Access::SdkImageRead
             ),
-            Storage::Image(ImageDesc {
-                format: ImageFormat::Rgba8 | ImageFormat::Rgba32Float,
-                ..
-            }) if matches!(a, Access::ColorClear | Access::ColorLoad) => true,
             Storage::Image(ImageDesc {
                 format: ImageFormat::Rgba8 | ImageFormat::Rgba32Float | ImageFormat::Rg16Float,
                 ..
             }) => matches!(
                 a,
-                Access::ComputeSample
+                Access::ColorClear
+                    | Access::ColorLoad
+                    | Access::ComputeSample
+                    | Access::FragmentSample
+                    | Access::ComputeImageWrite
+                    | Access::ComputeImageReadWrite
                     | Access::SdkImageRead
                     | Access::SdkImageWrite
                     | Access::CopySrc
@@ -387,6 +440,9 @@ impl Storage {
                     | Access::ComputeAcceleration
                     | Access::RayAcceleration
                     | Access::ComputeSample
+                    | Access::FragmentSample
+                    | Access::ComputeImageWrite
+                    | Access::ComputeImageReadWrite
                     | Access::SdkImageRead
                     | Access::SdkImageWrite
             ),

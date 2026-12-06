@@ -27,7 +27,7 @@ impl Backend {
                     }
                     if !seen && s.index == step.index {
                         seen = true;
-                    } else if seen && access == Access::ComputeSample {
+                    } else if seen && access.is_sampled_image() {
                         sampled = true;
                     } else {
                         return false;
@@ -448,7 +448,7 @@ mod tests {
             let (generation, table, parts) =
                 residency.bind_stream_for_test(&mut graph, &mut manager, None);
             let part = parts[0].unwrap();
-            let src = graph.addresses[&table][part.first_page as usize].resource;
+            let src = graph.address_entries(table).unwrap()[part.first_page as usize].resource;
             let atlas = graph.resource(
                 "One pixel",
                 Storage::Image(ImageDesc::new([1, 1], ImageFormat::Rgba8)),

@@ -58,7 +58,10 @@ impl PipelineLibrary {
                 Shader::ClusterShadows(..) | Shader::ClusterRays(..) => {
                     self.gpu.ray_caps.pipeline && self.gpu.ray_caps.clusters
                 }
-                Shader::Compute(..) | Shader::Mesh(..) => true,
+                Shader::Compute(..)
+                | Shader::Mesh(..)
+                | Shader::VertexFragment(..)
+                | Shader::TaskMesh(..) => true,
             })
             .map(|shader| Ok((shader, shader.reflected_binding_count()?)))
             .collect::<Result<Vec<_>>>()?;
@@ -176,6 +179,19 @@ impl Pipeline {
             };
             let shaders = match shader {
                 Shader::Compute(cs) => vec![(vk::ShaderStageFlags::COMPUTE, cs)],
+                Shader::VertexFragment(v, f) => {
+                    vec![
+                        (vk::ShaderStageFlags::VERTEX, v),
+                        (vk::ShaderStageFlags::FRAGMENT, f),
+                    ]
+                }
+                Shader::TaskMesh(t, m, f) => {
+                    vec![
+                        (vk::ShaderStageFlags::TASK_EXT, t),
+                        (vk::ShaderStageFlags::MESH_EXT, m),
+                        (vk::ShaderStageFlags::FRAGMENT, f),
+                    ]
+                }
                 Shader::Mesh(m, f) => {
                     vec![
                         (vk::ShaderStageFlags::MESH_EXT, m),
@@ -241,7 +257,7 @@ impl Pipeline {
                     g.pipeline_cache.record_compilation();
                     pipe
                 }
-                Shader::Mesh(..) => {
+                Shader::Mesh(..) | Shader::VertexFragment(..) | Shader::TaskMesh(..) => {
                     let viewport = vk::PipelineViewportStateCreateInfo::builder()
                         .viewport_count(1)
                         .scissor_count(1);
@@ -265,6 +281,9 @@ impl Pipeline {
                     let mut rendering = vk::PipelineRenderingCreateInfo::builder()
                         .color_attachment_formats(&colors)
                         .depth_attachment_format(DEPTH);
+                    let vertex_input = vk::PipelineVertexInputStateCreateInfo::builder();
+                    let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::builder()
+                        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
                     let mut info = vk::GraphicsPipelineCreateInfo::builder()
                         .stages(&stages)
                         .viewport_state(&viewport)
@@ -276,8 +295,13 @@ impl Pipeline {
                         .push_next(&mut flags)
                         .push_next(&mut rendering)
                         .build();
-                    info.vertex_input_state = std::ptr::null();
-                    info.input_assembly_state = std::ptr::null();
+                    if matches!(shader, Shader::VertexFragment(..)) {
+                        info.vertex_input_state = &*vertex_input;
+                        info.input_assembly_state = &*input_assembly;
+                    } else {
+                        info.vertex_input_state = std::ptr::null();
+                        info.input_assembly_state = std::ptr::null();
+                    }
                     let pipe = d
                         .create_graphics_pipelines(g.pipeline_cache.raw(), &[info], None)?
                         .0[0];

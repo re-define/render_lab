@@ -384,7 +384,7 @@ mod tests {
                     g.resources
                         .iter()
                         .position(|(n, _)| n == name)
-                        .and_then(|i| g.histories.get(&crate::rdg::Resource(i)).copied())
+                        .and_then(|i| g.history_key(crate::rdg::Resource(i)))
                 };
                 let name = "Temporal history color and depth";
                 assert_eq!(history(&old, name), history(&graph, name));

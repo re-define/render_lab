@@ -1,6 +1,9 @@
 //! Subdivide buffers and images with explicitly declared partial accesses or subresource views.
 use super::*;
-use std::{collections::BTreeMap, ops::Range};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+};
 
 type Slices = Vec<(Range<usize>, Access)>;
 

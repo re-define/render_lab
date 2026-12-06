@@ -1,5 +1,5 @@
 //! Pure-Rust SPIR-V reflection for push-data offsets and descriptor heap binding validation.
-use super::{Access, Dispatch, Graph, ImageFormat, Shader, Storage};
+use super::{Access, Dispatch, Graph, ImageFormat, ImageViewDimension, Shader, Storage};
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock, RwLock};
@@ -13,14 +13,33 @@ const STORAGE_UNIFORM: u32 = 2;
 const STORAGE_PUSH_CONSTANT: u32 = 9;
 const STORAGE_STORAGE_BUFFER: u32 = 12;
 
+/// Element layout for a storage buffer whose sole member at offset 0 is a runtime array.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RuntimeArrayLayout {
+    pub stride: u32,
+    pub components: u32,
+    pub scalar_bytes: u32,
+    pub scalar: ScalarKind,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct StageReflection {
+pub struct StageReflection {
     pub execution_model: u32,
     pub entry_point: String,
     descriptor_bindings: BTreeMap<(u32, u32), Descriptor>,
-    color_output: Option<ScalarKind>,
-    linear_material_output: bool,
+    pub color_output: Option<ScalarKind>,
+    runtime_arrays: BTreeMap<(u32, u32), RuntimeArrayLayout>,
     pub push_constant_range: Option<(u32, u32)>,
+}
+
+impl StageReflection {
+    pub fn descriptor_sets(&self) -> impl Iterator<Item = u32> + '_ {
+        self.descriptor_bindings.keys().map(|&(set, _)| set)
+    }
+
+    pub fn runtime_array_layout(&self, set: u32, binding: u32) -> Option<RuntimeArrayLayout> {
+        self.runtime_arrays.get(&(set, binding)).copied()
+    }
 }
 
 #[derive(Clone)]
@@ -59,13 +78,13 @@ enum SpvType {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ScalarKind {
+pub enum ScalarKind {
     Float,
     Unsigned,
     Signed,
 }
 
-pub(super) fn reflect_spirv(bytes: &[u8]) -> Result<StageReflection> {
+pub fn reflect_spirv(bytes: &[u8]) -> Result<StageReflection> {
     ensure!(
         bytes.len() >= 20 && bytes.len().is_multiple_of(4),
         "SPIR-V binary length {} is invalid",
@@ -281,7 +300,7 @@ pub(super) fn reflect_spirv(bytes: &[u8]) -> Result<StageReflection> {
     let mut descriptors = HashMap::new();
     let mut slots = HashMap::new();
     let mut color_output = None;
-    let mut linear_material_output = false;
+    let mut reflected_runtime_arrays = BTreeMap::new();
     let mut push_constant_range: Option<(u32, u32)> = None;
 
     for (ptr_type, var_id, storage_class) in variables {
@@ -365,22 +384,36 @@ pub(super) fn reflect_spirv(bytes: &[u8]) -> Result<StageReflection> {
             let Some(SpvType::Pointer { pointee, .. }) = types.get(&ptr_type) else {
                 bail!("invalid SPIR-V descriptor pointer at binding {binding}");
             };
-            if (set, binding) == (0, 6)
-                && storage_class == STORAGE_STORAGE_BUFFER
+            if storage_class == STORAGE_STORAGE_BUFFER
                 && let Some(SpvType::Struct { members }) = types.get(pointee)
                 && let [array] = members.as_slice()
                 && member_offsets.get(&(*pointee, 0)) == Some(&0)
-                && array_strides.get(array) == Some(&16)
-                && let Some(SpvType::Vector { elem, count: 4 }) =
-                    runtime_arrays.get(array).and_then(|ty| types.get(ty))
+                && let Some(&stride) = array_strides.get(array)
+                && let Some(elem_ty) = runtime_arrays.get(array)
             {
-                linear_material_output = matches!(
-                    types.get(elem),
-                    Some(SpvType::Scalar {
-                        bytes: 4,
-                        kind: ScalarKind::Float
-                    })
-                );
+                let layout = match types.get(elem_ty) {
+                    Some(SpvType::Vector { elem, count }) => {
+                        types.get(elem).and_then(|s| match s {
+                            SpvType::Scalar { bytes, kind } => Some(RuntimeArrayLayout {
+                                stride,
+                                components: *count,
+                                scalar_bytes: *bytes,
+                                scalar: *kind,
+                            }),
+                            _ => None,
+                        })
+                    }
+                    Some(SpvType::Scalar { bytes, kind }) => Some(RuntimeArrayLayout {
+                        stride,
+                        components: 1,
+                        scalar_bytes: *bytes,
+                        scalar: *kind,
+                    }),
+                    _ => None,
+                };
+                if let Some(layout) = layout {
+                    reflected_runtime_arrays.insert((set, binding), layout);
+                }
             }
 
             let kind = Kind::reflect(storage_class, *pointee, &types, &buffer_blocks)
@@ -430,7 +463,7 @@ pub(super) fn reflect_spirv(bytes: &[u8]) -> Result<StageReflection> {
         entry_point,
         descriptor_bindings,
         color_output,
-        linear_material_output,
+        runtime_arrays: reflected_runtime_arrays,
         push_constant_range,
     })
 }
@@ -519,27 +552,12 @@ fn type_size(ty_id: u32, tables: &LayoutTables<'_>) -> Result<u32> {
     })
 }
 
-pub(crate) fn validate_material_spirv(bytes: &[u8]) -> Result<()> {
-    let stage = reflect_spirv(bytes)?;
-    ensure!(
-        stage.execution_model == 5 && stage.entry_point == "main",
-        "material SPIR-V must be GLCompute with entry point main"
-    );
-    ensure!(
-        stage.linear_material_output,
-        "material binding 6 must hold a linear RGBA32F pixel array"
-    );
-    ensure!(
-        stage.descriptor_bindings.keys().all(|&(set, _)| set == 0),
-        "material SPIR-V must only use descriptor set 0"
-    );
-    Ok(())
-}
-
 impl Shader {
     fn stages(self) -> Vec<(u32, &'static [u8])> {
         match self {
             Shader::Compute(cs) => vec![(5, cs)],
+            Shader::VertexFragment(vs, fs) => vec![(0, vs), (4, fs)],
+            Shader::TaskMesh(ts, ms, fs) => vec![(5364, ts), (5365, ms), (4, fs)],
             Shader::Mesh(ms, fs) => vec![(5365, ms), (4, fs)],
             Shader::ClusterShadows(rgen, rmiss, rahit) => {
                 vec![(5313, rgen), (5317, rmiss), (5315, rahit)]
@@ -556,7 +574,7 @@ impl Shader {
     pub(crate) fn reflected_binding_count(self) -> Result<usize> {
         let mut count = 0;
         for (model, code) in self.stages() {
-            for &(_, binding) in checked_stage(self, model, code)?.descriptor_bindings.keys() {
+            for &(_, binding) in checked_stage(model, code)?.descriptor_bindings.keys() {
                 count = count.max(binding as usize + 1);
             }
         }
@@ -575,10 +593,12 @@ fn cached_reflection(code: &'static [u8]) -> Result<Arc<StageReflection>> {
     Ok(CACHE.write().unwrap().entry(key).or_insert(info).clone())
 }
 
-fn checked_stage(shader: Shader, model: u32, code: &'static [u8]) -> Result<Arc<StageReflection>> {
+fn checked_stage(model: u32, code: &'static [u8]) -> Result<Arc<StageReflection>> {
     let info = cached_reflection(code)?;
-    // The existing draw path accepts MeshEXT and MeshNV execution models.
-    let model_ok = info.execution_model == model || (model == 5365 && info.execution_model == 5268);
+    // Accept both EXT and NV task/mesh execution models.
+    let model_ok = info.execution_model == model
+        || (model == 5365 && info.execution_model == 5268)
+        || (model == 5364 && info.execution_model == 5267);
     ensure!(
         model_ok && info.entry_point == "main",
         "SPIR-V stage model {} / entry '{}' does not match expected model {model}",
@@ -589,13 +609,35 @@ fn checked_stage(shader: Shader, model: u32, code: &'static [u8]) -> Result<Arc<
         info.descriptor_bindings.keys().all(|&(set, _)| set == 0),
         "SPIR-V uses a descriptor set other than set 0"
     );
-    if model == 4 && matches!(shader, Shader::Mesh(..)) {
-        ensure!(
-            info.color_output == Some(ScalarKind::Unsigned),
-            "visibility raster fragments require an unsigned output at location 0"
-        );
-    }
     Ok(info)
+}
+
+pub(super) fn fragment_color_output(shader: Shader) -> Result<Option<ScalarKind>> {
+    let stages = shader.stages();
+    if stages.iter().all(|(_, code)| code.is_empty()) {
+        return Ok(None);
+    }
+    for (model, code) in stages {
+        if model == 4 && !code.is_empty() {
+            return Ok(checked_stage(model, code)?.color_output);
+        }
+    }
+    Ok(None)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum BindingStorageSig {
+    Buffer,
+    Image(ImageFormat, ImageViewDimension),
+    Other,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ValidationCacheKey {
+    shader: Shader,
+    bindings: Vec<(BindingStorageSig, Access)>,
+    push_len: usize,
+    ray_bytes: usize,
 }
 
 pub(super) fn validate_bindings(program: &Dispatch, ray_bytes: usize, graph: &Graph) -> Result<()> {
@@ -603,9 +645,36 @@ pub(super) fn validate_bindings(program: &Dispatch, ray_bytes: usize, graph: &Gr
     if stages.iter().all(|(_, code)| code.is_empty()) {
         return Ok(());
     }
+    static VALIDATED: LazyLock<RwLock<HashSet<ValidationCacheKey>>> =
+        LazyLock::new(Default::default);
+    let cache_key = ValidationCacheKey {
+        shader: program.shader,
+        bindings: program
+            .bindings
+            .iter()
+            .map(|&(resource, access)| {
+                let sig = if let Some(img) = graph.image_desc(resource) {
+                    BindingStorageSig::Image(img.format, img.dimension)
+                } else if matches!(
+                    graph.resources.get(resource.0),
+                    Some((_, Storage::Buffer { .. }))
+                ) {
+                    BindingStorageSig::Buffer
+                } else {
+                    BindingStorageSig::Other
+                };
+                (sig, access)
+            })
+            .collect(),
+        push_len: program.push.len(),
+        ray_bytes,
+    };
+    if VALIDATED.read().unwrap().contains(&cache_key) {
+        return Ok(());
+    }
     let mut union_push: Option<(u32, u32)> = None;
     for (expected_model, code) in stages {
-        let info = checked_stage(program.shader, expected_model, code)?;
+        let info = checked_stage(expected_model, code)?;
         for (&(set, binding), &descriptor) in &info.descriptor_bindings {
             ensure!(
                 (binding as usize) < program.bindings.len(),
@@ -643,13 +712,18 @@ pub(super) fn validate_bindings(program: &Dispatch, ray_bytes: usize, graph: &Gr
             program.push.len() + ray_bytes
         );
     }
+    let mut guard = VALIDATED.write().unwrap();
+    if guard.len() > 8192 {
+        guard.clear();
+    }
+    guard.insert(cache_key);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rdg::{Access, Resource};
+    use crate::rdg::{Access, ImageDesc, Op, Resource};
 
     #[test]
     fn reflects_all_compiled_workspace_shaders() -> Result<()> {
@@ -786,6 +860,80 @@ mod tests {
         assert!(validate_bindings(&program, 0, &graph).is_err());
         program.bindings[1] = (buffer, R);
         assert!(validate_bindings(&program, 0, &graph).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn storage_image_validation_scopes_and_custom_validators() -> Result<()> {
+        let write_spv = include_bytes!(concat!(env!("OUT_DIR"), "/storage_image_write.comp.spv"));
+        let accum_spv = include_bytes!(concat!(env!("OUT_DIR"), "/storage_image_accum.comp.spv"));
+        let mut g = Graph::new([8, 8]);
+        let img = g.resource(
+            "rgba32f",
+            Storage::Image(ImageDesc::new([8, 8], ImageFormat::Rgba32Float)),
+        );
+        let depth = g.resource("depth", Storage::Depth);
+        let src = g.input("src", vec![0; 8 * 8 * 16]);
+        let out = g.local_buffer("out", 8 * 8 * 16);
+
+        // ComputeImageWrite matches write-only storage image shader.
+        let ok_write = Dispatch {
+            shader: Shader::Compute(write_spv),
+            bindings: vec![(img, Access::ComputeImageWrite), (src, Access::ComputeRead)],
+            push: bytemuck::bytes_of(&[8u32, 8u32]).to_vec(),
+        };
+        validate_bindings(&ok_write, 0, &g)?;
+
+        // Read-modify-write storage image shader requires ComputeImageReadWrite (rejects write-only).
+        let mut accum = Dispatch {
+            shader: Shader::Compute(accum_spv),
+            bindings: vec![(img, Access::ComputeImageWrite), (src, Access::ComputeRead)],
+            push: bytemuck::bytes_of(&[8u32, 8u32]).to_vec(),
+        };
+        assert!(validate_bindings(&accum, 0, &g).is_err());
+        accum.bindings[0].1 = Access::ComputeImageReadWrite;
+        validate_bindings(&accum, 0, &g)?;
+
+        // Depth images cannot be bound as storage images.
+        let mut bad_depth = ok_write.clone();
+        bad_depth.bindings[0] = (depth, Access::ComputeImageWrite);
+        assert!(validate_bindings(&bad_depth, 0, &g).is_err());
+
+        // Scopes, resource_meta, and custom GraphValidator hooks work end to end.
+        g.begin_scope("post.storage_test");
+        let p0 = g.pass(
+            "write",
+            Op::Compute {
+                program: ok_write,
+                groups: [1, 1, 1],
+            },
+        );
+        let p1 = g.pass(
+            "accum",
+            Op::Compute {
+                program: accum,
+                groups: [1, 1, 1],
+            },
+        );
+        g.end_scope();
+        g.pass(
+            "readback",
+            Op::ReadPixels {
+                image: img,
+                buffer: out,
+            },
+        );
+        assert_eq!(g.passes[p0].scope, vec!["post.storage_test"]);
+        assert_eq!(g.passes[p1].scope, vec!["post.storage_test"]);
+        assert!(g.resource_meta(out).unwrap().flags.prefer_local);
+        assert_ne!(g.id(), 0);
+        g.add_validator(|graph| {
+            ensure!(graph.passes.len() >= 3, "custom hook");
+            Ok(())
+        });
+        let plan = g.compile()?;
+        assert!(plan.image_usage[img.0].descriptor_storage);
+        assert!(plan.image_usage[img.0].storage);
         Ok(())
     }
 }
