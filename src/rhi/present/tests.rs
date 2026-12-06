@@ -409,10 +409,9 @@ fn scratch_slots_reorder_drop_grow_and_shrink_across_in_flight_frames() -> Resul
                 let Some(resource) = resource else { continue };
                 let addr = slot.resources[resource.0].address();
                 if column == 0 {
-                    assert!(
-                        slot.heap.slots[resource.0]
-                            == Some(HeapBinding::Buffer(addr, requested as u64))
-                    );
+                    // Transfer-only scratch buffers skip shader descriptor heap slots.
+                    assert_eq!(slot.descriptor_slots[resource.0], u32::MAX);
+                    assert_ne!(addr, 0);
                 }
                 addresses[index][column] = addr;
             }

@@ -65,8 +65,10 @@ impl SceneConfiguration {
     pub fn restore(world: &mut World) -> Result<()> {
         world.install_motion_providers(&ROOT_PROVIDERS)?;
         crate::engine::assembly::restore_with(world, |uri| {
-            uri.starts_with("assets/citadel/")
-                .then(|| super::citadel::assets::load_or_cook(uri))
+            super::shared_assets::resolve_shared_archive(uri).or_else(|| {
+                uri.starts_with("assets/citadel/")
+                    .then(|| super::citadel::assets::load_or_cook(uri))
+            })
         })?;
         for m in MODULES {
             if let Some(restore) = m.restore

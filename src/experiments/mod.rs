@@ -8,6 +8,7 @@ pub mod highlands;
 pub mod inspect;
 mod landmarks;
 pub mod mistwood;
+pub mod shared_assets;
 mod worker_rig;
 use assembly::SceneConfiguration;
 pub mod motion;
@@ -28,11 +29,46 @@ use crate::{
 use anyhow::Result;
 use std::sync::Arc;
 
+pub type SceneBuilder = fn() -> Result<World>;
+
+pub const PRESETS: &[(&str, SceneBuilder)] = &[
+    ("citadel", citadel::scene),
+    ("highlands", highlands::scene),
+    ("windward-reach", windward::scene),
+    ("mistwood", mistwood::scene),
+];
+
+pub fn load_target(target: &str) -> Result<World> {
+    let target = target.trim();
+    anyhow::ensure!(!target.is_empty(), "missing map name or scene file path");
+    if target == "demo" {
+        return Ok(World::demo());
+    }
+    if let Some((_, build)) = PRESETS.iter().find(|(key, _)| *key == target) {
+        return build();
+    }
+    let path = std::path::Path::new(target);
+    anyhow::ensure!(
+        path.exists(),
+        "unknown preset or missing scene file {target:?}"
+    );
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+    {
+        World::load(path)
+    } else {
+        let mut world = World::default();
+        crate::import::import(&mut world, path)?;
+        Ok(world)
+    }
+}
+
 struct ExperimentWorldLoader;
 
 impl WorldLoader for ExperimentWorldLoader {
     fn list_targets(&self) -> Vec<&'static str> {
-        crate::presets::PRESETS
+        PRESETS
             .iter()
             .map(|(name, _)| *name)
             .chain(["demo"])
@@ -40,7 +76,7 @@ impl WorldLoader for ExperimentWorldLoader {
     }
 
     fn load_target(&self, target: &str) -> Result<World> {
-        crate::presets::load_target(target)
+        load_target(target)
     }
 
     fn restore(&self, world: &mut World) -> Result<()> {

@@ -2,9 +2,11 @@
 //! plus automatic crest recycler), 871k-tri Cluster-LOD Stanford Dragon Guardians, 11-bone
 //! GPU-skinned Shrine Wardens, and 24 keyframe-animated highland windmills.
 use super::{Settings, terrain};
-use crate::experiments::citadel::assets::build_stepped_pedestal;
+use crate::experiments::{
+    citadel::assets::build_stepped_pedestal, shared_assets::spawn_dragon_clod,
+};
 use crate::{
-    assets::primitives::{self, model, spawn_dragon_clod, spawn_material, spawn_mesh, taper},
+    assets::primitives::{self, model, spawn_material, spawn_mesh, taper},
     engine::{
         Schedule,
         SimulationData::{Component, LocalTransformsById},

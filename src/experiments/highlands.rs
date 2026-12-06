@@ -22,12 +22,15 @@ use super::{
         residents::{cargo, crowd},
     },
 };
-use crate::experiments::citadel::assets as heritage;
+use crate::experiments::{
+    citadel::assets as heritage,
+    shared_assets::{load_or_cook_basalt_ridge, spawn_scan},
+};
 use crate::{
     assets::{
         primitives::{
-            self, BASALT_ARCHIVE_URI, load_or_cook_basalt_ridge, spawn_material, spawn_mesh,
-            stone_pattern, surface_texture, taper,
+            self, BASALT_ARCHIVE_URI, spawn_material, spawn_mesh, stone_pattern, surface_texture,
+            taper,
         },
         spawn_image_texture,
     },
@@ -436,8 +439,8 @@ fn build(cfg: Settings, dir: &Path) -> Result<World> {
         (courtyard, village_mat),         // 22: Courtyard
         (scrub, village_mat),             // 23: Scrub
         (roof_mesh, copper_mat),          // 24: Pavilion
-        crate::assets::scans::spawn(&mut w, "boulder_01")?,
-        crate::assets::scans::spawn(&mut w, "tree_stump_01")?,
+        spawn_scan(&mut w, "boulder_01")?,
+        spawn_scan(&mut w, "tree_stump_01")?,
     ];
 
     // Persistent Cluster-LOD mountain/lake terrain districts + water + kinetic plazas + windmills.

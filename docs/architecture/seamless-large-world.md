@@ -12,7 +12,7 @@ Highlands 用同一个运行中的 `World` 驱动道路行人、带骨骼的守�
 | 4 | 将已移动的角色登记到新格，处理传送门，必要时平移浮动原点。 | `world_step_us.ownership`、`world_step_us.portals_rebase` |
 | 5 | 申请在途帧槽。获准后提取场景，装配视图和区域代理，标记快照就绪，交给构图线程。帧槽满时模拟已经推进，这次 tick 的世界阶段计时写入日志尾部。 | `extract_ms`、`extraction`、`cpu_times_us.tick` 和 `snapshot`、`skipped_tick_samples` |
 
-`snapshot - tick` 是从本次 tick 开始到快照就绪的墙钟时间。表中的世界阶段各自计时；驻留子阶段已经包含在驻留总量内。提取计时覆盖快照和附属视图数据的装配。主线程发布快照后，`lab-render` 取出快照并准备计划，`lab-rhi` 接手录制、提交和呈现。三条 CPU 流水线程可以同时处理不同帧，GPU 使用独立时间戳。各线程的 P99 不能相加推算帧率。[主循环](../../src/engine.rs) · [调度](../../src/engine/schedule.rs) · [提取](extraction.md) · [巡游记录器](../../examples/windward_pacing.rs)
+`snapshot - tick` 是从本次 tick 开始到快照就绪的墙钟时间。表中的世界阶段各自计时；驻留子阶段已经包含在驻留总量内。提取计时覆盖快照和附属视图数据的装配。主线程发布快照后，`lab-render` 取出快照并准备计划，`lab-rhi` 接手录制、提交和呈现。三条 CPU 流水线程可以同时处理不同帧，GPU 使用独立时间戳。各线程的 P99 不能相加推算帧率。[主循环](../../src/engine.rs) · [调度](../../src/sim.rs) · [提取](extraction.md) · [巡游记录器](../../examples/windward_pacing.rs)
 
 ## 分区、驻留与数据归属
 

@@ -1,8 +1,4 @@
-use crate::{
-    render::clusters::archive::{self, CookedAsset},
-    scene::{Entity, Id, Material, Mesh, Texture, World},
-};
-use anyhow::Result;
+use crate::scene::{Entity, Id, Material, Mesh, Texture, World};
 use glam::{Mat4, Quat, Vec3};
 use std::sync::Arc;
 
@@ -189,7 +185,7 @@ fn ridge_height(x: f32, z: f32) -> f32 {
         + 0.025 * (23. * a - 49. * z).cos())
 }
 
-fn rocky_tile(n: u32) -> Mesh {
+pub(crate) fn rocky_tile(n: u32) -> Mesh {
     let height = ridge_height;
     let mut geom = Mesh::default();
     for j in 0..=n {
@@ -215,42 +211,6 @@ fn rocky_tile(n: u32) -> Mesh {
         }
     }
     geom
-}
-
-pub(crate) fn load_or_cook_basalt_ridge() -> Result<CookedAsset> {
-    let dir = super::cache_dir().join("shared");
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join("basalt-v2.clod");
-    if !path.try_exists()? {
-        archive::cook_and_save(&path, rocky_tile(64), None, false)?;
-    }
-    archive::load(&path)
-}
-
-pub(crate) fn load_or_cook_dragon() -> Result<CookedAsset> {
-    let dir = super::cache_dir().join("shared");
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join("stanford-dragon-v1.clod");
-    if !path.try_exists()? {
-        archive::cook_and_save(&path, super::library::dragon_mesh()?, None, false)?;
-    }
-    archive::load(&path)
-}
-
-pub(crate) fn spawn_dragon_clod(w: &mut World, name: &str) -> Result<(Id, f32, Vec3)> {
-    let asset = load_or_cook_dragon()?;
-    let (d_min, d_max) = asset.mesh.positions.iter().fold(
-        (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
-        |(lo, hi), &p| (lo.min(Vec3::from(p)), hi.max(Vec3::from(p))),
-    );
-    let scale = 4.2 / (d_max.y - d_min.y).max(0.01);
-    let pivot = Vec3::new(
-        (d_min.x + d_max.x) * 0.5,
-        d_min.y,
-        (d_min.z + d_max.z) * 0.5,
-    );
-    let id = asset.spawn_archived(w, name, DRAGON_ARCHIVE_URI);
-    Ok((id, scale, pivot))
 }
 
 /// Spawn a 2-row (`width × 2` RGBA8) physical `SurfacePalette` texture encoding sRGB albedo

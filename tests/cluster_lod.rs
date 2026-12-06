@@ -319,7 +319,7 @@ fn occlusion_history_recovers_after_camera_move() -> Result<()> {
 }
 
 fn dragon_farm_scene() -> Result<World> {
-    let mesh = render_lab::assets::library::dragon_mesh()?;
+    let mesh = render_lab::experiments::shared_assets::dragon_mesh()?;
     let mut w = World::default();
     let dragon = w.spawn(Entity {
         name: "Dragon geometry".into(),

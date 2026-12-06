@@ -16,25 +16,26 @@
 
 | 模块 | 拥有的状态和决策 | 与相邻模块的交接 |
 | --- | --- | --- |
-| `scene` | 世界、实体、组件、序列化、变更日志与跨模块钩子注册 | 调度器通过世界 API 发布修改，提取器按日志更新不可变快照；通过 `scene::keys` 与 `scene::hooks`（`SpatialResource`、`ClusterLoader`、`WorldValidator` 等）倒置对 `render`/`animation`/`physics`/`movement` 的上行依赖。[世界](../../src/scene.rs) · [组件键](../../src/scene/keys.rs) · [扩展钩子](../../src/scene/hooks.rs) |
-| `scene::regions` | CPU 分区目录、稳定放置 ID、兴趣范围、实体激活和休眠 | 向模拟提供活跃实体，向提取提供区域代理。图形细页驻留另由 Streamer 管理。[分区生命周期](entity-resource-streaming.md) |
-| `animation` | 动作求值、骨骼姿态、动画 LOD、通用 UAF 姿态图/动作搜索运行时与发布 | 向模拟和提取发布姿态，核心 `animation::runtime` 提供通用 `PoseGraphCache`、`MotionSearchIndex`、`PhysicalLimbs` 与独立 `UafPoseGraphActor`/`UafPoseGraphSystem`。蒙皮几何绘制和 GPU 调色板由渲染端消费。[动画](../../src/animation.rs) · [UAF 运行时](../../src/animation/runtime.rs) · [角色运动](character-motion.md) |
-| `movement`（Mover） | 移动意图、移动方式、角色根运动及当前线性刚体的时步集成 | 使用物理模块发布的碰撞场景，通过世界组件提交运动结果。根变换写入者由运动策略选定。[角色运动](character-motion.md) · [刚体集成](../../src/movement/linear/integrate.rs) |
-| `physics` | 碰撞形状、空间索引、查询、接触与姿态求解 | 向运动和模拟系统提供当步碰撞数据，并保留求解所需历史。[物理模块](../../src/physics.rs) · [碰撞发布](../../src/physics/world.rs) |
-| `audio` | 声部、混音、场景音效的播放状态 | 引擎在世界更新和切换时驱动音频。[音频生命周期](audio.md) |
-| `assets` | 通用资产定位、加载、流式内容注册与生成代数 | 按内容键共享已解码载荷并给出带代数的句柄。实验专用烘焙器随场景装配。[资产入口](../../src/assets.rs) · [资产目录](../../assets/README.md) |
-| `import` | 外部模型格式解析、几何与材质转换 | 产出引擎可用的世界数据，由调用方决定何时装配或替换活动世界。[导入器](../../src/import.rs) |
-| `presets` | 预设名、输入文件与建场入口的映射 | 供 CLI 与地图加载器选择场景。[预设注册](../../src/presets.rs) |
-| `experiments` | 实验组件、算法组合、镜头与专有系统 | 通过 `ConfiguredWorld` 提供技术、材质、调度与 `SnapshotRegistry`。新场景功能在这里登记。[实验装配](../../src/experiments/assembly.rs) |
-| `engine` | tick、时钟、线程间快照交接、帧槽准入和世界切换 | 验证候选配置后安装；同一快照携带该帧的世界与视图数据。场景策略由 `WorldLoader` 提供。[切换契约](../../src/engine/transition.rs) · [线程交接](../../src/engine/pipeline.rs) |
-| `render` | 提取不可变快照，按宿主装配的 `Technique` 声明绘制工作，输出颜色、深度等帧产品 | 消费世界与模拟发布的数据，把流送结果绑定到本帧资源，向 RDG 声明访问与复制依赖。[渲染流程与边界](#渲染模块的功能) |
-| `streaming` | 页文件读取、需求优先级、父级回退、预算、槽租约、上传许可和失败重试 | 交付细节选择、上传源与票据；根据从设备返回的完成状态及压力请求调整选择。[页策略](../../src/streaming.rs) · [准入](../../src/streaming/policy.rs) |
-| `rdg` | 逻辑资源、访问范围、复制的源和目标、依赖、裁剪、调度与纯执行元数据 | 编译时校验指定源恰好初始化一次，引入的写操作即使没有本帧读者也保留；`rdg::execution` 定义与渲染层无关的帧戳、图集映射与遥测类型，页 ID、租约、反馈接收器归帧绑定和设备端管理。[编译](../../src/rdg/compile.rs) · [裁剪](../../src/rdg/liveness.rs) · [执行元数据](../../src/rdg/execution.rs) |
-| `rhi` | Vulkan 分配、提交、队列时间线、结构化槽位键、物理图集复用与退役 | 仅依赖 `rdg` 与 `streaming`（对 `render` 零反向依赖），通过 `FrameSubmission`/`FrameResidency` 接收帧计划并发布设备完成状态与 GPU 反馈；支持多视图 `HISTORY_GRACE_FRAMES` 历史宽限保留。[执行契约](../../src/rhi/execution.rs) · [队列](../../src/rhi/queues.rs) · [内存压力](../../src/rhi/streaming.rs) · [帧退役](../../src/rhi/retire.rs) |
-| CLI、UI | CLI 解析启动参数，UI 管理窗口、输入与可见巡游 | 通过引擎接口推进世界，消费帧与遥测。[CLI](../../src/cli.rs) · [窗口](../../src/ui.rs) |
-| `console` | 命令解析、分发和运行期交互状态（含核心 `ibl`、`restir`、`particles` 命令） | 仅依赖核心引擎与 `WorldLoader`，解除 `render -> engine` 反向依赖；实验命令通过 `CommandExtension` 注入，核心库对 `experiments`/`presets` 零反向依赖。[控制台](../../src/console.rs) |
-| `recording` | 捕获默认值、帧采样、编码器和导出 | 消费帧输出或回读像素，离线路线的推进由启动入口负责。[录制](../../src/recording.rs) · [离线入口](../../src/main.rs) |
-| `config` | 模块配置文件的读取与覆盖规则 | 各模块定义字段、默认值和校验约束。[配置索引](../configuration.md) |
+| `config` | L0 零上行依赖配置层：模块配置读取与 `SimulationConfig` 显式依赖注入 | 无对 `physics`/`movement`/`engine` 的反向引用，支持进程内 `with_simulation_config` 作用域覆盖。[配置](../../src/config.rs) · [模拟配置](../../src/config/simulation.rs) · [配置索引](../configuration.md) |
+| `sim` | L0/L1 纯模拟调度框架：`Schedule`、`System`、`SimulationSystem`、跨时钟写冲突校验与完整 `Undo` 回滚 | 解耦 `physics`/`animation`/`movement`/`render` 对 `engine` 的反向依赖，封堵 `TransformBindings` 沙箱逃逸。[调度核心](../../src/sim.rs) · [世界运行时](world-runtime.md) |
+| `scene` | 世界、实体、组件、序列化、变更日志与跨模块钩子注册 | 调度器通过世界 API 发布修改，提取器按日志更新不可变快照；`TypedPool` 提供稠密类型查询与签名同步；通过 `scene::keys` 与 `scene::hooks`（`SpatialResource`、`ClusterLoader`、`WorldValidator` 等）彻底消除对 `render`/`animation`/`physics`/`movement`/`streaming` 的上行依赖。[世界](../../src/scene.rs) · [组件键](../../src/scene/keys.rs) · [扩展钩子](../../src/scene/hooks.rs) |
+| `scene::regions` | CPU 分区目录、稳定放置 ID、兴趣范围、实体激活和休眠 | 向模拟提供活跃实体，向提取提供区域代理；接入 RLRP v3 `PackageDependencyManager` 与外部驱动回调（`advance_drivers`），对 `physics`/`movement` 零上行依赖。[分区生命周期](entity-resource-streaming.md) |
+| `animation` | 动作求值、骨骼姿态、动画 LOD、通用 UAF 姿态图/动作搜索运行时与发布 | 向模拟和提取发布姿态，核心 `animation::runtime` 提供通用 `PoseGraphCache`、`MotionSearchIndex`、泛化 `RigMap`/`PhysicalLimbs` 与独立 `UafPoseGraphActor`/`UafPoseGraphSystem`，对 `movement`/`engine` 零反向依赖。[动画](../../src/animation.rs) · [UAF 运行时](../../src/animation/runtime.rs) · [角色运动](character-motion.md) |
+| `movement`（Mover） | 移动意图（多动作通道 `MovementInput`）、移动方式、角色根运动与线性移动驱动 | 使用物理模块发布的碰撞与刚体解算接口，通过世界组件提交运动结果。根变换写入者由运动策略选定。[角色运动](character-motion.md) · [移动入口](../../src/movement.rs) |
+| `physics` | `PhysicsBackend` 抽象、碰撞形状、空间索引、查询、接触、关节与刚体窄相/冲量解算（`physics/rigid.rs`） | 统一承载刚体动力学与碰撞查询，对 `movement`/`engine` 零反向依赖。[物理模块](../../src/physics.rs) · [刚体解算](../../src/physics/rigid.rs) · [碰撞发布](../../src/physics/world.rs) |
+| `audio` | `AudioBackend`（`RodioBackend`/`MemoryAudioBackend`/`NullAudioBackend` 自动降级）、`MixBus` 混音总线、3D 空间化与异步 `AudioEvent` 队列 | 引擎在世界更新时同步相机听者与事件队列，切换世界时触发 `WorldLoader` 生命周期钩子。[音频生命周期](audio.md) |
+| `assets` | 通用资产定位、加载、6 池 64 位命名空间注册与生成代数 | 仅依赖 `scene`（对 `render`/`import` 零反向依赖）；按内容键共享已解码载荷并给出带代数的句柄。实验专用烘焙器归 `experiments/shared_assets`。[资产入口](../../src/assets.rs) · [资产目录](../../assets/README.md) |
+| `import` | 可插拔 `AssetImporter` / `GltfImporter` / `ImportedScene` 外部模型解析与去重合并 | 独立子图校验后增量合并进目标世界，保留 `Entities::journal` 并跳过孤立未引用节点。[导入器](../../src/import.rs) |
+| `presets` | 预设名、输入文件与建场入口的映射（复用 `experiments::PRESETS`） | 供 CLI 与外部调用方选择场景（`experiments -> presets` 零反向依赖）。[预设注册](../../src/presets.rs) |
+| `experiments` | 实验组件、算法组合、镜头、共享演示资产与专有系统 | 通过 `ConfiguredWorld` 提供技术、材质、调度与 `SnapshotRegistry`。新场景功能在这里登记。[实验装配](../../src/experiments/assembly.rs) |
+| `engine` | tick、时钟、条件变量帧完成通知、任意 N 视图 `ViewId` 交接、无头模式（`open_headless`）和世界切换 | 验证候选配置后安装；通过 `WorldLoader` 暴露 `on_unload`/`on_loaded` 钩子与公开 `TransitionContext::pipelines`，管理预加载线程生命周期并缓存传送门逆矩阵。[切换契约](../../src/engine/transition.rs) · [线程交接](../../src/engine/pipeline.rs) |
+| `render` | 提取不可变快照，按宿主装配的 `Technique` 与全 12 类 `RenderModuleKind` 接口声明绘制工作 | 消费世界与模拟发布的数据，通过强类型 `FrameBlackboard` 传递可见性/阴影掩码/HDR 色与粒子结果，向 RDG 声明访问与复制依赖。[渲染流程与边界](#渲染模块的功能) |
+| `streaming` | 页文件读取、任意 N 视图需求优先级、IEEE CRC32 校验、背压计数与预算仲裁 | 交付细节选择、上传源与票据；Vulkan DirectStorage 互操作已下沉至 `rhi/directstorage.rs`，无隐式 `Default`/`Deserialize` 磁盘 I/O。[页策略](../../src/streaming.rs) · [准入](../../src/streaming/policy.rs) |
+| `rdg` | 统一 `ResourceMeta` 存储、泛化图形管线描述、Storage Image 写入、编译校验、裁剪后屏障重建与纯执行元数据 | 零上行依赖；支持 `VertexFragment`/`TaskMesh`、`GraphicsPipelineDesc`、2D/2DArray/3D/Cube 图像、`ComputeImageWrite`/`ComputeImageReadWrite`、`begin_scope`/`end_scope` 与 `Arc<Template>` 缓存。[编译](../../src/rdg/compile.rs) · [裁剪](../../src/rdg/liveness.rs) · [执行元数据](../../src/rdg/execution.rs) |
+| `rhi` | `RhiBackend` / `NullRhiBackend`、类型化 `WindowHandle`、多队列族发现、连续绘制合批、紧凑描述符槽与池化 AS Scratch | 仅依赖 `config`/`rdg`/`streaming`（对 `render` 零反向依赖），通过 `FrameSubmission`/`FrameResidency` 接收帧计划并按 `ViewId` 管理 N 视图历史宽限保留。[后端接口](../../src/rhi/backend.rs) · [执行契约](../../src/rhi/execution.rs) · [队列](../../src/rhi/queues.rs) · [内存压力](../../src/rhi/streaming.rs) |
+| CLI、UI | 纯无副作用 CLI 解析；GPUI `Studio::step_frame` 独立帧循环、`ViewportSurface` 与 `SceneInspector` 抽象 | `Render::render()` 纯声明式无 `engine.tick()` 重入，通过类型化 `PostProcessState` 与 `FrameProfile::timing_samples()` 消除字符串抓取与逐帧 JSON 反射，`ui/` 对 `experiments` 零直接依赖。[CLI](../../src/cli.rs) · [窗口](../../src/ui.rs) |
+| `console` | Shell 引号分词、链式 `Vec<Arc<dyn CommandExtension>>` + `CommandOutcome`、`ConsoleUiState` 与非阻塞后台任务队列 | 仅依赖核心引擎与 `WorldLoader`；支持交互 UI 后台异步执行 `load`/`import`/`stoprecord`。[控制台](../../src/console.rs) |
+| `recording` | 捕获默认值、可配帧率 `LiveRecording::with_fps`、PATH 优先 FFmpeg 与 `stderr` 捕获、非阻塞 `Drop` | 消费帧输出或回读像素，离线等待使用条件变量 `Engine::wait_frame`。[录制](../../src/recording.rs) · [离线入口](../../src/main.rs) |
 
 三类虚拟资源的选择粒度不同。几何与虚拟纹理通过统一的共享磁盘 I/O 服务与 `Streamer` 申请文件细页，在同一帧内通过公平防饿死预算仲裁共享传输配额；几何消费者选择可绘制的簇，虚拟纹理消费者增量注册瓦片包并维护页表。虚拟阴影由 `render::lighting::shadows` 依据接收器与脏页决定当帧重绘，用同一视图的更新预算约束多个阴影生产者。RDG 统一表达其执行依赖。[几何分页](../../src/render/geometry/clusters/paging.rs) · [虚拟纹理流送](../../src/render/material/streamed.rs) · [虚拟阴影](../../src/render/lighting/shadows.rs)
 

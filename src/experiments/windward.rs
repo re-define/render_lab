@@ -2,11 +2,11 @@
 pub(crate) mod coast;
 pub mod residents;
 use super::assembly::Registration;
-use crate::experiments::citadel::assets as heritage;
+use crate::experiments::{citadel::assets as heritage, shared_assets::load_or_cook_basalt_ridge};
 use crate::{
     assets::primitives::{
-        self, BASALT_ARCHIVE_URI, load_or_cook_basalt_ridge, model, spawn_material, spawn_mesh,
-        stone_pattern, surface_texture, taper,
+        self, BASALT_ARCHIVE_URI, model, spawn_material, spawn_mesh, stone_pattern,
+        surface_texture, taper,
     },
     movement::character::CharacterBody,
     physics::BoxCollider,

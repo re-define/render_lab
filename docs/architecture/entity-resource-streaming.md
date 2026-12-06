@@ -83,7 +83,7 @@ Citadel 新场景用自身预设的 280 米可视半径、48 米预取外圈，�
 ## 发布、快照与物理内存的所有权
 
 - 区域 I/O 工作线程校验目录、解压 RLRP 摆放列并构建不可变资产。同一世界的视觉扇区按内容键共享解码结果，主线程通过带代数的句柄发布资产并维护扇区引用计数。最后一个扇区卸载后，旧快照仍持有它读取的资产。[区域读取与发布](../../src/scene/regions/visual.rs) · [资产注册表](../../src/assets/registry.rs)
-- 实体行将持久 `Id` 与运行时 `EntitySlot { slot, generation }`、24 字节 `SlotMeta` 解耦，按 `(region, signature)` 打包进约 16 KiB 的写时复制块（每块上限 64 行，自带 `dirty: u64` 脏位与平坦 `group_id` 索引）。类型化组件使用稠密列与稀疏 ID 索引，并支持批量移除避免 JSON 降级；调度器复用 `UndoArena` 记录、姿态与单时钟 `substep_history` 哈希表，逆序恢复失败子步写入。[实体块存储](../../src/scene/entity_rows.rs) · [组件列](../../src/scene/pool.rs) · [子步提交](../../src/engine/schedule/context.rs)
+- 实体行将持久 `Id` 与运行时 `EntitySlot { slot, generation }`、24 字节 `SlotMeta` 解耦，按 `(region, signature)` 打包进约 16 KiB 的写时复制块（每块上限 64 行，自带 `dirty: u64` 脏位与平坦 `group_id` 索引）。类型化组件使用稠密列与稀疏 ID 索引，并支持批量移除避免 JSON 降级；调度器复用 `UndoArena` 记录、姿态与单时钟 `substep_history` 哈希表，逆序恢复失败子步写入。[实体块存储](../../src/scene/entity_rows.rs) · [组件列](../../src/scene/pool.rs) · [子步提交](../../src/sim/context.rs)
 - 流式物理页大小为 64 KiB。每个标准 slab 提供 512 个页槽，`StreamPageCounters` 分别统计创建、销毁、搬迁与退役页数。在线压缩向已有的早期 slab 搬迁不可变页，每批最多 8 页。复制等待原上传完成，读者等待新地址的复制信号。旧提交与搬迁作业分别持有源区间，最后一次使用结束后才能复用。[页池与搬迁](../../src/rhi/stream_pool.rs) · [队列时间线](../../src/rhi/queues.rs)
 
 

@@ -573,12 +573,12 @@ impl Backend {
             .chain(&plan.residency.roots)
         {
             slot.resources[r.0] = Physical::Vacant;
-            slot.heap.slots[r.0] = None;
+            slot.invalidate_descriptor(r.0);
         }
-        for (i, item) in slot.resources.iter_mut().enumerate() {
-            if matches!(item, Physical::Range(_)) {
-                *item = Physical::Vacant;
-                slot.heap.slots[i] = None;
+        for i in 0..slot.resources.len() {
+            if matches!(slot.resources[i], Physical::Range(_)) {
+                slot.resources[i] = Physical::Vacant;
+                slot.invalidate_descriptor(i);
             }
         }
         let completed = Instant::now();

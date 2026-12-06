@@ -98,7 +98,7 @@ flowchart LR
 
 1. **快路径：`TypedPool`（[src/scene/pool.rs](../../src/scene/pool.rs)）**：
    - 把同一种 Rust 类型的组件（比如所有角色的 `CharacterBody`）紧凑排成一列 `TypedColumn<T>`，**直接内联存放 `Vec<T>`**（外层整列包一个 `Arc` 做写时复制）。
-   - 物理/运动子步高频更新已有组件时，直接在 `Vec<T>` 里就地覆写，**零 `Arc::new` 堆分配**；失败子步回滚用的 `UndoArena`（[src/engine/schedule/context.rs](../../src/engine/schedule/context.rs)）也复用 `Box<UndoTypedBatch<T>>` 缓冲，热路径几乎不分配内存。
+   - 物理/运动子步高频更新已有组件时，直接在 `Vec<T>` 里就地覆写，**零 `Arc::new` 堆分配**；失败子步回滚用的 `UndoArena`（[src/sim/context.rs](../../src/sim/context.rs)）也复用 `Box<UndoTypedBatch<T>>` 缓冲，热路径几乎不分配内存。
 2. **慢路径 / 通用兜底：`ComponentSet`（JSON `Value`）**：
    - 用来存配置项或未知插件组件。注意：切忌随便调用 `world.entities.get_mut()` / `values_mut()`，否则会把受影响的组件降级回 JSON 并作废变更日志！日常写组件应使用 `set_typed_component`、`set_setting` 等带日志的 API。
 3. **变更日志 `Entities::journal`（[src/scene/changes.rs](../../src/scene/changes.rs)）**：

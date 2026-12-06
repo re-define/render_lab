@@ -6,15 +6,15 @@
 
 ## 编译时检查
 
-- 一个 dispatch 列出着色器、按 binding 编号顺序排列的资源与访问模式，以及 push 常量。编译器缓存静态 SPIR-V 的反射信息，检查入口、阶段、描述符集合、缓冲或图像类别、格式、读写方向与 push 范围。原子读改写要求读写权限。同一次派发先初始化再读取的工作区可声明为 `ComputeWriteThenRead`，着色器自身须保证先写后读的顺序。[反射](../../src/rdg/spirv.rs) · [校验](../../src/rdg/validate.rs)
-- 缓冲可以声明字节区间。编译器跟踪相交区间的冲突和初始化，部分写入后读取整段需要覆盖全部字节。图像按单 mip、单层的完整资源跟踪布局。[区间与屏障](../../src/rdg/ranges.rs)
-- 帧编译保留呈现、设备端缓冲输出、读回、计数器、历史写入和 SDK 的可见副作用，从这些节点反向保留依赖。离屏吞吐测试用设备端缓冲输出保留最终着色链。没有消费者的临时工作可被裁剪。相同结构可以复用调度模板，当前资源规格、子区间和命令仍参与匹配。[存活分析](../../src/rdg/liveness.rs) · [模板匹配](../../src/rdg/schedule_cache.rs) · [吞吐测试](../../examples/render_throughput.rs)
+- 一个 dispatch 列出着色器、按 binding 编号顺序排列的资源与访问模式，以及 push 常量。编译器通过 `VALIDATE_CACHE` 缓存静态 SPIR-V 的反射与绑定校验结果，检查入口、阶段、描述符集合、缓冲或图像类别（支持 `STORAGE_IMAGE`、`FragmentSample` 与 2D/2DArray/3D/Cube 图像）、格式、读写方向与 push 范围；材质特定绑定布局校验保留在 `render::material`。原子读改写要求读写权限。同一次派发先初始化再读取的工作区可声明为 `ComputeWriteThenRead`，着色器自身须保证先写后读的顺序。[反射](../../src/rdg/spirv.rs) · [校验](../../src/rdg/validate.rs)
+- 缓冲可以声明字节区间。编译器跟踪相交区间的冲突和初始化，部分写入后读取整段需要覆盖全部字节。图像元数据统一收拢于 `Graph` 的稠密 `ResourceMeta` 表，支持 `ComputeImageWrite` / `ComputeImageReadWrite`（`GENERAL` 布局转换）消除 DLSS 与 Compute 体素的全屏 `WritePixels` 拷贝，并在 `Post` 阶段体素 DDA 追踪前通过 `brick_seed_merge` 合并 `Post` 三角深度。[图存储](../../src/rdg.rs) · [区间与屏障](../../src/rdg/ranges.rs)
+- 帧编译保留呈现、设备端缓冲输出、读回、计数器、历史写入和 SDK 的可见副作用，从这些节点反向保留依赖。`liveness::cull` 在裁剪死 pass 后通过 `rebuild_barriers_and_usage` 精确重算存活 pass 的布局转换屏障与图像用途；相同结构复用共享 `Arc<Template>` 调度模板，支持 `begin_scope`/`end_scope` 分层标注与自定义校验器。[存活分析](../../src/rdg/liveness.rs) · [模板匹配](../../src/rdg/schedule_cache.rs) · [吞吐测试](../../examples/render_throughput.rs)
 
 ## 准备和执行
 
-RHI 为图资源准备内存、描述符堆和管线。瞬态缓冲和图像按生命期及规格兼容性复用；跨帧持久资源由语义键标识，并在 `HISTORY_GRACE_FRAMES` 宽限期内与 `Timelines.histories` 同步保留，避免同一 `Backend` 交替渲染多视图时互相驱逐暖历史。启动时，技术模块、光照生产者与材质声明已知着色器供管线预热（`rhi/pipeline.rs` 按设备光追与硬件簇能力过滤不受支持阶段）；构图线程还会为即将提交的计划补齐组合。用户直接驱动后端时可调用 `Backend::prewarm_plan`。首次遇到未预热的状态组合仍可能增加当帧延迟。[准备](../../src/rhi/prepare.rs) · [瞬态分配](../../src/rhi/transient.rs) · [管线](../../src/rhi/pipeline.rs)
+RHI 通过 `RhiBackend` Trait（含无 Vulkan 依赖的 `NullRhiBackend`，支撑 `Engine::open_headless`）与类型化 `WindowHandle` 执行帧计划，为图资源准备内存、描述符堆和管线。`PipelineLibrary` 按 `(Shader, binding_count, Option<GraphicsPipelineDesc>)` 键控，支持 `VertexFragment`、`TaskMesh`、自定义混合/剔除/多格式附件；录制阶段将连续兼容 `Op::Draw` 合批进单个 `vkCmdBeginRendering`/`EndRendering`；`QueueFamilies` 显式发现独立 Async Compute 与 Transfer 队列族；动态 BLAS/TLAS 复用每帧槽单个池化 `as_scratch` 缓冲。跨帧持久资源按 `ViewId` 隔离并在 `HISTORY_GRACE_FRAMES` 宽限期内与 `Timelines.histories` 同步保留。[后端接口](../../src/rhi/backend.rs) · [准备](../../src/rhi/prepare.rs) · [瞬态分配](../../src/rhi/transient.rs) · [管线](../../src/rhi/pipeline.rs)
 
-帧槽布局变化时，相同前缀保留资源和描述符缓存，后缀按零分配类型化结构键 `SlotKey`（`Explicit`、`History`、`Scratch`、`ClusterCache` 或由存储类型与静态着色器/操作角色哈希生成的 `Structural`）重新匹配，不再依赖可变调试标签字符串。设备堆扩容时建立新的缓存。缓冲以地址和逻辑范围作为绑定键，图像还检查格式、aspect、mip、层范围、视图类型与存储访问。资源物理分配及图的访问校验仍逐帧执行。[帧槽](../../src/rhi/slot.rs) · [描述符堆](../../src/rhi/heap.rs)
+帧槽布局变化时，相同前缀保留资源和描述符缓存，后缀按零分配类型化结构键 `SlotKey`（`Explicit`、`History`、`Scratch`、`ClusterCache` 或由存储类型与静态着色器/操作角色哈希生成的 `Structural`）重新匹配；`FrameSlot` 仅为着色器实际绑定的资源分配紧凑的 `descriptor_slots` / `storage_slots`（传输专用缓冲零描述符开销）。设备堆扩容时建立新的缓存。[帧槽](../../src/rhi/slot.rs) · [描述符堆](../../src/rhi/heap.rs)
 
 设备只写且满足容量门槛的临时缓冲从跨帧槽堆分配子区间。RDG 的向量时钟决定帧内哪些资源可共享区间，帧间的最后一个引用随提交退役后归还。最优平铺图像按内存类型进入独立堆，图像绑定同时满足内存要求和别名区间对齐。同一帧槽再次使用同一描述与绑定时复用图像及视图。[区间分配](../../src/rhi/transient_heap.rs) · [生命周期规划](../../src/rhi/transient.rs)
 

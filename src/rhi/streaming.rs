@@ -80,11 +80,11 @@ impl Backend {
             if self.pending.iter().any(|p| p.slot == index) {
                 continue;
             }
-            for (i, r) in slot.resources.iter_mut().enumerate() {
-                if matches!(r,Physical::Image(img,_) if img.atlas_version.as_ref().is_some_and(|m|m.owner.strong_count()==0))
+            for i in 0..slot.resources.len() {
+                if matches!(&slot.resources[i], Physical::Image(img, _) if img.atlas_version.as_ref().is_some_and(|m| m.owner.strong_count() == 0))
                 {
-                    *r = Physical::Vacant;
-                    slot.heap.slots[i] = None;
+                    slot.resources[i] = Physical::Vacant;
+                    slot.invalidate_descriptor(i);
                 }
             }
         }

@@ -14,7 +14,6 @@ pub(crate) mod foliage;
 pub mod library;
 pub(crate) mod primitives;
 pub mod registry;
-pub(crate) mod scans;
 
 pub struct SharedAsset<T: ?Sized>(Mutex<Option<Weak<T>>>);
 impl<T: ?Sized> Default for SharedAsset<T> {

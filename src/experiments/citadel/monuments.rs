@@ -258,7 +258,10 @@ pub(super) fn spawn_monuments(
     }
 
     let (dragon_id, dragon_scale, dragon_base_pivot) =
-        primitives::spawn_dragon_clod(w, "Stanford Dragon Guardian geometry")?;
+        crate::experiments::shared_assets::spawn_dragon_clod(
+            w,
+            "Stanford Dragon Guardian geometry",
+        )?;
 
     let pedestal_mesh = w.spawn(Entity {
         name: "Dragon guardian pedestal mesh".into(),

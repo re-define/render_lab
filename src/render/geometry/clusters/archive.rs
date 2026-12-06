@@ -157,11 +157,7 @@ pub(crate) fn restore_with(
         let Some(uri) = uri_opt else {
             continue;
         };
-        let asset = if uri == crate::assets::primitives::DRAGON_ARCHIVE_URI {
-            crate::assets::primitives::load_or_cook_dragon()?
-        } else if uri == crate::assets::primitives::BASALT_ARCHIVE_URI {
-            crate::assets::primitives::load_or_cook_basalt_ridge()?
-        } else if let Some(asset) = resolve(&uri) {
+        let asset = if let Some(asset) = resolve(&uri) {
             asset?
         } else {
             load(Path::new(&uri))?

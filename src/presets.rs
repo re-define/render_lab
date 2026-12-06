@@ -1,38 +1,13 @@
 //! Named experiments and file-backed scenes accepted by the executable and runtime map transitions.
+pub use crate::experiments::{PRESETS, SceneBuilder, load_target};
 use crate::{
-    experiments::{citadel, highlands, mistwood, windward},
+    experiments::{citadel, mistwood},
     import,
     render::clusters,
     scene::World,
 };
 use anyhow::{Result, bail, ensure};
 use std::path::Path;
-
-pub type SceneBuilder = fn() -> Result<World>;
-
-pub const PRESETS: &[(&str, SceneBuilder)] = &[
-    ("citadel", citadel::scene),
-    ("highlands", highlands::scene),
-    ("windward-reach", windward::scene),
-    ("mistwood", mistwood::scene),
-];
-
-pub fn load_target(target: &str) -> Result<World> {
-    let target = target.trim();
-    ensure!(!target.is_empty(), "missing map name or scene file path");
-    if target == "demo" {
-        return Ok(World::demo());
-    }
-    if let Some((_, build)) = PRESETS.iter().find(|(key, _)| *key == target) {
-        return build();
-    }
-    let path = Path::new(target);
-    ensure!(
-        path.exists(),
-        "unknown preset or missing scene file {target:?}"
-    );
-    load("", Some(path), None)
-}
 
 pub fn load(name: &str, path: Option<&Path>, npcs: Option<usize>) -> Result<World> {
     if let Some(npcs) = npcs {

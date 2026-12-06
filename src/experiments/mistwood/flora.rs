@@ -152,8 +152,14 @@ pub(super) fn load(
         scanned_tree(w, scan).with_context(|| format!("Mistwood scan {}", scan.display()))?,
     );
     parts.push(tree(w, citadel::BLOSSOM_FERN_CLOD, frond)?);
-    parts.push(assets::scans::spawn(w, "boulder_01")?);
-    parts.push(assets::scans::spawn(w, "tree_stump_01")?);
+    parts.push(crate::experiments::shared_assets::spawn_scan(
+        w,
+        "boulder_01",
+    )?);
+    parts.push(crate::experiments::shared_assets::spawn_scan(
+        w,
+        "tree_stump_01",
+    )?);
     let mut grass = Mesh::default();
     let mut rng = foliage::Random::new(1349);
     for n in 0..16 {

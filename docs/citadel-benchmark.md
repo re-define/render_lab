@@ -106,7 +106,7 @@ Windows、AMD Ryzen 7 9700X（8 核 16 线程）、RTX 5070（驱动 621.14，12
 
 **GPU 阴影几何。** 160 NPC 的默认路径上，阴影簇变形耗时 9.23 / 11.90 ms，构建三角 CLAS 为 6.18 / 6.43 ms，GPU 簇剔除为 4.17 / 5.09 ms。去除全部 NPC 后前两项仍为 9.64 / 11.36 和 6.20 / 6.63 ms。自适应植被阴影采用代理几何，这两个 pass 随之消失，GPU 跨度的中位数降低 14.09 ms（43%），常规三角 BLAS 构建则从 0.62 增至 2.85 ms。关闭 GI 的 GPU 中位数降低 1.69 ms。[阴影簇管线](../src/render/geometry/clusters/gpu/mega.rs)
 
-**角色动画、Mover 与物理。** 下表直接采集默认 160 NPC 在调度器中的每系统运行与提交耗时。数据包含该 tick 的固定子步。动画或物理任务可并行，系统耗时之和无法代表主线程墙钟。刚体滑道、弹簧踏板与转台仍在 0 NPC 场景中运行。[调度计时](../src/engine/schedule.rs) · [物理场景](../src/experiments/citadel/physics_arena.rs)
+**角色动画、Mover 与物理。** 下表直接采集默认 160 NPC 在调度器中的每系统运行与提交耗时。数据包含该 tick 的固定子步。动画或物理任务可并行，系统耗时之和无法代表主线程墙钟。刚体滑道、弹簧踏板与转台仍在 0 NPC 场景中运行。[调度计时](../src/sim.rs) · [物理场景](../src/experiments/citadel/physics_arena.rs)
 
 | CPU 系统 | 运行 P50 / P95（ms） | 提交 P50 / P95（ms） |
 | --- | ---: | ---: |

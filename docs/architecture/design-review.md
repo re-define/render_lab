@@ -8,14 +8,14 @@
 | --- | --- | --- |
 | **P0** | ~~完成 `WorldAssets` 与 RLRP v3 依赖管理生产接入，消除 `VisualStream` 每扇区日志失效，瘦身 `Entity` 结构体~~（✅ 已完成） | `scene` · `scene::regions` · `assets` · `import` |
 | **P0** | ~~治理大世界 RSS 泄漏与主线程尖峰：`EntityRows` 空组回收与 `incarnations` 分轨、`regions::changed()` 零 JSON 脏检查、`rebase_regions()` 就地平移、`Schedule` 子步 `UndoArena` 零 `Arc::new` 热路径~~（✅ 已完成） | `scene` · `scene::regions` · `engine` |
-| **P0** | RDG 开放 Storage Image 写入，消除 DLSS 3× 与 Compute 体素 2× 全屏缓冲↔图像拷贝（下轮推进） | `rdg` · `render::post` · `render::geometry` · `rhi` |
-| **P0** | 将核心引擎能力从 `experiments/` 内化至核心层：~~废弃 `forest_stream` 平行管线~~（✅）、~~ReSTIR DI 运行时迁入 `render::lighting::restir`~~（✅）、~~通用 UAF 动画运行时宿主迁入 `animation::runtime`~~（✅）；剩余场景装配 `composition`、卡通/水面/植被基础模块 | `experiments` · `render::lighting` · `animation` |
-| **P0** | ~~解耦跨层依赖环与渲染管线双骨架/有状态单例：解除 `rhi -> render` 与 `render -> engine` 依赖环、倒置 `scene -> render/animation/physics/movement` 上行依赖、消除 `DEFAULT_MODULES` 全局单例、用结构化 `SlotKey` 替换 `slot.rs` 字符串键并修复 `EntityRows` 脏位/反序列化分组缺陷~~（✅ 已完成） | `scene` · `rdg` · `rhi` · `render` · `console` |
-| **P0** | ~~统一流送磁盘服务与预算仲裁、增量 VT 注册、批量拷页，修复 `Streamer::select` $O(N)$ 扫描、`disk.rs` 错退 panic 与 `retire.rs` 慢速退役~~（✅ 已完成） | `streaming` · `rhi` · `render::pipeline` |
-| **P1** | 消除渲染/RHI 热点串行与卡顿：~~`SurfaceRecords`/`motion::Table` $O(S^2)$ 地址去重、`SkinBatches`/`accel::gather` `buffer_ranges`、`outline.rs` 常驻边、`prepare.rs` 容量迟滞、`heap.rs` 批量写入、`ngx.rs` `device_wait_idle`、`present.rs` 同步停顿、合并查询池读回、`slot.rs` 静态结构键 `SlotKey`~~（✅）；剩余非着色器资源描述符槽紧凑化 | `render` · `rhi` |
-| **P1** | 拆分 `movement` 与 `physics` 循环职责，升级刚体接触求解器（摆脱盒体退化为胶囊及单轮单点求解），将 VSM 纳入 `FrameLighting` 修复着色后乘暗与固定太阳方向 | `movement` · `physics` · `render::lighting` |
-| **P1** | 增量提取支持簇/蒙皮增删并停止因未注册组件触发全量重建；~~修复 `console.rs` `lod`/`lodview` 全世界降级~~（✅）；剩余 `ui.rs` 在 `Render::render` 内推进模拟 | `render::scene` · `console` · `ui` |
-| **P2** | 强化 RDG 调度缓存（先裁剪再缓存、零拷贝共享模板、避免 `expanded_uses` 展开页表）、去除多处双视图硬编码、修复 FreeFly TAA 误重置、清理 `config`/`cli`/`audio`/`recording`/`build.rs` 工程债 | `rdg` · `rhi` · `render` · `config` · `build.rs` |
+| **P0** | ~~RDG 开放 Storage Image 写入，消除 DLSS 与 Compute 体素全屏缓冲↔图像拷贝，并补齐 Post 阶段体素深度种子合并~~（✅ 已完成） | `rdg` · `render::post` · `render::geometry` · `rhi` |
+| **P0** | ~~将核心引擎能力从 `experiments/` 内化至核心层：废弃 `forest_stream`、ReSTIR DI 运行时迁入 `render::lighting::restir`、通用 UAF 动画运行时宿主迁入 `animation::runtime`、核心 Cluster LOD + VSM 装配迁入 `DefaultWorldLoader`~~（✅ 核心能力已完成；卡通/水面/植被等特定演示内容留在 `experiments/`） | `experiments` · `render::lighting` · `animation` · `engine` |
+| **P0** | ~~解耦跨层依赖环与渲染管线双骨架/有状态单例：全仓顶层生产双向环由 17 组降至仅余 1 组（`assets <-> scene` 数据模型对），消除 `DEFAULT_MODULES` 全局单例、统一单编排骨架并接通全部 12 类 `RenderModuleKind` 算法接口，将多视图泛化为任意 N 视图 `ViewId(u32)`~~（✅ 已完成） | `scene` · `assets` · `config` · `sim` · `rdg` · `rhi` · `render` · `engine` · `console` |
+| **P0** | ~~统一流送磁盘服务与预算仲裁、增量 VT 注册、批量拷页，将 DirectStorage Vulkan 互操作下沉至 `rhi/directstorage.rs`，引入 `RootId(u64)`、IEEE CRC32 与背压计数~~（✅ 已完成） | `streaming` · `rhi` · `render::pipeline` |
+| **P1** | ~~消除渲染/RHI 热点串行与卡顿：地址表 $O(1)$ 去重、`buffer_ranges`、`outline.rs` 常驻边、容量迟滞、批量描述符写入、零停顿 NGX/交换链退役、合并查询池、结构化 `SlotKey`、非着色器资源描述符槽紧凑化、连续 `Op::Draw` 合批、多队列族发现与动态 AS Scratch 帧槽池化~~（✅ 已完成） | `render` · `rhi` |
+| **P1** | ~~拆分 `movement` 与 `physics` 循环职责：提取 L0 `sim`、`PhysicsBackend` 与 `physics/rigid.rs` 刚体解算，解耦 `physics <-> movement` 与 `animation <-> movement`，泛化 `RigMap`/`PhysicalLimbs`/`MovementInput`；VSM 接入预着色 `ShadowMaskSlot`~~（✅ 框架解耦完成；迭代多点接触流形/XPBD 求解器升级列为后续算法项） | `sim` · `movement` · `physics` · `animation` · `render::lighting` |
+| **P1** | ~~修复 `console.rs` 链式 `CommandOutcome`/引号分词/异步任务与英文输出；将 `ui.rs` 引擎推进移出 `Render::render()`、移除逐帧 JSON 反射与字符串抓取，抽象 `ViewportSurface` 与 `SceneInspector`~~（✅ 已完成；剩余 `render::scene` 自由槽位增量提取优化） | `render::scene` · `console` · `ui` |
+| **P2** | ~~泛化 RDG（统一 `ResourceMeta`、`VertexFragment`/`TaskMesh`、`GraphicsPipelineDesc`、`VALIDATE_CACHE`、`Arc<Template>`、裁剪后屏障重建）与 RHI（`RhiBackend`/`NullRhiBackend`、类型化 `WindowHandle`）；去除全部双视图硬编码、修复 FreeFly TAA 误重置、清理 `config`/`cli`/`audio`/`recording`/`lib.rs` 工程债~~（✅ 已完成；剩余 `build.rs` 矩阵自动化与 `render::scene` 光源相对坐标优化） | `rdg` · `rhi` · `render` · `config` · `cli` · `audio` · `recording` |
 
 ---
 
@@ -44,7 +44,7 @@
 
 ## 4. `engine`（主循环、调度器、渲染管线交接、地图切换）
 
-- **P0 · ~~`Schedule` 子步回滚在热路径逐实体 `Arc::new`~~（✅ 已修复）**：[src/scene/pool.rs](../../src/scene/pool.rs) 将 `TypedColumn<T>::dense_values` 改为内联 `Vec<T>`（列级 `Arc` 负责快照 CoW），[src/scene/changes.rs](../../src/scene/changes.rs) 增加 `apply_typed_existing_in_place` 消除无回滚批的 `Vec<Id>` 分配，[src/engine/schedule/context.rs](../../src/engine/schedule/context.rs) 将 `PreviousTyped` 内联并按 `TypeId` 复用 `UndoTypedBatch<T>` 缓冲，子步高频更新实现零 `Arc::new` 分配。
+- **P0 · ~~`Schedule` 子步回滚在热路径逐实体 `Arc::new`~~（✅ 已修复）**：[src/scene/pool.rs](../../src/scene/pool.rs) 将 `TypedColumn<T>::dense_values` 改为内联 `Vec<T>`（列级 `Arc` 负责快照 CoW），[src/scene/changes.rs](../../src/scene/changes.rs) 增加 `apply_typed_existing_in_place` 消除无回滚批的 `Vec<Id>` 分配，[src/sim/context.rs](../../src/sim/context.rs) 将 `PreviousTyped` 内联并按 `TypeId` 复用 `UndoTypedBatch<T>` 缓冲，子步高频更新实现零 `Arc::new` 分配。
 - **P1 · `pipeline.rs` 准入释放过早与轮询等待**：[src/engine/pipeline.rs](../../src/engine/pipeline.rs) 的单 `AtomicBool` 准入槽在构图线程取出快照瞬间即释放（早于构图和 GPU 提交），叠加两段 `sync_channel(1)` 与 GPU 队列可堆积 3–4 帧延迟；交互模式下 `Completions::full()` 恒返回 `false` 并静默覆盖未消费帧；`run_rhi()` 依赖超时轮询推进 GPU 退休，[src/engine.rs](../../src/engine.rs) 的 `refine_view()` 以 1 ms `sleep` 忙等，且所有异步退休帧硬编码标记为主视图 `false`。**方向**：将准入信号量与实际 GPU 退休绑定以封顶端到端延迟，用条件变量/事件替代 1 ms 轮询，按真实视图标签报告退休。
 - **P1 · `transition.rs` 分离后台线程且切换世界未清理 `cluster_pager`**：[src/engine/transition.rs](../../src/engine/transition.rs) 的 `begin_preload()` 派生游离 OS 线程 `"lab-map-load"` 且不保存 `JoinHandle`，取消或销毁 `Engine` 后线程仍继续运行并持有管线库和页池引用；`prepare_background()` 内部以 1 ms 循环轮询驻留；`commit_prepared()` 切换世界时不清空 `engine.cluster_pager` 中的旧世界页；`reconfigure_world()` 替换 `self.world` 后未同步更新 `residency`/`extraction`/`world_epoch`；`step_portals()` 每 tick 重新分配并求逆全部传送门矩阵。**方向**：托管预加载线程并支持析构等待/取消，切世界时重置旧世界流送页，按 `hierarchy_revision` 缓存静态传送门逆矩阵。
 - **P2 · `engine/assembly.rs` 依赖隐式注册分支顺序**：[src/engine/assembly.rs](../../src/engine/assembly.rs) 通过 `eager_linear` / `external_turntables` / `planar` 等条件分支维持系统执行次序，而非用 `SystemOrder::after` 显式声明。**方向**：改为声明式依赖边，消除顺序脆弱性。

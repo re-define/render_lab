@@ -461,6 +461,22 @@ impl FrameSlot {
         Ok(())
     }
 
+    /// Clear any cached descriptor heap entries belonging to logical resource `resource`.
+    pub(super) fn invalidate_descriptor(&mut self, resource: usize) {
+        if let Some(&slot) = self.descriptor_slots.get(resource)
+            && slot != u32::MAX
+            && let Some(entry) = self.heap.slots.get_mut(slot as usize)
+        {
+            *entry = None;
+        }
+        if let Some(&slot) = self.storage_slots.get(resource)
+            && slot != u32::MAX
+            && let Some(entry) = self.heap.slots.get_mut(slot as usize)
+        {
+            *entry = None;
+        }
+    }
+
     fn bind_layout(&mut self, graph: &Graph) {
         let identities = compute_identities(graph);
         let prefix = self
