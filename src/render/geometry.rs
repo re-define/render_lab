@@ -156,6 +156,10 @@ pub struct PosedSurface<'a> {
 impl<'a> PosedSurface<'a> {
     /// A caller supplying source-mesh topology (such as silhouette quads) needs its exact indices.
     pub(crate) fn keep_source_topology(&mut self) {
+        debug_assert!(
+            self.geometry.resolved.is_none(),
+            "keep_source_topology must be called before reserve_skinned_batches"
+        );
         self.geometry.source_topology = true;
     }
     pub(crate) fn draw(
@@ -170,6 +174,18 @@ impl<'a> PosedSurface<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ResolvedSkin {
+    Culled,
+    Active {
+        tier: u8,
+        inputs: MeshInputs,
+        visible: bool,
+        within_ray_range: bool,
+        previous_skinned: bool,
+    },
+}
+
 pub(crate) struct SurfaceGeometry<'a> {
     instance_id: Id,
     mesh_id: MeshId,
@@ -180,6 +196,7 @@ pub(crate) struct SurfaceGeometry<'a> {
     pub(crate) selected: Option<Vec<u32>>,
     edges: Option<&'a [Edge]>,
     source_topology: bool,
+    resolved: Option<ResolvedSkin>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -240,6 +257,7 @@ pub(super) fn shadow_surface(
         selected: None,
         edges: None,
         source_topology: true,
+        resolved: None,
     };
     let (vertices, model) = geometry.current(g, source)?;
     Ok(Some(SurfaceBuffers {
@@ -314,6 +332,7 @@ impl VisibilityRenderer {
                         } else {
                             None
                         },
+                        resolved: None,
                     },
                 })
             })
@@ -379,15 +398,12 @@ impl<'a> SurfaceGeometry<'a> {
         })
     }
 
-    fn draw(
-        mut self,
+    fn resolve_skin(
+        &self,
         g: &mut FrameGraph,
-        t: &mut DrawContext,
-        s: &'a Snapshot,
+        s: &Snapshot,
         instance: &RenderInstance,
-        mut material: SurfaceInstance,
-        draws: &mut OrdinaryDrawList,
-    ) -> Result<Option<SurfaceBuffers>> {
+    ) -> Result<ResolvedSkin> {
         let asset = &s.scene.meshes[&self.mesh_id];
         let lods = (self.palette.is_some()
             && self.selected.is_none()
@@ -421,7 +437,7 @@ impl<'a> SurfaceGeometry<'a> {
                 .max(eye_local.z - template.max.z)
                 .max(0.0);
             if dx * dx + dz * dz > horizon * horizon {
-                return Ok(None);
+                return Ok(ResolvedSkin::Culled);
             }
         }
         let nearest = view
@@ -442,13 +458,14 @@ impl<'a> SurfaceGeometry<'a> {
                 .all(|v| !v.intersects_caster(s.camera.eye(), lo, hi))
         {
             g.geometry.culled_skinned.insert(instance.id);
-            return Ok(None);
+            return Ok(ResolvedSkin::Culled);
         }
         let mut tier = 0;
+        let mut mesh = self.mesh;
         if let Some(lods) = lods
             && !self.source_topology
         {
-            (tier, self.mesh) = lods.mesh(&asset.mesh, view.level);
+            (tier, mesh) = lods.mesh(&asset.mesh, view.level);
         }
         let inputs = *g
             .geometry
@@ -457,8 +474,82 @@ impl<'a> SurfaceGeometry<'a> {
             .or_insert_with(|| {
                 s.scene
                     .mesh_cache
-                    .import((self.mesh_id, tier), self.mesh, &mut g.graph)
+                    .import((self.mesh_id, tier), mesh, &mut g.graph)
             });
+        let previous_skinned = if self.palette.is_some()
+            && view.visible
+            && g.geometry
+                .gpu_poses
+                .get(&instance.id)
+                .is_none_or(|poses| poses[1].is_some())
+            && let Some(history) = s.surface_history(instance)?
+            && let Some(prior) = history.previous
+        {
+            let palette = prior.palette.as_ref().unwrap();
+            let compatible = lods.is_none_or(|lods| {
+                let frame = s.temporal.as_ref().unwrap();
+                let previous_view = lods.view(
+                    prior,
+                    frame.previous_camera.view_projection(frame.output_extent),
+                    s.extent,
+                    frame
+                        .previous_scene
+                        .as_deref()
+                        .map(SkinnedLodSettings::get)
+                        .unwrap_or_default(),
+                );
+                previous_view.visible
+                    && (self.source_topology
+                        || lods.mesh(&asset.mesh, previous_view.level).0 == tier)
+            });
+            compatible
+                && inputs
+                    .last_joint
+                    .is_none_or(|joint| usize::from(joint) < palette.len())
+        } else {
+            false
+        };
+        Ok(ResolvedSkin::Active {
+            tier,
+            inputs,
+            visible: view.visible,
+            within_ray_range,
+            previous_skinned,
+        })
+    }
+
+    fn draw(
+        mut self,
+        g: &mut FrameGraph,
+        t: &mut DrawContext,
+        s: &'a Snapshot,
+        instance: &RenderInstance,
+        mut material: SurfaceInstance,
+        draws: &mut OrdinaryDrawList,
+    ) -> Result<Option<SurfaceBuffers>> {
+        let asset = &s.scene.meshes[&self.mesh_id];
+        let eye = s.camera.eye();
+        let resolved = match self.resolved.take() {
+            Some(r) => r,
+            None => self.resolve_skin(g, s, instance)?,
+        };
+        let ResolvedSkin::Active {
+            tier,
+            inputs,
+            visible,
+            within_ray_range,
+            previous_skinned,
+        } = resolved
+        else {
+            return Ok(None);
+        };
+        if tier != 0 {
+            self.mesh = asset
+                .skinned_lods
+                .get()
+                .and_then(|l| l.as_ref())
+                .map_or(self.mesh, |l| l.mesh(&asset.mesh, tier).1);
+        }
         let count = self.count().try_into()?;
         let (vertices, model) = self.current(g, inputs)?;
         let faces = if let Some(edges) = self.edges {
@@ -480,53 +571,20 @@ impl<'a> SurfaceGeometry<'a> {
         };
         let motion = if let Some(history) = s.surface_history(instance)? {
             let source = match (history.previous, self.palette) {
-                _ if !view.visible => MotionSource::Unavailable,
-                _ if g
-                    .geometry
-                    .gpu_poses
-                    .get(&instance.id)
-                    .is_some_and(|poses| poses[1].is_none()) =>
-                {
-                    MotionSource::Unavailable
-                }
-                (Some(prior), Some(_)) => {
+                (Some(prior), Some(_)) if previous_skinned => {
                     let palette = prior.palette.as_ref().unwrap();
-                    let compatible = lods.is_none_or(|lods| {
-                        let frame = s.temporal.as_ref().unwrap();
-                        let previous_view = lods.view(
-                            prior,
-                            frame.previous_camera.view_projection(frame.output_extent),
-                            s.extent,
-                            frame
-                                .previous_scene
-                                .as_deref()
-                                .map(SkinnedLodSettings::get)
-                                .unwrap_or_default(),
-                        );
-                        previous_view.visible
-                            && (self.source_topology
-                                || lods.mesh(&asset.mesh, previous_view.level).0 == tier)
-                    });
-                    if compatible
-                        && inputs
-                            .last_joint
-                            .is_none_or(|joint| usize::from(joint) < palette.len())
-                    {
-                        MotionSource::Skinned(
-                            self.skin(g, inputs, [prior.model, prior.palette_root], palette, true)?
-                                .address(16),
-                        )
-                    } else {
-                        MotionSource::Unavailable
-                    }
+                    MotionSource::Skinned(
+                        self.skin(g, inputs, [prior.model, prior.palette_root], palette, true)?
+                            .address(16),
+                    )
                 }
+                (_, Some(_)) => MotionSource::Unavailable,
                 (Some(prior), None) => MotionSource::rigid(self.model, prior.model),
                 (None, None) => history
                     .previous_model
                     .map_or(MotionSource::Unavailable, |prev| {
                         MotionSource::rigid(self.model, prev)
                     }),
-                (None, Some(_)) => MotionSource::Unavailable,
             };
             Some((history, source))
         } else {
@@ -614,7 +672,7 @@ impl<'a> SurfaceGeometry<'a> {
             g.publish_ray_surface(ray);
         }
         // Offscreen casters still supply the current pose to VSM, reflections and shadows.
-        if !view.visible {
+        if !visible {
             return Ok(None);
         }
         if instance.appearance.ink != crate::scene::Ink::Off
@@ -999,12 +1057,84 @@ pub(crate) struct GeometryFrame {
     pub(crate) culled_skinned: std::collections::BTreeSet<crate::scene::Id>,
 }
 
+/// Pre-resolve skinned surfaces and reserve one contiguous vertex span per skinning batch
+/// before drawing in slot order so RDG tracks one range per batch instead of one per instance.
+pub(crate) fn reserve_skinned_batches(
+    g: &mut FrameGraph,
+    s: &Snapshot,
+    surfaces: &mut [PosedSurface<'_>],
+) -> Result<()> {
+    let mut resv = skin::SkinReservation::default();
+    for surface in surfaces.iter_mut() {
+        let Some(palette) = surface.geometry.palette else {
+            continue;
+        };
+        let resolved = surface.geometry.resolve_skin(g, s, surface.instance)?;
+        if let ResolvedSkin::Active {
+            tier,
+            inputs,
+            previous_skinned,
+            ..
+        } = resolved
+        {
+            let asset = &s.scene.meshes[&surface.geometry.mesh_id];
+            let mesh = if tier != 0 {
+                asset
+                    .skinned_lods
+                    .get()
+                    .and_then(|l| l.as_ref())
+                    .map_or(surface.geometry.mesh, |l| l.mesh(&asset.mesh, tier).1)
+            } else {
+                surface.geometry.mesh
+            };
+            let count: u32 = mesh.positions.len().try_into()?;
+            if let Some(pose) = g
+                .geometry
+                .gpu_poses
+                .get(&surface.geometry.instance_id)
+                .and_then(|poses| poses[0])
+            {
+                g.geometry
+                    .skins
+                    .plan_gpu(&mut resv, inputs, count, pose, false)?;
+            } else {
+                g.geometry
+                    .skins
+                    .plan_cpu(&mut resv, inputs, count, palette, false)?;
+            }
+            if previous_skinned {
+                if let Some(pose) = g
+                    .geometry
+                    .gpu_poses
+                    .get(&surface.geometry.instance_id)
+                    .and_then(|poses| poses[1])
+                {
+                    g.geometry
+                        .skins
+                        .plan_gpu(&mut resv, inputs, count, pose, true)?;
+                } else if let Some(prior) = s
+                    .surface_history(surface.instance)?
+                    .and_then(|h| h.previous)
+                {
+                    let prev_palette = prior.palette.as_ref().unwrap();
+                    g.geometry
+                        .skins
+                        .plan_cpu(&mut resv, inputs, count, prev_palette, true)?;
+                }
+            }
+        }
+        surface.geometry.resolved = Some(resolved);
+    }
+    g.geometry.skins.commit_reservation(&mut g.graph, resv)
+}
+
 pub(crate) fn draw_surfaces(
     g: &mut FrameGraph,
     t: &mut crate::render::DrawContext,
     s: &Snapshot,
-    surfaces: Vec<PosedSurface<'_>>,
+    mut surfaces: Vec<PosedSurface<'_>>,
 ) -> Result<()> {
+    reserve_skinned_batches(g, s, &mut surfaces)?;
     let mut draws = crate::render::OrdinaryDrawList::default();
     for surface in surfaces {
         let item = t.materials.material(s, surface.instance, Mat4::IDENTITY)?;

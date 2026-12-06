@@ -30,17 +30,48 @@ struct PaletteSlot {
     stride: u32,
 }
 
+#[derive(Clone, Copy)]
+struct ReservedSlice {
+    next: u32,
+    end: u32,
+}
+
+/// Counts total vertices per `(mesh_vertices, previous, pose_source)` batch before drawing so
+/// [`SkinBatches::commit_reservation`] can assign one contiguous vertex span per batch in exact
+/// first-seen pass creation order (keeping normalized RDG range indices invariant across frames).
+#[derive(Default)]
+pub(super) struct SkinReservation {
+    order: Vec<(Resource, bool, Source)>,
+    counts: BTreeMap<(Resource, bool, Source), u32>,
+}
+
+impl SkinReservation {
+    fn add(&mut self, key: (Resource, bool, Source), vertices: u32) -> Result<()> {
+        let entry = self.counts.entry(key).or_insert_with(|| {
+            self.order.push(key);
+            0
+        });
+        *entry = entry
+            .checked_add(vertices)
+            .context("skinned vertex reservation overflow")?;
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub(in crate::render) struct SkinBatches {
     active: BTreeMap<(Resource, bool, Source), usize>,
+    reserved: BTreeMap<(Resource, bool, Source), ReservedSlice>,
     // Hold each palette until the graph is finalized so its Arc address cannot be recycled.
     palettes: BTreeMap<usize, (Arc<[Mat4]>, PaletteSlot)>,
     pages: Vec<Vec<[f32; 4]>>,
     batches: Vec<Batch>,
     current_pool: Option<Resource>,
     current_vertices: u32,
+    has_current_batch: bool,
     previous_pool: Option<Resource>,
     previous_vertices: u32,
+    has_previous_batch: bool,
 }
 
 struct Batch {
@@ -94,6 +125,82 @@ impl SkinBatches {
         self.palettes.insert(key, (palette.clone(), slot));
         Ok(slot)
     }
+    pub(super) fn plan_cpu(
+        &mut self,
+        resv: &mut SkinReservation,
+        input: MeshInputs,
+        vertices: u32,
+        palette: &Arc<[Mat4]>,
+        previous: bool,
+    ) -> Result<()> {
+        if vertices == 0 {
+            return Ok(());
+        }
+        let slot = self.palette_slot(palette)?;
+        resv.add((input.vertices, previous, slot.source), vertices)
+    }
+
+    pub(super) fn plan_gpu(
+        &mut self,
+        resv: &mut SkinReservation,
+        input: MeshInputs,
+        vertices: u32,
+        pose: Resource,
+        previous: bool,
+    ) -> Result<()> {
+        if vertices == 0 {
+            return Ok(());
+        }
+        resv.add((input.vertices, previous, Source::Gpu(pose)), vertices)
+    }
+
+    /// Reserve one contiguous vertex span in the current/previous pool for each planned batch
+    /// so interleaved entity draws still emit a single contiguous RDG byte range per batch.
+    pub(super) fn commit_reservation(
+        &mut self,
+        g: &mut Graph,
+        resv: SkinReservation,
+    ) -> Result<()> {
+        for key @ (_, previous, _) in resv.order {
+            let total = resv.counts[&key];
+            if total == 0 {
+                continue;
+            }
+            if let Some(existing) = self.reserved.get(&key)
+                && existing.next < existing.end
+            {
+                continue;
+            }
+            let start = if previous {
+                self.previous_pool
+                    .get_or_insert_with(|| g.local_buffer("Previous GPU-skinned positions", 16));
+                let start = self.previous_vertices;
+                self.previous_vertices = self
+                    .previous_vertices
+                    .checked_add(total)
+                    .context("previous skinned vertex pool overflow")?;
+                start
+            } else {
+                self.current_pool
+                    .get_or_insert_with(|| g.local_buffer("GPU-skinned vertices", 16));
+                let start = self.current_vertices;
+                self.current_vertices = self
+                    .current_vertices
+                    .checked_add(total)
+                    .context("skinned vertex pool overflow")?;
+                start
+            };
+            self.reserved.insert(
+                key,
+                ReservedSlice {
+                    next: start,
+                    end: start + total,
+                },
+            );
+        }
+        Ok(())
+    }
+
     pub(super) fn add(
         &mut self,
         g: &mut Graph,
@@ -146,8 +253,22 @@ impl SkinBatches {
         let influences = input
             .influences
             .context("skinned mesh lacks joint influences")?;
-        let (pool, vertex_offset, first_pool_alloc) = if previous {
-            let first = self.previous_pool.is_none();
+        let key = (input.vertices, previous, page);
+        let (pool, vertex_offset) = if let Some(slot) = self.reserved.get_mut(&key)
+            && slot
+                .next
+                .checked_add(vertices)
+                .is_some_and(|end| end <= slot.end)
+        {
+            let start = slot.next;
+            slot.next = start + vertices;
+            let pool = if previous {
+                self.previous_pool.unwrap()
+            } else {
+                self.current_pool.unwrap()
+            };
+            (pool, start)
+        } else if previous {
             let pool = *self
                 .previous_pool
                 .get_or_insert_with(|| g.local_buffer("Previous GPU-skinned positions", 16));
@@ -156,9 +277,8 @@ impl SkinBatches {
                 .previous_vertices
                 .checked_add(vertices)
                 .context("previous skinned vertex pool overflow")?;
-            (pool, start, first)
+            (pool, start)
         } else {
-            let first = self.current_pool.is_none();
             let pool = *self
                 .current_pool
                 .get_or_insert_with(|| g.local_buffer("GPU-skinned vertices", 16));
@@ -167,13 +287,17 @@ impl SkinBatches {
                 .current_vertices
                 .checked_add(vertices)
                 .context("skinned vertex pool overflow")?;
-            (pool, start, first)
+            (pool, start)
         };
-        let key = (input.vertices, previous, page);
         let max_instances = 65_535;
         let index = match self.active.get(&key).copied() {
             Some(i) if self.batches[i].jobs.len() < max_instances => i,
             _ => {
+                let first_pool_alloc = if previous {
+                    !std::mem::replace(&mut self.has_previous_batch, true)
+                } else {
+                    !std::mem::replace(&mut self.has_current_batch, true)
+                };
                 // Reserve the producer at the first use, before any consumer is registered.
                 let groups = vertices.div_ceil(64);
                 let pass = g.pass_in(
@@ -226,6 +350,10 @@ impl SkinBatches {
     }
 
     pub(in crate::render) fn finish(self, g: &mut Graph) -> Vec<Resource> {
+        debug_assert!(
+            self.reserved.values().all(|slot| slot.next == slot.end),
+            "unused reserved vertices would leave unwritten holes in the skinned pool"
+        );
         if let Some(pool) = self.current_pool {
             g.grow_local_buffer(pool, (self.current_vertices as usize * 32).max(16));
         }
@@ -534,6 +662,109 @@ mod tests {
             anim_steps[0].parents.is_empty() && anim_steps[1].parents.is_empty(),
             "disjoint skin batches must not serialize against each other"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn interleaved_actors_with_reservation_emit_one_contiguous_range_per_batch() -> Result<()> {
+        let mut g = FrameGraph::new([4, 1]);
+        let vertices: [[f32; 8]; 2] = [[1., 0., 0., 0.25, 0., 1., 0., 0.75]; 2];
+        let joints = [[0, 0, 0, 0, 1_f32.to_bits(), 0, 0, 0], [0; 8]];
+        let meshes: Vec<_> = (0..3)
+            .map(|i| MeshInputs {
+                vertices: g.input(
+                    &format!("mesh_{i}"),
+                    bytemuck::cast_slice(&vertices).to_vec(),
+                ),
+                faces: g.input(&format!("faces_{i}"), vec![0; 16]),
+                influences: Some(
+                    g.input(&format!("inf_{i}"), bytemuck::cast_slice(&joints).to_vec()),
+                ),
+                last_joint: Some(0),
+            })
+            .collect();
+        let palettes: Vec<Arc<[Mat4]>> = (0..10)
+            .map(|i| Arc::from([Mat4::from_translation(Vec3::X * i as f32)]))
+            .collect();
+
+        let mut resv = SkinReservation::default();
+        for palette in &palettes {
+            for &mesh in &meshes {
+                g.geometry
+                    .skins
+                    .plan_cpu(&mut resv, mesh, 2, palette, false)?;
+                g.geometry
+                    .skins
+                    .plan_cpu(&mut resv, mesh, 2, palette, true)?;
+            }
+        }
+        g.geometry.skins.commit_reservation(&mut g.graph, resv)?;
+
+        let mut seen_cur = std::collections::BTreeSet::new();
+        let mut seen_prev = std::collections::BTreeSet::new();
+        let mut cur_pool = None;
+        let mut prev_pool = None;
+        // Draw interleaved by actor (actor 0 parts 0..3, actor 1 parts 0..3, ...)
+        for palette in &palettes {
+            for &mesh in &meshes {
+                let s_cur = g.geometry.skins.add(
+                    &mut g.graph,
+                    mesh,
+                    2,
+                    [Mat4::IDENTITY; 2],
+                    palette,
+                    false,
+                )?;
+                let s_prev = g.geometry.skins.add(
+                    &mut g.graph,
+                    mesh,
+                    2,
+                    [Mat4::IDENTITY; 2],
+                    palette,
+                    true,
+                )?;
+                cur_pool = Some(s_cur.buffer);
+                prev_pool = Some(s_prev.buffer);
+                assert!(seen_cur.insert(s_cur.vertex_offset));
+                assert!(seen_prev.insert(s_prev.vertex_offset));
+            }
+        }
+        assert_eq!(seen_cur.len(), 30);
+        assert_eq!(seen_prev.len(), 30);
+        let readback = g.input("out", vec![0; 48 * 4]);
+        for (name, pool) in [
+            ("consume current pool", cur_pool.unwrap()),
+            ("consume previous pool", prev_pool.unwrap()),
+        ] {
+            g.pass(
+                name,
+                Op::Compute {
+                    program: Dispatch {
+                        shader: Shader::Compute(include_bytes!(concat!(
+                            env!("OUT_DIR"),
+                            "/surface_tail.comp.spv"
+                        ))),
+                        bindings: vec![
+                            (pool, Access::ComputeRead),
+                            (readback, Access::ComputeReadWrite),
+                        ],
+                        push: bytemuck::bytes_of(&[0u32, 32u32]).to_vec(),
+                    },
+                    groups: [1; 3],
+                },
+            );
+        }
+        g.set_output(readback);
+        let plan = g.compile()?;
+        // 3 current + 3 previous batches => exactly 6 contiguous ranges (not 60 interleaved fragments!)
+        assert_eq!(plan.graph.subrange_slice_count(), 6);
+        let anim_steps: Vec<_> = plan
+            .steps
+            .iter()
+            .filter(|s| plan.graph.passes[s.index].phase == PassPhase::Animation)
+            .collect();
+        assert_eq!(anim_steps.len(), 6);
+        assert!(anim_steps.iter().all(|s| s.parents.is_empty()));
         Ok(())
     }
 

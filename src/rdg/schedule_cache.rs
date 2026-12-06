@@ -40,7 +40,11 @@ impl Compiler {
     }
 
     pub(super) fn lookup(&mut self, graph: &Graph) -> Option<Arc<Template>> {
-        let index = self.entries.iter().position(|entry| entry.matches(graph))?;
+        let ranges = ranges::NormalizedRanges::from_graph(graph);
+        let index = self
+            .entries
+            .iter()
+            .position(|entry| entry.matches(graph, &ranges))?;
         if index != 0 {
             let entry = self.entries.remove(index)?;
             self.entries.push_front(entry);
@@ -75,7 +79,8 @@ impl Compiler {
         }
         let pass_changes = changes(&names.0, g.passes.iter().map(|p| p.name.as_str()));
         let resource_changes = changes(&names.1, g.resources.iter().map(|p| p.0.as_str()));
-        let reason = prev.mismatch(g).unwrap_or("cold");
+        let ranges = ranges::NormalizedRanges::from_graph(g);
+        let reason = prev.mismatch(g, &ranges).unwrap_or("cold");
         let first = match reason {
             "pass count" | "pass structure" | "bindings" => g
                 .passes
@@ -186,8 +191,7 @@ impl Compiler {
                 })
                 .collect(),
             children: graph.index.cluster_children.clone(),
-            ranges: graph.subranges.clone(),
-            range_sizes: graph.range_sizes().collect(),
+            ranges: ranges::NormalizedRanges::from_graph(graph),
             histories: graph.index.histories.clone(),
             versions: graph
                 .index
@@ -245,8 +249,7 @@ struct Entry {
     bindings: Vec<Vec<(Resource, Access)>>,
     addresses: BTreeMap<Resource, AddressTable<Resource>>,
     children: Vec<(Resource, Resource)>,
-    ranges: ranges::Declarations,
-    range_sizes: Vec<[usize; 2]>,
+    ranges: ranges::NormalizedRanges,
     histories: Vec<Resource>,
     versions: Vec<(Resource, Resource)>,
     tables: Vec<Resource>,
@@ -254,10 +257,10 @@ struct Entry {
     template: Arc<Template>,
 }
 impl Entry {
-    fn matches(&self, g: &Graph) -> bool {
-        self.mismatch(g).is_none()
+    fn matches(&self, g: &Graph, ranges: &ranges::NormalizedRanges) -> bool {
+        self.mismatch(g, ranges).is_none()
     }
-    fn mismatch(&self, g: &Graph) -> Option<&'static str> {
+    fn mismatch(&self, g: &Graph, ranges: &ranges::NormalizedRanges) -> Option<&'static str> {
         if self.extent != g.extent {
             return Some("extent");
         }
@@ -270,11 +273,8 @@ impl Entry {
         if self.resources.len() != g.resources.len() {
             return Some("resource count");
         }
-        if self.ranges != g.subranges {
+        if self.ranges != *ranges {
             return Some("ranges");
-        }
-        if !self.range_sizes.iter().copied().eq(g.range_sizes()) {
-            return Some("range sizes");
         }
         if self.addresses.len() != g.index.addresses.len() {
             return Some("addresses");
@@ -392,7 +392,8 @@ mod tests {
     #[test]
     fn alternating_frame_shapes_keep_exact_barriers_and_validate_each_dispatch() -> Result<()> {
         let mut compiler = Compiler::new(Order::Local, true);
-        for (frame, end) in [8, 12, 8, 12].into_iter().enumerate() {
+        // 8 covers a strict prefix (2 tracks) while 16 covers the whole buffer (1 track).
+        for (frame, end) in [8, 16, 8, 16].into_iter().enumerate() {
             let graph = || dispatch_graph(frame as u8, 0, end, Queue::Compute);
             let reference = graph()?.compile()?;
             let plan = graph()?.compile_with(Some(&mut compiler))?;
@@ -430,19 +431,93 @@ mod tests {
             initial: Some(vec![0; 12].into()),
         };
         assert!(resized.compile_with(Some(&mut compiler))?.template_hit);
+        // Shifting the split point inside the same 2-track partial-write topology reuses the plan.
         assert!(
-            !dispatch_graph(7, 0, 12, Queue::Compute)?
+            dispatch_graph(7, 0, 12, Queue::Compute)?
+                .compile_with(Some(&mut compiler))?
+                .template_hit
+        );
+        // Covering the full buffer changes the normalized track count (2 -> 1) and recompiles.
+        assert!(
+            !dispatch_graph(7, 0, 16, Queue::Compute)?
                 .compile_with(Some(&mut compiler))?
                 .template_hit
         );
         assert!(
-            !dispatch_graph(7, 0, 12, Queue::Graphics)?
+            !dispatch_graph(7, 0, 16, Queue::Graphics)?
                 .compile_with(Some(&mut compiler))?
                 .template_hit
         );
-        let mut cycle = dispatch_graph(7, 0, 12, Queue::Graphics)?;
+        let mut cycle = dispatch_graph(7, 0, 16, Queue::Graphics)?;
         cycle.passes[0].after.push(1);
         assert!(cycle.compile_with(Some(&mut compiler)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn normalized_ranges_hit_on_shifted_boundaries_and_miss_on_gaps_or_overlaps() -> Result<()> {
+        let make =
+            |bytes: usize, a: std::ops::Range<usize>, b: std::ops::Range<usize>| -> Result<Graph> {
+                let mut g = Graph::new([1, 1]);
+                let dst = g.resource(
+                    "pool",
+                    Storage::Buffer {
+                        bytes,
+                        initial: None,
+                    },
+                );
+                let p0 = g.pass(
+                    "write_a",
+                    Op::Compute {
+                        program: Dispatch {
+                            shader: Shader::Compute(&[]),
+                            bindings: vec![(dst, Access::ComputeWrite)],
+                            push: vec![],
+                        },
+                        groups: [1; 3],
+                    },
+                );
+                let p1 = g.pass(
+                    "write_b",
+                    Op::Compute {
+                        program: Dispatch {
+                            shader: Shader::Compute(&[]),
+                            bindings: vec![(dst, Access::ComputeWrite)],
+                            push: vec![],
+                        },
+                        groups: [1; 3],
+                    },
+                );
+                g.buffer_ranges(p0, dst, vec![(a, Access::ComputeWrite)])?;
+                g.buffer_ranges(p1, dst, vec![(b, Access::ComputeWrite)])?;
+                g.pass("read", Op::HostRead(dst));
+                Ok(g)
+            };
+
+        let mut compiler = Compiler::new(Order::Local, true);
+        let first = make(16, 0..8, 8..16)?.compile_with(Some(&mut compiler))?;
+        assert!(!first.template_hit);
+        assert!(first.steps[0].parents.is_empty() && first.steps[1].parents.is_empty());
+
+        // Shifted byte boundary and resized pool with identical 2-track disjoint coverage hits!
+        let shifted = make(24, 0..16, 16..24)?.compile_with(Some(&mut compiler))?;
+        assert!(shifted.template_hit);
+        assert_eq!(shifted.steps, make(24, 0..16, 16..24)?.compile()?.steps);
+
+        // Introducing an uncovered gap must miss and fail uninitialized validation.
+        assert!(
+            make(16, 0..8, 10..16)?
+                .compile_with(Some(&mut compiler))
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("uninitialized")
+        );
+
+        // Introducing an overlap must miss and serialize p1 after p0.
+        let overlap = make(16, 0..10, 6..16)?.compile_with(Some(&mut compiler))?;
+        assert!(!overlap.template_hit);
+        assert_eq!(overlap.steps[1].parents, vec![0]);
         Ok(())
     }
 

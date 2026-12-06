@@ -25,18 +25,58 @@ impl Declarations {
             .collect();
     }
 }
-impl Graph {
-    // Split buffers use their bounds to determine dependency interval boundaries.
-    pub(super) fn range_sizes(&self) -> impl Iterator<Item = [usize; 2]> + '_ {
-        self.subranges
-            .split
-            .iter()
-            .map(|r| match self.resources[r.0].1 {
-                Storage::Buffer { bytes, .. } => [bytes, 0],
-                _ => unreachable!(),
-            })
-    }
+/// Topology-only signature of all declared buffer subranges: maps each split buffer's byte
+/// cut points to dense elementary interval indices `0..track_count` so shifting byte offsets
+/// that preserve exact disjointness, overlaps, and full-buffer coverage hit the RDG cache.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(super) struct NormalizedRanges {
+    tracks: Vec<(Resource, usize)>,
+    passes: Vec<((usize, Resource), Slices)>,
+}
 
+impl NormalizedRanges {
+    pub(super) fn from_graph(g: &Graph) -> Self {
+        if g.subranges.split.is_empty() {
+            return Self::default();
+        }
+        let mut cuts = BTreeMap::<Resource, Vec<usize>>::new();
+        for &r in &g.subranges.split {
+            let Storage::Buffer { bytes, .. } = g.resources[r.0].1 else {
+                unreachable!()
+            };
+            cuts.insert(r, vec![0, bytes]);
+        }
+        for ((_, r), slices) in &g.subranges.passes {
+            let bounds = cuts.get_mut(r).unwrap();
+            for (s, _) in slices {
+                bounds.push(s.start);
+                bounds.push(s.end);
+            }
+        }
+        let mut tracks = Vec::with_capacity(cuts.len());
+        for (&r, bounds) in &mut cuts {
+            bounds.sort_unstable();
+            bounds.dedup();
+            tracks.push((r, bounds.len().saturating_sub(1)));
+        }
+        let mut passes = Vec::with_capacity(g.subranges.passes.len());
+        for (&(pass, r), slices) in &g.subranges.passes {
+            let bounds = &cuts[&r];
+            let normalized = slices
+                .iter()
+                .map(|(s, a)| {
+                    let start = bounds.binary_search(&s.start).unwrap();
+                    let end = bounds.binary_search(&s.end).unwrap();
+                    (start..end, *a)
+                })
+                .collect();
+            passes.push(((pass, r), normalized));
+        }
+        Self { tracks, passes }
+    }
+}
+
+impl Graph {
     /// Narrow one compute buffer binding to disjoint byte intervals with its actual read/write modes.
     pub fn buffer_ranges(
         &mut self,
@@ -102,6 +142,11 @@ impl Graph {
     pub(crate) fn split_buffer(&self, r: Resource) -> bool {
         matches!(self.resources.get(r.0), Some((_, Storage::Buffer { .. })))
             && self.subranges.split.contains(&r)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn subrange_slice_count(&self) -> usize {
+        self.subranges.slice_count()
     }
 }
 

@@ -25,7 +25,7 @@ impl Cartoon {
         g: &mut FrameGraph,
         t: &mut DrawContext,
         s: &Snapshot,
-        surfaces: Vec<crate::render::PosedSurface<'_>>,
+        mut surfaces: Vec<crate::render::PosedSurface<'_>>,
     ) -> Result<()> {
         g.material.scene_ink = true;
         let cfg = Settings::decode(
@@ -52,7 +52,8 @@ impl Cartoon {
         );
         let mut outlines = vec![];
         let mut draws = crate::render::OrdinaryDrawList::default();
-        for mut surface in surfaces {
+        let mut meta = Vec::with_capacity(surfaces.len());
+        for surface in &mut surfaces {
             let i = surface.instance;
             let mut obj = t.materials.material(s, i, Mat4::IDENTITY)?;
             let cartoon = obj.routing[0] == bin;
@@ -68,11 +69,16 @@ impl Cartoon {
                     obj.routing[1..].copy_from_slice(&[sdf[0], signed_angle.to_bits(), sdf[2]]);
                 }
             }
+            meta.push((obj, ink));
+        }
+        crate::render::geometry::reserve_skinned_batches(g, s, &mut surfaces)?;
+        for (surface, (obj, ink)) in surfaces.into_iter().zip(meta) {
+            let mesh = surface.instance.mesh;
             if let Some(surface) = surface.draw(g, t, s, obj, &mut draws)?
                 && ink
                 && matches!(cfg.style.outline, Outline::Hull | Outline::Quad)
             {
-                outlines.push((i.mesh, surface));
+                outlines.push((mesh, surface));
             }
         }
         draws.emit(g, &mut t.targets, s)?;
