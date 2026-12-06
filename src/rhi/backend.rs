@@ -164,6 +164,7 @@ impl NullRhiBackend {
         let profile = FrameProfile {
             view_id: view,
             secondary_view: !view.is_primary(),
+            post_state: plan.stamp.post_state,
             submission_id: self.submitted_frames,
             tick_id: plan.stamp.tick_id,
             snapshot_id: plan.stamp.snapshot_id,

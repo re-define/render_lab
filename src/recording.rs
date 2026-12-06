@@ -2,7 +2,7 @@
 use crate::rhi::Frame;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
@@ -60,6 +60,9 @@ pub fn save_capture(path: impl AsRef<Path>, extent: [u32; 2], mut pixels: Vec<u8
     for pixel in pixels.chunks_exact_mut(4) {
         pixel.swap(0, 2);
     }
+    if let Some(parent) = path.as_ref().parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
     image::save_buffer(path, &pixels, extent[0], extent[1], image::ColorType::Rgba8)?;
     Ok(())
 }
@@ -77,9 +80,34 @@ fn format(path: &Path) -> Result<&'static str> {
         _ => bail!("choose an .mp4 or .gif recording path"),
     }
 }
+fn resolve_ffmpeg() -> PathBuf {
+    if let Some(explicit) = std::env::var_os("RENDER_LAB_FFMPEG") {
+        return PathBuf::from(explicit);
+    }
+    let exe = if cfg!(windows) {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join(exe);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    let local = Path::new("target/tools").join(exe);
+    if local.is_file() {
+        return local;
+    }
+    PathBuf::from("ffmpeg")
+}
+
 pub struct Encoder {
     child: Arc<Mutex<Child>>,
     pipe: Option<ChildStdin>,
+    stderr: Option<JoinHandle<String>>,
     temp: Option<TempPath>,
     destination: PathBuf,
     extent: [u32; 2],
@@ -100,20 +128,7 @@ impl Encoder {
             .prefix(".render-lab-")
             .tempfile_in(parent)?;
         let (output, temp) = temp.into_parts();
-        let local = Path::new("target/tools").join(if cfg!(windows) {
-            "ffmpeg.exe"
-        } else {
-            "ffmpeg"
-        });
-        let bin = std::env::var_os("RENDER_LAB_FFMPEG")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                if local.is_file() {
-                    local
-                } else {
-                    PathBuf::from("ffmpeg")
-                }
-            });
+        let bin = resolve_ffmpeg();
         let mut cmd = Command::new(bin);
         cmd.args([
             "-nostdin",
@@ -158,12 +173,34 @@ impl Encoder {
             .args(["-f", kind, "pipe:1"])
             .stdin(Stdio::piped())
             .stdout(Stdio::from(output))
+            .stderr(Stdio::piped())
             .spawn()
             .context("starting FFmpeg; install ffmpeg on PATH or set RENDER_LAB_FFMPEG")?;
         let pipe = child.stdin.take();
+        let stderr = child.stderr.take().map(|mut err| {
+            thread::Builder::new()
+                .name("ffmpeg-stderr".into())
+                .spawn(move || {
+                    const MAX_ERR_BYTES: usize = 8192;
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 512];
+                    while let Ok(n) = err.read(&mut chunk) {
+                        if n == 0 {
+                            break;
+                        }
+                        if buf.len() < MAX_ERR_BYTES {
+                            let take = (MAX_ERR_BYTES - buf.len()).min(n);
+                            buf.extend_from_slice(&chunk[..take]);
+                        }
+                    }
+                    String::from_utf8_lossy(&buf).trim().to_owned()
+                })
+                .ok()
+        });
         Ok(Self {
             child: Arc::new(Mutex::new(child)),
             pipe,
+            stderr: stderr.flatten(),
             temp: Some(temp),
             destination: path.into(),
             extent,
@@ -212,7 +249,17 @@ impl Encoder {
     pub fn finish(mut self) -> Result<()> {
         drop(self.pipe.take());
         let status = self.child.lock().unwrap().wait()?;
-        ensure!(status.success(), "FFmpeg exited with {status}");
+        let stderr = self
+            .stderr
+            .take()
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        if !status.success() {
+            if stderr.is_empty() {
+                bail!("FFmpeg exited with {status}");
+            }
+            bail!("FFmpeg exited with {status}: {stderr}");
+        }
         self.temp
             .take()
             .unwrap()
@@ -252,6 +299,7 @@ pub struct LiveRecording {
     worker: Option<JoinHandle<Result<()>>>,
     state: Arc<Mutex<WorkerState>>,
     origin: Option<Instant>,
+    fps: u32,
     /// The UI advances the output clock even if it has to discard a sample.
     slots: Arc<AtomicU64>,
     dropped: u64,
@@ -259,6 +307,14 @@ pub struct LiveRecording {
 
 impl LiveRecording {
     pub fn new(path: &Path) -> Result<Self> {
+        Self::with_fps(path, LIVE_FPS)
+    }
+
+    pub fn with_fps(path: &Path, fps: u32) -> Result<Self> {
+        ensure!(
+            (1..=100).contains(&fps),
+            "live recording fps must be in 1..=100"
+        );
         format(path)?;
         let path = path.to_owned();
         let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
@@ -267,16 +323,21 @@ impl LiveRecording {
         let worker = thread::Builder::new().name("video-encoder".into()).spawn({
             let state = state.clone();
             let slots = slots.clone();
-            move || encode_live(&path, receiver, &slots, &state)
+            move || encode_live(&path, fps, receiver, &slots, &state)
         })?;
         Ok(Self {
             sender: Some(sender),
             worker: Some(worker),
             origin: None,
+            fps,
             slots,
             state,
             dropped: 0,
         })
+    }
+
+    pub fn fps(&self) -> u32 {
+        self.fps
     }
 
     /// Transfer ownership of the finished readback on a sampled frame.
@@ -300,7 +361,7 @@ impl LiveRecording {
             bail!("encoder stopped before capture finished");
         }
         let start = self.origin.get_or_insert(completed);
-        let slot = (completed.saturating_duration_since(*start).as_nanos() * LIVE_FPS as u128
+        let slot = (completed.saturating_duration_since(*start).as_nanos() * self.fps as u128
             / 1_000_000_000) as u64;
         if self.slots.load(Ordering::Relaxed) > slot {
             return Ok(());
@@ -361,12 +422,13 @@ impl LiveRecording {
 
 fn encode_live(
     path: &Path,
+    fps: u32,
     receiver: Receiver<Sample>,
     slots: &AtomicU64,
     state: &Mutex<WorkerState>,
 ) -> Result<()> {
     let first = receiver.recv().context("no frames recorded")?;
-    let mut encoder = Encoder::open(path, first.extent, LIVE_FPS)?;
+    let mut encoder = Encoder::open(path, first.extent, fps)?;
     {
         let mut state = state.lock().unwrap();
         if state.aborted {
@@ -407,10 +469,19 @@ fn fill_slots(
 
 impl Drop for LiveRecording {
     fn drop(&mut self) {
-        if self.worker.is_some()
-            && let Err(error) = self.join()
-        {
-            eprintln!("finishing recording: {error:#}");
+        // Never block the caller (typically the interactive UI thread) on Drop;
+        // signal cancellation and detach cleanup if the caller did not finish() explicitly.
+        if self.worker.is_some() {
+            let child = {
+                let mut state = self.state.lock().unwrap();
+                state.aborted = true;
+                state.child.upgrade()
+            };
+            drop(self.sender.take());
+            if let Some(child) = child {
+                let _ = child.lock().unwrap().kill();
+            }
+            let _ = self.worker.take();
         }
     }
 }
@@ -459,6 +530,7 @@ mod tests {
             worker: None,
             state: Default::default(),
             origin: None,
+            fps: LIVE_FPS,
             slots: Default::default(),
             dropped: 0,
         };

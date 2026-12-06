@@ -55,7 +55,15 @@ fn image_size(value: OsString) -> Result<[u32; 2]> {
     Ok([width, height])
 }
 
-pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>> {
+pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Option<Options>> {
+    parse_with_defaults(args, render_lab::recording::CaptureDefaults::load)
+}
+
+/// Pure argument parser with injectable capture defaults (performs no filesystem side effects).
+pub fn parse_with_defaults(
+    mut args: impl Iterator<Item = OsString>,
+    load_defaults: impl FnOnce() -> Result<render_lab::recording::CaptureDefaults>,
+) -> Result<Option<Options>> {
     let mut scene = None;
     let mut npcs = None;
     let mut experiment = String::new();
@@ -220,6 +228,10 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>
         "invalid recording duration or fps"
     );
     ensure!(
+        (fps.is_none() && duration.is_none()) || !recordings.is_empty(),
+        "--fps and --duration require --record"
+    );
+    ensure!(
         events.is_empty() || !recordings.is_empty(),
         "--at requires --record"
     );
@@ -232,7 +244,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>
             WindowMode::Interactive
         })
     } else {
-        let defaults = render_lab::recording::CaptureDefaults::load()?;
+        let defaults = load_defaults()?;
         let size = size.unwrap_or(defaults.size);
         let yaw = yaw.unwrap_or(defaults.secondary_yaw_degrees);
         if let Some(path) = capture {
@@ -274,19 +286,33 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Options>
         output,
     }))
 }
+fn normalize_lexical(path: &Path) -> Result<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in abs.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    Ok(normalized)
+}
+
 fn validate_outputs<'a>(outputs: impl Iterator<Item = &'a PathBuf>) -> Result<()> {
     let mut seen = BTreeSet::new();
     for path in outputs {
-        let file = path.file_name().context("output needs a filename")?;
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        std::fs::create_dir_all(parent)?;
+        let _file = path.file_name().context("output needs a filename")?;
         let resolved = if path.exists() {
             path.canonicalize()?
         } else {
-            parent.canonicalize()?.join(file)
+            normalize_lexical(path)?
         };
         #[cfg(windows)]
         let resolved = PathBuf::from(resolved.to_string_lossy().to_lowercase());
@@ -404,6 +430,32 @@ mod capture_tests {
         assert!(validate_outputs([&first, &second].into_iter()).is_err());
         #[cfg(windows)]
         assert!(validate_outputs([&first, &dir.path().join("FRAME.png")].into_iter()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cli_parsing_has_no_fs_side_effects_and_rejects_conflicting_flags() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let nested_parent = dir.path().join("does_not_exist_yet");
+        let capture_path = nested_parent.join("shot.png");
+        let parsed =
+            parse_with_defaults(args(&["--capture", capture_path.to_str().unwrap()]), || {
+                Ok(render_lab::recording::CaptureDefaults {
+                    size: [640, 360],
+                    warmup_frames: 2,
+                    fps: 30,
+                    duration_seconds: 5.0,
+                    secondary_yaw_degrees: 0.0,
+                })
+            })?
+            .unwrap();
+        assert!(matches!(parsed.output, Output::Capture { .. }));
+        assert!(
+            !nested_parent.exists(),
+            "CLI parsing must not create output directories on disk"
+        );
+        assert!(parse(args(&["--capture", "a.png", "--fps", "60"])).is_err());
+        assert!(parse(args(&["--capture", "a.png", "--duration", "5"])).is_err());
         Ok(())
     }
 }

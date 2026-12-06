@@ -9,12 +9,28 @@ use gpui::{prelude::*, *};
 use render_lab::{
     console::Console,
     engine::Engine,
-    experiments::inspect,
     rdg::Queue,
     rhi::{FrameMemory, FrameProfile, PassReport, ResourceReport},
+    scene::{Id, World},
 };
 use std::{collections::VecDeque, rc::Rc, sync::Arc, time::Instant};
 use tour::Tour;
+use viewport::ViewportSurface;
+
+pub struct ControlGroup {
+    pub label: String,
+    pub buttons: Vec<(&'static str, String, bool)>,
+}
+
+/// Optional host-supplied inspector controls and detail rows decoupled from specific experiments.
+pub trait SceneInspector {
+    fn controls(&self, _world: &World) -> Vec<ControlGroup> {
+        Vec::new()
+    }
+    fn details(&self, _world: &World, _target: Option<Id>) -> anyhow::Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+}
 
 const HISTORY_LEN: usize = 72;
 
@@ -79,6 +95,7 @@ struct Studio {
     tour: Tour,
     motion_keys: [i8; 2],
     motion_anchor: Option<(render_lab::scene::Id, glam::Vec3)>,
+    keyboard_motion: bool,
     benchmark: Option<benchmark::Benchmark>,
     viewport: Rc<viewport::Viewport>,
     counters: render_lab::rhi::FrameCounters,
@@ -94,6 +111,7 @@ struct Studio {
     command: Option<String>,
     message: String,
     console: Console,
+    scene_inspector: Box<dyn SceneInspector>,
     inspector: inspector::InspectorState,
 }
 
@@ -217,7 +235,7 @@ impl Studio {
                     self.motion_anchor = None;
                     self.message = self
                         .console
-                        .execute(&mut self.engine, &self.passes, &text)
+                        .execute_async(&mut self.engine, &self.passes, &text)
                         .unwrap_or_else(|e| format!("{e:#}"));
                 }
                 "escape" => self.command = None,
@@ -253,19 +271,37 @@ impl Studio {
         }
         cx.notify();
     }
-}
+    fn schedule_frame(entity: WeakEntity<Self>, window: &mut Window) {
+        window.request_animation_frame();
+        window.on_next_frame(move |window, cx| {
+            if let Some(studio) = entity.upgrade() {
+                let keep_running = studio.update(cx, |this, cx| this.step_frame(window, cx));
+                if keep_running {
+                    Self::schedule_frame(entity, window);
+                }
+            }
+        });
+    }
 
-impl Render for Studio {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Advance simulation, input, tour, async console jobs, and completed GPU frames once per
+    /// animation frame outside `Render::render()`.
+    fn step_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let now = Instant::now();
         let dt = (now - self.previous).as_secs_f32().min(0.1);
         self.previous = now;
+        let mut ui_dirty = false;
+
+        if let Some(async_msg) = self.console.poll_async(&mut self.engine) {
+            self.message = async_msg;
+            ui_dirty = true;
+        }
         if self.engine.world_epoch != self.last_world_epoch {
             self.last_world_epoch = self.engine.world_epoch;
             self.last_region_origin = self.engine.world.region_origin;
             self.tour = Tour::Idle;
             self.motion_anchor = None;
             self.inspector.reset_for_world();
+            ui_dirty = true;
         } else if self.engine.world.region_origin != self.last_region_origin {
             let shift = render_lab::scene::regions::cell_offset(
                 self.engine.world.region_origin,
@@ -285,17 +321,21 @@ impl Render for Studio {
             self.navigation
                 .advance(&mut self.engine.camera_control, &mut self.engine.camera, dt);
         let keyboard_motion = self.control_motion(dt);
+        if keyboard_motion != self.keyboard_motion {
+            self.keyboard_motion = keyboard_motion;
+            ui_dirty = true;
+        }
         if manual {
             self.tour = Tour::Idle;
         }
-        let extent = self.viewport.extent();
-        let step = if self.console.paused || !window.is_window_active() {
+        let extent = ViewportSurface::extent(self.viewport.as_ref());
+        let step = if self.console.ui.paused || !window.is_window_active() {
             0.
         } else {
             dt
         };
         let automatic = self.tour.is_automatic();
-        let mut tour_finished = match self
+        let tour_finished = match self
             .tour
             .advance(&mut self.engine, window, extent, step, now)
         {
@@ -303,20 +343,21 @@ impl Render for Studio {
             Err(error) => {
                 eprintln!("Viewport tour failed: {error:#}");
                 cx.quit();
-                false
+                return false;
             }
         };
         if let Some(extent) = extent
             && let Err(e) = self
                 .engine
-                .tick(if self.console.paused { 0. } else { dt }, extent)
+                .tick(if self.console.ui.paused { 0. } else { dt }, extent)
         {
             if automatic {
                 eprintln!("Viewport tour tick failed: {e:#}");
-                tour_finished = false;
                 cx.quit();
+                return false;
             }
             self.message = format!("{e:#}");
+            ui_dirty = true;
         }
         while let Some(frame) = self.engine.take_frame() {
             match frame {
@@ -339,35 +380,22 @@ impl Render for Studio {
                             }
                         }
                         cx.quit();
-                        break;
+                        return false;
                     }
                     let gpu_ms = f
                         .profile
                         .gpu_span_ms
                         .unwrap_or_else(|| f.passes.iter().map(|p| p.ms).sum());
                     self.tracker.record(f.completed, gpu_ms);
-                    if self.console.show_hud
+                    if self.console.ui.show_hud
                         && self
                             .hud_updated
                             .is_none_or(|previous| now.duration_since(previous).as_millis() >= 100)
                         && let Some(hud) = &self.hud
                     {
-                        let temporal = f
-                            .passes
-                            .iter()
-                            .find_map(|p| match p.name.as_str() {
-                                "Temporal AA resolve" => Some("TAA"),
-                                "NVIDIA DLAA" => Some("DLAA"),
-                                "NVIDIA DLSS Quality" => Some("DLSS Q"),
-                                _ => None,
-                            })
-                            .unwrap_or("AA off");
+                        let temporal = f.profile.post_state.label();
                         let (fps, fps_1pct, frame_ms) = self.tracker.summary();
-                        let cpu_ms = f.profile.main_ms
-                            + f.profile.build_ms
-                            + f.profile.compile_ms
-                            + f.profile.preparation.rhi_prepare_ms
-                            + f.profile.record_ms;
+                        let cpu_ms = f.profile.cpu_total_ms();
                         let used = f.memory.managed.driver_heap_usage_bytes;
                         let budget = f.memory.managed.driver_heap_budget_bytes;
                         let vram_used_mib = if used > 0 {
@@ -413,14 +441,16 @@ impl Render for Studio {
                     {
                         self.inspector.selected_pass = 0;
                     }
+                    ui_dirty = true;
                 }
                 Err(e) => {
                     if self.benchmark.is_some() || automatic {
-                        tour_finished = false;
                         eprintln!("Viewport failed: {e}");
                         cx.quit();
+                        return false;
                     }
                     self.message = e;
+                    ui_dirty = true;
                 }
             }
         }
@@ -428,10 +458,18 @@ impl Render for Studio {
             let (tick, snapshot) = self.engine.frame_ids();
             println!("LIVE_TOUR_END tick={tick} snapshot={snapshot}");
             cx.quit();
-        } else {
-            window.request_animation_frame();
+            return false;
         }
+        if ui_dirty {
+            cx.notify();
+        }
+        true
+    }
+}
 
+impl Render for Studio {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let keyboard_motion = self.keyboard_motion;
         let key = render_lab::render::clusters::VISUALIZE;
         let entities = &self.engine.world.entities;
         let visualize = entities.component_owners(key).iter().any(|&id| {
@@ -442,7 +480,7 @@ impl Render for Studio {
                 == Some(true)
         });
         let mut legend = div().flex().items_center().gap_2();
-        let controls = inspect::controls(&self.engine.world);
+        let controls = self.scene_inspector.controls(&self.engine.world);
         let has_controls = !controls.is_empty();
         let mut control_index = 0usize;
         for group in controls {
@@ -546,12 +584,12 @@ impl Render for Studio {
             .child(
                 toolbar_button(
                     "pause",
-                    if self.console.paused {
+                    if self.console.ui.paused {
                         "▶ Resume"
                     } else {
                         "❚❚ Pause"
                     },
-                    self.console.paused,
+                    self.console.ui.paused,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.console.toggle_pause(&mut this.engine);
@@ -573,17 +611,17 @@ impl Render for Studio {
                 })),
             )
             .child(
-                toolbar_button("hud-toggle", "HUD", self.console.show_hud).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.console.show_hud = !this.console.show_hud;
+                toolbar_button("hud-toggle", "HUD", self.console.ui.show_hud).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.console.ui.show_hud = !this.console.ui.show_hud;
                         cx.notify();
-                    },
-                )),
+                    }),
+                ),
             )
             .child(
-                toolbar_button("rdg-toggle", "Inspector", self.console.show_graph).on_click(
+                toolbar_button("rdg-toggle", "Inspector", self.console.ui.show_graph).on_click(
                     cx.listener(|this, _, _, cx| {
-                        this.console.show_graph = !this.console.show_graph;
+                        this.console.ui.show_graph = !this.console.ui.show_graph;
                         cx.notify();
                     }),
                 ),
@@ -591,7 +629,7 @@ impl Render for Studio {
 
         let viewport = self.viewport.element(
             self.command.is_none().then_some(&self.navigation),
-            self.console.show_hud,
+            self.console.ui.show_hud,
         );
 
         let mut footer_keys = div()
@@ -697,7 +735,7 @@ impl Render for Studio {
                     .flex_1()
                     .min_h_0()
                     .child(viewport)
-                    .when(self.console.show_graph, |d| {
+                    .when(self.console.ui.show_graph, |d| {
                         d.child(self.inspector_drawer(cx))
                     }),
             )
@@ -725,7 +763,12 @@ impl Render for Studio {
     }
 }
 
-pub fn run(mut engine: Engine, console: Console, mode: WindowMode) {
+pub fn run(
+    mut engine: Engine,
+    console: Console,
+    scene_inspector: Box<dyn SceneInspector>,
+    mode: WindowMode,
+) {
     let (benchmark, tour) = match mode {
         WindowMode::Interactive => (None, Tour::Idle),
         WindowMode::Benchmark(frames) => (Some(benchmark::Benchmark::new(frames)), Tour::Idle),
@@ -765,14 +808,17 @@ pub fn run(mut engine: Engine, console: Console, mode: WindowMode) {
                             viewport::Viewport::new(window).expect("create Vulkan viewport");
                         let closing = viewport.clone();
                         window.on_window_should_close(cx, move |_, _| {
-                            closing.detach_overlay();
+                            ViewportSurface::detach_overlay(closing.as_ref());
                             true
                         });
                         unsafe {
-                            engine.set_viewport_handle(viewport.window_handle());
+                            engine.set_viewport_handle(ViewportSurface::window_handle(
+                                viewport.as_ref(),
+                            ));
                         }
                         let last_world_epoch = engine.world_epoch;
                         let last_region_origin = engine.world.region_origin;
+                        Studio::schedule_frame(cx.entity().downgrade(), window);
                         Studio {
                             engine,
                             last_world_epoch,
@@ -783,6 +829,7 @@ pub fn run(mut engine: Engine, console: Console, mode: WindowMode) {
                             tour,
                             motion_keys: [0; 2],
                             motion_anchor: None,
+                            keyboard_motion: false,
                             benchmark,
                             viewport,
                             counters: Default::default(),
@@ -800,6 +847,7 @@ pub fn run(mut engine: Engine, console: Console, mode: WindowMode) {
                                 "Press / for console · Click Inspector for RDG, Passes & Resources"
                                     .into(),
                             console,
+                            scene_inspector,
                             inspector: inspector::InspectorState::default(),
                         }
                     })
@@ -819,7 +867,7 @@ pub fn run(mut engine: Engine, console: Console, mode: WindowMode) {
         let viewport = studio
             .update(cx, |studio, _, _| studio.viewport.clone())
             .unwrap();
-        let overlay = hud::open(&viewport, cx);
+        let overlay = hud::open(viewport.as_ref(), cx);
         cx.on_app_quit(move |_| {
             viewport.detach_overlay();
             std::future::ready(())

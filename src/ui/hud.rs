@@ -248,7 +248,10 @@ impl Render for Hud {
     }
 }
 
-pub(super) fn open(viewport: &viewport::Viewport, cx: &mut App) -> anyhow::Result<Entity<Hud>> {
+pub(super) fn open(
+    viewport: &dyn viewport::ViewportSurface,
+    cx: &mut App,
+) -> anyhow::Result<Entity<Hud>> {
     let mut mounted = Ok(());
     let window = cx.open_window(
         WindowOptions {

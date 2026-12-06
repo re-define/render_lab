@@ -52,17 +52,8 @@ impl Benchmark {
                 .or_default()
                 .push((f.completed - previous).as_secs_f64() * 1000.);
         }
-        for (key, value) in serde_json::to_value(&f.profile)
-            .unwrap()
-            .as_object()
-            .unwrap()
-        {
-            if (key.ends_with("_ms")
-                || matches!(key.as_str(), "overlapping_recordings" | "recording_workers"))
-                && let Some(n) = value.as_f64()
-            {
-                self.series.entry(key.clone()).or_default().push(n);
-            }
+        for (key, value) in f.profile.timing_samples() {
+            self.series.entry(key.to_owned()).or_default().push(value);
         }
         let mut phases = BTreeMap::new();
         for p in &f.passes {

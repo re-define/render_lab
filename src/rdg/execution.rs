@@ -57,6 +57,30 @@ pub struct ExtractionStats {
     pub instances_updated: usize,
 }
 
+/// Typed post-processing mode carried in [`FrameStamp`] and [`crate::rhi::FrameProfile`]
+/// so telemetry and HUD consumers never scrape pass-name strings.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum PostProcessState {
+    #[default]
+    Off,
+    Taa,
+    Dlss,
+    Dlaa,
+}
+
+impl PostProcessState {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "AA off",
+            Self::Taa => "TAA",
+            Self::Dlss => "DLSS Q",
+            Self::Dlaa => "DLAA",
+        }
+    }
+}
+
 /// Monotonic CPU timestamps traveling with an admitted frame submission.
 #[derive(Default, Clone, Copy)]
 pub struct FrameStamp {
@@ -64,6 +88,7 @@ pub struct FrameStamp {
     pub snapshot_id: u64,
     pub skipped_ticks: u64,
     pub has_secondary: bool,
+    pub post_state: PostProcessState,
     pub generation: u64,
     pub origin: Option<Instant>,
     pub tick_started: Option<Instant>,

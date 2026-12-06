@@ -1087,6 +1087,12 @@ impl ClusterLod {
     }
 }
 impl Technique for ClusterLod {
+    fn convergence_counters(&self) -> &'static [&'static str] {
+        &[
+            "Virtual cluster deferred units",
+            "Virtual cluster page uploads",
+        ]
+    }
     fn prewarm_shaders(&self, shaders: &mut Vec<Shader>) {
         Forward::prewarm_visibility_shaders(shaders);
         shaders.extend([

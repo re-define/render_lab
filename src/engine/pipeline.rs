@@ -10,7 +10,7 @@ use rayon::ThreadPool;
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     },
@@ -27,6 +27,7 @@ struct LastFrame {
 #[derive(Default)]
 pub(super) struct Completions {
     views: Mutex<BTreeMap<ViewId, LastFrame>>,
+    notify: Condvar,
     ordered: AtomicBool,
 }
 
@@ -44,6 +45,26 @@ impl Completions {
             last.results.clear();
         }
         last.results.push_back(frame);
+        self.notify.notify_all();
+    }
+
+    pub(super) fn wait_for(&self, view: ViewId, timeout: Duration) -> Option<FrameResult> {
+        let deadline = Instant::now() + timeout;
+        let mut views = self.views.lock().unwrap();
+        loop {
+            if let Some(frame) = views.get_mut(&view).and_then(|v| v.results.pop_front()) {
+                return Some(frame);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            let (guard, result) = self.notify.wait_timeout(views, remaining).unwrap();
+            views = guard;
+            if result.timed_out() {
+                return views.get_mut(&view).and_then(|v| v.results.pop_front());
+            }
+        }
     }
 
     pub(super) fn full(&self, view: ViewId) -> bool {
@@ -382,6 +403,12 @@ fn run_render(
             } else {
                 FrameTarget::Readback
             };
+            let post_state = match settings.mode() {
+                post::Mode::Off => crate::rdg::PostProcessState::Off,
+                post::Mode::Taa => crate::rdg::PostProcessState::Taa,
+                post::Mode::Dlss => crate::rdg::PostProcessState::Dlss,
+                post::Mode::Dlaa => crate::rdg::PostProcessState::Dlaa,
+            };
             let temporal = sequences.entry(view_id).or_default();
             temporal.assign(settings, &frame.technique, &mut snapshot);
             let compiler = compilers
@@ -399,6 +426,7 @@ fn run_render(
                 let mut plan =
                     graph.compile_with(Some(compiler), matches!(target, FrameTarget::GpuOnly))?;
                 plan.stamp = frame.stamp;
+                plan.stamp.post_state = post_state;
                 // Include finalizing skin batches, output validation and view products in build time.
                 plan.telemetry.build_ms =
                     (started.elapsed().as_secs_f64() * 1000. - plan.commands.compile_ms).max(0.);

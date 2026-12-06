@@ -238,7 +238,7 @@ pub(super) fn configure(
         }
         Kind::River => {
             programs.register(river::WATER, material_code!("river_material.comp"))?;
-            super::vegetation::camera("river")?
+            river::camera("river")
         }
     };
     if active {

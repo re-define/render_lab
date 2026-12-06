@@ -183,7 +183,11 @@ impl Engine {
         world.validate()?;
         crate::movement::validate_configuration()?;
         let settings = EngineSettings::load()?;
-        let audio = crate::audio::Audio::configured()?;
+        let audio = if headless {
+            crate::audio::Audio::null()
+        } else {
+            crate::audio::Audio::configured()?
+        };
         let workers = match std::env::var("RENDER_LAB_WORKERS") {
             Ok(s) => {
                 let n = s.parse::<usize>()?;
@@ -308,13 +312,19 @@ impl Engine {
         self.replace_world(world)
     }
 
-    /// Re-restore and reconfigure an edited candidate world in place without resetting residency.
+    /// Re-restore and reconfigure an edited candidate world, refreshing residency, extraction,
+    /// cluster page bindings, and world epoch cleanly.
     pub fn reconfigure_world(&mut self, mut candidate: World) -> Result<()> {
         let loader = self.effective_world_loader();
         candidate.clocks = self.schedule.checkpoints(&candidate);
         loader.restore(&mut candidate)?;
         let prepared = loader.configure(&candidate, &self.transition_context())?;
+        let residency = crate::scene::regions::Residency::open_runtime(&mut candidate)?;
+        self.extraction.reset();
+        self.cluster_pager.lock().unwrap().reset();
+        self.residency = residency;
         self.world = Arc::new(candidate);
+        self.world_epoch = self.world_epoch.wrapping_add(1).max(1);
         prepared.apply(self);
         Ok(())
     }
@@ -384,6 +394,12 @@ impl Engine {
         let started = Instant::now();
         let mut total_shift = glam::Vec3::ZERO;
         let transitioned = !self.transition.spatial_request() && transition::poll_and_commit(self)?;
+        let eye = self.camera.eye();
+        self.audio.set_listener(crate::audio::AudioListener {
+            position: eye,
+            forward: (self.camera.target - eye).normalize_or(glam::Vec3::NEG_Z),
+            up: glam::Vec3::Y,
+        });
         self.audio.update();
         let residency_start = Instant::now();
         if let Some(residency) = &mut self.residency {
@@ -553,35 +569,24 @@ impl Engine {
     fn refine_view(&mut self, extent: [u32; 2], limit: u16) -> Result<InitialView> {
         let mut initial = InitialView::default();
         let mut quiet = 0;
+        let convergence_keys = self.technique.convergence_counters();
         for _ in 0..limit {
             anyhow::ensure!(
                 self.submit_views_to(0., extent, Vec::new(), FrameTarget::Readback, true)?,
                 "opening view submission rejected"
             );
-            let start = Instant::now();
-            let frame = loop {
-                if let Some(result) = self.take_frame() {
-                    break result.map_err(anyhow::Error::msg)?;
-                }
-                anyhow::ensure!(
-                    start.elapsed() < std::time::Duration::from_secs(120),
-                    "opening view timed out"
-                );
-                thread::sleep(std::time::Duration::from_millis(1));
-            };
+            let frame = self
+                .wait_frame(std::time::Duration::from_secs(120))
+                .ok_or_else(|| anyhow::anyhow!("opening view timed out"))?
+                .map_err(anyhow::Error::msg)?;
             initial.frames += 1;
             let pages_ready = self
                 .residency
                 .as_ref()
                 .is_none_or(|r| r.spawn_ready(&self.world, self.movement.target(&self.world)));
-            let uploads_idle = [
-                "Virtual cluster deferred units",
-                "Virtual cluster page uploads",
-                "Sun shadow uncovered interior pixels",
-                "Sun shadow deferred pages",
-            ]
-            .iter()
-            .all(|key| frame.counters.get(key).copied().unwrap_or(0) == 0);
+            let uploads_idle = convergence_keys
+                .iter()
+                .all(|key| frame.counters.get(key).copied().unwrap_or(0) == 0);
             quiet = if pages_ready && uploads_idle {
                 quiet + 1
             } else {
@@ -715,6 +720,18 @@ impl Engine {
     }
     pub fn take_view_frame(&self, view: crate::render::ViewId) -> Option<FrameResult> {
         self.pipeline.completions().take(view)
+    }
+    /// Block on the completion condition variable until the primary view completes or `timeout` elapses.
+    pub fn wait_frame(&self, timeout: std::time::Duration) -> Option<FrameResult> {
+        self.wait_view_frame(crate::render::ViewId::PRIMARY, timeout)
+    }
+    /// Block on the completion condition variable until `view` completes or `timeout` elapses.
+    pub fn wait_view_frame(
+        &self,
+        view: crate::render::ViewId,
+        timeout: std::time::Duration,
+    ) -> Option<FrameResult> {
+        self.pipeline.completions().wait_for(view, timeout)
     }
     pub fn last_memory(&self) -> Option<crate::rhi::ManagedMemory> {
         self.pipeline.completions().primary_memory()

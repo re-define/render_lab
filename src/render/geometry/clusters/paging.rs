@@ -339,6 +339,11 @@ pub(crate) struct ScenePagePool {
 }
 
 impl ScenePagePool {
+    /// Drop active page state when switching or reconfiguring worlds while preserving the shared `Arc`.
+    pub(crate) fn reset(&mut self) {
+        self.active = None;
+    }
+
     /// No clusters contribute feedback in this view. Age the bounded cache without issuing I/O.
     pub(super) fn idle(&mut self, view_id: crate::render::ViewId) {
         if !view_id.is_primary() {

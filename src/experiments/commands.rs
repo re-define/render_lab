@@ -1,6 +1,9 @@
 //! Scene-specific diagnostics registered by the experiment package.
 use super::{cartoon, composition, effects, motion, vegetation};
-use crate::{console::CommandExtension, engine::Engine};
+use crate::{
+    console::{CommandExtension, CommandOutcome},
+    engine::Engine,
+};
 use anyhow::{Context, Result, ensure};
 use std::sync::Arc;
 
@@ -72,16 +75,18 @@ impl CommandExtension for ExperimentCommands {
         HELP
     }
 
-    fn execute(&self, engine: &mut Engine, verb: &str, args: &str) -> Result<Option<String>> {
-        let command = COMMANDS
+    fn execute(&self, engine: &mut Engine, verb: &str, args: &str) -> Result<CommandOutcome> {
+        let Some(command) = COMMANDS
             .iter()
             .find(|cmd| cmd.usage.split_whitespace().next() == Some(verb))
-            .with_context(|| format!("Unknown command '{verb}'. Type help."))?;
+        else {
+            return Ok(CommandOutcome::Unhandled);
+        };
         match command.handler {
-            Handler::Query(f) => f(engine, args).map(Some),
+            Handler::Query(f) => f(engine, args).map(CommandOutcome::Handled),
             Handler::Action(f) => {
                 f(engine, args)?;
-                Ok(None)
+                Ok(CommandOutcome::Handled(String::new()))
             }
         }
     }

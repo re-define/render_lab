@@ -10,7 +10,14 @@ use crate::{
     scene::World,
 };
 use anyhow::{Context, Result, bail, ensure};
-use std::{path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, TryRecvError},
+    },
+    thread::{self, JoinHandle},
+};
 mod audio;
 mod camera;
 mod ibl;
@@ -43,10 +50,10 @@ const CORE_HELP: &[&str] = &[
     "import/save/load PATH",
     "lod PIXELS",
     "lodview on/off",
-    "audio status/play/stop/volume/cues",
+    "audio status/play/stop/volume/bus/cues",
     "control [ENTITY]",
     "drive SIDE FORWARD [camera] [orient|strafe]",
-    "record PATH",
+    "record PATH [FPS]",
     "stoprecord",
     "object [ID [static|movable off|query|simulated] | velocity X Y Z | drive SPEED/off | impulse JX JY JZ [at PX PY PZ]]",
     "ibl ev/yaw/view/sky",
@@ -55,41 +62,276 @@ const CORE_HELP: &[&str] = &[
     "rays hardware/software/normals/distance/off",
 ];
 
+/// Result of dispatching a command to a [`CommandExtension`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommandOutcome {
+    /// Extension recognized and handled the verb (empty string triggers default `"{line} ✓"` reply).
+    Handled(String),
+    /// Extension does not own this verb; continue checking remaining extensions.
+    Unhandled,
+}
+
 /// Optional scene- or host-specific console commands attached outside the core engine.
 pub trait CommandExtension: Send + Sync {
     fn help(&self) -> &'static [&'static str];
-    fn execute(&self, engine: &mut Engine, verb: &str, args: &str) -> Result<Option<String>>;
+    fn execute(&self, engine: &mut Engine, verb: &str, args: &str) -> Result<CommandOutcome>;
 }
 
-pub struct Console {
-    pub recording: Option<crate::recording::LiveRecording>,
+/// Interactive host UI flags separated from core command dispatch state.
+#[derive(Clone, Copy, Debug)]
+pub struct ConsoleUiState {
     pub paused: bool,
     pub show_graph: bool,
     pub show_hud: bool,
-    extension: Option<Arc<dyn CommandExtension>>,
 }
-impl Default for Console {
+
+impl Default for ConsoleUiState {
     fn default() -> Self {
         Self {
-            recording: None,
             paused: false,
             show_graph: true,
             show_hud: true,
-            extension: None,
         }
     }
 }
+
+/// Shell-style tokenizer supporting single/double quotes and escaped quotes inside quoted paths.
+pub fn tokenize_args(input: &str) -> Result<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                if c == '\\' && q == '"' && matches!(chars.peek(), Some('"' | '\\')) {
+                    current.push(chars.next().unwrap());
+                } else if c == q {
+                    quote = None;
+                } else {
+                    current.push(c);
+                }
+            }
+            None => match c {
+                '"' | '\'' => {
+                    quote = Some(c);
+                    in_token = true;
+                }
+                ch if ch.is_whitespace() => {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                }
+                _ => {
+                    current.push(c);
+                    in_token = true;
+                }
+            },
+        }
+    }
+    ensure!(quote.is_none(), "unclosed quote in console command");
+    if in_token {
+        tokens.push(current);
+    }
+    Ok(tokens)
+}
+
+enum AsyncJobResult {
+    LoadedWorld {
+        path: PathBuf,
+        world: Result<World>,
+    },
+    ImportedWorld {
+        path: PathBuf,
+        world: Result<(World, Camera)>,
+    },
+    StoppedRecording {
+        dropped: u64,
+        outcome: Result<()>,
+    },
+}
+
+struct PendingConsoleJob {
+    receiver: Receiver<AsyncJobResult>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl Drop for PendingConsoleJob {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Console {
+    pub recording: Option<crate::recording::LiveRecording>,
+    pub ui: ConsoleUiState,
+    extensions: Vec<Arc<dyn CommandExtension>>,
+    pending_job: Option<PendingConsoleJob>,
+}
+
 impl Console {
     pub fn with_extension(extension: Arc<dyn CommandExtension>) -> Self {
-        Self {
-            extension: Some(extension),
-            ..Self::default()
-        }
+        let mut console = Self::default();
+        console.push_extension(extension);
+        console
+    }
+
+    /// Register an additional command extension checked in registration order.
+    pub fn push_extension(&mut self, extension: Arc<dyn CommandExtension>) {
+        self.extensions.push(extension);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.ui.paused
     }
 
     pub fn toggle_pause(&mut self, engine: &mut Engine) {
-        self.paused = !self.paused;
-        engine.audio.set_paused(self.paused);
+        self.ui.paused = !self.ui.paused;
+        engine.audio.set_paused(self.ui.paused);
+    }
+
+    /// Execute a command asynchronously when it would otherwise stall the interactive UI thread
+    /// (`load`, `import`, `stoprecord`). All other commands run inline immediately.
+    pub fn execute_async(
+        &mut self,
+        engine: &mut Engine,
+        passes: &[PassReport],
+        line: &str,
+    ) -> Result<String> {
+        let trimmed = line.trim();
+        let (verb, raw_arg) = trimmed
+            .split_once(char::is_whitespace)
+            .unwrap_or((trimmed, ""));
+        match verb {
+            "load" => {
+                ensure!(
+                    self.pending_job.is_none(),
+                    "another background console task is still running"
+                );
+                let tokens = tokenize_args(raw_arg)?;
+                ensure!(tokens.len() == 1, "load PATH");
+                let path = PathBuf::from(&tokens[0]);
+                let bg_path = path.clone();
+                let (tx, rx) = mpsc::channel();
+                let worker =
+                    thread::Builder::new()
+                        .name("console-load".into())
+                        .spawn(move || {
+                            let world = World::load(&bg_path);
+                            let _ = tx.send(AsyncJobResult::LoadedWorld {
+                                path: bg_path,
+                                world,
+                            });
+                        })?;
+                self.pending_job = Some(PendingConsoleJob {
+                    receiver: rx,
+                    worker: Some(worker),
+                });
+                Ok(format!("Loading {} in background…", path.display()))
+            }
+            "import" => {
+                ensure!(
+                    self.pending_job.is_none(),
+                    "another background console task is still running"
+                );
+                let tokens = tokenize_args(raw_arg)?;
+                ensure!(tokens.len() == 1, "import PATH");
+                let path = PathBuf::from(&tokens[0]);
+                let bg_path = path.clone();
+                let mut candidate = (*engine.world).clone();
+                let (tx, rx) = mpsc::channel();
+                let worker =
+                    thread::Builder::new()
+                        .name("console-import".into())
+                        .spawn(move || {
+                            let res = (|| -> Result<(World, Camera)> {
+                                import::import(&mut candidate, &bg_path)?;
+                                let camera = Camera::fit(&candidate)?;
+                                Ok((candidate, camera))
+                            })();
+                            let _ = tx.send(AsyncJobResult::ImportedWorld {
+                                path: bg_path,
+                                world: res,
+                            });
+                        })?;
+                self.pending_job = Some(PendingConsoleJob {
+                    receiver: rx,
+                    worker: Some(worker),
+                });
+                Ok(format!("Importing {} in background…", path.display()))
+            }
+            "stoprecord" => {
+                ensure!(
+                    self.pending_job.is_none(),
+                    "another background console task is still running"
+                );
+                engine.capture_viewport = false;
+                let recording = self.recording.take().context("no recording is running")?;
+                let dropped = recording.dropped();
+                let (tx, rx) = mpsc::channel();
+                let worker = thread::Builder::new()
+                    .name("console-stoprecord".into())
+                    .spawn(move || {
+                        let outcome = recording.finish();
+                        let _ = tx.send(AsyncJobResult::StoppedRecording { dropped, outcome });
+                    })?;
+                self.pending_job = Some(PendingConsoleJob {
+                    receiver: rx,
+                    worker: Some(worker),
+                });
+                Ok("Finalizing recording in background…".into())
+            }
+            _ => self.execute(engine, passes, line),
+        }
+    }
+
+    /// Poll any in-flight background console job and commit its result on the main thread.
+    pub fn poll_async(&mut self, engine: &mut Engine) -> Option<String> {
+        let job = self.pending_job.as_ref()?;
+        match job.receiver.try_recv() {
+            Ok(result) => {
+                let mut finished = self.pending_job.take().unwrap();
+                if let Some(worker) = finished.worker.take() {
+                    let _ = worker.join();
+                }
+                let message = match result {
+                    AsyncJobResult::LoadedWorld { path, world } => {
+                        match world.and_then(|w| engine.replace_world(w)) {
+                            Ok(()) => format!("Loaded {}", path.display()),
+                            Err(e) => format!("Load {} failed: {e:#}", path.display()),
+                        }
+                    }
+                    AsyncJobResult::ImportedWorld { path, world } => {
+                        match world.and_then(|(candidate, camera)| {
+                            engine.reconfigure_world(candidate)?;
+                            engine.camera = camera;
+                            engine.post.reset();
+                            Ok(())
+                        }) {
+                            Ok(()) => format!("Imported {}", path.display()),
+                            Err(e) => format!("Import {} failed: {e:#}", path.display()),
+                        }
+                    }
+                    AsyncJobResult::StoppedRecording { dropped, outcome } => match outcome {
+                        Ok(()) => {
+                            format!("Recording saved. Encoder queue dropped {dropped} samples.")
+                        }
+                        Err(e) => format!("Recording failed: {e:#}"),
+                    },
+                };
+                Some(message)
+            }
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                self.pending_job = None;
+                Some("Background console task terminated unexpectedly".into())
+            }
+        }
     }
 
     pub fn execute(
@@ -99,34 +341,30 @@ impl Console {
         line: &str,
     ) -> Result<String> {
         let line = line.trim();
-        let (verb, arg) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
-        let arg = arg.trim();
-        let arg = arg
+        let (verb, raw_arg) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        let raw_arg = raw_arg.trim();
+        let arg = raw_arg
             .strip_prefix('"')
             .and_then(|s| s.strip_suffix('"'))
-            .unwrap_or(arg);
+            .unwrap_or(raw_arg);
         match verb {
             "help" => {
-                let extra = self
-                    .extension
-                    .as_deref()
-                    .map_or(&[][..], CommandExtension::help);
-                return Ok(CORE_HELP
-                    .iter()
-                    .chain(extra.iter())
-                    .copied()
-                    .collect::<Vec<_>>()
-                    .join(" · "));
+                let mut entries: Vec<&'static str> = CORE_HELP.to_vec();
+                for ext in &self.extensions {
+                    entries.extend_from_slice(ext.help());
+                }
+                return Ok(entries.join(" · "));
             }
             "clip" => {
                 return clip_command(Arc::make_mut(&mut engine.world), arg);
             }
             "timeline" => {
-                ensure!(!arg.is_empty(), "timeline FILE.json");
-                crate::rhi::timeline::export(passes, Path::new(arg))?;
-                return Ok(format!("GPU timeline saved to {arg}"));
+                let tokens = tokenize_args(raw_arg)?;
+                ensure!(tokens.len() == 1, "timeline FILE.json");
+                crate::rhi::timeline::export(passes, Path::new(&tokens[0]))?;
+                return Ok(format!("GPU timeline saved to {}", tokens[0]));
             }
-            "audio" => return audio::command(&mut engine.audio, arg),
+            "audio" => return audio::command(&mut engine.audio, raw_arg),
             "camera" => return camera::command(engine, arg),
             "object" => return object::command(engine, arg),
             "memory" => return memory::describe(engine.last_memory().as_ref(), arg),
@@ -266,7 +504,14 @@ impl Console {
             }
             "record" => {
                 ensure!(self.recording.is_none(), "a recording is already running");
-                self.recording = Some(crate::recording::LiveRecording::new(Path::new(arg))?);
+                let tokens = tokenize_args(raw_arg)?;
+                ensure!((1..=2).contains(&tokens.len()), "record PATH [FPS]");
+                let rec = if let Some(fps) = tokens.get(1) {
+                    crate::recording::LiveRecording::with_fps(Path::new(&tokens[0]), fps.parse()?)?
+                } else {
+                    crate::recording::LiveRecording::new(Path::new(&tokens[0]))?
+                };
+                self.recording = Some(rec);
                 engine.capture_viewport = true;
             }
             "stoprecord" => {
@@ -288,12 +533,12 @@ impl Console {
                 engine.post.reset();
             }
             "pause" => self.toggle_pause(engine),
-            "rdg" => self.show_graph = !self.show_graph,
+            "rdg" => self.ui.show_graph = !self.ui.show_graph,
             "hud" => {
-                self.show_hud = match arg {
+                self.ui.show_hud = match arg {
                     "on" => true,
                     "off" => false,
-                    "" => !self.show_hud,
+                    "" => !self.ui.show_hud,
                     _ => bail!("hud on/off"),
                 }
             }
@@ -338,13 +583,20 @@ impl Console {
                     passes.len()
                 ));
             }
-            "save" => engine.save_scene(Path::new(arg))?,
+            "save" => {
+                let tokens = tokenize_args(raw_arg)?;
+                ensure!(tokens.len() == 1, "save PATH");
+                engine.save_scene(Path::new(&tokens[0]))?;
+            }
             "load" => {
-                let world = World::load(Path::new(arg))?;
+                let tokens = tokenize_args(raw_arg)?;
+                ensure!(tokens.len() == 1, "load PATH");
+                let world = World::load(Path::new(&tokens[0]))?;
                 engine.replace_world(world)?;
             }
             "open" | "map" => {
-                let words: Vec<_> = arg.split_whitespace().collect();
+                let tokens = tokenize_args(raw_arg)?;
+                let words: Vec<&str> = tokens.iter().map(String::as_str).collect();
                 match words.as_slice() {
                     [] | ["status"] => {
                         let status = match engine.transition_status() {
@@ -383,13 +635,18 @@ impl Console {
                         ));
                     }
                     _ => {
-                        let outcome = engine.begin_map_switch(arg, Default::default())?;
+                        let target = if words.len() == 1 {
+                            words[0].to_owned()
+                        } else {
+                            arg.to_owned()
+                        };
+                        let outcome = engine.begin_map_switch(&target, Default::default())?;
                         return Ok(match outcome {
                             TransitionOutcome::Committed => {
-                                format!("Switched to {arg:?} (epoch {})", engine.world_epoch)
+                                format!("Switched to {target:?} (epoch {})", engine.world_epoch)
                             }
                             TransitionOutcome::Pending => {
-                                format!("Streaming transition to {arg:?} in background")
+                                format!("Streaming transition to {target:?} in background")
                             }
                         });
                     }
@@ -465,8 +722,10 @@ impl Console {
                 }
             }
             "import" => {
+                let tokens = tokenize_args(raw_arg)?;
+                ensure!(tokens.len() == 1, "import PATH");
                 let mut candidate = (*engine.world).clone();
-                import::import(&mut candidate, Path::new(arg))?;
+                import::import(&mut candidate, Path::new(&tokens[0]))?;
                 let camera = Camera::fit(&candidate)?;
                 engine.reconfigure_world(candidate)?;
                 engine.camera = camera;
@@ -545,13 +804,19 @@ impl Console {
             "restir" => return restir::command(engine, arg),
             "particles" => return particles::command(engine, arg),
             _ => {
-                if let Some(ext) = self.extension.as_deref() {
-                    if let Some(reply) = ext.execute(engine, verb, arg)? {
-                        return Ok(reply);
+                for ext in &self.extensions {
+                    match ext.execute(engine, verb, raw_arg)? {
+                        CommandOutcome::Handled(reply) => {
+                            return Ok(if reply.is_empty() {
+                                format!("{line} ✓")
+                            } else {
+                                reply
+                            });
+                        }
+                        CommandOutcome::Unhandled => continue,
                     }
-                } else {
-                    bail!("Unknown command '{verb}'. Type help.");
                 }
+                bail!("Unknown command '{verb}'. Type help.");
             }
         }
         Ok(format!("{line} ✓"))
@@ -605,5 +870,62 @@ fn clip_command(w: &mut crate::scene::World, arg: &str) -> Result<String> {
         _ => anyhow::bail!(
             "clip list | pause ID | resume ID | switch ID CLIP FADE_SECONDS | rate ID SPEED loop/once | signal ID EVENT"
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestExt {
+        verb: &'static str,
+        help: &'static [&'static str],
+    }
+
+    impl CommandExtension for TestExt {
+        fn help(&self) -> &'static [&'static str] {
+            self.help
+        }
+
+        fn execute(&self, _engine: &mut Engine, verb: &str, args: &str) -> Result<CommandOutcome> {
+            if verb == self.verb {
+                Ok(CommandOutcome::Handled(format!("{verb}:{args}")))
+            } else {
+                Ok(CommandOutcome::Unhandled)
+            }
+        }
+    }
+
+    #[test]
+    fn tokenize_args_handles_quoted_paths_with_spaces_and_rejects_unclosed_quotes() -> Result<()> {
+        assert_eq!(
+            tokenize_args(r#""my dir/scene file.gltf" 60 'alt path'"#)?,
+            vec!["my dir/scene file.gltf", "60", "alt path"]
+        );
+        assert!(tokenize_args(r#""unclosed path"#).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn chained_command_extensions_dispatch_without_using_errors_for_unknown_verbs() -> Result<()> {
+        let mut engine = Engine::open_headless(World::demo())?;
+        let mut console = Console::with_extension(Arc::new(TestExt {
+            verb: "alpha",
+            help: &["alpha ARG"],
+        }));
+        console.push_extension(Arc::new(TestExt {
+            verb: "beta",
+            help: &["beta ARG"],
+        }));
+        assert_eq!(console.execute(&mut engine, &[], "alpha one")?, "alpha:one");
+        assert_eq!(console.execute(&mut engine, &[], "beta two")?, "beta:two");
+        let help = console.execute(&mut engine, &[], "help")?;
+        assert!(help.contains("alpha ARG") && help.contains("beta ARG"));
+        assert!(console.execute(&mut engine, &[], "nonexistent").is_err());
+        assert_eq!(
+            memory::describe(None, "")?,
+            "Waiting for first frame memory statistics"
+        );
+        Ok(())
     }
 }

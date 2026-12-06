@@ -1500,7 +1500,7 @@ impl Studio {
                     status.target, status.phase, status.elapsed_ms
                 )));
         }
-        if let Ok(lines) = inspect::details(
+        if let Ok(lines) = self.scene_inspector.details(
             &self.engine.world,
             self.engine.movement.target(&self.engine.world),
         ) {

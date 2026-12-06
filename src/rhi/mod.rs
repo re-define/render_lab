@@ -32,7 +32,7 @@ mod transient;
 mod transient_buffer_tests;
 mod transient_heap;
 
-pub use crate::rdg::PipelineWarmup;
+pub use crate::rdg::{PipelineWarmup, PostProcessState};
 pub use backend::{NullRhiBackend, RhiBackend};
 pub use device::QueueFamilies;
 pub use execution::{FrameResidency, FrameSubmission};
@@ -615,6 +615,7 @@ impl Backend {
             cpu_times_us,
             view_id: self.active_view,
             secondary_view: !self.active_view.is_primary(),
+            post_state: stamp.post_state,
             submission_id: self.submitted_frames,
             tick_id: stamp.tick_id,
             snapshot_id: stamp.snapshot_id,

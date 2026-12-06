@@ -6,6 +6,28 @@ use cli::{Options, Output, WindowMode};
 use render_lab::{experiments, presets, recording::save_capture};
 use std::time::{Duration, Instant};
 
+struct ExperimentsInspector;
+
+impl ui::SceneInspector for ExperimentsInspector {
+    fn controls(&self, world: &render_lab::scene::World) -> Vec<ui::ControlGroup> {
+        experiments::inspect::controls(world)
+            .into_iter()
+            .map(|g| ui::ControlGroup {
+                label: g.label,
+                buttons: g.buttons,
+            })
+            .collect()
+    }
+
+    fn details(
+        &self,
+        world: &render_lab::scene::World,
+        target: Option<render_lab::scene::Id>,
+    ) -> Result<Vec<String>> {
+        experiments::inspect::details(world, target)
+    }
+}
+
 fn main() -> Result<()> {
     let Some(Options {
         experiment,
@@ -90,7 +112,7 @@ fn main() -> Result<()> {
                     &mut engine,
                     output_size,
                     second_encoder.as_ref().map(|_| secondary_yaw),
-                    if i == 0 || console.paused {
+                    if i == 0 || console.ui.paused {
                         0.
                     } else {
                         1. / fps as f32
@@ -166,7 +188,7 @@ fn main() -> Result<()> {
                 !matches!(mode, WindowMode::Tour { .. }) || engine.camera_route.is_some(),
                 "this scene has no camera tour"
             );
-            ui::run(engine, console, mode);
+            ui::run(engine, console, Box::new(ExperimentsInspector), mode);
         }
     }
     Ok(())
@@ -193,23 +215,23 @@ fn read_views(
         engine.tick_with_view(dt, size, secondary)?,
         "capture queue unexpectedly full"
     );
-    let start = Instant::now();
-    let mut primary = None;
-    let mut other = None;
-    loop {
-        if let Some(result) = engine.take_frame() {
-            primary = Some(result.map_err(anyhow::Error::msg)?);
-        }
-        if let Some(result) = engine.take_secondary_frame() {
-            other = Some(result.map_err(anyhow::Error::msg)?);
-        }
-        if primary.is_some() && (secondary.is_none() || other.is_some()) {
-            return Ok((primary.take().unwrap(), other));
-        }
-        anyhow::ensure!(
-            start.elapsed() < Duration::from_secs(120),
-            "frame timed out"
-        );
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let primary = engine
+        .wait_frame(deadline.saturating_duration_since(Instant::now()))
+        .ok_or_else(|| anyhow::anyhow!("frame timed out"))?
+        .map_err(anyhow::Error::msg)?;
+    let other = if secondary.is_some() {
+        Some(
+            engine
+                .wait_view_frame(
+                    render_lab::render::ViewId::SECONDARY,
+                    deadline.saturating_duration_since(Instant::now()),
+                )
+                .ok_or_else(|| anyhow::anyhow!("secondary frame timed out"))?
+                .map_err(anyhow::Error::msg)?,
+        )
+    } else {
+        None
+    };
+    Ok((primary, other))
 }

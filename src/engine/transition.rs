@@ -12,12 +12,12 @@ use glam::{Mat4, Quat, Vec3};
 use rayon::ThreadPool;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    thread,
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
@@ -75,7 +75,7 @@ impl ConfiguredWorld {
 pub struct TransitionContext {
     pub tasks: Arc<ThreadPool>,
     pub ray_caps: RayCapabilities,
-    pub(crate) pipelines: Arc<PipelineLibrary>,
+    pub pipelines: Arc<PipelineLibrary>,
     pub(crate) pager: Option<SharedPagePool>,
 }
 
@@ -87,6 +87,12 @@ pub trait WorldLoader: Send + Sync {
     fn load_target(&self, target: &str) -> Result<World>;
     fn restore(&self, world: &mut World) -> Result<()>;
     fn configure(&self, world: &World, ctx: &TransitionContext) -> Result<ConfiguredWorld>;
+    /// Lifecycle hook called on the main thread right before an active world is unloaded.
+    fn on_unload(&self, engine: &mut Engine) {
+        engine.audio.stop_all();
+    }
+    /// Lifecycle hook called on the main thread right after the replacement world is installed.
+    fn on_loaded(&self, _engine: &mut Engine) {}
 }
 
 /// Built-in engine-only loader used when [`Engine::new`] runs without an experiment host.
@@ -352,6 +358,7 @@ struct SharedJob {
 #[derive(Default)]
 pub(crate) struct MapTransition {
     job: Option<Arc<SharedJob>>,
+    worker: Option<JoinHandle<()>>,
     pub(crate) commit_when_ready: bool,
     inside_portals: BTreeSet<Id>,
     /// None for an explicit console or API request.
@@ -359,6 +366,8 @@ pub(crate) struct MapTransition {
     source_incarnation: u64,
     approach_local: Option<Vec3>,
     entrance: Option<PortalEntrance>,
+    /// Cached `(world_transform, world_transform.inverse())` for static portals.
+    portal_inverses: HashMap<Id, (Mat4, Mat4)>,
 }
 
 /// Face crossed in portal-local coordinates. A reversal exits through the entry face;
@@ -413,6 +422,9 @@ impl MapTransition {
         if let Some(job) = self.job.take() {
             job.cancelled.store(true, Ordering::Release);
         }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
         self.commit_when_ready = false;
     }
 
@@ -439,6 +451,18 @@ impl MapTransition {
     pub fn reset_portal_tracking(&mut self) {
         self.reset_portal_request();
         self.inside_portals.clear();
+        self.portal_inverses.clear();
+    }
+
+    fn cached_inverse(&mut self, id: Id, xf: Mat4) -> Mat4 {
+        if let Some(&(cached_xf, cached_inv)) = self.portal_inverses.get(&id)
+            && cached_xf == xf
+        {
+            return cached_inv;
+        }
+        let inv = xf.inverse();
+        self.portal_inverses.insert(id, (xf, inv));
+        inv
     }
 
     pub fn begin_preload(
@@ -468,7 +492,7 @@ impl MapTransition {
         });
         let worker_job = job.clone();
         let target_owned = target.to_owned();
-        thread::Builder::new()
+        let worker = thread::Builder::new()
             .name("lab-map-load".into())
             .spawn(move || {
                 let outcome = prepare_background(&worker_job, loader.as_ref(), &target_owned, &ctx);
@@ -487,6 +511,7 @@ impl MapTransition {
                 }
             })?;
         self.job = Some(job);
+        self.worker = Some(worker);
         self.commit_when_ready = false;
         Ok(())
     }
@@ -684,6 +709,9 @@ pub(crate) fn poll_and_commit(engine: &mut Engine) -> Result<bool> {
                 traveler,
             )?;
             engine.transition.job = None;
+            if let Some(worker) = engine.transition.worker.take() {
+                let _ = worker.join();
+            }
             engine.transition.commit_when_ready = false;
             engine.transition.reset_portal_tracking();
             commit_prepared(engine, prepared)?;
@@ -701,7 +729,9 @@ pub(crate) fn poll_and_commit(engine: &mut Engine) -> Result<bool> {
 pub(crate) fn commit_prepared(engine: &mut Engine, prepared: PreparedScene) -> Result<()> {
     let mut world = prepared.world;
     enable_character_sensors_if_portals(&mut world)?;
-    engine.audio.stop_all();
+    let loader = engine.effective_world_loader();
+    loader.on_unload(engine);
+    engine.cluster_pager.lock().unwrap().reset();
     engine.residency = prepared.residency;
     engine.world = Arc::new(world);
     engine.reset_for_new_world();
@@ -709,6 +739,7 @@ pub(crate) fn commit_prepared(engine: &mut Engine, prepared: PreparedScene) -> R
         engine.post.select(post::Mode::Off);
     }
     prepared.config.apply(engine);
+    loader.on_loaded(engine);
     Ok(())
 }
 
@@ -746,16 +777,23 @@ pub(crate) fn step_portals(engine: &mut Engine) -> Result<bool> {
     for &id in &portal_ids {
         transforms.insert(id, engine.world.world_transform(id)?);
     }
+    engine
+        .transition
+        .portal_inverses
+        .retain(|id, _| transforms.contains_key(id));
     let mut retreated_from = None;
     if let Some(id) = engine.transition.source_portal {
         let in_range = if engine.world.entities.incarnation(id)
             == engine.transition.source_incarnation
-            && let Some(xf) = transforms.get(&id)
+            && let Some(&xf) = transforms.get(&id)
             && let Some(portal) = engine.world.typed_component::<MapPortal>(id, MAP_PORTAL)?
             && engine.transition.job.as_ref().is_some_and(|job| {
                 job.target == portal.target.trim() && job.dest == portal.destination()
             }) {
-            let local = xf.inverse().transform_point3(traveler_pos);
+            let local = engine
+                .transition
+                .cached_inverse(id, xf)
+                .transform_point3(traveler_pos);
             if engine
                 .transition
                 .entrance
@@ -807,7 +845,10 @@ pub(crate) fn step_portals(engine: &mut Engine) -> Result<bool> {
             let Some(&world_xf) = transforms.get(&pid) else {
                 continue;
             };
-            let local_pt = world_xf.inverse().transform_point3(traveler_pos);
+            let local_pt = engine
+                .transition
+                .cached_inverse(pid, world_xf)
+                .transform_point3(traveler_pos);
             if local_pt.abs().cmple(Vec3::splat(0.5)).all() {
                 currently_inside.insert(pid);
                 if !engine.transition.inside_portals.contains(&pid)
@@ -823,7 +864,10 @@ pub(crate) fn step_portals(engine: &mut Engine) -> Result<bool> {
     }
 
     if let Some((id, portal)) = entered_portal {
-        let local = transforms[&id].inverse().transform_point3(traveler_pos);
+        let local = engine
+            .transition
+            .cached_inverse(id, transforms[&id])
+            .transform_point3(traveler_pos);
         let entrance = engine
             .transition
             .approach_local
@@ -869,7 +913,10 @@ pub(crate) fn step_portals(engine: &mut Engine) -> Result<bool> {
     if !engine.transition.commit_when_ready
         && let Some(id) = engine.transition.source_portal
     {
-        let local = transforms[&id].inverse().transform_point3(traveler_pos);
+        let local = engine
+            .transition
+            .cached_inverse(id, transforms[&id])
+            .transform_point3(traveler_pos);
         if local.abs().max_element() > 0.5 {
             engine.transition.approach_local = Some(local);
         }

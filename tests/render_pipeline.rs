@@ -273,12 +273,12 @@ fn threaded_gpu_frame_resize_and_dead_pass_culling() -> Result<()> {
     assert!(
         console
             .execute(&mut e, &[], "memory idle")?
-            .contains("第一帧")
+            .contains("first frame")
     );
     console.execute(&mut e, &[], "pause")?;
-    assert!(console.paused);
+    assert!(console.ui.paused);
     console.execute(&mut e, &[], "rdg")?;
-    assert!(!console.show_graph);
+    assert!(!console.ui.show_graph);
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("console round trip.json");
     console.execute(&mut e, &[], &format!("save \"{}\"", path.display()))?;
@@ -311,7 +311,9 @@ fn threaded_gpu_frame_resize_and_dead_pass_culling() -> Result<()> {
         for mode in ["idle", "alloc", "driver"] {
             let summary =
                 console.execute(&mut e, &[], &format!("memory {mode} resource descriptor"))?;
-            assert!(summary.contains("Resource descriptor heap") && summary.contains("最近扩容"));
+            assert!(
+                summary.contains("Resource descriptor heap") && summary.contains("last growth")
+            );
         }
         assert!(f.counters["PBR pixels"] > 0 && f.counters["Toon pixels"] > 0);
     }

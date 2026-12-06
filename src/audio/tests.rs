@@ -1,24 +1,13 @@
 use super::*;
 use hound::{SampleFormat, WavSpec, WavWriter};
-use rodio::{
-    Source,
-    buffer::SamplesBuffer,
-    mixer::{self, MixerSource},
-};
+use rodio::{Source, buffer::SamplesBuffer, mixer::MixerSource};
 use std::{
     io::Cursor,
     time::{Duration, Instant},
 };
 
 fn memory() -> (Audio, MixerSource) {
-    let (mixer, output) = mixer::mixer(1, 8000);
-    (
-        Audio {
-            output: Some(Output::Memory(mixer)),
-            ..Default::default()
-        },
-        output,
-    )
+    Audio::in_memory(1, 8000)
 }
 fn render(output: &mut MixerSource, n: usize) -> Vec<f32> {
     (0..n).map(|_| output.next().unwrap_or(0.)).collect()
@@ -210,5 +199,61 @@ fn scene_commands_and_replacement_manage_voice_lifetime() -> Result<()> {
     assert_eq!(engine.audio.voices.len(), 2);
     engine.replace_world(build_scene()?)?;
     assert!(engine.audio.voices.is_empty() && engine.audio.paused);
+    Ok(())
+}
+
+#[test]
+fn mix_buses_3d_spatialization_events_and_null_backend_work_headlessly() -> Result<()> {
+    let mut audio = Audio::null();
+    let clip = AudioClip(SamplesBuffer::new(1, 8000, vec![0.5; 8000]));
+    audio.set_volume(1.0)?;
+    audio.set_bus_volume(MixBus::Ambience, 0.5)?;
+    audio.set_listener(AudioListener {
+        position: Vec3::ZERO,
+        forward: Vec3::NEG_Z,
+        up: Vec3::Y,
+    });
+    let id = audio.play_spatial(
+        &clip,
+        AudioEmitter {
+            position: Vec3::new(10.0, 0.0, 0.0),
+            min_distance: 2.0,
+            max_distance: 22.0,
+            bus: MixBus::Ambience,
+            gain: 1.0,
+        },
+    )?;
+    let (gain, pan) = audio.voice_mix(id).unwrap();
+    assert!(
+        gain > 0.0 && gain < 0.5,
+        "expected attenuated ambience gain, got {gain}"
+    );
+    assert!(
+        (pan - 1.0).abs() < 1e-4,
+        "emitter on +X should pan right, got {pan}"
+    );
+
+    // Moving the listener to the right of the emitter flips stereo pan to the left.
+    audio.set_listener(AudioListener {
+        position: Vec3::new(20.0, 0.0, 0.0),
+        forward: Vec3::NEG_Z,
+        up: Vec3::Y,
+    });
+    let (_, flipped_pan) = audio.voice_mix(id).unwrap();
+    assert!(
+        (flipped_pan + 1.0).abs() < 1e-4,
+        "emitter on -X relative to listener should pan left, got {flipped_pan}"
+    );
+
+    // Event queue flushes on update().
+    audio.enqueue_event(AudioEvent::Play {
+        clip: clip.clone(),
+        bus: MixBus::Music,
+        gain: 0.75,
+    });
+    assert_eq!(audio.voices.len(), 1);
+    audio.update();
+    assert_eq!(audio.voices.len(), 2);
+    assert!(audio.status().contains("null (headless)"));
     Ok(())
 }

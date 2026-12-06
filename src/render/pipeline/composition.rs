@@ -255,6 +255,27 @@ struct SceneRenderer {
 }
 
 impl Technique for SceneRenderer {
+    fn convergence_counters(&self) -> &'static [&'static str] {
+        const CLUSTER_AND_SHADOW: &[&str] = &[
+            "Virtual cluster deferred units",
+            "Virtual cluster page uploads",
+            "Sun shadow uncovered interior pixels",
+            "Sun shadow deferred pages",
+        ];
+        const SHADOW_ONLY: &[&str] = &[
+            "Sun shadow uncovered interior pixels",
+            "Sun shadow deferred pages",
+        ];
+        match (self.cluster.is_some(), !self.modules.shadows.is_empty()) {
+            (true, true) => CLUSTER_AND_SHADOW,
+            (true, false) => &[
+                "Virtual cluster deferred units",
+                "Virtual cluster page uploads",
+            ],
+            (false, true) => SHADOW_ONLY,
+            (false, false) => &[],
+        }
+    }
     fn prewarm_shaders(&self, shaders: &mut Vec<crate::rdg::Shader>) {
         shaders.extend_from_slice(&self.shaders);
     }

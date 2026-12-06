@@ -56,6 +56,14 @@ unsafe extern "system" fn hud_proc(
         DefSubclassProc(hwnd, message, wparam, lparam)
     }
 }
+/// Platform-neutral viewport surface interface implemented by the native window host.
+pub(super) trait ViewportSurface {
+    fn window_handle(&self) -> render_lab::rhi::WindowHandle;
+    fn extent(&self) -> Option<[u32; 2]>;
+    fn attach_overlay(&self, window: &Window) -> Result<()>;
+    fn detach_overlay(&self);
+}
+
 pub(super) struct Viewport {
     pub hwnd: isize,
     owner: isize,
@@ -259,6 +267,24 @@ impl Viewport {
         }
     }
 }
+impl ViewportSurface for Viewport {
+    fn window_handle(&self) -> render_lab::rhi::WindowHandle {
+        self.window_handle()
+    }
+
+    fn extent(&self) -> Option<[u32; 2]> {
+        self.extent()
+    }
+
+    fn attach_overlay(&self, window: &Window) -> Result<()> {
+        self.attach_overlay(window)
+    }
+
+    fn detach_overlay(&self) {
+        self.detach_overlay()
+    }
+}
+
 impl Drop for Viewport {
     fn drop(&mut self) {
         self.detach_overlay();

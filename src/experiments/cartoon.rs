@@ -14,17 +14,7 @@ pub(super) const MODULE: SceneModule = SceneModule {
         } else {
             Cartoon::register(&mut a.materials)?;
         }
-        let moving = world
-            .first_raw_component(super::motion::silver::PLAYER)
-            .is_some();
-        let mut c = camera(world, if moving { "full" } else { "face" })?;
-        if moving {
-            c.distance *= 1.72;
-            c.yaw = 0.62;
-            c.pitch = 0.4;
-            c.target.y -= 0.24;
-        }
-        a.camera = Some(c);
+        a.camera = Some(camera(world, "face")?);
         let cartoon = Arc::new(Cartoon::default());
         a.visibility.ordinary(
             cartoon.clone(),

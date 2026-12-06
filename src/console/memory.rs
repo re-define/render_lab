@@ -15,7 +15,7 @@ pub(super) fn describe(memory: Option<&ManagedMemory>, arg: &str) -> Result<Stri
         .transpose()
         .context("expected #OWNER")?;
     let Some(m) = memory else {
-        return Ok("等待第一帧显存统计".into());
+        return Ok("Waiting for first frame memory statistics".into());
     };
     let mut rows: Vec<_> = m
         .purposes
@@ -37,14 +37,14 @@ pub(super) fn describe(memory: Option<&ManagedMemory>, arg: &str) -> Result<Stri
     });
     let mib = |n: u64| n as f64 / (1 << 20) as f64;
     let mut text = format!(
-        "提交 {} · 设备本地 {:.1} MiB · {} 个内存块 · 块内可分配 {:.1} MiB",
+        "Submission {} · device-local {:.1} MiB · {} pool blocks · free in blocks {:.1} MiB",
         m.submission,
         mib(m.device_local.total()),
         m.pool_blocks,
         mib(m.device_local.pool_free + m.nonlocal.pool_free)
     );
     if rows.is_empty() {
-        text.push_str("\n没有匹配的资源用途");
+        text.push_str("\nNo matching resource purposes");
     }
     for p in rows.into_iter().take(6) {
         write!(text, "\n{}", p.name)?;
@@ -52,21 +52,21 @@ pub(super) fn describe(memory: Option<&ManagedMemory>, arg: &str) -> Result<Stri
             write!(text, " #{id}")?;
         }
         if let Some(slot) = p.slot {
-            write!(text, " 槽{slot}")?;
+            write!(text, " slot {slot}")?;
         }
         write!(
             text,
-            " {}堆{}",
+            " {} heap {}",
             if p.device_local {
-                "本地"
+                "device-local"
             } else {
-                "非本地"
+                "non-local"
             },
             p.heap_index
         )?;
         write!(
             text,
-            " · 有效/容量/闲置 {:.2}/{:.2}/{:.2} MiB · 最近扩容 {} · 本帧绑定 {}/{:.2} MiB · 驱动 {}/{:.2} MiB",
+            " · used/cap/idle {:.2}/{:.2}/{:.2} MiB · last growth {} · frame bind {}/{:.2} MiB · driver {}/{:.2} MiB",
             mib(p.used_bytes),
             mib(p.capacity_bytes),
             mib(p.unused_bytes),
@@ -84,7 +84,7 @@ pub(super) fn describe(memory: Option<&ManagedMemory>, arg: &str) -> Result<Stri
             };
             write!(
                 text,
-                " · 累计 {} 次/{:.2} MiB",
+                " · total {} allocs/{:.2} MiB",
                 total.allocations,
                 mib(total.allocated_bytes)
             )?;

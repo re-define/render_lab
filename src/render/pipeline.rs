@@ -65,6 +65,10 @@ pub trait Technique: Send + Sync {
     fn accepts_temporal_inputs(&self, _snapshot: &Snapshot) -> bool {
         true
     }
+    /// GPU counter labels that must read zero before initial opening-view streaming is considered settled.
+    fn convergence_counters(&self) -> &'static [&'static str] {
+        &[]
+    }
 }
 /// Ordinary geometry front end for the visibility renderer.
 pub type Forward = VisibilityRenderer;

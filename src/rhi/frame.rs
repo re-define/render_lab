@@ -73,6 +73,8 @@ pub struct FrameProfile {
     pub view_id: crate::rdg::ViewId,
     /// Convenience mirror (`view_id != ViewId::PRIMARY`) kept for telemetry compatibility.
     pub secondary_view: bool,
+    /// Typed active temporal/upscaling post-processing mode for this frame.
+    pub post_state: crate::rdg::PostProcessState,
     /// Monotonic frame submission ID for this backend, including offscreen frames.
     pub submission_id: u64,
     pub skipped_render_ticks: u64,
@@ -159,6 +161,62 @@ pub struct FrameProfile {
     pub physical_queue_limit: usize,
     pub wsi_transitions: usize,
     pub wsi_binary_pairs: usize,
+}
+
+impl FrameProfile {
+    /// Total CPU wall time across main-thread, render-build, RDG compile, RHI prepare, and record stages.
+    pub fn cpu_total_ms(&self) -> f64 {
+        self.main_ms
+            + self.build_ms
+            + self.compile_ms
+            + self.preparation.rhi_prepare_ms
+            + self.record_ms
+    }
+
+    /// Strongly-typed timing & worker metric samples for benchmark aggregation (avoids JSON reflection).
+    pub fn timing_samples(&self) -> Vec<(&'static str, f64)> {
+        let mut out = vec![
+            ("render_queue_ms", self.render_queue_ms),
+            ("rhi_queue_ms", self.rhi_queue_ms),
+            ("main_ms", self.main_ms),
+            ("extract_ms", self.extract_ms),
+            ("build_ms", self.build_ms),
+            ("compile_ms", self.compile_ms),
+            ("surface_create_ms", self.surface_create_ms),
+            ("swapchain_recreate_ms", self.swapchain_recreate_ms),
+            ("rhi_prepare_ms", self.preparation.rhi_prepare_ms),
+            ("rhi_queue_plan_ms", self.preparation.rhi_queue_plan_ms),
+            (
+                "rhi_transient_plan_ms",
+                self.preparation.rhi_transient_plan_ms,
+            ),
+            ("rhi_resources_ms", self.preparation.rhi_resources_ms),
+            ("rhi_slot_setup_ms", self.preparation.rhi_slot_setup_ms),
+            ("rhi_materialize_ms", self.preparation.rhi_materialize_ms),
+            ("rhi_addresses_ms", self.preparation.rhi_addresses_ms),
+            ("rhi_pass_setup_ms", self.preparation.rhi_pass_setup_ms),
+            ("acquire_ms", self.acquire_ms),
+            ("record_ms", self.record_ms),
+            ("submit_ms", self.submit_ms),
+            ("present_ms", self.present_ms),
+            ("retire_ms", self.retire_ms),
+            ("output_readback_ms", self.output_readback_ms),
+            ("rhi_ms", self.rhi_ms),
+            ("pipeline_create_ms", self.pipeline_create_ms),
+            ("recording_workers", self.recording_workers as f64),
+            ("overlapping_recordings", self.overlapping_recordings as f64),
+        ];
+        if let Some(ms) = self.tick_to_present_request_ms {
+            out.push(("tick_to_present_request_ms", ms));
+        }
+        if let Some(ms) = self.tick_to_completion_ms {
+            out.push(("tick_to_completion_ms", ms));
+        }
+        if let Some(ms) = self.gpu_span_ms {
+            out.push(("gpu_span_ms", ms));
+        }
+        out
+    }
 }
 #[derive(Default, Clone, serde::Serialize)]
 pub struct ResourcePreparationProfile {

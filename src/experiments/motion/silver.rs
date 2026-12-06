@@ -8,6 +8,14 @@ pub(in crate::experiments) const MODULE: SceneModule = SceneModule {
     key: PLAYER,
     restore: Some(hydrate),
     install: |world, a| {
+        if world.first_raw_component(cartoon::SETTING).is_some() {
+            let mut c = cartoon::camera(world, "full")?;
+            c.distance *= 1.72;
+            c.yaw = 0.62;
+            c.pitch = 0.4;
+            c.target.y -= 0.24;
+            a.camera = Some(c);
+        }
         if !crate::experiments::composition::enabled(world, "actor") {
             return Ok(());
         }
