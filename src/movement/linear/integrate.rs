@@ -8,18 +8,18 @@ use super::{
     collide::{LinearCollisionEnv, body_proxy, collide_linear_body},
 };
 use crate::{
-    engine::{
-        Schedule,
-        SimulationData::{Component, LocalTransformsById, Resource as SimResource},
-        SimulationSystem, SystemAccess, SystemContext, SystemOrder, TransformBindings,
-        TransformTargets,
-    },
     movement::{RootMotionRequest, SolvedRoot},
     physics::{
         ANGULAR_BODY, AngularBody, CAPSULE, COLLIDER, CollisionPublisherSpec, CollisionWorld,
         LINEAR_COLLISION, Particle, SPRING, SpringSet, TURNTABLE, world::register_dynamic,
     },
     scene::{Id, MOTION_POLICY, Mobility, MotionPolicy, PhysicsParticipation},
+    sim::{
+        Schedule,
+        SimulationData::{Component, LocalTransformsById, Resource as SimResource},
+        SimulationSystem, SystemAccess, SystemContext, SystemOrder, TransformBindings,
+        TransformTargets,
+    },
 };
 use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Vec3};
@@ -324,10 +324,8 @@ impl SimulationSystem for Integrate {
 
 pub fn register(schedule: &mut Schedule) -> Result<()> {
     crate::movement::register_scene_hooks();
-    let domain = crate::engine::FixedDomain::from_movement_config(
-        CLOCK,
-        crate::config::simulation::movement(),
-    );
+    let domain =
+        crate::sim::FixedDomain::from_movement_config(CLOCK, crate::config::simulation::movement());
     register_dynamic(
         schedule,
         CollisionPublisherSpec {

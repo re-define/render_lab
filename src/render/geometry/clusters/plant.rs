@@ -1,9 +1,9 @@
 //! Plant wind simulation, hybrid triangle/voxel LOD controls, and aerial perspective pass.
 use crate::{
-    engine::{SimulationData, SimulationSystem, SystemAccess, SystemContext, SystemOrder},
     rdg::{Access, Dispatch, Op, PassPhase, Shader},
     render::{FrameGraph, SceneLayers, Snapshot},
     scene::{Id, LightKind, World},
+    sim::{SimulationData, SimulationSystem, SystemAccess, SystemContext, SystemOrder},
 };
 use anyhow::{Context, Result, ensure};
 use glam::Vec3;

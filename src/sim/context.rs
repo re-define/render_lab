@@ -403,7 +403,10 @@ impl UndoArena {
 }
 enum Undo {
     Pose(std::ops::Range<usize>),
-    PublishedPose(std::ops::Range<usize>),
+    PublishedPose {
+        owner: Id,
+        range: std::ops::Range<usize>,
+    },
     RawComponent {
         id: Id,
         key: &'static str,
@@ -422,7 +425,8 @@ impl Undo {
                     world.entities.set_local_if_present(id, local);
                 }
             }
-            Self::PublishedPose(range) => {
+            Self::PublishedPose { owner, range } => {
+                world.entities.revert_published_pose(owner);
                 for &(id, local) in &poses[range] {
                     world.entities.set_local_if_present(id, local);
                 }
@@ -473,12 +477,15 @@ impl Change {
                 }
                 Undo::Pose(range)
             }
-            Self::PublishedPose(_, layout, _) => {
+            Self::PublishedPose(owner, layout, _) => {
                 let range = arena.capture(world, layout.joints().iter().copied());
                 if let Some(c) = counts {
                     c.undo_pose_bytes += range.len() * size_of::<Mat4>();
                 }
-                Undo::PublishedPose(range)
+                Undo::PublishedPose {
+                    owner: *owner,
+                    range,
+                }
             }
             Self::RawComponent(..) | Self::TypedBatch(..) => {
                 unreachable!("component updates capture undo inline")
@@ -752,7 +759,7 @@ impl<'w> SystemContext<'w> {
 
     /// Evaluate read-only items against the same snapshot in input order. Each worker
     /// borrows the access declaration without sharing any pending write buffers.
-    pub(crate) fn filter_map_parallel<T: Sync, U: Send>(
+    pub fn filter_map_parallel<T: Sync, U: Send>(
         &self,
         items: &[T],
         f: impl Fn(&T, &SystemContext<'w>) -> Result<Option<U>> + Send + Sync,
@@ -771,7 +778,7 @@ impl<'w> SystemContext<'w> {
 
     /// Each Rayon job reuses private scratch across its items. Only staged world edits
     /// survive a job; errors discard them with the same semantics as for_each_parallel.
-    pub(crate) fn for_each_parallel_init<T: Sync, S>(
+    pub fn for_each_parallel_init<T: Sync, S>(
         &mut self,
         items: &[T],
         init: impl Fn() -> S + Sync + Send,

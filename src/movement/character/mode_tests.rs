@@ -1,9 +1,9 @@
 use super::*;
 use crate::{
-    engine::{FixedDomain, Schedule},
     movement::linear::{self, LinearBody},
     physics::{AngularBody, BoxCollider, BoxSurface, SensorPhase, SensorTracker},
     scene::{Entity, MotionPolicy, World},
+    sim::{FixedDomain, Schedule},
 };
 use std::time::Duration;
 

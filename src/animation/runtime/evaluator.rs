@@ -9,12 +9,12 @@ use crate::{
         blend_rotation_layers,
         runtime::pose_graph::{EvalScratch, POSE_GRAPH_ASSET, validate_operators},
     },
-    engine::{
+    scene::{Id, PoseLayout, World},
+    sim::{
         Schedule,
         SimulationData::{Component, LocalTransformsById, Resource as SimResource},
         SimulationSystem, SystemAccess, SystemContext, SystemOrder, TransformTargets,
     },
-    scene::{Id, PoseLayout, World},
 };
 use anyhow::{Context, Result, ensure};
 use glam::{Quat, Vec3};
@@ -341,7 +341,7 @@ pub fn register_pose_graph_actors(world: &World, schedule: &mut Schedule) -> Res
         });
     }
     schedule.add_fixed_system(
-        crate::engine::FixedDomain::from_movement_config(
+        crate::sim::FixedDomain::from_movement_config(
             "uaf-pose-graph",
             crate::config::simulation::movement(),
         ),

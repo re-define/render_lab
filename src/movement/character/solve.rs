@@ -5,7 +5,6 @@ use super::{
     body::{CharacterBody, PreviousFace},
 };
 use crate::{
-    engine::SystemContext,
     movement::RootMotionRequest,
     physics::{
         CollisionWorld, SpringSet, SupportFace,
@@ -13,6 +12,7 @@ use crate::{
         kinematic::{SlideQuery, slide_with_contacts, solid, support_faces},
     },
     scene::{Id, MotionPolicy, PhysicsParticipation},
+    sim::SystemContext,
 };
 use anyhow::{Context, Result};
 use glam::{Mat4, Vec3};

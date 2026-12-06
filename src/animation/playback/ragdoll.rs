@@ -1,16 +1,35 @@
-//! Positional ragdoll for a parent-ordered skeleton. All physical coordinates use the actor parent's frame.
+//! Positional ragdoll for a parent-ordered skeleton on a fixed physics clock.
+//! All physical coordinates use the actor parent's frame.
 use super::*;
-use crate::{
-    movement::{
-        RootMotionRequest,
-        character::{PROPOSED, ProposedMotion},
-    },
-    physics::{BoxCollider, COLLIDER, articulation::ContactBox},
+use crate::physics::{
+    BoxCollider, CHARACTER_COLLISION, COLLIDER, CollisionWorld, PhysicsBackend,
+    articulation::ContactBox, world::queries::WORLD_QUERY,
 };
 use glam::{Mat4, Quat, Vec3};
+use std::sync::RwLock;
 
 pub(crate) const OWNER: &str = "animation.ragdoll_owner";
 pub(crate) const SIMULATION: &str = "animation.ragdoll_simulation";
+pub const CLOCK: &str = "animation.ragdoll";
+
+/// Decoupled root-motion handoff adapter registered by `crate::movement` so `animation`
+/// never imports `movement` directly.
+#[derive(Clone, Copy)]
+pub struct RagdollRootAdapter {
+    pub read_velocity: fn(&World, Id) -> Result<Option<Vec3>>,
+    pub handoff: fn(&mut World, Id, Mat4, Vec3) -> Result<()>,
+}
+
+static ROOT_ADAPTER: RwLock<Option<RagdollRootAdapter>> = RwLock::new(None);
+
+/// Register the root-motion handoff adapter for ragdoll entry/recovery.
+pub fn register_root_adapter(adapter: RagdollRootAdapter) {
+    *ROOT_ADAPTER.write().unwrap() = Some(adapter);
+}
+
+fn current_adapter() -> Option<RagdollRootAdapter> {
+    *ROOT_ADAPTER.read().unwrap()
+}
 
 pub(super) fn restore(w: &mut World) -> Result<()> {
     w.hydrate_components::<Id>(OWNER)?;
@@ -124,12 +143,15 @@ pub fn begin(w: &mut World, player: Id, profile: Profile, velocity: Vec3) -> Res
         !binding.rest.contains_key(&actor),
         "animated joint hierarchy must begin below the Mover root"
     );
-    let body = w.character_body(actor)?;
+    let body_velocity = current_adapter()
+        .map(|a| (a.read_velocity)(w, actor))
+        .transpose()?
+        .flatten();
     ensure!(
-        w.root_provider(actor).is_none() || body.is_some(),
+        w.root_provider(actor).is_none() || body_velocity.is_some(),
         "ragdoll requires a free or character-owned root"
     );
-    let v = velocity + body.as_ref().map_or(Vec3::ZERO, |b| b.particle.velocity());
+    let v = velocity + body_velocity.unwrap_or(Vec3::ZERO);
     let root = TransformTRS::from_mat4(
         w.entities
             .get(&actor)
@@ -249,26 +271,13 @@ pub fn recover(w: &mut World, player: Id, fade_seconds: f32) -> Result<Vec3> {
         .get(&actor)
         .context("missing ragdoll root")?
         .local;
-    let motion = ProposedMotion::next(
-        w.resolved_motion(actor)?.as_ref(),
-        RootMotionRequest::new(local)?,
-        Some(v),
-        None,
-    )?;
-    let mut body = w.character_body(actor)?;
-    if let Some(b) = body.as_mut() {
-        b.reset_motion(local.w_axis.truncate());
-        b.particle.momentum = v * b.particle.mass;
-        b.validate()?;
-    }
     start(w, player, s.clip, fade_seconds, s.time)?;
     let mut resumed = state(w, player)?;
     resumed.state = s.state;
     resumed.entering = false;
     w.set_typed_component(player, PLAYER, resumed);
-    if let Some(b) = body {
-        w.set_character_body(actor, b)?;
-        w.set_typed_component(actor, PROPOSED, motion);
+    if let Some(adapter) = current_adapter() {
+        (adapter.handoff)(w, actor, local, v)?;
     }
     w.remove_typed_component(actor, OWNER);
     w.remove_typed_component(player, SIMULATION);
@@ -293,11 +302,7 @@ pub(super) fn targets(
                     break;
                 }
                 targets.reads.push(id);
-                node = bindings
-                    .world()
-                    .entities
-                    .get(&id)
-                    .and_then(|row| row.parent);
+                node = bindings.entity_parent(id)?;
             }
         }
     }
@@ -360,6 +365,20 @@ pub(super) fn advance(cx: &mut SystemContext<'_>, player: Id, dt: f32) -> Result
         };
         if let Some(surface) = ContactBox::new(collider.box_transform(parent_inverse * m)) {
             boxes.push(surface);
+        }
+    }
+    if boxes.is_empty() {
+        let world_query = cx
+            .resource::<CollisionWorld>(WORLD_QUERY)?
+            .or(cx.resource::<CollisionWorld>(CHARACTER_COLLISION)?);
+        if let Some(backend) = world_query {
+            let parent_world = parent_inverse.inverse();
+            let world_pelvis = parent_world.transform_point3(sim.points[0].position);
+            for world_box in backend.nearby_solid_boxes(world_pelvis, 6.0) {
+                if let Some(surface) = ContactBox::new(parent_inverse * world_box) {
+                    boxes.push(surface);
+                }
+            }
         }
     }
     let cfg = crate::config::simulation::physics();
@@ -431,6 +450,53 @@ pub(super) fn advance(cx: &mut SystemContext<'_>, player: Id, dt: f32) -> Result
     cx.set_pose(locals)?;
     cx.set_bound_state(player, SIMULATION, sim)?;
     Ok(true)
+}
+
+pub(super) fn is_active(cx: &SystemContext<'_>, player: Id) -> Result<bool> {
+    Ok(cx.component::<Simulation>(player, SIMULATION)?.is_some())
+}
+
+struct RagdollSystem;
+
+impl SimulationSystem for RagdollSystem {
+    fn access(&self) -> SystemAccess<'_> {
+        use SimulationData::{Component, Hierarchy, LocalTransformsById, Resource};
+        SystemAccess {
+            name: "Ragdoll physics",
+            reads: &[
+                Hierarchy,
+                LocalTransformsById,
+                Component(PLAYER),
+                Component(OWNER),
+                Component(SIMULATION),
+                Component(COLLIDER),
+                Resource(WORLD_QUERY),
+                Resource(CHARACTER_COLLISION),
+            ],
+            writes: &[LocalTransformsById, Component(SIMULATION)],
+        }
+    }
+
+    fn transform_targets(&self, bindings: &TransformBindings<'_>) -> Result<TransformTargets> {
+        let mut out = TransformTargets::default();
+        for &player in bindings.component_owners(PLAYER)? {
+            targets(bindings, player, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    fn run(&self, cx: &mut SystemContext<'_>, dt: f32) -> Result<()> {
+        cx.for_each_parallel(cx.component_owners(PLAYER)?, |&id, cx| {
+            let _ = advance(cx, id, dt)?;
+            Ok(())
+        })
+    }
+}
+
+pub(super) fn register_system(schedule: &mut Schedule) -> Result<()> {
+    let domain =
+        crate::sim::FixedDomain::from_movement_config(CLOCK, crate::config::simulation::movement());
+    schedule.add_fixed_system(domain, Arc::new(RagdollSystem))
 }
 
 pub(super) fn rebase(w: &mut World, shift: Vec3) -> Result<()> {

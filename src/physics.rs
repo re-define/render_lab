@@ -2,23 +2,29 @@
 //! The caller owns the fixed clock.
 mod angular;
 pub mod articulation;
+pub mod backend;
 pub(crate) mod collision;
 mod crowd;
 mod heightfield;
 pub use heightfield::{HEIGHTFIELD, HeightField};
 pub mod kinematic;
 mod platforms;
+pub mod rigid;
 mod support;
 mod sweep;
 pub mod world;
 
 pub use angular::{ANGULAR_BODY, AngularBody};
-pub use collision::{BoxCollider, BoxSurface, CAPSULE, COLLIDER, Capsule};
+pub use backend::PhysicsBackend;
+pub use collision::{Bounds, BoxCollider, BoxSurface, CAPSULE, COLLIDER, Capsule};
 pub use crowd::{
     CROWD_SNAPSHOT, CharacterProxy, CrowdSnapshot, PlanarGrid, SeparationBody, separate_capsules,
 };
 use glam::Vec3;
-pub use platforms::{PredictedSpring, SPRING, Spring, SpringSet, TURNTABLE, Turntables};
+pub use platforms::{
+    ENGINE_SPRING, ENGINE_TURNTABLE, PredictedSpring, SPRING, Spring, SpringSet, TURNTABLE,
+    Turntables,
+};
 use serde::{Deserialize, Serialize};
 pub use support::SupportFace;
 pub(crate) use sweep::{depenetrate_capsule, sweep_capsule};
@@ -28,14 +34,29 @@ pub use world::{
     LINEAR_COLLISION,
 };
 
-/// Register physics validation hooks with `scene::hooks` (idempotent, runs once per process).
+/// Register physics validation and floating-origin rebase hooks with `scene::hooks`
+/// (idempotent, runs once per process).
 pub fn register_scene_hooks() {
     static REGISTERED: std::sync::Once = std::sync::Once::new();
     REGISTERED.call_once(|| {
         crate::scene::hooks::register_default_validator(
             crate::scene::World::validate_physics_components,
         );
+        crate::scene::hooks::register_default_region_rebase(rebase_physics_components);
     });
+}
+
+fn rebase_physics_components(
+    world: &mut crate::scene::World,
+    id: crate::scene::Id,
+    shift: Vec3,
+) -> anyhow::Result<()> {
+    if let Some(spring) = world.typed_component::<Spring>(id, SPRING)? {
+        let mut spring = *spring;
+        spring.rest_y -= shift.y;
+        world.set_spring(id, spring)?;
+    }
+    Ok(())
 }
 
 impl crate::scene::World {
@@ -66,7 +87,8 @@ impl crate::scene::World {
                 .typed_component::<AngularBody>(id, ANGULAR_BODY)?
                 .context("missing angular body")?;
             ensure!(
-                self.linear_body(id)?.is_some(),
+                self.entities
+                    .has_component(id, crate::scene::keys::LINEAR_BODY),
                 "angular integration requires a linear body on entity {id}"
             );
             body.validate()?;

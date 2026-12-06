@@ -1,11 +1,11 @@
 //! Scene-bound clip playback. Targets can be ordinary entities or joints of any hierarchy.
 use super::TransformTRS;
 use crate::{
-    engine::{
+    scene::{Entity, Id, Interpolation, Track, TrackValues, World},
+    sim::{
         Schedule, SimulationData, SimulationSystem, SystemAccess, SystemContext, TransformBindings,
         TransformTargets,
     },
-    scene::{Entity, Id, Interpolation, Track, TrackValues, World},
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -130,55 +130,6 @@ pub fn clips(w: &World, player: Id) -> Result<Vec<Id>> {
         .context("missing animation binding")?
         .clips
         .clone())
-}
-
-pub(crate) fn command(w: &mut World, arg: &str) -> Result<String> {
-    use std::fmt::Write;
-    let args: Vec<_> = arg.split_whitespace().collect();
-    match args.as_slice() {
-        [] | ["list"] => {
-            let mut out = String::new();
-            for &id in w.entities.component_owners(PLAYER) {
-                let s = state(w, id)?;
-                writeln!(
-                    out,
-                    "Player {id}, clip {}, {:.3}s, {}",
-                    s.clip,
-                    s.time,
-                    if s.paused { "paused" } else { "playing" }
-                )?;
-                for clip in clips(w, id)? {
-                    writeln!(out, "  {clip} {}", w.entities[&clip].name)?;
-                }
-            }
-            Ok(if out.is_empty() {
-                "No clip players".into()
-            } else {
-                out.trim_end().to_owned()
-            })
-        }
-        [verb @ ("pause" | "resume"), id] => {
-            set_paused(w, id.parse()?, *verb == "pause")?;
-            Ok(format!("Player {id} {verb}"))
-        }
-        ["switch", id, clip, fade] => {
-            switch(w, id.parse()?, clip.parse()?, fade.parse()?)?;
-            Ok(format!("Player {id} switched to {clip}"))
-        }
-        ["rate", id, speed, m @ ("loop" | "once")] => {
-            set_rate(w, id.parse()?, speed.parse()?, *m == "loop")?;
-            Ok(format!("Player {id}, {speed}x {m}"))
-        }
-        ["signal", id, signal] => Ok(if trigger(w, id.parse()?, signal)? {
-            "Transition started"
-        } else {
-            "No matching transition"
-        }
-        .into()),
-        _ => anyhow::bail!(
-            "clip list | pause ID | resume ID | switch ID CLIP FADE_SECONDS | rate ID SPEED loop/once | signal ID EVENT"
-        ),
-    }
 }
 
 fn tracks(w: &World, id: Id) -> Result<&Arc<Vec<Track>>> {
@@ -538,6 +489,12 @@ struct Players {
     reads: Vec<SimulationData>,
 }
 impl SimulationSystem for Players {
+    fn order(&self) -> crate::sim::SystemOrder<'_> {
+        crate::sim::SystemOrder {
+            key: Some(PLAYER),
+            after: &[],
+        }
+    }
     fn access(&self) -> SystemAccess<'_> {
         SystemAccess {
             name: "Scene clip playback",
@@ -547,23 +504,24 @@ impl SimulationSystem for Players {
                 SimulationData::Component(PLAYER),
                 SimulationData::Component(WEIGHTS),
                 SimulationData::Component(SINGULAR_TRS),
-                SimulationData::Component(ragdoll::SIMULATION),
             ],
         }
     }
     fn transform_targets(&self, bindings: &TransformBindings<'_>) -> Result<TransformTargets> {
         let mut targets = TransformTargets::default();
         for &id in bindings.component_owners(PLAYER)? {
+            if bindings.has_component(id, ragdoll::SIMULATION)? {
+                continue;
+            }
             if let Some(binding) = bindings.component::<Binding>(id, BINDING)? {
                 targets.writes.extend(binding.rest.keys().copied());
             }
-            ragdoll::targets(bindings, id, &mut targets)?;
         }
         Ok(targets)
     }
     fn run(&self, cx: &mut SystemContext<'_>, dt: f32) -> Result<()> {
         cx.for_each_parallel_init(cx.component_owners(PLAYER)?, Vec::new, |pose, &id, cx| {
-            if ragdoll::advance(cx, id, dt)? {
+            if ragdoll::is_active(cx, id)? {
                 return Ok(());
             }
             let mut s = cx
@@ -615,9 +573,7 @@ pub(crate) fn register(w: &World, schedule: &mut Schedule) -> Result<()> {
             Component(PLAYER),
             Component(BINDING),
             Component(WEIGHTS),
-            Component(ragdoll::OWNER),
             Component(ragdoll::SIMULATION),
-            Component(crate::physics::COLLIDER),
         ];
         reads.extend(
             w.motion_writers
@@ -627,6 +583,7 @@ pub(crate) fn register(w: &World, schedule: &mut Schedule) -> Result<()> {
         reads.sort_unstable();
         reads.dedup();
         schedule.add_frame_system(PLAYER, Arc::new(Players { reads }))?;
+        ragdoll::register_system(schedule)?;
     }
     morph::register(w, schedule)
 }

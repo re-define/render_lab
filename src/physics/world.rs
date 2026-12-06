@@ -10,8 +10,8 @@ use super::{
     collision::{Bounds, BoxIndex},
 };
 use crate::{
-    engine::SystemContext,
     scene::{Id, MOTION_POLICY, Mobility, MotionPolicy, PhysicsParticipation, World},
+    sim::SystemContext,
 };
 use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Quat, Vec3};
@@ -27,6 +27,21 @@ pub(crate) struct Shape {
     pub collider: BoxCollider,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct CapsuleShape {
+    pub id: Id,
+    pub node: usize,
+    pub capsule: Capsule,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct LiveCapsule {
+    pub id: Id,
+    pub sole: Vec3,
+    pub capsule: Capsule,
+    pub active: bool,
+}
+
 pub(crate) struct TerrainShape {
     pub id: Id,
     pub node: usize,
@@ -38,6 +53,7 @@ pub(crate) struct TerrainShape {
 pub(crate) struct CollisionBinding {
     pub nodes: Vec<(Id, Option<usize>)>,
     pub boxes: Vec<Shape>,
+    pub capsules: Vec<CapsuleShape>,
     pub terrain: Vec<TerrainShape>,
     pub incarnations: BTreeMap<Id, u64>,
     pub parents: crate::scene::IdMap<Option<usize>>,
@@ -94,6 +110,18 @@ impl CollisionBinding {
                 collider: shape,
             });
         }
+        let mut capsules = Vec::new();
+        for &id in w.entities.component_owners(super::CAPSULE) {
+            let capsule = *w
+                .typed_component::<Capsule>(id, super::CAPSULE)?
+                .context("missing capsule collider")?;
+            capsule.validate()?;
+            capsules.push(CapsuleShape {
+                id,
+                node: collect(id, w, &mut nodes, &mut lookup, &mut path)?,
+                capsule,
+            });
+        }
         let mut terrain = Vec::new();
         for &id in w.entities.component_owners(HEIGHTFIELD) {
             let raw = &w.entities[&id].components;
@@ -144,6 +172,7 @@ impl CollisionBinding {
         Ok(Self {
             nodes,
             boxes,
+            capsules,
             terrain,
             incarnations,
             parents,
@@ -197,6 +226,7 @@ fn rigid_upright_inv_rot(frame: Mat4) -> Option<Quat> {
 pub struct CollisionWorld {
     pub(crate) binding: Arc<CollisionBinding>,
     pub(crate) boxes: Arc<Vec<Placement>>,
+    pub(crate) capsules: Arc<Vec<LiveCapsule>>,
     world_faces: Arc<Vec<Option<SupportFace>>>,
     pub(crate) previous: history::History,
     pub(crate) transforms: Arc<Vec<Mat4>>,
@@ -212,7 +242,18 @@ pub struct CollisionWorld {
 
 impl CollisionWorld {
     pub fn is_empty(&self) -> bool {
-        self.binding.boxes.is_empty() && self.binding.terrain.is_empty()
+        self.binding.boxes.is_empty()
+            && self.binding.capsules.is_empty()
+            && self.binding.terrain.is_empty()
+    }
+
+    pub(crate) fn visit_solid_boxes_in(&self, area: Bounds, mut f: impl FnMut(Mat4)) {
+        self.hierarchy.query(area, |i| {
+            let p = self.boxes[i];
+            if p.active && self.binding.boxes[i].collider.surface.physical() {
+                f(p.world);
+            }
+        });
     }
 
     pub fn has_actors(&self) -> bool {
@@ -538,9 +579,18 @@ impl CollisionWorld {
                 hi: b.hi - shift,
             })
             .collect();
+        let capsules = self
+            .capsules
+            .iter()
+            .map(|c| LiveCapsule {
+                sole: c.sole - shift,
+                ..*c
+            })
+            .collect();
         Self {
             binding: self.binding.clone(),
             boxes: Arc::new(boxes),
+            capsules: Arc::new(capsules),
             world_faces: Arc::new(world_faces),
             previous: self.previous.rebased(shift),
             transforms: Arc::new(transforms),
@@ -762,11 +812,26 @@ fn publish_snapshot(
         Some(q) if !moved && !q.swept => q.hierarchy.clone(),
         Some(q) => indexes.boxes.resolve(bounds.clone(), Some(&q.hierarchy)),
     };
+    let mut capsules = Vec::with_capacity(binding.capsules.len());
+    for c in &binding.capsules {
+        let active = cx
+            .motion_policy(c.id, MotionPolicy::FIXED_COLLIDER)?
+            .physics
+            != PhysicsParticipation::Off;
+        let center = transforms[c.node].w_axis.truncate();
+        capsules.push(LiveCapsule {
+            id: c.id,
+            sole: center - Vec3::Y * (0.5 * c.capsule.height),
+            capsule: c.capsule,
+            active,
+        });
+    }
     cx.set_spatial_resource(
         resource_key,
         CollisionWorld {
             binding: binding.clone(),
             boxes: Arc::new(boxes),
+            capsules: Arc::new(capsules),
             world_faces: Arc::new(world_faces),
             previous: history,
             transforms: Arc::new(transforms),
@@ -786,8 +851,8 @@ fn publish_snapshot(
 mod terrain_index_tests {
     use super::*;
     use crate::{
-        engine::{FixedDomain, Schedule},
         scene::Entity,
+        sim::{FixedDomain, Schedule},
     };
 
     fn index(world: &World) -> Arc<BoxIndex> {

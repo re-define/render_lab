@@ -6,18 +6,18 @@ use super::{
     solve::{Solved, solve},
 };
 use crate::{
-    engine::{
-        FixedDomain, Schedule,
-        SimulationData::{self, Component, LocalTransformsById, Resource as SimResource},
-        SimulationSystem, SystemAccess, SystemContext, SystemOrder, TransformBindings,
-        TransformTargets,
-    },
     physics::{
         CHARACTER_COLLISION, CROWD_SNAPSHOT, CharacterProxy, CollisionPublisherSpec,
         CollisionWorld, CrowdSnapshot, SPRING, SeparationBody, SpringSet, TURNTABLE, Turntables,
         separate_capsules, world::register_bound,
     },
     scene::{MOTION_POLICY, PhysicsParticipation, World},
+    sim::{
+        FixedDomain, Schedule,
+        SimulationData::{self, Component, LocalTransformsById, Resource as SimResource},
+        SimulationSystem, SystemAccess, SystemContext, SystemOrder, TransformBindings,
+        TransformTargets,
+    },
 };
 use anyhow::{Context, Result};
 use glam::{Mat4, Vec3};

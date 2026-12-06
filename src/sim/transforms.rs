@@ -86,8 +86,31 @@ pub struct TransformBindings<'w> {
     pub(super) access: SystemAccess<'w>,
 }
 impl<'w> TransformBindings<'w> {
-    pub(crate) fn world(&self) -> &'w World {
-        self.world
+    /// Internal escape hatch requiring declared `Hierarchy`, `LocalTransformsById`, or `World`
+    /// read access. Prefer the typed scoped helpers (`component_owners`, `component`, `entity_parent`).
+    pub(crate) fn world_with_hierarchy(&self) -> Result<&'w World> {
+        anyhow::ensure!(
+            self.access.reads.contains(&SimulationData::World)
+                || self.access.reads.contains(&SimulationData::Hierarchy)
+                || self
+                    .access
+                    .reads
+                    .contains(&SimulationData::LocalTransformsById),
+            "{}: undeclared world hierarchy access in transform_targets",
+            self.access.name
+        );
+        Ok(self.world)
+    }
+    pub fn entity_exists(&self, id: Id) -> bool {
+        self.world.entities.contains_key(&id)
+    }
+    pub fn entity_parent(&self, id: Id) -> Result<Option<Id>> {
+        self.access.require(SimulationData::Hierarchy, false)?;
+        Ok(self.world.entities.get(&id).and_then(|e| e.parent))
+    }
+    pub fn has_component(&self, id: Id, key: &'static str) -> Result<bool> {
+        self.access.require(SimulationData::Component(key), false)?;
+        Ok(self.world.entities.has_component(id, key))
     }
     pub fn component_owners(&self, key: &'static str) -> Result<&'w [Id]> {
         self.access.require(SimulationData::Component(key), false)?;

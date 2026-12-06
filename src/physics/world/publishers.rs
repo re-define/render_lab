@@ -1,11 +1,11 @@
 //! Bound and dynamic `CollisionWorld` snapshot publishers for fixed-clock domains.
 use super::{COLLIDER, CollisionBinding, publish_snapshot};
 use crate::{
-    engine::{
+    scene::{Id, World},
+    sim::{
         BoundSystems, FixedDomain, Schedule, SimulationData, SimulationSystem, SystemAccess,
         SystemContext, SystemOrder, TransformBindings, TransformTargets,
     },
-    scene::{Id, World},
 };
 use anyhow::Result;
 use std::sync::{Arc, Mutex};
@@ -162,7 +162,7 @@ impl SimulationSystem for DynamicPublisher {
         let _ = bindings.component_owners(COLLIDER)?;
         let _ = bindings.component_owners(crate::physics::HEIGHTFIELD)?;
         let _ = bindings.component_owners(self.spec.actor_component)?;
-        let binding = self.resolve_binding(bindings.world())?;
+        let binding = self.resolve_binding(bindings.world_with_hierarchy()?)?;
         Ok(TransformTargets {
             reads: binding.nodes.iter().map(|n| n.0).collect(),
             writes: Vec::new(),

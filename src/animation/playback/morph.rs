@@ -117,6 +117,12 @@ pub(crate) fn instantiate(
 
 struct Morphs;
 impl SimulationSystem for Morphs {
+    fn order(&self) -> crate::sim::SystemOrder<'_> {
+        crate::sim::SystemOrder {
+            key: Some(SURFACE),
+            after: &[PLAYER],
+        }
+    }
     fn access(&self) -> SystemAccess<'_> {
         use SimulationData::{Component, Mesh};
         SystemAccess {

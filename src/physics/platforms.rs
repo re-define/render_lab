@@ -1,11 +1,11 @@
 //! Shared dynamic support platforms: spring-damper plates, multi-occupant `SpringSet`, and yaw turntables.
 use crate::{
-    engine::{
+    scene::{Id, MOTION_POLICY, Mobility, MotionPolicy, PhysicsParticipation, World},
+    sim::{
         SimulationData::{Component, LocalTransformsById},
         SimulationSystem, SystemAccess, SystemContext, SystemOrder, TransformBindings,
         TransformTargets,
     },
-    scene::{Id, MOTION_POLICY, Mobility, MotionPolicy, PhysicsParticipation, World},
 };
 use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Quat};
@@ -13,6 +13,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub use crate::scene::keys::{SPRING, TURNTABLE};
+/// Canonical engine-namespaced aliases alongside the legacy `lab.physics.*` keys.
+pub const ENGINE_SPRING: &str = "engine.physics.spring_plate";
+pub const ENGINE_TURNTABLE: &str = "engine.physics.turntable";
 
 fn default_plate_mass() -> f32 {
     crate::config::simulation::physics().spring.mass_kg
@@ -228,7 +231,6 @@ impl World {
         );
         spring.validate()?;
         crate::physics::register_scene_hooks();
-        crate::movement::register_scene_hooks();
         self.set_typed_component(id, SPRING, spring);
         Ok(())
     }

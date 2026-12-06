@@ -30,6 +30,16 @@ pub struct PalmMarker {
     pub normal: Vec3,
 }
 
+impl Default for PalmMarker {
+    fn default() -> Self {
+        Self {
+            offset: Vec3::ZERO,
+            fingers: Vec3::Y,
+            normal: Vec3::Z,
+        }
+    }
+}
+
 impl PalmMarker {
     pub fn frame(&self) -> Result<Mat3> {
         let fingers = self
@@ -45,7 +55,7 @@ impl PalmMarker {
     }
 }
 
-/// General humanoid channel mapping supporting arbitrary bone counts (`>= 12`, not hardcoded to 21) and optional second arm.
+/// General humanoid channel mapping supporting arbitrary bone counts (`>= 12`, not hardcoded to 21) and optional second arm/fingertip/palm markers.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RigMap {
     pub pelvis: usize,
@@ -54,8 +64,11 @@ pub struct RigMap {
     pub reach_arm: [usize; 3],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secondary_arm: Option<[usize; 3]>,
+    #[serde(default)]
     pub fingertip_name: String,
+    #[serde(default)]
     pub fingertip_offset: Vec3,
+    #[serde(default)]
     pub palm: PalmMarker,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub basis: Vec<ChannelBasis>,
@@ -212,24 +225,32 @@ impl HumanoidRig {
         };
 
         let wrist = bones[semantics.reach_arm[2]];
-        let mut subtree = vec![wrist];
-        let mut candidates = Vec::new();
-        while let Some(id) = subtree.pop() {
-            if marker.map_or_else(
-                || entities[&id].name == semantics.fingertip_name,
-                |m| id == m.joint,
-            ) {
-                candidates.push(id);
+        let finger = if marker.is_none() && semantics.fingertip_name.is_empty() {
+            arm[2]
+        } else {
+            let mut subtree = vec![wrist];
+            let mut candidates = Vec::new();
+            while let Some(id) = subtree.pop() {
+                if marker.map_or_else(
+                    || entities[&id].name == semantics.fingertip_name,
+                    |m| id == m.joint,
+                ) {
+                    candidates.push(id);
+                }
+                if let Some(next) = children.get(&id) {
+                    subtree.extend_from_slice(next);
+                }
             }
-            if let Some(next) = children.get(&id) {
-                subtree.extend_from_slice(next);
+            if candidates.is_empty() && marker.is_none() {
+                arm[2]
+            } else {
+                ensure!(
+                    candidates.len() == 1,
+                    "expected one fingertip below actor {actor}'s wrist"
+                );
+                joint(candidates[0])?
             }
-        }
-        ensure!(
-            candidates.len() == 1,
-            "expected one fingertip below actor {actor}'s wrist"
-        );
-        let finger = joint(candidates[0])?;
+        };
         let fingertip = marker.map_or(semantics.fingertip_offset, |m| m.offset);
         ensure!(fingertip.is_finite(), "invalid fingertip offset");
 

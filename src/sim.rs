@@ -488,7 +488,7 @@ struct FixedStep {
 
 impl Schedule {
     /// One service per installation, including systems rebuilt after a streamed membership change.
-    pub(crate) fn shared_service<T: Default + Send + Sync + 'static>(&mut self) -> Arc<T> {
+    pub fn shared_service<T: Default + Send + Sync + 'static>(&mut self) -> Arc<T> {
         self.services
             .entry(std::any::TypeId::of::<T>())
             .or_insert_with(|| Arc::new(T::default()))
@@ -598,6 +598,58 @@ impl Schedule {
         let plan = self.compiled.get_mut().unwrap().as_mut().unwrap();
         plan.preview(&self.phases, world)
     }
+    /// Report any write/write conflicts on shared components or resources across distinct named clocks.
+    pub fn cross_clock_write_conflicts(&self) -> Vec<String> {
+        let mut conflicts = Vec::new();
+        for (i, left) in self.phases.iter().enumerate() {
+            let Some(left_clock) = left.clock else {
+                continue;
+            };
+            for right in self.phases.iter().skip(i + 1) {
+                let Some(right_clock) = right.clock else {
+                    continue;
+                };
+                if left_clock.name == right_clock.name {
+                    continue;
+                }
+                for a in &left.entries {
+                    for b in &right.entries {
+                        for &wa in a.access.writes.iter() {
+                            for &wb in b.access.writes.iter() {
+                                if matches!(
+                                    (wa, wb),
+                                    (SimulationData::Component(x), SimulationData::Component(y))
+                                    | (SimulationData::Resource(x), SimulationData::Resource(y))
+                                        if x == y
+                                ) {
+                                    conflicts.push(format!(
+                                        "cross-clock write/write on {wa}: {}:{} <-> {}:{}",
+                                        left_clock.name,
+                                        a.access.name,
+                                        right_clock.name,
+                                        b.access.name
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        conflicts
+    }
+
+    /// Reject schedules where two distinct named clocks both declare writes to the same component or resource.
+    pub fn validate_cross_clock_writes(&self) -> Result<()> {
+        let conflicts = self.cross_clock_write_conflicts();
+        anyhow::ensure!(
+            conflicts.is_empty(),
+            "cross-clock simulation write conflicts:\n{}",
+            conflicts.join("\n")
+        );
+        Ok(())
+    }
+
     pub fn stages(&self) -> impl Iterator<Item = (&[SystemAccessReport], u64)> {
         self.plan()
             .ok()

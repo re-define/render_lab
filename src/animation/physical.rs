@@ -87,19 +87,87 @@ impl PhysicalLimbs {
     ) -> Result<()> {
         let leg = |[thigh, knee, ankle, _]: [usize; 4]| [thigh, knee, ankle];
         let chains = [rig.arm, leg(rig.legs[0]), leg(rig.legs[1])];
-        let targets = chains.map(|chain| chain.map(|joint| pose.position(joint)));
         let hip_pos = pose.position(rig.hip);
+        let shoulder_pos = pose.position(rig.arm[0]);
         let up = pose.rotation(0) * Vec3::Y;
+        let torso_height = (shoulder_pos - hip_pos).dot(up).clamp(0.18, 0.75);
         let torso = (self.torso_radius > 0.).then_some(TorsoCapsule {
-            base: hip_pos + up * 0.06,
-            top: hip_pos + up * 0.36,
+            base: hip_pos + up * (torso_height * 0.16),
+            top: hip_pos + up * torso_height,
             radius: self.torso_radius,
         });
+        let targets = chains.map(|chain| chain.map(|joint| pose.position(joint)));
         let limbs = self
             .limbs
             .get_or_insert_with(|| targets.map(LimbIsland::new));
-        for (i, (([a, b, c], goal), limb)) in chains.into_iter().zip(targets).zip(limbs).enumerate()
-        {
+        Self::solve_chain_slice(
+            &chains,
+            &self.drives,
+            limbs,
+            self.weight,
+            torso,
+            pose,
+            gravity,
+            faces,
+            solid_boxes,
+            dt,
+        )
+    }
+
+    /// Generalized physical solver over an arbitrary list of 3-joint limb chains (arms, legs,
+    /// tails, tentacles, etc.) rather than a fixed 3-limb humanoid topology.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_chains(
+        chains: &[[usize; 3]],
+        drives: &[LimbDrive],
+        islands: &mut Vec<LimbIsland>,
+        weight: f32,
+        torso: Option<TorsoCapsule>,
+        pose: &mut RigPose<'_>,
+        gravity: Vec3,
+        faces: &[SupportFace],
+        solid_boxes: &[Mat4],
+        dt: f32,
+    ) -> Result<()> {
+        ensure!(
+            chains.len() == drives.len(),
+            "limb chain and drive count mismatch"
+        );
+        if islands.len() != chains.len() {
+            *islands = chains
+                .iter()
+                .map(|chain| LimbIsland::new(chain.map(|joint| pose.position(joint))))
+                .collect();
+        }
+        Self::solve_chain_slice(
+            chains,
+            drives,
+            islands,
+            weight,
+            torso,
+            pose,
+            gravity,
+            faces,
+            solid_boxes,
+            dt,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn solve_chain_slice(
+        chains: &[[usize; 3]],
+        drives: &[LimbDrive],
+        limbs: &mut [LimbIsland],
+        weight: f32,
+        torso: Option<TorsoCapsule>,
+        pose: &mut RigPose<'_>,
+        gravity: Vec3,
+        faces: &[SupportFace],
+        solid_boxes: &[Mat4],
+        dt: f32,
+    ) -> Result<()> {
+        for (i, ((&[a, b, c], &drive), limb)) in chains.iter().zip(drives).zip(limbs).enumerate() {
+            let goal = [pose.position(a), pose.position(b), pose.position(c)];
             let authored_rot_a = pose.rotation(a);
             let authored_rot_b = pose.rotation(b);
             let axis_a = (authored_rot_a.conjugate() * (goal[1] - goal[0])).normalize_or_zero();
@@ -111,18 +179,18 @@ impl PhysicalLimbs {
                 solid_boxes,
                 dt,
             };
-            let solved = limb.advance(goal, self.drives[i], &env)?;
+            let solved = limb.advance(goal, drive, &env)?;
             pose.aim_preserving_twist(
                 a,
                 b,
-                goal[1].lerp(solved[1], self.weight),
+                goal[1].lerp(solved[1], weight),
                 authored_rot_a,
                 axis_a,
             );
             pose.aim_preserving_twist(
                 b,
                 c,
-                goal[2].lerp(solved[2], self.weight),
+                goal[2].lerp(solved[2], weight),
                 authored_rot_b,
                 axis_b,
             );

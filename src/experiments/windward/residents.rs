@@ -264,8 +264,7 @@ impl SimulationSystem for Pose {
         for &rig in b.component_owners(worker_rig::RIG)? {
             writes.push(rig);
             let joints = b
-                .world()
-                .typed_component::<Vec<Id>>(rig, worker_rig::RIG)?
+                .component::<Vec<Id>>(rig, worker_rig::RIG)?
                 .context("missing worker rig")?;
             writes.extend(joints.iter().copied());
         }

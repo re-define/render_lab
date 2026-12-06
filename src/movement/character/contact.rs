@@ -1,10 +1,10 @@
 //! Contact response between a character particle and an ordinary simulated box. Each
 //! character accumulates impulses locally. The mover commits them in entity order.
 use crate::{
-    engine::SystemContext,
     movement::linear::{LINEAR_BODY, LinearBody},
     physics::{ANGULAR_BODY, AngularBody, ColliderCandidate, CollisionWorld, Particle},
     scene::{Id, MotionPolicy},
+    sim::SystemContext,
 };
 use anyhow::Result;
 use glam::{Mat4, Quat, Vec3};

@@ -75,7 +75,81 @@ fn ray(a: Vec3, b: Vec3, m: Mat4) -> Option<(f32, Vec3)> {
 
 enum Geometry {
     Box(Mat4),
+    Capsule { sole: Vec3, shape: Capsule },
     Triangle([Vec3; 3]),
+}
+
+fn ray_capsule(a: Vec3, b: Vec3, sole: Vec3, shape: Capsule) -> Option<(f32, Vec3)> {
+    let seg = b - a;
+    let lo_y = sole.y + shape.radius;
+    let hi_y = sole.y + shape.height - shape.radius;
+    let r2 = shape.radius * shape.radius;
+    let mut best: Option<(f32, Vec3)> = None;
+    let mut consider = |t: f32, p: Vec3, c: Vec3| {
+        if (0.0..=1.0).contains(&t) && best.is_none_or(|(bt, _)| t < bt) {
+            let n = (p - c).try_normalize().unwrap_or(Vec3::Y);
+            best = Some((t, n));
+        }
+    };
+    let dx = seg.x;
+    let dz = seg.z;
+    let ox = a.x - sole.x;
+    let oz = a.z - sole.z;
+    let qa = dx * dx + dz * dz;
+    if qa > 1e-10 {
+        let qb = 2. * (ox * dx + oz * dz);
+        let qc = ox * ox + oz * oz - r2;
+        let disc = qb * qb - 4. * qa * qc;
+        if disc >= 0. {
+            let root = disc.sqrt();
+            for t in [(-qb - root) / (2. * qa), (-qb + root) / (2. * qa)] {
+                let p = a + seg * t;
+                if (lo_y..=hi_y).contains(&p.y) {
+                    consider(t, p, Vec3::new(sole.x, p.y, sole.z));
+                }
+            }
+        }
+    }
+    let seg_len2 = seg.length_squared();
+    if seg_len2 > 1e-10 {
+        for cy in [lo_y, hi_y] {
+            let c = Vec3::new(sole.x, cy, sole.z);
+            let oc = a - c;
+            let qb = 2. * oc.dot(seg);
+            let qc = oc.length_squared() - r2;
+            let disc = qb * qb - 4. * seg_len2 * qc;
+            if disc >= 0. {
+                let root = disc.sqrt();
+                for t in [
+                    (-qb - root) / (2. * seg_len2),
+                    (-qb + root) / (2. * seg_len2),
+                ] {
+                    consider(t, a + seg * t, c);
+                }
+            }
+        }
+    }
+    best
+}
+
+fn capsule_capsule_contact(
+    a_sole: Vec3,
+    sa: Capsule,
+    b_sole: Vec3,
+    sb: Capsule,
+) -> Option<(Vec3, f32, Vec3)> {
+    let la = a_sole.y + sa.radius;
+    let ha = a_sole.y + sa.height - sa.radius;
+    let lb = b_sole.y + sb.radius;
+    let hb = b_sole.y + sb.height - sb.radius;
+    let ay = ((la.max(lb) + ha.min(hb)) * 0.5).clamp(la, ha);
+    let by = ay.clamp(lb, hb);
+    let pa = Vec3::new(a_sole.x, ay, a_sole.z);
+    let pb = Vec3::new(b_sole.x, by, b_sole.z);
+    let delta = pa - pb;
+    let depth = sa.radius + sb.radius - delta.length();
+    let n = delta.try_normalize().unwrap_or(Vec3::Y);
+    (depth > 0.).then(|| (n, depth, pb + n * sb.radius))
 }
 
 impl CollisionWorld {
@@ -105,6 +179,29 @@ impl CollisionWorld {
             }
         });
         if filter.solids {
+            for c in self.capsules.iter() {
+                if !c.active || filter.exclude == Some(c.id) || c.capsule.mask & filter.layers == 0
+                {
+                    continue;
+                }
+                let r = Vec3::new(c.capsule.radius, 0., c.capsule.radius);
+                let cb = Bounds {
+                    lo: c.sole - r,
+                    hi: c.sole + r + Vec3::Y * c.capsule.height,
+                };
+                if cb.hi.cmpge(area.lo).all()
+                    && area.hi.cmpge(cb.lo).all()
+                    && let Some(h) = hit(
+                        c.id,
+                        Geometry::Capsule {
+                            sole: c.sole,
+                            shape: c.capsule,
+                        },
+                    )
+                {
+                    hits.push(h);
+                }
+            }
             self.visit_terrain(
                 Mat4::IDENTITY,
                 area,
@@ -139,6 +236,7 @@ impl CollisionWorld {
             |entity, m| {
                 let (fraction, normal) = match m {
                     Geometry::Box(m) => ray(start, end, m),
+                    Geometry::Capsule { sole, shape } => ray_capsule(start, end, sole, shape),
                     Geometry::Triangle(t) => crate::physics::heightfield::cast_ray(start, end, t),
                 }?;
                 Some(Hit {
@@ -169,6 +267,40 @@ impl CollisionWorld {
         self.hits(capsule_bounds(shape, start, end), filter, |entity, m| {
             let m = match m {
                 Geometry::Box(m) => m,
+                Geometry::Capsule { sole, shape: other } => {
+                    if let Some((normal, depth, point)) =
+                        capsule_capsule_contact(start, shape, sole, other)
+                    {
+                        return Some(Hit {
+                            entity,
+                            point,
+                            normal,
+                            fraction: 0.,
+                            depth,
+                        });
+                    }
+                    let inflated = Capsule {
+                        radius: shape.radius + other.radius,
+                        height: shape.height + other.height - 2. * shape.radius,
+                        mask: other.mask,
+                    };
+                    let shifted_sole =
+                        Vec3::new(sole.x, sole.y - (shape.height - 2. * shape.radius), sole.z);
+                    let (fraction, normal) = ray_capsule(
+                        start + Vec3::Y * shape.radius,
+                        end + Vec3::Y * shape.radius,
+                        shifted_sole,
+                        inflated,
+                    )?;
+                    let hit_sole = start.lerp(end, fraction);
+                    return Some(Hit {
+                        entity,
+                        point: hit_sole + Vec3::Y * shape.radius - normal * shape.radius,
+                        normal,
+                        fraction,
+                        depth: 0.,
+                    });
+                }
                 Geometry::Triangle(tri) => {
                     let (fraction, normal, point, depth) =
                         crate::physics::heightfield::sweep_triangle(shape, start, end, tri)?;
@@ -209,6 +341,20 @@ impl CollisionWorld {
         self.hits(capsule_bounds(shape, sole, sole), filter, |entity, m| {
             let m = match m {
                 Geometry::Box(m) => m,
+                Geometry::Capsule {
+                    sole: other_sole,
+                    shape: other,
+                } => {
+                    let (normal, depth, point) =
+                        capsule_capsule_contact(sole, shape, other_sole, other)?;
+                    return Some(Hit {
+                        entity,
+                        point,
+                        normal,
+                        fraction: 0.,
+                        depth,
+                    });
+                }
                 Geometry::Triangle(tri) => {
                     let (gap, normal, point) =
                         crate::physics::heightfield::capsule_contact(shape, sole, tri);
@@ -319,10 +465,10 @@ impl SensorTracker {
 pub const WORLD_QUERY: &str = "engine.physics.world_query";
 
 pub fn register_queries(
-    schedule: &mut crate::engine::Schedule,
-    domain: crate::engine::FixedDomain,
+    schedule: &mut crate::sim::Schedule,
+    domain: crate::sim::FixedDomain,
 ) -> Result<()> {
-    use crate::engine::SimulationData::{Component, LocalTransformsById, Resource};
+    use crate::sim::SimulationData::{Component, LocalTransformsById, Resource};
     register_dynamic(
         schedule,
         CollisionPublisherSpec {

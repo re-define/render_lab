@@ -42,8 +42,29 @@ pub(crate) fn remap_prefab_references(
     Ok(())
 }
 
-/// Register movement validation, policy-transition, prefab-remapping, and floating-origin rebase
-/// hooks with `scene::hooks` (idempotent, runs once per process).
+fn ragdoll_read_velocity(world: &World, actor: Id) -> Result<Option<Vec3>> {
+    Ok(world.character_body(actor)?.map(|b| b.particle.velocity()))
+}
+
+fn ragdoll_handoff(world: &mut World, actor: Id, local: Mat4, velocity: Vec3) -> Result<()> {
+    let motion = character::ProposedMotion::next(
+        world.resolved_motion(actor)?.as_ref(),
+        RootMotionRequest::new(local)?,
+        Some(velocity),
+        None,
+    )?;
+    if let Some(mut b) = world.character_body(actor)? {
+        b.reset_motion(local.w_axis.truncate());
+        b.particle.momentum = velocity * b.particle.mass;
+        b.validate()?;
+        world.set_character_body(actor, b)?;
+        world.set_typed_component(actor, character::PROPOSED, motion);
+    }
+    Ok(())
+}
+
+/// Register movement validation, policy-transition, prefab-remapping, ragdoll-handoff, and
+/// floating-origin rebase hooks with `scene::hooks` & `animation::playback::ragdoll` (once).
 pub fn register_scene_hooks() {
     static REGISTERED: std::sync::Once = std::sync::Once::new();
     REGISTERED.call_once(|| {
@@ -53,6 +74,12 @@ pub fn register_scene_hooks() {
             linear::transfer_velocity_on_policy_change,
         );
         crate::scene::hooks::register_default_prefab_references(remap_prefab_references);
+        crate::animation::playback::ragdoll::register_root_adapter(
+            crate::animation::playback::ragdoll::RagdollRootAdapter {
+                read_velocity: ragdoll_read_velocity,
+                handoff: ragdoll_handoff,
+            },
+        );
     });
 }
 
@@ -78,13 +105,6 @@ pub(crate) fn rebase_root_motion(world: &mut World, id: Id, shift: Vec3) -> Resu
             face.rebase(shift);
         }
         world.set_typed_component(id, character::RESOLVED, resolved);
-    }
-    if let Some(spring) =
-        world.typed_component::<crate::physics::Spring>(id, crate::physics::SPRING)?
-    {
-        let mut spring = *spring;
-        spring.rest_y -= shift.y;
-        world.set_spring(id, spring)?;
     }
     Ok(())
 }
@@ -112,6 +132,32 @@ impl From<MoveIntent> for AnalogMove {
             side: f32::from(keys.side),
             forward: f32::from(keys.forward),
         }
+    }
+}
+
+/// Structured multi-axis & action movement command for generalized controllers (characters,
+/// vehicles, flying drones, AI agents).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MovementInput {
+    pub planar: AnalogMove,
+    pub vertical: f32,
+    pub jump: bool,
+    pub sprint: bool,
+    pub actions: u32,
+}
+
+impl From<AnalogMove> for MovementInput {
+    fn from(planar: AnalogMove) -> Self {
+        Self {
+            planar,
+            ..Default::default()
+        }
+    }
+}
+
+impl From<MoveIntent> for MovementInput {
+    fn from(keys: MoveIntent) -> Self {
+        Self::from(AnalogMove::from(keys))
     }
 }
 
@@ -311,6 +357,38 @@ impl MovementControls {
     }
     pub fn apply(&self, world: &mut World, id: Id, keys: MoveIntent) -> Result<()> {
         self.apply_analog(world, id, keys.into())
+    }
+    /// Route a structured [`MovementInput`] (planar + jump/sprint/actions) to entity `id`.
+    pub fn apply_input(
+        &self,
+        world: &mut World,
+        id: Id,
+        input: MovementInput,
+        context: MoveContext,
+    ) -> Result<()> {
+        self.apply_analog_with_context(world, id, input.planar, context)?;
+        if input.jump
+            && let Some(mut body) = world.character_body(id)?
+            && body.support.is_some()
+        {
+            body.particle.momentum.y += body.jump_impulse;
+            body.support = None;
+            world.set_character_body(id, body)?;
+        }
+        Ok(())
+    }
+    /// Route a structured [`MovementInput`] to the currently selected control target, if any.
+    pub fn apply_input_to_target(
+        &self,
+        world: &mut World,
+        input: MovementInput,
+        context: MoveContext,
+    ) -> Result<Option<Id>> {
+        let Some(id) = self.target(world) else {
+            return Ok(None);
+        };
+        self.apply_input(world, id, input, context)?;
+        Ok(Some(id))
     }
     pub fn apply_in_camera(
         &self,

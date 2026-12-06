@@ -16,4 +16,5 @@ pub mod recording;
 pub mod render;
 pub mod rhi;
 pub mod scene;
+pub mod sim;
 pub(crate) mod streaming;

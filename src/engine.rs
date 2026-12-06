@@ -34,9 +34,8 @@ impl EngineSettings {
 }
 pub use crate::movement::{MoveIntent, MovementControls};
 use pipeline::Pipeline;
-mod schedule;
 pub mod transition;
-pub use schedule::{
+pub use crate::sim::{
     BindingCheck, BoundSystems, Edit, FixedDomain, Schedule, SimulationData, SimulationSystem,
     System, SystemAccess, SystemAccessReport, SystemContext, SystemOrder, SystemProfile,
     TickProfile, TickRate, TransformBindings, TransformTargets,

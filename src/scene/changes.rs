@@ -451,6 +451,12 @@ impl Entities {
             sequence: self.journal.epoch,
         }
     }
+    pub(crate) fn revert_published_pose(&mut self, owner: Id) {
+        if let Some(epoch) = self.journal.history.back_mut() {
+            epoch.poses.remove(&owner);
+        }
+    }
+
     pub(crate) fn publish_pose(&mut self, owner: Id, layout: PoseLayout, locals: Vec<Mat4>) {
         self.publish_pose_with(owner, layout, locals, |_, _| {});
     }

@@ -1,12 +1,12 @@
 //! Swept capsule/box collision and reactive `Spring` support resolution for `LinearBody`.
 use crate::{
-    engine::SystemContext,
     physics::{
         BoxCollider, CAPSULE, COLLIDER, Capsule, CollisionWorld, Particle, SpringSet, SupportFace,
         collision::Bounds,
         kinematic::{SlideQuery, slide_capsule, support_faces},
     },
     scene::Id,
+    sim::SystemContext,
 };
 use anyhow::Result;
 use glam::{Mat4, Quat, Vec3};

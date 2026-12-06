@@ -119,7 +119,7 @@ impl Console {
                     .join(" · "));
             }
             "clip" => {
-                return crate::animation::playback::command(Arc::make_mut(&mut engine.world), arg);
+                return clip_command(Arc::make_mut(&mut engine.world), arg);
             }
             "timeline" => {
                 ensure!(!arg.is_empty(), "timeline FILE.json");
@@ -555,5 +555,55 @@ impl Console {
             }
         }
         Ok(format!("{line} ✓"))
+    }
+}
+
+fn clip_command(w: &mut crate::scene::World, arg: &str) -> Result<String> {
+    use crate::animation::playback;
+    use std::fmt::Write;
+    let args: Vec<_> = arg.split_whitespace().collect();
+    match args.as_slice() {
+        [] | ["list"] => {
+            let mut out = String::new();
+            for &id in w.entities.component_owners(playback::PLAYER) {
+                let s = playback::state(w, id)?;
+                writeln!(
+                    out,
+                    "Player {id}, clip {}, {:.3}s, {}",
+                    s.clip,
+                    s.time,
+                    if s.paused { "paused" } else { "playing" }
+                )?;
+                for clip in playback::clips(w, id)? {
+                    writeln!(out, "  {clip} {}", w.entities[&clip].name)?;
+                }
+            }
+            Ok(if out.is_empty() {
+                "No clip players".into()
+            } else {
+                out.trim_end().to_owned()
+            })
+        }
+        [verb @ ("pause" | "resume"), id] => {
+            playback::set_paused(w, id.parse()?, *verb == "pause")?;
+            Ok(format!("Player {id} {verb}"))
+        }
+        ["switch", id, clip, fade] => {
+            playback::switch(w, id.parse()?, clip.parse()?, fade.parse()?)?;
+            Ok(format!("Player {id} switched to {clip}"))
+        }
+        ["rate", id, speed, m @ ("loop" | "once")] => {
+            playback::set_rate(w, id.parse()?, speed.parse()?, *m == "loop")?;
+            Ok(format!("Player {id}, {speed}x {m}"))
+        }
+        ["signal", id, signal] => Ok(if playback::trigger(w, id.parse()?, signal)? {
+            "Transition started"
+        } else {
+            "No matching transition"
+        }
+        .into()),
+        _ => anyhow::bail!(
+            "clip list | pause ID | resume ID | switch ID CLIP FADE_SECONDS | rate ID SPEED loop/once | signal ID EVENT"
+        ),
     }
 }

@@ -1,14 +1,14 @@
 //! Camera-relative planar input for characters with no animation-specific root producer.
 use super::{CHARACTER_BODY, CharacterPhysics, PROPOSED, ProposedMotion, RESOLVED, ResolvedMotion};
 use crate::{
-    engine::{
+    movement::{MovementDriver, RootMotionRequest},
+    scene::{Id, World},
+    sim::{
         FixedDomain, Schedule,
         SimulationData::{Component, LocalTransformsById},
         SimulationSystem, SystemAccess, SystemContext, SystemOrder, TransformBindings,
         TransformTargets,
     },
-    movement::{MovementDriver, RootMotionRequest},
-    scene::{Id, World},
 };
 use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Vec2, Vec3};
@@ -141,7 +141,7 @@ impl SimulationSystem for Drive {
 }
 /// Default fixed domain for the planar producer, its mover, and consumers of the result.
 pub fn clock() -> FixedDomain {
-    crate::engine::FixedDomain::from_movement_config(CONTROL, crate::config::simulation::movement())
+    crate::sim::FixedDomain::from_movement_config(CONTROL, crate::config::simulation::movement())
 }
 
 pub fn install(world: &World, schedule: &mut Schedule, domain: FixedDomain) -> Result<()> {
