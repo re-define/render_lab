@@ -2,6 +2,33 @@
 use super::Resource;
 use std::{collections::BTreeMap, sync::Weak, time::Instant};
 
+/// Stable identifier for an active render viewport within a world.
+/// Supports arbitrary N-view rendering (primary, secondary inspector, reflections, minimaps, etc.).
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub struct ViewId(pub u32);
+
+impl ViewId {
+    pub const PRIMARY: Self = Self(0);
+    pub const SECONDARY: Self = Self(1);
+
+    #[inline]
+    pub const fn is_primary(self) -> bool {
+        self.0 == Self::PRIMARY.0
+    }
+}
+
 /// Each entry identifies the immutable virtual tile occupying one physical rectangle.
 #[derive(Clone, Debug)]
 pub struct AtlasMapping {

@@ -340,8 +340,8 @@ pub(crate) struct ScenePagePool {
 
 impl ScenePagePool {
     /// No clusters contribute feedback in this view. Age the bounded cache without issuing I/O.
-    pub(super) fn idle(&mut self, secondary: bool) {
-        if secondary {
+    pub(super) fn idle(&mut self, view_id: crate::render::ViewId) {
+        if !view_id.is_primary() {
             return;
         }
         self.frame = self.frame.saturating_add(1);
@@ -410,12 +410,17 @@ impl FramePaging {
         self.asset_tables.get(*self.indices.get(&paging.path)?)
     }
 
-    pub fn finish(self, pool: &mut ScenePagePool, g: &mut FrameGraph, secondary: bool) {
+    pub fn finish(
+        self,
+        pool: &mut ScenePagePool,
+        g: &mut FrameGraph,
+        view_id: crate::render::ViewId,
+    ) {
         if !self.active_streamer {
             return;
         }
         if let Some(active) = &pool.active {
-            g.observe_stream_requests(&active.streamer, self.feedback, secondary);
+            g.observe_stream_requests(&active.streamer, self.feedback, view_id);
         }
         let counters = g.input(
             "Virtual cluster streaming counters",
@@ -443,7 +448,7 @@ impl ScenePagePool {
             "Unpaged virtual cluster placeholder",
             self.placeholder.clone(),
         );
-        if !s.secondary_view {
+        if s.view_id.is_primary() {
             self.frame = self.frame.saturating_add(1);
         }
         let catalog_start = FrameGraph::profile_start();
@@ -783,7 +788,7 @@ mod tests {
         )?;
         let mut g = FrameGraph::new([16, 16]);
         let fp = pool.begin_frame(&mut g, &snap1, std::slice::from_ref(&asset_a1))?;
-        fp.finish(&mut pool, &mut g, false);
+        fp.finish(&mut pool, &mut g, crate::render::ViewId::PRIMARY);
         let generation = pool.pool_generation().expect("pool initialized");
 
         // Pin unit 0 to level 1 and pump until the 64 KiB page upload is scheduled and completed.
@@ -792,7 +797,7 @@ mod tests {
         loop {
             let mut g = FrameGraph::new([16, 16]);
             let fp = pool.begin_frame(&mut g, &snap1, std::slice::from_ref(&asset_a1))?;
-            fp.finish(&mut pool, &mut g, false);
+            fp.finish(&mut pool, &mut g, crate::render::ViewId::PRIMARY);
             for (_, copy) in g.residency.upload_sources.values() {
                 copy.submitted(1, 0, 1);
                 copy.finish();
@@ -825,7 +830,7 @@ mod tests {
             .iter()
             .map(|grp| grp.level & GROUP_RESIDENT != 0)
             .collect();
-        fp2.finish(&mut pool, &mut g2, false);
+        fp2.finish(&mut pool, &mut g2, crate::render::ViewId::PRIMARY);
 
         assert_eq!(
             pool.pool_generation(),
@@ -857,10 +862,10 @@ mod tests {
             "the cold archive expired while its neighbor remained visible"
         );
         for _ in 0..cache_frames {
-            pool.idle(false);
+            pool.idle(crate::render::ViewId::PRIMARY);
         }
         assert_eq!(pool.pool_generation(), Some(generation));
-        pool.idle(false);
+        pool.idle(crate::render::ViewId::PRIMARY);
         assert!(
             pool.active.is_none(),
             "last visible archive outlived its cache deadline"

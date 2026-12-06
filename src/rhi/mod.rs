@@ -140,6 +140,13 @@ pub(crate) fn device_lost(e: &anyhow::Error) -> bool {
     e.downcast_ref::<vk::ErrorCode>() == Some(&vk::ErrorCode::DEVICE_LOST)
 }
 
+#[derive(Default)]
+struct ParkedViewState {
+    histories: HistoryBuffers,
+    waits: HashMap<u64, Vec<u64>>,
+    costs: queues::PassCostHistory,
+}
+
 pub struct Backend {
     live_trace: Option<live_trace::Trace>,
     gpu: Arc<Gpu>,
@@ -161,13 +168,11 @@ pub struct Backend {
     paged_assets: HashMap<(usize, u32), Weak<Buffer>>,
     static_blas: ray::StaticCache,
     histories: HistoryBuffers,
-    parked_histories: HistoryBuffers,
-    parked_waits: HashMap<u64, Vec<u64>>,
-    parked_costs: queues::PassCostHistory,
-    secondary_active: bool,
-    frame_numbers: [u64; 2],
+    active_view: crate::rdg::ViewId,
+    parked_views: HashMap<crate::rdg::ViewId, ParkedViewState>,
+    frame_numbers: HashMap<crate::rdg::ViewId, u64>,
     submitted_frames: u64,
-    first_profile: [Option<Arc<FrameProfile>>; 2],
+    first_profile: HashMap<crate::rdg::ViewId, Arc<FrameProfile>>,
     timelines: queues::Timelines,
     surface: Option<present::Surface>,
 }
@@ -254,14 +259,12 @@ impl Backend {
             paged_assets: HashMap::new(),
             static_blas: Default::default(),
             histories: HashMap::new(),
-            parked_histories: Default::default(),
-            parked_waits: Default::default(),
-            parked_costs: Default::default(),
-            secondary_active: false,
-            frame_numbers: [0; 2],
+            active_view: crate::rdg::ViewId::PRIMARY,
+            parked_views: HashMap::new(),
+            frame_numbers: HashMap::new(),
             live_trace,
             submitted_frames: 0,
-            first_profile: Default::default(),
+            first_profile: HashMap::new(),
             timelines,
             surface: None,
         })
@@ -345,18 +348,26 @@ impl Backend {
     }
 
     /// Commands keep buffer references in their frame slots until the queue retires.
-    pub(crate) fn select_view(&mut self, secondary: bool, has_secondary: bool) {
-        if self.secondary_active != secondary {
-            std::mem::swap(&mut self.histories, &mut self.parked_histories);
-            std::mem::swap(&mut self.timelines.histories, &mut self.parked_waits);
-            std::mem::swap(&mut self.timelines.cost_history, &mut self.parked_costs);
-            self.secondary_active = secondary;
+    /// Switches GPU history, timeline wait, and pass-cost state to `view`, retaining any
+    /// parked view listed in `retain_views` (supporting arbitrary N simultaneous views).
+    pub(crate) fn select_view(
+        &mut self,
+        view: crate::rdg::ViewId,
+        retain_views: &[crate::rdg::ViewId],
+    ) {
+        if self.active_view != view {
+            let previous = self.active_view;
+            let next = self.parked_views.remove(&view).unwrap_or_default();
+            let parked = ParkedViewState {
+                histories: std::mem::replace(&mut self.histories, next.histories),
+                waits: std::mem::replace(&mut self.timelines.histories, next.waits),
+                costs: std::mem::replace(&mut self.timelines.cost_history, next.costs),
+            };
+            self.parked_views.insert(previous, parked);
+            self.active_view = view;
         }
-        if !has_secondary {
-            self.parked_histories.clear();
-            self.parked_waits.clear();
-            self.parked_costs = Default::default();
-        }
+        self.parked_views
+            .retain(|id, _| *id == crate::rdg::ViewId::PRIMARY || retain_views.contains(id));
     }
 
     fn recover(&mut self) -> Result<()> {
@@ -369,9 +380,7 @@ impl Backend {
         self.timelines = queues::Timelines::new(&self.gpu)?;
         self.static_blas = Default::default();
         self.histories.clear();
-        self.parked_histories.clear();
-        self.parked_waits.clear();
-        self.parked_costs = Default::default();
+        self.parked_views.clear();
         for slot in &mut self.slots {
             slot.clear();
         }
@@ -588,7 +597,8 @@ impl Backend {
         });
         let profile = FrameProfile {
             cpu_times_us,
-            secondary_view: self.secondary_active,
+            view_id: self.active_view,
+            secondary_view: !self.active_view.is_primary(),
             submission_id: self.submitted_frames,
             tick_id: stamp.tick_id,
             snapshot_id: stamp.snapshot_id,

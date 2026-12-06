@@ -70,7 +70,7 @@ enum FrameTarget {
 struct Input {
     world_epoch: u64,
     region_origin: [i64; 2],
-    secondary: Option<OffscreenView>,
+    extra_views: Vec<(crate::render::ViewId, OffscreenView)>,
     admission: Option<pipeline::Admission>,
     stamp: crate::render::FrameStamp,
     main_ms: f64,
@@ -335,7 +335,7 @@ impl Engine {
     }
     /// Advance residency, audio and simulation together, including ticks with no render request.
     pub fn advance_world(&mut self, dt: f32, secondary_camera: Option<Camera>) -> Result<()> {
-        let _ = self.advance_world_step(dt, secondary_camera)?;
+        let _ = self.advance_world_step(dt, secondary_camera.as_slice())?;
         Ok(())
     }
 
@@ -347,23 +347,19 @@ impl Engine {
     pub fn world_step_us(&self) -> WorldStepTimings {
         self.timing.world_step_us
     }
-    fn advance_world_step(
-        &mut self,
-        dt: f32,
-        mut secondary_camera: Option<Camera>,
-    ) -> Result<glam::Vec3> {
+    fn advance_world_step(&mut self, dt: f32, extra_cameras: &[Camera]) -> Result<glam::Vec3> {
         let started = Instant::now();
         let mut total_shift = glam::Vec3::ZERO;
-        if !self.transition.spatial_request() && transition::poll_and_commit(self)? {
-            secondary_camera = None;
-        }
+        let transitioned = !self.transition.spatial_request() && transition::poll_and_commit(self)?;
         self.audio.update();
         let residency_start = Instant::now();
         if let Some(residency) = &mut self.residency {
             let mut views = Vec::new();
             self.technique.residency_views(self.camera, &mut views);
-            if let Some(camera) = secondary_camera {
-                self.technique.residency_views(camera, &mut views);
+            if !transitioned {
+                for &camera in extra_cameras {
+                    self.technique.residency_views(camera, &mut views);
+                }
             }
             residency.advance_drivers(
                 Arc::make_mut(&mut self.world),
@@ -446,12 +442,33 @@ impl Engine {
         extent: [u32; 2],
         secondary: Option<OffscreenView>,
     ) -> Result<bool> {
+        if let Some(view) = secondary {
+            self.tick_with_views(dt, extent, &[(crate::render::ViewId::SECONDARY, view)])
+        } else {
+            self.tick_with_views(dt, extent, &[])
+        }
+    }
+
+    /// Advance one tick and evaluate the primary viewport alongside any number of offscreen views
+    /// identified by distinct non-primary [`ViewId`](crate::render::ViewId)s.
+    pub fn tick_with_views(
+        &mut self,
+        dt: f32,
+        extent: [u32; 2],
+        extra_views: &[(crate::render::ViewId, OffscreenView)],
+    ) -> Result<bool> {
         if self.window.is_none() {
             self.prepare_initial_view(extent)?;
         } else {
             self.opening_settled = true;
         }
-        self.submit_view(dt, extent, secondary)
+        let target = self
+            .window
+            .map_or(FrameTarget::Readback, |handle| FrameTarget::Window {
+                handle,
+                capture: self.capture_viewport,
+            });
+        self.submit_views_to(dt, extent, extra_views.to_vec(), target, true)
     }
     /// Advance one tick and submit its full primary view without a surface or pixel readback.
     /// The bounded input channel blocks a faster producer. Drain ordered results between ticks.
@@ -473,7 +490,7 @@ impl Engine {
         );
         anyhow::ensure!(!extent.contains(&0), "invalid headless extent");
         self.opening_settled = true;
-        self.submit_view_to(dt, extent, None, FrameTarget::GpuOnly, paced)
+        self.submit_views_to(dt, extent, Vec::new(), FrameTarget::GpuOnly, paced)
     }
     /// Refine only the opening view before showing its first frame. Simulation time stays at zero.
     /// Call explicitly before starting a real-time tour clock to report startup separately.
@@ -505,7 +522,7 @@ impl Engine {
         let mut quiet = 0;
         for _ in 0..limit {
             anyhow::ensure!(
-                self.submit_view(0., extent, None)?,
+                self.submit_views_to(0., extent, Vec::new(), FrameTarget::Readback, true)?,
                 "opening view submission rejected"
             );
             let start = Instant::now();
@@ -545,50 +562,41 @@ impl Engine {
         }
         Ok(initial)
     }
-    fn submit_view(
+    fn submit_views_to(
         &mut self,
         dt: f32,
         extent: [u32; 2],
-        secondary: Option<OffscreenView>,
-    ) -> Result<bool> {
-        let target = self
-            .window
-            .map_or(FrameTarget::Readback, |handle| FrameTarget::Window {
-                handle,
-                capture: self.capture_viewport,
-            });
-        self.submit_view_to(dt, extent, secondary, target, true)
-    }
-    fn submit_view_to(
-        &mut self,
-        dt: f32,
-        extent: [u32; 2],
-        mut secondary: Option<OffscreenView>,
+        mut extra_views: Vec<(crate::render::ViewId, OffscreenView)>,
         target: FrameTarget,
         paced: bool,
     ) -> Result<bool> {
-        if let Some(view) = secondary {
+        for &(id, view) in &extra_views {
+            anyhow::ensure!(
+                !id.is_primary(),
+                "offscreen view cannot reuse ViewId::PRIMARY"
+            );
             anyhow::ensure!(
                 view.extent.iter().all(|&x| x > 0),
-                "invalid secondary view extent"
+                "invalid offscreen view extent for {id:?}"
             );
             anyhow::ensure!(
                 !view.post.mode().uses_ngx(),
-                "the secondary view supports off and TAA; NGX uses the primary viewport feature"
+                "offscreen views support off and TAA; NGX uses the primary viewport feature"
             );
         }
         let started = std::time::Instant::now();
         let epoch_before = self.world_epoch;
-        let shift = self.advance_world_step(dt, secondary.map(|view| view.camera))?;
-        if self.world_epoch == epoch_before
-            && shift != glam::Vec3::ZERO
-            && let Some(view) = &mut secondary
-        {
-            view.camera.target -= shift;
+        let extra_cameras: Vec<Camera> = extra_views.iter().map(|(_, v)| v.camera).collect();
+        let shift = self.advance_world_step(dt, &extra_cameras)?;
+        if self.world_epoch == epoch_before && shift != glam::Vec3::ZERO {
+            for (_, view) in &mut extra_views {
+                view.camera.target -= shift;
+            }
         }
+        let extra_ids: Vec<crate::render::ViewId> = extra_views.iter().map(|&(id, _)| id).collect();
         let admission = if !paced {
             None
-        } else if let Some(slot) = self.pipeline.admit(secondary.is_some()) {
+        } else if let Some(slot) = self.pipeline.admit(&extra_ids) {
             Some(slot)
         } else {
             self.timing.skipped += 1;
@@ -611,17 +619,18 @@ impl Engine {
         }
         self.timing.snapshot_id += 1;
         let ready = Instant::now();
+        let has_secondary = !extra_views.is_empty();
         let frame = Input {
             world_epoch: self.world_epoch,
             region_origin: self.world.region_origin,
-            secondary,
+            extra_views,
             admission,
             stamp: crate::render::FrameStamp {
                 origin: Some(self.timing.origin),
                 tick_id: self.timing.tick_id,
                 snapshot_id: self.timing.snapshot_id,
                 skipped_ticks: self.timing.skipped,
-                has_secondary: secondary.is_some(),
+                has_secondary,
                 tick_started: Some(started),
                 snapshot_ready: Some(ready),
                 ..Default::default()
@@ -653,10 +662,13 @@ impl Engine {
         self.extraction.substep_interpolation()
     }
     pub fn take_frame(&self) -> Option<FrameResult> {
-        self.pipeline.completions().take(false)
+        self.take_view_frame(crate::render::ViewId::PRIMARY)
     }
     pub fn take_secondary_frame(&self) -> Option<FrameResult> {
-        self.pipeline.completions().take(true)
+        self.take_view_frame(crate::render::ViewId::SECONDARY)
+    }
+    pub fn take_view_frame(&self, view: crate::render::ViewId) -> Option<FrameResult> {
+        self.pipeline.completions().take(view)
     }
     pub fn last_memory(&self) -> Option<crate::rhi::ManagedMemory> {
         self.pipeline.completions().primary_memory()
@@ -739,6 +751,68 @@ mod pipeline_tests {
             assert!(t.present_return.is_none());
         }
         assert_eq!(*resets.lock().unwrap(), [true, false, true, false]);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan 1.4 and VK_EXT_descriptor_heap"]
+    fn three_simultaneous_views_render_with_independent_histories() -> Result<()> {
+        let mut engine = Engine::open(World::demo())?;
+        engine.set_ordered_completions(true);
+        engine.post.select(post::Mode::Taa);
+        let mut taa = post::Settings::default();
+        taa.select(post::Mode::Taa);
+        let view2 = OffscreenView {
+            camera: Camera {
+                yaw: engine.camera.yaw + 0.6,
+                ..engine.camera
+            },
+            extent: [64, 48],
+            post: taa,
+        };
+        let view3 = OffscreenView {
+            camera: Camera {
+                yaw: engine.camera.yaw - 0.8,
+                pitch: 0.4,
+                ..engine.camera
+            },
+            extent: [48, 48],
+            post: taa,
+        };
+        let third_id = crate::render::ViewId(2);
+        let wait = |engine: &Engine, view: crate::render::ViewId| -> Result<Frame> {
+            let start = Instant::now();
+            loop {
+                if let Some(res) = engine.take_view_frame(view) {
+                    return res.map_err(anyhow::Error::msg);
+                }
+                anyhow::ensure!(
+                    start.elapsed() < Duration::from_secs(15),
+                    "view {view:?} timeout"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        for frame_idx in 1..=2u64 {
+            assert!(engine.tick_with_views(
+                1. / 60.,
+                [80, 64],
+                &[(crate::render::ViewId::SECONDARY, view2), (third_id, view3),],
+            )?);
+            let f0 = wait(&engine, crate::render::ViewId::PRIMARY)?;
+            let f1 = wait(&engine, crate::render::ViewId::SECONDARY)?;
+            let f2 = wait(&engine, third_id)?;
+            assert_eq!(f0.profile.view_id, crate::render::ViewId::PRIMARY);
+            assert_eq!(f1.profile.view_id, crate::render::ViewId::SECONDARY);
+            assert_eq!(f2.profile.view_id, third_id);
+            assert_eq!(
+                (f0.sequence, f1.sequence, f2.sequence),
+                (frame_idx, frame_idx, frame_idx)
+            );
+            assert_eq!(f0.extent, [80, 64]);
+            assert_eq!(f1.extent, [64, 48]);
+            assert_eq!(f2.extent, [48, 48]);
+        }
         Ok(())
     }
 }

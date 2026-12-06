@@ -266,7 +266,7 @@ impl Library {
         g.observe_stream_requests(
             &self.active.lock().unwrap().as_ref().unwrap().stream,
             requests,
-            s.secondary_view,
+            s.view_id,
         );
     }
 }

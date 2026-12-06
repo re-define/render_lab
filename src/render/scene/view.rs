@@ -270,14 +270,7 @@ fn joint_palette(w: &World, e: &Entity, transforms: &BTreeMap<Id, Mat4>) -> Opti
                 .collect::<Vec<_>>()
         })
 }
-/// Stable identifier for an active render viewport within a world.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ViewId(pub u32);
-
-impl ViewId {
-    pub const PRIMARY: Self = Self(0);
-    pub const SECONDARY: Self = Self(1);
-}
+pub use crate::rdg::ViewId;
 
 pub struct Snapshot {
     pub selected: Option<Id>,
@@ -289,7 +282,6 @@ pub struct Snapshot {
     /// Monotonic world/engine elapsed time in seconds.
     pub world_time: f64,
     pub(crate) stream_limits: crate::streaming::settings::SharedLimits,
-    pub(crate) secondary_view: bool,
     pub(crate) stream_adapter: Option<[u8; 8]>,
     pub(crate) region_proxies: crate::scene::regions::ProxySet,
     pub(crate) region_holes: Option<Arc<[[i32; 2]]>>,
@@ -328,15 +320,14 @@ impl Snapshot {
         SceneExtractor::default().snapshot(world, camera, extent, materials)
     }
 
-    /// A second view reads the same extracted scene, with its own camera and temporal sequence.
-    pub fn for_camera(&self, camera: Camera, extent: [u32; 2]) -> Self {
+    /// Another view reads the same extracted scene, with its own [`ViewId`], camera and temporal sequence.
+    pub fn for_view(&self, view_id: ViewId, camera: Camera, extent: [u32; 2]) -> Self {
         Self {
             region_origin: self.region_origin,
-            view_id: ViewId::SECONDARY,
+            view_id,
             world_epoch: self.world_epoch,
             delta_time: self.delta_time,
             world_time: self.world_time,
-            secondary_view: true,
             selected: None,
             stream_limits: self.stream_limits,
             region_proxies: self.region_proxies.clone(),
@@ -353,6 +344,11 @@ impl Snapshot {
             buffer_atomic64: self.buffer_atomic64,
             reference_draws: self.reference_draws,
         }
+    }
+
+    /// A secondary view reads the same extracted scene, with its own camera and temporal sequence.
+    pub fn for_camera(&self, camera: Camera, extent: [u32; 2]) -> Self {
+        self.for_view(ViewId::SECONDARY, camera, extent)
     }
 
     pub fn view_projection(&self) -> Mat4 {

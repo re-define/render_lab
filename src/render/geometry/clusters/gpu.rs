@@ -857,15 +857,14 @@ impl ClusterLod {
         let history_layout = tables::ClusterHistory::for_view(s)?;
         let groups = s.scene.routes.groups.as_ref();
         let region_stage = FrameGraph::profile_start();
-        let mut regional = self.region_tables[usize::from(s.secondary_view)]
-            .lock()
-            .unwrap();
+        let mut region_tables = self.region_tables.lock().unwrap();
+        let regional = region_tables.entry(s.view_id).or_default();
         g.geometry.region_model_rows = regional.sync(&s.region_proxies)?;
         g.geometry.instance_visits += g.geometry.region_model_rows;
         let mut region_objects = regional.visible(s, &mut g.geometry.instance_visits);
         g.profile_end("region_draw_selection", region_stage);
         if groups.is_empty() && region_objects.is_empty() {
-            self.pager.lock().unwrap().idle(s.secondary_view);
+            self.pager.lock().unwrap().idle(s.view_id);
             return ordinary(g, t);
         }
         let pyramid = Pyramid::new(s.extent)?;
@@ -894,12 +893,12 @@ impl ClusterLod {
             + s.region_origin[1] as f64 * 32.0 * 0.34)
             .rem_euclid(20.0 * std::f64::consts::TAU)) as f32;
         let hiz_shift = {
-            let mut slot = self.hiz_origin[usize::from(s.secondary_view)]
-                .lock()
-                .unwrap();
-            slot.replace(s.region_origin).map_or(Vec3::ZERO, |old| {
-                crate::scene::regions::cell_offset(s.region_origin, old)
-            })
+            let mut origins = self.hiz_origin.lock().unwrap();
+            origins
+                .insert(s.view_id, s.region_origin)
+                .map_or(Vec3::ZERO, |old| {
+                    crate::scene::regions::cell_offset(s.region_origin, old)
+                })
         };
         let camera = View {
             caster_rays,
@@ -969,10 +968,10 @@ impl ClusterLod {
             &history_layout,
             &mut self.cache.lock().unwrap(),
             &mut pager,
-            &regional,
+            regional,
         )?;
         let selected = scene.cull(g, frame_paging.feedback)?;
-        frame_paging.finish(&mut pager, g, s.secondary_view);
+        frame_paging.finish(&mut pager, g, s.view_id);
         drop(pager);
         if mega {
             let (models, _) = t.materials.scene_tables(g, s)?;

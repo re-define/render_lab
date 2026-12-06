@@ -78,16 +78,17 @@ impl PostProcessAlgorithm for TaaPostAlgorithm {
             );
             return Ok(Output::DisplayDebug(output));
         }
-        // Storage identity is per viewport and extent. Content validity travels with
+        // Storage identity is per viewport (`ViewId`) and extent. Content validity travels with
         // the GPU samples so an unsubmitted reset frame cannot resurrect old history.
+        let view_mix = u64::from(frame.view_id().0).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let history = graph.history_buffer(
             "Temporal history color and depth",
-            u64::from_be_bytes(*b"TAAcolor"),
+            u64::from_be_bytes(*b"TAAcolor") ^ view_mix,
             16 + count * 16,
         );
         let tags = graph.history_buffer(
             "Temporal history surface tags",
-            u64::from_be_bytes(*b"TAAtags "),
+            u64::from_be_bytes(*b"TAAtags ") ^ view_mix,
             count * 4,
         );
         let view = View {

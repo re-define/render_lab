@@ -521,9 +521,10 @@ impl Backend {
                 *total += n;
             }
         }
-        let view = usize::from(profile.secondary_view);
-        self.frame_numbers[view] +=
-            u64::from(presentation.is_none() || profile.wsi_binary_pairs != 0);
+        let view = profile.view_id;
+        let frame_number = self.frame_numbers.entry(view).or_insert(0);
+        *frame_number += u64::from(presentation.is_none() || profile.wsi_binary_pairs != 0);
+        let sequence = *frame_number;
         profile.rhi_ms = start.elapsed().as_secs_f64() * 1000.;
         profile.gpu_span_ms = aligned.then(|| (span[1] - span[0]) as f64 * period_ms);
         if let Some(ms) = profile.gpu_span_ms {
@@ -538,10 +539,10 @@ impl Backend {
                 }
             }
         }
-        let cost_sink = if profile.secondary_view == self.secondary_active {
+        let cost_sink = if profile.view_id == self.active_view {
             &mut self.timelines.cost_history
         } else {
-            &mut self.parked_costs
+            &mut self.parked_views.entry(profile.view_id).or_default().costs
         };
         cost_sink.observe(&passes);
         cost_sink.observe_submission(
@@ -593,8 +594,10 @@ impl Backend {
             .stamp
             .tick_started
             .map(|s| (completed - s).as_secs_f64() * 1000.);
-        let first_profile = self.first_profile[view]
-            .get_or_insert_with(|| Arc::new(profile.clone()))
+        let first_profile = self
+            .first_profile
+            .entry(view)
+            .or_insert_with(|| Arc::new(profile.clone()))
             .clone();
         if let Some(trace) = &mut self.live_trace
             && let (Some(times), Some(mode)) = (&profile.cpu_times_us, presentation)
@@ -604,7 +607,7 @@ impl Backend {
         Ok(Frame {
             first_profile,
             profile,
-            sequence: self.frame_numbers[view],
+            sequence,
             completed,
             counters: Arc::new(counters),
             submissions: submits,

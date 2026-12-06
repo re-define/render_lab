@@ -177,6 +177,7 @@ pub(crate) fn resolve(
 }
 
 pub struct TemporalFrame {
+    view_id: crate::render::ViewId,
     regions: Arc<RegionHistory>,
     previous_regions: Option<Arc<RegionHistory>>,
     changed_region_assets: std::collections::BTreeSet<Id>,
@@ -314,6 +315,9 @@ impl TemporalFrame {
         current.meshes[&instance.mesh]
             .same_motion_geometry(prior_asset)
             .then_some((slot, model))
+    }
+    pub fn view_id(&self) -> crate::render::ViewId {
+        self.view_id
     }
     pub fn generation_key(&self) -> u64 {
         self.key
@@ -534,14 +538,21 @@ impl Sequence {
 
         let camera = view.camera;
         let direction = |camera: Camera| (camera.target - camera.eye()).normalize_or_zero();
+        let eye_delta = camera.eye().distance(
+            self.previous
+                .as_ref()
+                .map_or(camera.eye(), |prior| prior.camera.eye()),
+        );
         let previous = self.previous.as_ref().filter(|prior| {
+            // Cut detection checks actual eye displacement and view-direction overlap rather than
+            // orbit arm ratio so FreeFly pivot/speed adjustments never falsely reset TAA.
+            let max_step = camera.distance.max(prior.camera.distance).max(4.0) * 0.75;
             prior.revision == settings.revision
                 && prior.camera.near_floor == camera.near_floor
                 && prior.extent == output_extent
                 && Arc::ptr_eq(&prior.technique, technique)
-                && camera.eye().distance(prior.camera.eye()) < camera.distance.max(1.) * 0.5
+                && eye_delta < max_step
                 && direction(camera).dot(direction(prior.camera)) > 0.82
-                && (0.5..2.).contains(&(camera.distance / prior.camera.distance))
         });
         if previous.is_none() {
             self.generation = self.generation.wrapping_add(1);
@@ -620,6 +631,7 @@ impl Sequence {
             }
         }
         view.temporal = Some(TemporalFrame {
+            view_id: view.view_id,
             changed_region_assets,
             regions: regions.clone(),
             previous_regions: previous.map(|p| p.regions.clone()),
@@ -1295,6 +1307,38 @@ mod tests {
                 "{mode:?} at {extent:?}: {colors} visible pixels"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn freefly_pivot_distance_change_preserves_taa_history() -> Result<()> {
+        let world = World::demo();
+        let technique: Arc<dyn Technique> = Arc::new(Forward::default());
+        let mut seq = Sequence::default();
+        let mut settings = Settings::default();
+        settings.select(Mode::Taa);
+
+        let mut cam_a = Camera::fit(&world)?;
+        let eye = cam_a.eye();
+        let dir = (cam_a.target - eye).normalize();
+        // Change pivot distance by 4x while keeping the FreeFly camera eye & direction continuous.
+        let mut cam_b = cam_a;
+        cam_b.distance *= 4.0;
+        cam_b.target = eye + dir * cam_b.distance;
+
+        let mut s1 = Snapshot::new(&world, cam_a, [64, 64], Default::default())?;
+        seq.assign(settings, &technique, &mut s1);
+        assert!(s1.temporal.as_ref().unwrap().is_reset());
+        let gen1 = s1.temporal.as_ref().unwrap().color_generation();
+
+        cam_a.target += glam::Vec3::new(0.01, 0., 0.);
+        let mut s2 = Snapshot::new(&world, cam_b, [64, 64], Default::default())?;
+        seq.assign(settings, &technique, &mut s2);
+        assert!(
+            !s2.temporal.as_ref().unwrap().is_reset(),
+            "FreeFly pivot distance change with identical eye must not reset TAA history"
+        );
+        assert_eq!(s2.temporal.as_ref().unwrap().color_generation(), gen1);
         Ok(())
     }
 }

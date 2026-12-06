@@ -296,8 +296,8 @@ pub struct ClusterLod {
     shadow_budget: shadow_budget::Settings,
     cache: Mutex<BTreeMap<MeshId, Arc<bvh::Packed>>>,
     pager: SharedPagePool,
-    region_tables: [Mutex<gpu::RegionTables>; 2],
-    hiz_origin: [Mutex<Option<[i64; 2]>>; 2],
+    region_tables: Mutex<std::collections::HashMap<crate::render::ViewId, gpu::RegionTables>>,
+    hiz_origin: Mutex<std::collections::HashMap<crate::render::ViewId, [i64; 2]>>,
     history: u64,
 }
 impl Default for ClusterLod {

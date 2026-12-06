@@ -501,7 +501,6 @@ impl SceneExtractor {
             delta_time: 1.0 / 60.0,
             world_time: 0.0,
             stream_limits,
-            secondary_view: false,
             selected: None,
             stream_adapter: None,
             region_proxies: Default::default(),

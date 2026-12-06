@@ -848,11 +848,11 @@ impl Streamer {
         feedback::buffer(self.parts.len())
     }
 
-    pub(crate) fn feedback_sink(&self, secondary: bool) -> FeedbackSink {
+    pub(crate) fn feedback_sink(&self, view_id: u32) -> FeedbackSink {
         FeedbackSink {
             reports: self.feedback.clone(),
             frame: self.frame,
-            secondary,
+            view_id,
             units: self.parts.len(),
         }
     }

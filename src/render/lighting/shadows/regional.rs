@@ -53,7 +53,7 @@ pub struct ShadowCasters {
     cfg: VsmConfig,
     triangle_target: usize,
     generation: u64,
-    views: [std::sync::Mutex<ShadowView>; 2],
+    views: std::sync::Mutex<std::collections::HashMap<crate::render::ViewId, ShadowView>>,
     anchor: std::sync::Mutex<super::VsmAnchor>,
     tags: BTreeMap<Id, MeshId>,
     shapes: BTreeMap<MeshId, Shape>,
@@ -428,12 +428,12 @@ impl ShadowCasters {
         let center = basis
             .transform_point3(s.camera.eye() + world_offset)
             .truncate();
-        let mut view = self.views[usize::from(s.secondary_view)].lock().unwrap();
+        let mut views = self.views.lock().unwrap();
         let ShadowView {
             proxies,
             bins,
             streamed,
-        } = &mut *view;
+        } = views.entry(s.view_id).or_default();
         streamed.update_catalog(&s.scene.meshes);
         let bins = bins.get_or_insert_with(|| PageBins::new(self.cfg, center));
         bins.reset(self.cfg, center);
@@ -515,7 +515,7 @@ impl ShadowCasters {
             "Regional shadow instance poses",
             bytemuck::cast_slice(&bins.casters).into(),
         );
-        drop(view);
+        drop(views);
         core.mark_receivers(g, s, depths);
         skinned.raster(g, &core, directory);
         g.pass_in(

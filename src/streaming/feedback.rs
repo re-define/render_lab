@@ -7,36 +7,48 @@ use std::{
 const LIST: usize = 512;
 pub(crate) const MAX_UNITS: usize = 16384;
 pub(super) const PRIORITY_MASK: u32 = 0x00ff_ffff;
+const PRIMARY_VIEW: u32 = 0;
+
 pub(super) fn buffer(units: usize) -> Vec<u8> {
     let mut data = vec![0; 4 * (2 + units.min(LIST) + units)];
     data[..4].copy_from_slice(&(units as u32).to_ne_bytes());
     data
 }
+
 #[derive(Default)]
 pub(super) struct Reports {
-    views: [(u64, BTreeMap<usize, u32>); 2],
+    views: BTreeMap<u32, (u64, BTreeMap<usize, u32>)>,
     pub gpu_ms: Option<f64>,
     pub overflows: u64,
 }
+
 impl Reports {
     pub(super) fn remap(&self, rows: &BTreeMap<usize, usize>) -> Self {
         Self {
-            views: self.views.each_ref().map(|(frame, demand)| {
-                (
-                    *frame,
-                    demand
-                        .iter()
-                        .filter_map(|(id, value)| Some((*rows.get(id)?, *value)))
-                        .collect(),
-                )
-            }),
+            views: self
+                .views
+                .iter()
+                .map(|(&view_id, (frame, demand))| {
+                    (
+                        view_id,
+                        (
+                            *frame,
+                            demand
+                                .iter()
+                                .filter_map(|(id, value)| Some((*rows.get(id)?, *value)))
+                                .collect(),
+                        ),
+                    )
+                })
+                .collect(),
             gpu_ms: self.gpu_ms,
             overflows: self.overflows,
         }
     }
+
     pub fn merge(&self, into: &mut BTreeMap<usize, u32>) {
-        let main = self.views[0].0;
-        for (frame, words) in &self.views {
+        let main = self.views.get(&PRIMARY_VIEW).map_or(0, |(frame, _)| *frame);
+        for (frame, words) in self.views.values() {
             if frame.saturating_add(2) < main {
                 continue;
             }
@@ -47,13 +59,15 @@ impl Reports {
         }
     }
 }
+
 #[derive(Clone)]
 pub(crate) struct FeedbackSink {
     pub(super) reports: Arc<Mutex<Reports>>,
     pub(super) frame: u64,
-    pub(super) secondary: bool,
+    pub(super) view_id: u32,
     pub(super) units: usize,
 }
+
 impl FeedbackSink {
     pub fn publish(&self, data: &[u8]) {
         let units = self.units;
@@ -63,8 +77,11 @@ impl FeedbackSink {
             return;
         }
         let mut reports = self.reports.lock().unwrap();
-        let view = usize::from(self.secondary);
-        if reports.views[view].0 > self.frame {
+        if reports
+            .views
+            .get(&self.view_id)
+            .is_some_and(|(frame, _)| *frame > self.frame)
+        {
             return;
         }
         let total = word(1) as usize;
@@ -87,10 +104,11 @@ impl FeedbackSink {
                 read(word(2 + i) as usize);
             }
         }
-        reports.views[view] = (self.frame, words);
+        reports.views.insert(self.view_id, (self.frame, words));
     }
+
     pub fn report_gpu_ms(&self, ms: f64) {
-        if self.secondary || !ms.is_finite() || ms <= 0. {
+        if self.view_id != PRIMARY_VIEW || !ms.is_finite() || ms <= 0. {
             return;
         }
         let mut state = self.reports.lock().unwrap();
@@ -120,18 +138,23 @@ mod tests {
         let mut primary = FeedbackSink {
             reports: reports.clone(),
             units: 620,
-            secondary: false,
+            view_id: 0,
             frame: 1,
         };
         let secondary = FeedbackSink {
-            secondary: true,
+            view_id: 1,
+            ..primary.clone()
+        };
+        let third = FeedbackSink {
+            view_id: 2,
             ..primary.clone()
         };
         publish(&primary, &(0..513).collect::<Vec<_>>());
         publish(&secondary, &[619]);
+        publish(&third, &[618]);
         let mut merged = BTreeMap::new();
         reports.lock().unwrap().merge(&mut merged);
-        assert_eq!(merged.len(), 514);
+        assert_eq!(merged.len(), 515);
         assert_eq!(reports.lock().unwrap().overflows, 1);
         primary.frame = 4;
         publish(&primary, &[610]);

@@ -124,7 +124,7 @@ impl FrameGraph {
         };
         let selection = stream.select(
             s.stream_adapter,
-            !s.secondary_view,
+            s.view_id.is_primary(),
             remaining_reads.saturating_sub(reserve_reads),
             remaining_copies.saturating_sub(reserve_copies),
         );
@@ -184,7 +184,7 @@ impl FrameGraph {
         &mut self,
         stream: &Streamer,
         buffer: Resource,
-        secondary: bool,
+        view_id: crate::render::ViewId,
     ) {
         self.pass(
             "Read visible streaming units",
@@ -196,7 +196,7 @@ impl FrameGraph {
         );
         self.residency
             .feedback
-            .insert(buffer, stream.feedback_sink(secondary));
+            .insert(buffer, stream.feedback_sink(view_id.0));
     }
 
     pub(crate) fn pinned_input(&mut self, name: &str, data: Arc<[u8]>) -> Resource {

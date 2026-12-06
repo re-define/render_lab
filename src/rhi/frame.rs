@@ -69,7 +69,9 @@ pub struct FrameProfile {
     pub cpu_times_us: Option<CpuFrameTimes>,
     pub tick_id: u64,
     pub snapshot_id: u64,
-    /// Both views of a tick share the snapshot ID and have distinct submissions.
+    /// Stable viewport identifier for this submission (supports N views per tick).
+    pub view_id: crate::rdg::ViewId,
+    /// Convenience mirror (`view_id != ViewId::PRIMARY`) kept for telemetry compatibility.
     pub secondary_view: bool,
     /// Monotonic frame submission ID for this backend, including offscreen frames.
     pub submission_id: u64,

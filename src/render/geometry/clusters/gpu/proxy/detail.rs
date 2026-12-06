@@ -22,7 +22,7 @@ struct Selection {
     layout: Arc<[u8]>,
     blocks: Vec<Block>,
     spatial_ids: Vec<u32>,
-    cameras: [CameraSelection; 2],
+    cameras: std::collections::HashMap<crate::render::ViewId, CameraSelection>,
 }
 #[derive(Default)]
 struct CameraSelection {
@@ -201,7 +201,7 @@ impl Detail {
         let c = cache
             .as_mut()
             .unwrap()
-            .for_eye(s.camera.eye(), self.near, s.secondary_view);
+            .for_eye(s.camera.eye(), self.near, s.view_id);
         let n = slots.len() as u32;
         let k = c.near.len() as u32;
         if k == 0 || self.triangles.is_empty() {
@@ -228,8 +228,13 @@ impl Detail {
 }
 
 impl Selection {
-    fn for_eye(&mut self, eye: Vec3, threshold: f32, secondary: bool) -> &CameraSelection {
-        let camera = &mut self.cameras[usize::from(secondary)];
+    fn for_eye(
+        &mut self,
+        eye: Vec3,
+        threshold: f32,
+        view_id: crate::render::ViewId,
+    ) -> &CameraSelection {
+        let camera = self.cameras.entry(view_id).or_default();
         if camera.eye != Some(eye) {
             let mut near = Vec::new();
             for (block, b) in self.blocks.iter().enumerate() {
@@ -290,20 +295,19 @@ mod tests {
             (34., 34., [true, false]),
         ] {
             let eye = |z| Vec3::Z * z;
-            let selected = |scene: &mut Selection, z, second| {
-                !scene.for_eye(eye(z), 32., second).near.is_empty()
-            };
+            let selected =
+                |scene: &mut Selection, z, view| !scene.for_eye(eye(z), 32., view).near.is_empty();
             assert_eq!(
                 [
-                    selected(&mut primary, main, false),
-                    selected(&mut secondary, second, false)
+                    selected(&mut primary, main, crate::render::ViewId::PRIMARY),
+                    selected(&mut secondary, second, crate::render::ViewId::PRIMARY)
                 ],
                 expected
             );
             assert_eq!(
                 [
-                    selected(&mut paired, main, false),
-                    selected(&mut paired, second, true)
+                    selected(&mut paired, main, crate::render::ViewId::PRIMARY),
+                    selected(&mut paired, second, crate::render::ViewId::SECONDARY)
                 ],
                 expected
             );

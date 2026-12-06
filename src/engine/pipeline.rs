@@ -1,12 +1,14 @@
-//! Render/RHI hand-off and completion queues for the primary and offscreen views.
+//! Render/RHI hand-off and completion queues for arbitrary N simultaneous views.
 use super::{FrameResult, FrameTarget, Input};
 use crate::{
+    rdg::ViewId,
     render::{FramePlan, post},
     rhi::{Backend, Frame, ManagedMemory, RayCapabilities},
 };
 use anyhow::{Result, anyhow};
 use rayon::ThreadPool;
 use std::{
+    collections::{BTreeMap, VecDeque},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -18,48 +20,65 @@ use std::{
 
 #[derive(Default)]
 struct LastFrame {
-    results: std::collections::VecDeque<FrameResult>,
-    ordered: bool,
+    results: VecDeque<FrameResult>,
     memory: Option<ManagedMemory>,
 }
 
 #[derive(Default)]
 pub(super) struct Completions {
-    views: [Mutex<LastFrame>; 2],
+    views: Mutex<BTreeMap<ViewId, LastFrame>>,
+    ordered: AtomicBool,
 }
 
 impl Completions {
-    fn publish(&self, secondary: bool, frame: FrameResult) {
-        let mut last = self.views[usize::from(secondary)].lock().unwrap();
-        if !secondary && let Ok(frame) = &frame {
+    fn publish(&self, view: ViewId, frame: FrameResult) {
+        let ordered = self.ordered.load(Ordering::Acquire);
+        let mut views = self.views.lock().unwrap();
+        let last = views.entry(view).or_default();
+        if view.is_primary()
+            && let Ok(frame) = &frame
+        {
             last.memory = Some(frame.memory.managed.clone());
         }
-        if !last.ordered {
+        if !ordered {
             last.results.clear();
         }
         last.results.push_back(frame);
     }
-    pub(super) fn full(&self, secondary: bool) -> bool {
-        let view = self.views[usize::from(secondary)].lock().unwrap();
-        view.ordered && view.results.len() >= 2
+
+    pub(super) fn full(&self, view: ViewId) -> bool {
+        if !self.ordered.load(Ordering::Acquire) {
+            return false;
+        }
+        let views = self.views.lock().unwrap();
+        views.get(&view).is_some_and(|v| v.results.len() >= 2)
     }
-    pub(super) fn take(&self, secondary: bool) -> Option<FrameResult> {
-        self.views[usize::from(secondary)]
+
+    pub(super) fn take(&self, view: ViewId) -> Option<FrameResult> {
+        self.views
             .lock()
             .unwrap()
-            .results
-            .pop_front()
+            .get_mut(&view)
+            .and_then(|v| v.results.pop_front())
     }
+
     pub(super) fn primary_memory(&self) -> Option<ManagedMemory> {
-        self.views[0].lock().unwrap().memory.clone()
+        self.views
+            .lock()
+            .unwrap()
+            .get(&ViewId::PRIMARY)
+            .and_then(|v| v.memory.clone())
     }
+
     pub(super) fn set_ordered(&self, ordered: bool) {
-        for view in &self.views {
-            let mut view = view.lock().unwrap();
-            view.ordered = ordered;
-            if !ordered && let Some(latest) = view.results.pop_back() {
-                view.results.clear();
-                view.results.push_back(latest);
+        self.ordered.store(ordered, Ordering::Release);
+        if !ordered {
+            let mut views = self.views.lock().unwrap();
+            for view in views.values_mut() {
+                if let Some(latest) = view.results.pop_back() {
+                    view.results.clear();
+                    view.results.push_back(latest);
+                }
             }
         }
     }
@@ -68,7 +87,8 @@ impl Completions {
 struct Submission {
     plan: FramePlan,
     target: FrameTarget,
-    secondary: bool,
+    view_id: ViewId,
+    retain_views: Vec<ViewId>,
 }
 
 pub(super) struct DeviceInfo {
@@ -99,6 +119,7 @@ impl Drop for Admission {
         self.0.store(false, Ordering::Release);
     }
 }
+
 pub(super) struct Pipeline {
     admission: Arc<AtomicBool>,
     shared: Arc<Shared>,
@@ -143,16 +164,19 @@ impl Pipeline {
         pipeline.threads.push(render);
         Ok((pipeline, device))
     }
-    pub(super) fn admit(&self, secondary: bool) -> Option<Admission> {
+
+    pub(super) fn admit(&self, active_views: &[ViewId]) -> Option<Admission> {
         let reports = self.completions();
-        if reports.full(false) || (secondary && reports.full(true)) {
+        if reports.full(ViewId::PRIMARY) || active_views.iter().any(|&v| reports.full(v)) {
             return None;
         }
         Admission::reserve(&self.admission)
     }
+
     pub(super) fn completions(&self) -> &Completions {
         &self.shared.completions
     }
+
     pub(super) fn submit(&self, frame: Input) -> Result<()> {
         self.input
             .as_ref()
@@ -197,14 +221,17 @@ fn run_rhi(
     {
         return;
     }
-    let report = |result: Result<Frame>, secondary: bool| {
+    let report = |result: Result<Frame>, fallback_view: ViewId| {
         let terminal = result.as_ref().is_err_and(crate::rhi::device_lost);
         if result.is_err() {
             shared.generation.fetch_add(1, Ordering::AcqRel);
         }
+        let view = result
+            .as_ref()
+            .map_or(fallback_view, |frame| frame.profile.view_id);
         shared
             .completions
-            .publish(secondary, result.map_err(|e| format!("{e:#}")));
+            .publish(view, result.map_err(|e| format!("{e:#}")));
         terminal
     };
     loop {
@@ -219,20 +246,21 @@ fn run_rhi(
             Ok(Submission {
                 plan,
                 target,
-                secondary,
+                view_id,
+                retain_views,
             }) => {
                 if matches!(target, FrameTarget::Readback) {
                     while let Some(frame) = backend.retire_next() {
-                        if report(frame, false) {
+                        if report(frame, ViewId::PRIMARY) {
                             return;
                         }
                     }
                 }
-                backend.select_view(secondary, plan.stamp.has_secondary);
+                backend.select_view(view_id, &retain_views);
                 let id = plan.stamp.snapshot_id;
                 if plan.stamp.generation != shared.generation.load(Ordering::Acquire) {
                     shared.completions.publish(
-                        secondary,
+                        view_id,
                         Err(format!(
                             "skipped snapshot {id} after RHI history invalidation"
                         )),
@@ -247,9 +275,9 @@ fn run_rhi(
                     FrameTarget::Readback => backend.execute(plan, &shared.pool).map(Some),
                 };
                 let terminal = match result {
-                    Ok(Some(frame)) => report(Ok(frame), secondary),
+                    Ok(Some(frame)) => report(Ok(frame), view_id),
                     Ok(None) => false,
-                    Err(error) => report(Err(error.context(format!("snapshot {id}"))), secondary),
+                    Err(error) => report(Err(error.context(format!("snapshot {id}"))), view_id),
                 };
                 if terminal {
                     return;
@@ -257,7 +285,7 @@ fn run_rhi(
             }
             Err(RecvTimeoutError::Timeout) => {
                 if let Some(frame) = backend.retire_ready()
-                    && report(frame, false)
+                    && report(frame, ViewId::PRIMARY)
                 {
                     return;
                 }
@@ -266,7 +294,7 @@ fn run_rhi(
         }
     }
     while let Some(frame) = backend.retire_next() {
-        if report(frame, false) {
+        if report(frame, ViewId::PRIMARY) {
             return;
         }
     }
@@ -281,11 +309,8 @@ fn run_render(
     ray_caps: RayCapabilities,
     pipelines: &crate::rhi::PipelineLibrary,
 ) {
-    let mut sequences = [post::Sequence::default(), post::Sequence::default()];
-    let mut compilers = [
-        crate::rdg::Compiler::for_view(),
-        crate::rdg::Compiler::for_view(),
-    ];
+    let mut sequences: BTreeMap<ViewId, post::Sequence> = BTreeMap::new();
+    let mut compilers: BTreeMap<ViewId, crate::rdg::Compiler> = BTreeMap::new();
     let mut previous_generation = 0;
     let mut previous_world_epoch = 0;
     let mut origin = None;
@@ -293,7 +318,7 @@ fn run_render(
         drop(frame.admission);
         let epoch = shared.generation.load(Ordering::Acquire);
         if epoch != previous_generation || frame.world_epoch != previous_world_epoch {
-            for sequence in &mut sequences {
+            for sequence in sequences.values_mut() {
                 sequence.discard();
             }
             previous_generation = epoch;
@@ -303,7 +328,7 @@ fn run_render(
             && old_origin != frame.region_origin
         {
             let shift = crate::scene::regions::cell_offset(frame.region_origin, old_origin);
-            for sequence in &mut sequences {
+            for sequence in sequences.values_mut() {
                 sequence.rebase(shift);
             }
         }
@@ -312,24 +337,40 @@ fn run_render(
         frame.snapshot.stream_adapter = stream_adapter;
         frame.snapshot.buffer_atomic64 = buffer_atomic64;
         frame.snapshot.ray_caps = ray_caps;
-        let secondary = frame.secondary.map(|view| {
-            (
-                frame.snapshot.for_camera(view.camera, view.extent),
-                view.post,
-            )
-        });
-        if secondary.is_none() {
-            sequences[1].discard();
+
+        let mut retain_views = Vec::with_capacity(1 + frame.extra_views.len());
+        retain_views.push(ViewId::PRIMARY);
+        for &(id, _) in &frame.extra_views {
+            if !retain_views.contains(&id) {
+                retain_views.push(id);
+            }
         }
-        let views = std::iter::once((frame.snapshot, frame.post)).chain(secondary);
-        for ((mut snapshot, settings), temporal) in views.zip(&mut sequences) {
-            let secondary = snapshot.secondary_view;
-            let target = if secondary {
-                FrameTarget::Readback
-            } else {
+        sequences.retain(|id, _| retain_views.contains(id));
+        compilers.retain(|id, _| retain_views.contains(id));
+
+        let mut views = Vec::with_capacity(1 + frame.extra_views.len());
+        let primary_snapshot = frame.snapshot;
+        for (id, view) in frame.extra_views {
+            views.push((
+                primary_snapshot.for_view(id, view.camera, view.extent),
+                view.post,
+            ));
+        }
+        views.insert(0, (primary_snapshot, frame.post));
+
+        for (mut snapshot, settings) in views {
+            let view_id = snapshot.view_id;
+            let is_primary = view_id.is_primary();
+            let target = if is_primary {
                 frame.target
+            } else {
+                FrameTarget::Readback
             };
+            let temporal = sequences.entry(view_id).or_default();
             temporal.assign(settings, &frame.technique, &mut snapshot);
+            let compiler = compilers
+                .entry(view_id)
+                .or_insert_with(crate::rdg::Compiler::for_view);
             let result = shared.pool.install(|| {
                 let started = Instant::now();
                 let mut graph = frame.technique.build(&snapshot)?;
@@ -339,10 +380,8 @@ fn run_render(
                         graph.pass("Capture recording", crate::rdg::Op::HostRead(output));
                     }
                 }
-                let mut plan = graph.compile_with(
-                    Some(&mut compilers[usize::from(secondary)]),
-                    matches!(target, FrameTarget::GpuOnly),
-                )?;
+                let mut plan =
+                    graph.compile_with(Some(compiler), matches!(target, FrameTarget::GpuOnly))?;
                 plan.stamp = frame.stamp;
                 // Include finalizing skin batches, output validation and view products in build time.
                 plan.telemetry.build_ms =
@@ -350,7 +389,7 @@ fn run_render(
                 plan.pipeline_warmup = Some(pipelines.warm_plan(&plan, &shared.pool)?);
                 plan.stamp.plan_ready = Some(Instant::now());
                 plan.telemetry.main_ms = frame.main_ms;
-                plan.telemetry.extract_ms = if secondary { 0. } else { frame.extract_ms };
+                plan.telemetry.extract_ms = if is_primary { frame.extract_ms } else { 0. };
                 plan.telemetry.extraction = snapshot.scene.stats;
                 Ok::<_, anyhow::Error>(plan)
             });
@@ -360,7 +399,8 @@ fn run_render(
                         .send(Submission {
                             plan,
                             target,
-                            secondary,
+                            view_id,
+                            retain_views: retain_views.clone(),
                         })
                         .is_err()
                     {
@@ -371,7 +411,7 @@ fn run_render(
                     temporal.discard();
                     shared
                         .completions
-                        .publish(secondary, Err(format!("{error:#}")));
+                        .publish(view_id, Err(format!("{error:#}")));
                 }
             }
         }
@@ -386,25 +426,41 @@ mod tests {
     fn changing_completion_mode_keeps_the_latest_result_for_each_view() {
         let queues = Completions::default();
         queues.set_ordered(true);
-        for (secondary, message) in [
-            (true, "secondary 1"),
-            (false, "primary 1"),
-            (true, "secondary 2"),
+        let third = ViewId(2);
+        for (view, message) in [
+            (ViewId::SECONDARY, "secondary 1"),
+            (ViewId::PRIMARY, "primary 1"),
+            (third, "third 1"),
+            (ViewId::SECONDARY, "secondary 2"),
+            (third, "third 2"),
         ] {
-            queues.publish(secondary, Err(message.to_owned()));
+            queues.publish(view, Err(message.to_owned()));
         }
-        assert!(!queues.full(false));
-        assert!(queues.full(true));
+        assert!(!queues.full(ViewId::PRIMARY));
+        assert!(queues.full(ViewId::SECONDARY));
+        assert!(queues.full(third));
         queues.set_ordered(false);
-        assert!(!queues.full(true));
+        assert!(!queues.full(ViewId::SECONDARY));
+        assert!(!queues.full(third));
         assert_eq!(
-            queues.take(true).and_then(Result::err).as_deref(),
+            queues
+                .take(ViewId::SECONDARY)
+                .and_then(Result::err)
+                .as_deref(),
             Some("secondary 2")
         );
         assert_eq!(
-            queues.take(false).and_then(Result::err).as_deref(),
+            queues.take(third).and_then(Result::err).as_deref(),
+            Some("third 2")
+        );
+        assert_eq!(
+            queues
+                .take(ViewId::PRIMARY)
+                .and_then(Result::err)
+                .as_deref(),
             Some("primary 1")
         );
-        assert!(queues.take(true).is_none());
+        assert!(queues.take(ViewId::SECONDARY).is_none());
+        assert!(queues.take(third).is_none());
     }
 }
