@@ -9,6 +9,7 @@ mod fixture;
 mod ik;
 mod modes;
 pub mod patrol;
+#[cfg(test)]
 mod physical_pose;
 mod population;
 mod pose_graph;

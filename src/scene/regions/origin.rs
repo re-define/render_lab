@@ -67,9 +67,6 @@ impl World {
                 .shift_animation_tracks(id, shift, |target| roots.contains(&target));
         }
         crate::scene::hooks::run_default_world_rebase(self, shift)?;
-        for hook in self.world_rebase_hooks.clone() {
-            hook(self, shift)?;
-        }
         for (&key, resource) in &mut self.simulation_resources {
             if let Some(rebase) = self.resource_rebasers.get(key) {
                 *resource = rebase(resource.as_ref(), shift);
@@ -90,7 +87,7 @@ impl World {
         if shift == Vec3::ZERO {
             return Ok(shift);
         }
-        if self.partition.rebase_hooks.is_empty() && self.world_rebase_hooks.is_empty() {
+        if self.partition.rebase_hooks.is_empty() {
             self.apply_rebase_in_place(origin, shift)?;
         } else {
             let mut next = self.clone();

@@ -282,7 +282,7 @@ pub(in crate::render) fn evaluate(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::pipeline::build_modules;
+    use crate::render::pipeline::{PipelineModules, build_modules_with_pipeline};
 
     #[test]
     fn custom_bin_uses_its_declared_resources_in_shader_order() -> Result<()> {
@@ -291,8 +291,17 @@ mod tests {
         let shader = include_bytes!(concat!(env!("OUT_DIR"), "/character_gi.comp.spv"));
         programs.register_lighting("Independent material", shader, LightingInput::INDIRECT)?;
         let view = Snapshot::new(&world, Camera::fit(&world)?, [32, 32], Arc::new(programs))?;
-        let build =
-            |layers| build_modules(&view, |_, _| Ok(()), layers, |_, _| Ok(()), |_, _| Ok(()));
+        let modules = PipelineModules::default();
+        let build = |layers| {
+            build_modules_with_pipeline(
+                &view,
+                &modules,
+                |_, _| Ok(()),
+                layers,
+                |_, _| Ok(()),
+                |_, _| Ok(()),
+            )
+        };
         let error = build(Vec::new()).err().expect("missing producer");
         assert!(
             error

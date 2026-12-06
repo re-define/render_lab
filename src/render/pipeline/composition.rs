@@ -2,7 +2,7 @@
 use crate::render::{
     DrawContext, Forward, FrameGraph, PosedSurface, RenderInstance, Snapshot, Technique, clusters,
     lighting::{self as light_stack, LightStack, shadows::ShadowAlgorithm},
-    pipeline::modules::{EffectAlgorithm, ParticleAlgorithm, PipelineModules},
+    pipeline::modules::PipelineModules,
 };
 use crate::scene::World;
 use anyhow::{Result, bail, ensure};
@@ -274,18 +274,6 @@ impl<O: 'static> GeometryModules<O> {
             self.layers.skinned_shadow_views.push(coverage);
         }
         self.modules.add_shadow(shadow);
-        self.modules_customized = true;
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn install_effect(&mut self, effect: Arc<dyn EffectAlgorithm>) {
-        self.modules.add_effect(effect);
-        self.modules_customized = true;
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn set_particles(&mut self, particles: Arc<dyn ParticleAlgorithm>) {
-        self.modules.particles = particles;
         self.modules_customized = true;
     }
 

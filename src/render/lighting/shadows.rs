@@ -2,8 +2,7 @@
 pub mod interface;
 mod regional;
 pub use interface::{
-    NullShadowAlgorithm, RegionalVsmShadowAlgorithm, ShadowAlgorithm, ShadowEffectAdapter,
-    SkinnedVsmShadowAlgorithm,
+    NullShadowAlgorithm, RegionalVsmShadowAlgorithm, ShadowAlgorithm, SkinnedVsmShadowAlgorithm,
 };
 
 pub(in crate::render) fn prewarm(shaders: &mut Vec<crate::rdg::Shader>) {

@@ -275,11 +275,10 @@ mod tests {
                 settings.select(post::Mode::Taa);
                 post::Sequence::default().assign(settings, &technique, &mut s);
             }
-            crate::render::pipeline::build_frame_with_lighting(
+            crate::render::pipeline::build_frame_with_post(
                 &s,
                 Atlas::cached(&s.scene)?,
                 |g, t| forward.draw_subset(g, t, &s, |_| true),
-                |_, _| Ok(Default::default()),
                 |_, _| Ok(()),
                 |_, _| Ok(()),
             )

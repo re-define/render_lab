@@ -6,13 +6,10 @@ use crate::{
         FrameGraph, SceneLayers, Snapshot,
         geometry::CasterCoverage,
         lighting::shadows::{self, Casters, ShadowCasters, SunReceivers, VsmConfig},
-        pipeline::modules::{
-            AlgorithmMeta, EffectAlgorithm, EffectStage, RenderAlgorithm, RenderModuleKind,
-        },
+        pipeline::modules::{AlgorithmMeta, RenderAlgorithm, RenderModuleKind},
     },
 };
 use anyhow::Result;
-use std::sync::Arc;
 
 /// Encapsulates a concrete shadow generation & application pipeline over RDG.
 ///
@@ -139,26 +136,5 @@ impl RenderAlgorithm for NullShadowAlgorithm {
 impl ShadowAlgorithm for NullShadowAlgorithm {
     fn apply(&self, _g: &mut FrameGraph, _s: &Snapshot, _layers: SceneLayers) -> Result<()> {
         Ok(())
-    }
-}
-
-/// Adapts any [`ShadowAlgorithm`] into an [`EffectAlgorithm`] executing at [`EffectStage::Shadows`].
-pub struct ShadowEffectAdapter(pub Arc<dyn ShadowAlgorithm>);
-
-impl RenderAlgorithm for ShadowEffectAdapter {
-    fn meta(&self) -> AlgorithmMeta {
-        self.0.meta()
-    }
-    fn prewarm_shaders(&self, shaders: &mut Vec<Shader>) {
-        self.0.prewarm_shaders(shaders);
-    }
-}
-
-impl EffectAlgorithm for ShadowEffectAdapter {
-    fn stage(&self) -> EffectStage {
-        EffectStage::Shadows
-    }
-    fn execute(&self, g: &mut FrameGraph, s: &Snapshot, layers: SceneLayers) -> Result<()> {
-        self.0.apply(g, s, layers)
     }
 }

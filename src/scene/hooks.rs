@@ -4,8 +4,7 @@
 //!
 //! Core built-in subsystems register once via `register_default_*` so every `World` (including
 //! freshly deserialized `World::load` worlds and immutable `&World` configs) runs them cleanly
-//! while preserving `World::rebase_regions`'s zero-clone in-place fast path. Scene-specific or
-//! test-specific extensions can additionally register per-world hooks on [`World`].
+//! while preserving `World::rebase_regions`'s zero-clone in-place fast path.
 use super::{Entity, Id, MotionPolicy, World};
 use anyhow::Result;
 use glam::Vec3;

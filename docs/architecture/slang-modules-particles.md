@@ -63,7 +63,7 @@ flowchart LR
 | 降噪 | `DenoiserAlgorithm` | `SvgfDenoiser`, `SpatialAtrousDenoiser`, `PassthroughDenoiser` | [lighting/denoise.rs](../../src/render/lighting/denoise.rs) |
 | 环境光 / IBL | `EnvironmentAlgorithm` | `BakedIblEnvironment`（已接入 `ibl::open_producer`）, `DisabledEnvironment` | [lighting/ibl.rs](../../src/render/lighting/ibl.rs) |
 | 后处理与色调映射 | `PostProcessAlgorithm`（含 `supports_upscaling` 校验）, `ToneMapAlgorithm` | `TaaPostAlgorithm`, `DlssPostAlgorithm`, `PassthroughPostAlgorithm`, `AcesToneMapAlgorithm` | [post.rs](../../src/render/post.rs) |
-| 场景特效与粒子 | `EffectAlgorithm`, `ParticleAlgorithm` | `GpuComputeParticleAlgorithm`（按 `(world_epoch, ViewId)` 隔离时钟与 `geometry_history` 抗缩容历史）, `NullParticleAlgorithm`, `ParticleEffectAdapter`, `ShadowEffectAdapter` | [particles.rs](../../src/render/particles.rs) |
+| 场景特效与粒子 | `EffectAlgorithm`, `ParticleAlgorithm` | `GpuComputeParticleAlgorithm`（按 `(world_epoch, ViewId)` 隔离时钟与 `geometry_history` 抗缩容历史）, `NullParticleAlgorithm` | [particles.rs](../../src/render/particles.rs) |
 
 新算法只需实现对应模块的 Trait 并通过 `PipelineModules` / `GeometryModules` 替换，即可自动接入 RDG 屏障、跨帧历史、死 Pass 裁剪与管线预热。
 

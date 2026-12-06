@@ -22,8 +22,8 @@ use glam::{Mat4, Vec3};
 pub use modules::{
     AlgorithmMeta, BackdropSlot, BlackboardSlot, DepthSlot, DisplayColorSlot, EffectAlgorithm,
     EffectStage, FrameBlackboard, HdrColorSlot, MotionSlot, NullParticleAlgorithm,
-    ParticleAlgorithm, ParticleEffectAdapter, ParticleStatsSlot, PipelineModules, RenderAlgorithm,
-    RenderModuleKind, VisibilitySlot,
+    ParticleAlgorithm, ParticleStatsSlot, PipelineModules, RenderAlgorithm, RenderModuleKind,
+    VisibilitySlot,
 };
 use std::cell::Cell;
 use std::sync::Arc;
@@ -203,26 +203,16 @@ pub(crate) fn build_frame_with_post(
     scene: impl FnOnce(&mut FrameGraph, SceneLayers) -> Result<()>,
     display: impl FnOnce(&mut FrameGraph, DisplayLayers) -> Result<()>,
 ) -> Result<FrameGraph> {
-    build_frame_with_lighting(
+    let modules = PipelineModules::default();
+    build_frame_with_modules(
         s,
         atlas,
+        &modules,
         build,
         |_, _| Ok(FrameLighting::default()),
         scene,
         display,
     )
-}
-
-pub(crate) fn build_frame_with_lighting(
-    s: &Snapshot,
-    atlas: Arc<Atlas>,
-    build: impl FnOnce(&mut FrameGraph, &mut DrawContext) -> Result<()>,
-    lighting: impl FnOnce(&mut FrameGraph, ResolveInputs) -> Result<FrameLighting>,
-    scene: impl FnOnce(&mut FrameGraph, SceneLayers) -> Result<()>,
-    display: impl FnOnce(&mut FrameGraph, DisplayLayers) -> Result<()>,
-) -> Result<FrameGraph> {
-    let modules = PipelineModules::default();
-    build_frame_with_modules(s, atlas, &modules, build, lighting, scene, display)
 }
 
 pub(crate) fn build_frame_with_modules(
@@ -506,16 +496,4 @@ pub(crate) fn build_modules_with_pipeline(
         scene,
         display,
     )
-}
-
-#[cfg(test)]
-pub(crate) fn build_modules(
-    s: &Snapshot,
-    geometry: impl FnOnce(&mut FrameGraph, &mut crate::render::DrawContext) -> Result<()>,
-    layers: Vec<AddLight<'_>>,
-    scene: impl FnOnce(&mut FrameGraph, crate::render::SceneLayers) -> Result<()>,
-    display: impl FnOnce(&mut FrameGraph, crate::render::DisplayLayers) -> Result<()>,
-) -> Result<FrameGraph> {
-    let modules = PipelineModules::default();
-    build_modules_with_pipeline(s, &modules, geometry, layers, scene, display)
 }

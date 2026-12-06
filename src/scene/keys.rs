@@ -1,6 +1,5 @@
 //! Canonical engine-wide ECS component keys owned by `scene` so core storage/indexing
 //! never depends upward on `physics`, `movement`, or `render` just to name component slots.
-use std::sync::{LazyLock, RwLock};
 
 pub const COLLIDER: &str = "engine.physics.box";
 pub const CAPSULE: &str = "engine.physics.capsule";
@@ -24,33 +23,16 @@ const BUILTIN_LEAF_ALLOWED_KEYS: [&str; 7] = [
     super::HIDDEN,
 ];
 
-static EXTRA_LEAF_KEYS: LazyLock<RwLock<Vec<&'static str>>> = LazyLock::new(Default::default);
-
-/// Register an additional component key that preserves plain-leaf fast-path eligibility.
-pub fn register_leaf_allowed_key(key: &'static str) {
-    let mut extra = EXTRA_LEAF_KEYS.write().unwrap();
-    if !BUILTIN_LEAF_ALLOWED_KEYS.contains(&key) && !extra.contains(&key) {
-        extra.push(key);
-    }
-}
-
 /// Returns true if attaching `key` to an entity preserves plain-leaf fast-path extraction.
 #[inline]
 pub fn is_leaf_allowed_key(key: &str) -> bool {
-    if BUILTIN_LEAF_ALLOWED_KEYS.contains(&key) {
-        return true;
-    }
-    let extra = EXTRA_LEAF_KEYS.read().unwrap();
-    extra.contains(&key)
+    BUILTIN_LEAF_ALLOWED_KEYS.contains(&key)
 }
 
-/// Visit every built-in and dynamically registered leaf-allowed component key.
+/// Visit every built-in leaf-allowed component key.
+#[inline]
 pub fn for_each_leaf_allowed_key(mut visit: impl FnMut(&'static str)) {
     for &key in &BUILTIN_LEAF_ALLOWED_KEYS {
-        visit(key);
-    }
-    let extra = EXTRA_LEAF_KEYS.read().unwrap();
-    for &key in extra.iter() {
         visit(key);
     }
 }

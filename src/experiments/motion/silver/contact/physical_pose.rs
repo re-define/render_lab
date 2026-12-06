@@ -1,12 +1,9 @@
 //! Console authoring and inspection of one actor's `PhysicalLimbs` configuration,
 //! delegating to [`crate::animation::runtime::physical_limbs`].
-#[cfg(test)]
 use super::*;
-pub(super) use crate::animation::runtime::physical_limbs::{
-    configure_physical_limbs as configure, describe_physical_limbs as describe,
-    edit_physical_limbs as edit,
+use crate::animation::runtime::physical_limbs::{
+    configure_physical_limbs as configure, edit_physical_limbs as edit,
 };
-#[cfg(test)]
 use crate::physics::articulation::LimbDrive;
 
 #[cfg(test)]

@@ -9,10 +9,7 @@ use anyhow::Result;
 use std::{collections::HashMap, sync::Arc};
 
 #[cfg(test)]
-#[allow(dead_code)]
 pub struct StreamView {
-    pub generation: u64,
-    pub table: Resource,
     pub parts: Vec<Option<Binding>>,
     pub uploads: usize,
     pub stats: StreamStats,
@@ -72,12 +69,11 @@ impl SelectedStream {
         let bindings = (0..self.selection.bindings.len())
             .map(|i| self.page(g, i))
             .collect();
+        let _ = g.address_table(bindings);
         StreamView {
-            generation: self.selection.generation,
             parts: self.selection.parts,
             stats: self.selection.stats,
             uploads: self.uploads,
-            table: g.address_table(bindings),
         }
     }
 }

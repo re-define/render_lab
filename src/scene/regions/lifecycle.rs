@@ -85,11 +85,7 @@ impl World {
                 if actor || has_spring || !self.partition.rebase_hooks.is_empty() {
                     self.rebase_root_components(id, shift)?;
                 }
-                let mut player =
-                    crate::scene::hooks::run_default_placement_rebase(self, id, shift)?;
-                for hook in self.placement_rebase_hooks.clone() {
-                    player |= hook(self, id, shift)?;
-                }
+                let player = crate::scene::hooks::run_default_placement_rebase(self, id, shift)?;
                 if fresh
                     && (actor
                         || player
@@ -103,12 +99,9 @@ impl World {
                         .context("missing regional entity")?;
                 }
                 for (child, baseline) in &mut originals {
-                    let mut child_changed =
-                        crate::scene::hooks::run_default_placement_rebase(self, *child, shift)?;
-                    for hook in self.placement_rebase_hooks.clone() {
-                        child_changed |= hook(self, *child, shift)?;
-                    }
-                    if child_changed && fresh {
+                    if crate::scene::hooks::run_default_placement_rebase(self, *child, shift)?
+                        && fresh
+                    {
                         *baseline = self
                             .entities
                             .export_entity(*child)?

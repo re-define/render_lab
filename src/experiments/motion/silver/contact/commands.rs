@@ -1,5 +1,8 @@
 //! Inspect or edit the selected contact controller and its fixtures.
 use super::*;
+use crate::animation::runtime::physical_limbs::{
+    configure_physical_limbs, describe_physical_limbs, edit_physical_limbs,
+};
 use crate::engine::Engine;
 
 pub fn command(engine: &mut Engine, arg: &str) -> Result<String> {
@@ -27,7 +30,7 @@ pub fn command(engine: &mut Engine, arg: &str) -> Result<String> {
         .context("selected entity has no contact controller")?;
     match arg.split_whitespace().collect::<Vec<_>>().as_slice() {
         ["limbs"] => {
-            return Ok(physical_pose::describe(c.physical_pose.as_deref()));
+            return Ok(describe_physical_limbs(c.physical_pose.as_deref()));
         }
         [] | ["status"] => {
             if c.source.is_empty() {
@@ -151,9 +154,9 @@ fn edit_controller(engine: &mut Engine, id: Id, mut c: Contact, words: &[&str]) 
         }
         ["hand", v @ ("on" | "off")] => c.hand_ik = *v == "on",
         ["limbs", limb, args @ ..] if !args.is_empty() => {
-            physical_pose::edit(&mut c.physical_pose, limb, args)?
+            edit_physical_limbs(&mut c.physical_pose, limb, args)?
         }
-        ["limbs", value] => physical_pose::configure(&mut c.physical_pose, value)?,
+        ["limbs", value] => configure_physical_limbs(&mut c.physical_pose, value)?,
         ["grip", "off"] => c.grip_fraction = 0.,
         ["grip", "on"] => c.grip_fraction = default_grip_fraction(),
         ["grip", v] => {

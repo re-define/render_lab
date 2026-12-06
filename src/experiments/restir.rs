@@ -3,11 +3,11 @@
 //! The core ReSTIR DI lighting runtime lives in [`crate::render::lighting::restir`].
 pub mod scene;
 
+use crate::render::lighting::restir::{LIGHT_MAX, Restir, validate_device};
 #[cfg(test)]
-use crate::render::lighting::restir::graph;
+use crate::render::lighting::restir::{LightSource, RayBackend, Sampling, graph};
 pub use crate::render::lighting::restir::{
-    LIGHT_MAX, LightSource, RayBackend, Restir, SETTING, Sampling, Settings, camera,
-    check_cluster_mode, color_revision, decode, read, validate_device,
+    SETTING, Settings, camera, check_cluster_mode, color_revision, decode, read,
 };
 use crate::{
     render::lighting::{Producer, Registration},

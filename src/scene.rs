@@ -408,14 +408,6 @@ pub struct World {
     pub(crate) simulation_resources: BTreeMap<&'static str, Arc<dyn std::any::Any + Send + Sync>>,
     #[serde(skip)]
     pub(crate) resource_rebasers: BTreeMap<&'static str, ResourceRebaser>,
-    #[serde(skip)]
-    pub(crate) validators: Vec<WorldValidator>,
-    #[serde(skip)]
-    pub(crate) motion_policy_hooks: Vec<MotionPolicyHook>,
-    #[serde(skip)]
-    pub(crate) world_rebase_hooks: Vec<WorldRebaseHook>,
-    #[serde(skip)]
-    pub(crate) placement_rebase_hooks: Vec<PlacementRebaseHook>,
 }
 impl Default for World {
     fn default() -> Self {
@@ -437,66 +429,10 @@ impl Default for World {
             clock_alpha: Default::default(),
             simulation_resources: Default::default(),
             resource_rebasers: Default::default(),
-            validators: Vec::new(),
-            motion_policy_hooks: Vec::new(),
-            world_rebase_hooks: Vec::new(),
-            placement_rebase_hooks: Vec::new(),
         }
     }
 }
 impl World {
-    pub fn register_validator(&mut self, hook: WorldValidator) {
-        if !self
-            .validators
-            .iter()
-            .any(|h| std::ptr::fn_addr_eq(*h, hook))
-        {
-            self.validators.push(hook);
-        }
-    }
-
-    pub fn register_motion_policy_hook(&mut self, hook: MotionPolicyHook) {
-        if !self
-            .motion_policy_hooks
-            .iter()
-            .any(|h| std::ptr::fn_addr_eq(*h, hook))
-        {
-            self.motion_policy_hooks.push(hook);
-        }
-    }
-
-    pub fn register_world_rebase(&mut self, hook: WorldRebaseHook) {
-        if !self
-            .world_rebase_hooks
-            .iter()
-            .any(|h| std::ptr::fn_addr_eq(*h, hook))
-        {
-            self.world_rebase_hooks.push(hook);
-        }
-    }
-
-    pub fn register_placement_rebase(&mut self, hook: PlacementRebaseHook) {
-        if !self
-            .placement_rebase_hooks
-            .iter()
-            .any(|h| std::ptr::fn_addr_eq(*h, hook))
-        {
-            self.placement_rebase_hooks.push(hook);
-        }
-    }
-
-    /// Insert a [`SpatialResource`] and register its type-erased floating-origin rebaser.
-    pub fn insert_spatial_resource<T: SpatialResource>(&mut self, key: &'static str, value: T) {
-        self.simulation_resources.insert(key, Arc::new(value));
-        self.resource_rebasers.insert(key, |raw, shift| {
-            Arc::new(
-                raw.downcast_ref::<T>()
-                    .expect("spatial resource type mismatch")
-                    .rebased(shift),
-            )
-        });
-    }
-
     pub fn time_seconds(&self) -> f64 {
         self.time_seconds
     }
@@ -610,9 +546,6 @@ impl World {
             clock.validate()?;
         }
         hooks::run_default_validators(self)?;
-        for validator in &self.validators {
-            validator(self)?;
-        }
         let transforms = self.transforms()?;
         for (&id, e) in &self.entities {
             if let Some(spec) = &e.texture_pages {

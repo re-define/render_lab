@@ -122,9 +122,6 @@ impl World {
             }
             // Notify registered motion subsystems (e.g. linear solver velocity/momentum handoff).
             super::hooks::run_default_motion_policy_hooks(self, id, previous, policy)?;
-            for hook in self.motion_policy_hooks.clone() {
-                hook(self, id, previous, policy)?;
-            }
         }
         self.set_typed_component(id, MOTION_POLICY, policy);
         Ok(())

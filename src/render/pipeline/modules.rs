@@ -188,27 +188,6 @@ impl ParticleAlgorithm for NullParticleAlgorithm {
     }
 }
 
-/// Adapts any [`ParticleAlgorithm`] into an [`EffectAlgorithm`] at [`EffectStage::Particles`].
-pub struct ParticleEffectAdapter(pub Arc<dyn ParticleAlgorithm>);
-
-impl RenderAlgorithm for ParticleEffectAdapter {
-    fn meta(&self) -> AlgorithmMeta {
-        self.0.meta()
-    }
-    fn prewarm_shaders(&self, shaders: &mut Vec<Shader>) {
-        self.0.prewarm_shaders(shaders);
-    }
-}
-
-impl EffectAlgorithm for ParticleEffectAdapter {
-    fn stage(&self) -> EffectStage {
-        EffectStage::Particles
-    }
-    fn execute(&self, g: &mut FrameGraph, s: &Snapshot, layers: SceneLayers) -> Result<()> {
-        self.0.render_particles(g, s, layers)
-    }
-}
-
 /// Declarative bundle of pluggable per-module algorithms used by the frame builder.
 ///
 /// Any subsystem algorithm can be replaced individually (e.g., swapping the tone
