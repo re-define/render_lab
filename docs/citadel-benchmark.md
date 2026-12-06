@@ -2,6 +2,31 @@
 
 当前版本按用途分配跨帧槽缓冲、图像和加速结构的显存。复现命令使用仓库内的 RHI 默认配置。[RHI 实现](../src/rhi/transient_heap.rs) · [流送与阴影预算](algorithms/cluster-voxels.md#预算对照)
 
+## 2026-12-07 P0/P1/P2 框架重构后复测与性能瓶颈定位
+
+同一台 AMD Ryzen 7 9700X（4 workers）+ NVIDIA GeForce RTX 5070 主机、release 构建、原生 1280 × 720、TAA、32 帧预热 + 96 稳态帧沿广场路线 `citadel::camera(0.74..0.84)` 逐帧读回采样（`--profile-only`）。
+
+| 指标（96 稳态帧 P50 / P95，ms） | **160 NPC（默认）** | **0 NPC（无人群对照）** | **160 NPC + `vegetation shadows adaptive`** |
+| --- | ---: | ---: | ---: |
+| **GPU 整帧跨度 (`gpu_span_ms`)** | **27.72 / 30.58**（96/96 > 16.67 ms） | **26.19 / 28.83**（96/96 > 16.67 ms） | **17.14 / 20.05**（59/96 > 16.67 ms） |
+| **单帧墙钟 (`wall_ms`，含回读)** | 49.25 / 52.87 | 31.36 / 34.14 | 39.59 / 42.91 |
+| **主线程模拟 (`main_ms`)** | **4.27 / 4.73**（2×60 Hz 子步） | 0.67 / 0.85 | 3.85 / 4.20 |
+| **增量场景提取 (`extract_ms`)** | **2.09 / 2.42**（上传 ~3.8 MiB 姿态） | 0.07 / 0.09 | 2.03 / 2.32 |
+| **RDG 构建 / 编译 (`build` / `compile`)** | **5.63 / 2.30**（合计 **7.93 ms**） | 0.74 / 0.46（合计 **1.20 ms**） | 6.26 / 2.54（合计 8.80 ms） |
+| **RHI 准备 / 录制 (`prepare` / `record`)** | **2.65 / 0.75** | 0.58 / 0.27 | 2.80 / 0.70 |
+| **RDG 模板命中率** | **0 / 96（0%）** | **67 / 96（70%）** | 0 / 96（0%） |
+| **RDG 资源屏障 / 提交批次 / 队列数** | **2,050**（121 调用 / 9 提交 / 3 队列） | **299**（104 调用 / 1 提交 / 1 队列） | 2,289（151 调用 / 8 提交 / 3 队列） |
+| **本地显存提交峰值 / 驱动占比** | 1,728.7 MiB（17.0%） | 1,408.2 MiB（14.8%） | 1,794.7 MiB（17.5%） |
+| **独立 CPU 固定子步（`citadel_cpu_simulation_profile`）** | 均值 **0.886 ms** / P95 **1.087 ms** | — | — |
+
+### 实测五大根因瓶颈
+
+1. **GPU #1（占整帧 GPU 48.5%）— 风动植被导致的 MegaGeometry CLAS 缓存击穿（`13.46 ms`）**：[mega_clusters.slang](../shaders/lighting/shadows/mega_clusters.slang) 对所有风动植物写入连续浮点风时 `windPhase = asuint(view.settings.z)`，使 4,970 个风动部件（137,229 风动骨骼）在每帧都使 8 路 CLAS 缓存失效——97,446 个准入 CLAS 中 **87,005 个（89.3%）每帧 `Pose invalidated`**，仅 7,428 个（7.6%）命中，导致 `Build selected triangle CLAS`（5.86 ms）、`Pose selected shadow clusters`（4.83 ms）与 `Expand selected voxel clusters into CLAS pages`（2.77 ms）每帧重建 90,003 个簇（4.82M 三角面）。即便 0 NPC 仍耗时 14.42 ms；开启 `vegetation shadows adaptive` 后 GPU 跨度立降 **10.58 ms（-38.2%）**。
+2. **GPU #2 — `GPU cluster cull` 高裁剪负载（`2.52 ms` 默认 / `3.53 ms` adaptive）**：单帧遍历 1.01M–2.44M 潜在簇与 204K–333K 簇测试，且 L2 选中高达 11.4M 三角、404K 可见体素砖，BVH 逐层间接派发带来多次同步屏障。
+3. **CPU 构图/编译 #3 — 160 NPC 蒙皮池字节区间碎片化引发 7× 屏障膨胀与 0% 模板缓存命中（`build+compile 7.93 ms` vs `1.20 ms`）**：[skin.rs](../src/render/geometry/skin.rs) 按实体遍历顺序为每名 NPC 的 6 个子网格交替分配 `current_pool`/`previous_pool` 偏移，使同一批 160 个作业在池中互不连续，产生 **1,920 段碎片 `buffer_ranges`**，直接把 RDG 资源屏障从 299 拉高至 **2,050**、跨队列提交从 1 增至 **9**，且每帧 1 页流送 + 碎片区间使模板命中率归零（0/96）。按网格批次连续分配池区间即可将 1,920 段折叠为 6–12 段连续区间。
+4. **CPU 主线程 #4 — 30 Hz 帧下双 60 Hz 固定子步、双份碰撞 BVH 与 3.8 MiB 姿态提取（`main 4.27 ms + extract 2.09 ms`）**：独立单子步已降至 **0.886 ms**（Mover 0.237 ms + Intent 0.137 ms + Display Pose 0.077+0.074 ms），但在 1/30 s 帧间隔下每帧执行 2 个 60 Hz 子步，叠加 `Linear body collision BVH`（0.161 ms）与 `Shared character collision BVH`（0.128 ms）两份重复 BVH 发布，以及提取阶段遍历 160×21 关节并上传 ~3.8 MiB 蒙皮姿态矩阵。
+5. **GPU #5 — 动态角色 BLAS 重建 + 光照/降噪/VSM 尾部（`~4.0 ms`）**：`Build triangle BLAS`（0.71 ms 默认 / 2.99 ms adaptive）、`GI-1.2 trace`（0.70 ms）、3 步 `À-trous denoise`（1.19 ms）、`VSM rasterize dirty pages`（0.44 ms）与 `ReSTIR`（0.43 ms）。
+
 ## 2026-12-05 第 3–10 步架构重构后验收
 
 同一台 AMD Ryzen 7 9700X + NVIDIA GeForce RTX 5070 主机、release 构建、原生 1280 × 720。完整实施记录与全部复测命令见[重构进度](architecture/refactor-progress.md)。
@@ -46,7 +71,6 @@ cargo run --release --locked --example citadel_showcase -- target/bench-citadel 
 cargo run --release --locked --example render_throughput -- target/bench-highlands.json 3601 120
 cargo test --release --locked --lib citadel_cpu_simulation_profile -- --ignored --nocapture
 cargo test --release --locked --lib thousand_placement_sector_hibernation -- --ignored --nocapture
-cargo run --release --locked --example world_residency -- library-bench target/bench-woodland 180 320 1.5 2
 ```
 
 ## 2026-12-05 Highlands 角色驻留复测

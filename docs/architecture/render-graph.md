@@ -33,7 +33,7 @@ RHI 通过 `RhiBackend` Trait（含无 Vulkan 依赖的 `NullRhiBackend`，支�
 
 网格着色器写入整数可见性附件和 Reverse-Z 深度。材质解析生成线性 RGBA32F 场景色，透明片元在线性空间合成，时域处理后由显示通道执行一次 ACES 曲线与 sRGB 编码。选择高亮等显示叠加使用最终显示色。自定义材质的场景色输出需要匹配浮点四分量 ABI。[几何管线](../../src/render/pipeline.rs) · [透明合成](../../shaders/materials/blend_resolve.slang) · [显示转换](../../shaders/post/tone_map.slang)
 
-从提交 `68912c8` 至今，构建目标持续收敛，并已全面迁移为纯 Slang（`slangc`，统一存放在 `shaders/` 分类目录，共 166 个 `.slang` 源文件产出 157 个 SPIR-V 变体，全部通过 `spirv-val --target-env vulkan1.2` 与纯 Rust 反射校验）。各子系统算法通过 `FrameBlackboard` 与 `PipelineModules` 统一接入 RDG。单帧内同一流送器的 64 KiB 页拷贝合并为单个 `Op::CopyImportedBuffers` 传输 pass，命令录制并行执行于交换链 `acquire` 之前，NGX 句柄与旧交换链按时间线延迟退役，单帧槽合并单一查询池读回。[着色器清单](../../build.rs) · [Slang 与模块化接口架构](slang-modules-particles.md) · [时域输出](../../src/render/post.rs) · [批量拷页](../../src/render/pipeline/stream_resources.rs)
+从提交 `68912c8` 至今，构建目标持续收敛，并已全面迁移为纯 Slang（`slangc`，统一存放在 `shaders/` 分类目录，共 167 个 `.slang` 源文件产出 162 个 SPIR-V 目标，全部通过 `spirv-val --target-env vulkan1.2` 与纯 Rust 反射校验）。各子系统算法通过 `FrameBlackboard` 与 `PipelineModules` 统一接入 RDG。单帧内同一流送器的 64 KiB 页拷贝合并为单个 `Op::CopyImportedBuffers` 传输 pass，命令录制并行执行于交换链 `acquire` 之前，NGX 句柄与旧交换链按时间线延迟退役，单帧槽合并单一查询池读回。[着色器清单](../../build.rs) · [Slang 与模块化接口架构](slang-modules-particles.md) · [时域输出](../../src/render/post.rs) · [批量拷页](../../src/render/pipeline/stream_resources.rs)
 
 ## 观察一帧
 

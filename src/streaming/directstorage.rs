@@ -111,10 +111,6 @@ impl Batch {
         Ok(rc == 0)
     }
 
-    pub(crate) fn raw_handle(&self) -> *mut c_void {
-        self.handle.as_ptr()
-    }
-
     pub(crate) fn point(&self) -> u64 {
         self.point
     }

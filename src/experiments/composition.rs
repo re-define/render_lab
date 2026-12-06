@@ -59,6 +59,7 @@ pub(super) fn assemble(
     materials: &mut MaterialPrograms,
     geometry: GeometryModules,
     camera: Option<Camera>,
+    custom_camera: bool,
 ) -> Result<Configured> {
     let lights = LightStack::open_modules(
         world,
@@ -69,8 +70,7 @@ pub(super) fn assemble(
         super::draw_visibility_overlays,
     )?;
     let (lights, light_camera) = lights.map_or((None, None), |(l, c)| (Some(l), Some(c)));
-    let camera = if is_scene(world) && world.first_raw_component(super::citadel::SETTING).is_none()
-    {
+    let camera = if is_scene(world) && !custom_camera {
         Camera {
             target: Vec3::new(0., 1.15, 0.),
             distance: 10.8,

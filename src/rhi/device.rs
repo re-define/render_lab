@@ -50,10 +50,6 @@ pub(super) struct Gpu {
     pub dev: vulkanalia::Device,
     pub queues: Vec<vk::Queue>,
     pub queue_families: QueueFamilies,
-    #[allow(dead_code)]
-    pub dedicated_compute_queue: Option<vk::Queue>,
-    #[allow(dead_code)]
-    pub dedicated_transfer_queue: Option<vk::Queue>,
     pub physical: vk::PhysicalDevice,
     pub family: u32,
     pub name: String,
@@ -339,29 +335,10 @@ impl Gpu {
                     Err(e) => return Err(e.into()),
                 };
                 let priorities = vec![1.; q.queue_count.min(queue_count) as usize];
-                let dedicated_priority = [1.0_f32];
-                let mut queues = vec![
-                    vk::DeviceQueueCreateInfo::builder()
-                        .queue_family_index(family as u32)
-                        .queue_priorities(&priorities)
-                        .build(),
-                ];
-                if let Some(compute_family) = dedicated_compute {
-                    queues.push(
-                        vk::DeviceQueueCreateInfo::builder()
-                            .queue_family_index(compute_family)
-                            .queue_priorities(&dedicated_priority)
-                            .build(),
-                    );
-                }
-                if let Some(transfer_family) = dedicated_transfer {
-                    queues.push(
-                        vk::DeviceQueueCreateInfo::builder()
-                            .queue_family_index(transfer_family)
-                            .queue_priorities(&dedicated_priority)
-                            .build(),
-                    );
-                }
+                let queues = [vk::DeviceQueueCreateInfo::builder()
+                    .queue_family_index(family as u32)
+                    .queue_priorities(&priorities)
+                    .build()];
                 let mut exts = vec![
                     c"VK_EXT_descriptor_heap".as_ptr(),
                     c"VK_KHR_swapchain".as_ptr(),
@@ -557,9 +534,6 @@ impl Gpu {
                 let queues = (0..priorities.len())
                     .map(|i| dev.get_device_queue(family as u32, i as u32))
                     .collect();
-                let dedicated_compute_queue = dedicated_compute.map(|f| dev.get_device_queue(f, 0));
-                let dedicated_transfer_queue =
-                    dedicated_transfer.map(|f| dev.get_device_queue(f, 0));
                 let queue_families = QueueFamilies {
                     graphics: family as u32,
                     compute: dedicated_compute.unwrap_or(family as u32),
@@ -572,8 +546,6 @@ impl Gpu {
                     dev,
                     queues,
                     queue_families,
-                    dedicated_compute_queue,
-                    dedicated_transfer_queue,
                     allocator: std::sync::Mutex::new(Allocator::new(config)),
                     image_req_cache: Default::default(),
                     physical: pd,

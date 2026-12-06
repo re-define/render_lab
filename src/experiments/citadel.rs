@@ -54,6 +54,7 @@ pub(super) const MODULE: Registration = Registration {
         a.visibility
             .install_skinned_vsm(shadows, view.receiver_height_m)?;
         a.camera = Some(camera(0.0));
+        a.custom_camera = true;
         a.camera_route = Some(CameraRoute {
             seconds: view.tour_seconds,
             sample: camera,

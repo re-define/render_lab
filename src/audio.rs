@@ -471,12 +471,6 @@ pub struct NullAudioBackend {
     voices: BTreeMap<VoiceId, NullVoice>,
 }
 
-impl NullAudioBackend {
-    pub fn voice_state(&self, id: VoiceId) -> Option<(f32, f32)> {
-        self.voices.get(&id).map(|v| (v.gain, v.pan))
-    }
-}
-
 impl AudioBackend for NullAudioBackend {
     fn description(&self) -> String {
         "null (headless)".into()

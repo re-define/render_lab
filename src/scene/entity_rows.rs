@@ -373,20 +373,6 @@ impl<T: Clone> IdRows<T> {
         (self.max_global_id > 0).then_some(self.max_global_id)
     }
 
-    pub fn last_key_value(&self) -> Option<(&Id, &T)> {
-        if self.len == 0 {
-            return None;
-        }
-        let max = self.keys().copied().max()?;
-        let slot = self.find_slot(&max)?;
-        let meta = self.slot_get(slot)?;
-        let chunk = &self.group_chunks[meta.group_id as usize][meta.chunk as usize];
-        Some((
-            &chunk.ids[meta.row as usize],
-            &chunk.rows[meta.row as usize],
-        ))
-    }
-
     pub fn range(&self, before: std::ops::RangeTo<Id>) -> Vec<(&Id, &T)> {
         let mut out: Vec<_> = self.iter().filter(|&(&id, _)| id < before.end).collect();
         out.sort_unstable_by_key(|&(&id, _)| id);

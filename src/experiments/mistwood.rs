@@ -127,15 +127,6 @@ fn settings() -> Result<Settings> {
     crate::config::module("mistwood.json", include_str!("../../config/mistwood.json"))
 }
 
-/// Reproduce a regional HLOD handoff at a specified near radius for side-by-side comparisons.
-pub fn scene_with_regional_crowns(visual_radius_m: f32) -> Result<World> {
-    let cfg = Settings {
-        native_canopy_only: false,
-        visual_radius_m,
-        ..settings()?
-    };
-    build(cfg, &assets::cache_dir().join("mistwood"))
-}
 pub fn scene_with_population(npcs: Option<usize>) -> Result<World> {
     let mut cfg = settings()?;
     if let Some(n) = npcs {

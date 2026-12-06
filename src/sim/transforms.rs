@@ -101,9 +101,6 @@ impl<'w> TransformBindings<'w> {
         );
         Ok(self.world)
     }
-    pub fn entity_exists(&self, id: Id) -> bool {
-        self.world.entities.contains_key(&id)
-    }
     pub fn entity_parent(&self, id: Id) -> Result<Option<Id>> {
         self.access.require(SimulationData::Hierarchy, false)?;
         Ok(self.world.entities.get(&id).and_then(|e| e.parent))

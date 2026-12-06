@@ -6,7 +6,7 @@
 
 ## 1. 统一 Slang 着色器目录与构建管线
 
-所有着色器（Compute、Mesh、Fragment、RayGeneration、ClosestHit、AnyHit、Miss）均已从 GLSL 迁移至纯 **Slang (`.slang`)**，按职责统一存放在 `shaders/` 下（共 166 个 `.slang` 源文件，零遗留 GLSL 文件）：
+所有着色器（Compute、Mesh、Fragment、RayGeneration、ClosestHit、AnyHit、Miss）均已从 GLSL 迁移至纯 **Slang (`.slang`)**，按职责统一存放在 `shaders/` 下（共 167 个 `.slang` 源文件，零遗留 GLSL 文件）：
 
 ```text
 shaders/
@@ -27,16 +27,16 @@ shaders/
 
 ### 构建与 ABI 约束（[build.rs](../../build.rs)）
 
-- **编译器**：统一使用 `slangc`（可通过环境变量 `SLANGC` 覆盖），以 `-target spirv -profile spirv_1_5 -entry main -stage <stage> -fvk-use-entrypoint-name -matrix-layout-column-major -I shaders -O3 -depfile <d>` 并行编译全部 157 个 SPIR-V 目标，并通过 SHA-256 依赖摘要缓存跳过未变更目标。
+- **编译器**：统一使用 `slangc`（可通过环境变量 `SLANGC` 覆盖），以 `-target spirv -profile spirv_1_5 -entry main -stage <stage> -fvk-use-entrypoint-name -matrix-layout-column-major -I shaders -O3 -depfile <d>` 并行编译全部 162 个 SPIR-V 目标，并通过 SHA-256 依赖摘要缓存跳过未变更目标。
 - **矩阵约定**：统一开启 `-matrix-layout-column-major`，与 CPU 侧 `glam::Mat4`/`Mat3` 及 `std430` 列主序内存布局字节对齐；`mul(M, v)` 等价于列向量右乘，列提取统一通过 [common/math.slang](../../shaders/common/math.slang) 的 `matCol` / `mat3FromCols` 完成。
-- **描述符堆与 Push Constant**：所有绑定均位于 `[[vk::binding(N, 0)]]`，Push Constant 首字段通过 `[[vk::offset(4 * bindings)]] ` 避让 `VK_EXT_descriptor_heap` 索引区间，全部 157 个编译产物均通过 `spirv-val --target-env vulkan1.2` 与 [src/rdg/spirv.rs](../../src/rdg/spirv.rs) 反射校验。
+- **描述符堆与 Push Constant**：所有绑定均位于 `[[vk::binding(N, 0)]]`，Push Constant 首字段通过 `[[vk::offset(4 * bindings)]] ` 避让 `VK_EXT_descriptor_heap` 索引区间，全部 162 个编译产物均通过 `spirv-val --target-env vulkan1.2` 与 [src/rdg/spirv.rs](../../src/rdg/spirv.rs) 反射校验。
 - **`PerPrimitiveEXT` 片元输入修补**：对于与 Mesh Shader 配对的 4 个片元变体（`visibility.frag`、`visibility_plant.frag`、`alpha_mask.frag`、`brick.frag`），`build.rs` 的纯 Rust SPIR-V 修补器自动为声明的按图元输入 Location 注入 `OpCapability MeshShadingEXT`、`OpExtension "SPV_EXT_mesh_shader"` 与 `OpDecorate PerPrimitiveEXT`。
 
 ---
 
 ## 2. 全模块 RDG 友好算法接口化
 
-为方便在不同 GI、阴影、直接光、降噪、后处理、粒子与几何算法之间自由切换而不破坏 RDG 依赖跟踪，所有子系统均通过统一基础契约 [`RenderAlgorithm`](../../src/render/pipeline/modules.rs) 暴露元数据（`AlgorithmMeta`）和管线预热入口（`prewarm_shaders`），由各渲染器（`VisibilityRenderer`、`LightStack`、`ComposedRenderer`）独立持有 `PipelineModules`（零全局有状态单例），并通过统一帧骨架 `build_frame_with_staged_modules` 与挂载于 [`FrameGraph`](../../src/render/pipeline/frame_graph.rs) 的类型安全黑板 [`FrameBlackboard`](../../src/render/pipeline/modules.rs) 交换 RDG `Resource` 句柄：
+为方便在不同 GI、阴影、直接光、降噪、后处理、粒子与几何算法之间自由切换而不破坏 RDG 依赖跟踪，所有子系统均通过统一基础契约 [`RenderAlgorithm`](../../src/render/pipeline/modules.rs) 暴露元数据（`AlgorithmMeta`）和管线预热入口（`prewarm_shaders`），由各渲染器（`VisibilityRenderer`、`LightStack`、`SceneRenderer`）独立持有 `PipelineModules`（零全局有状态单例），并通过统一帧骨架 `build_frame_with_staged_modules` 与挂载于 [`FrameGraph`](../../src/render/pipeline/frame_graph.rs) 的类型安全黑板 [`FrameBlackboard`](../../src/render/pipeline/modules.rs) 交换 RDG `Resource` 句柄：
 
 ```mermaid
 flowchart LR

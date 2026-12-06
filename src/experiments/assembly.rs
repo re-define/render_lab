@@ -15,6 +15,7 @@ pub(super) struct Assembly {
     pub schedule: Schedule,
     pub movement: crate::engine::MovementControls,
     pub camera: Option<Camera>,
+    pub custom_camera: bool,
     pub camera_route: Option<crate::render::CameraRoute>,
     pub visibility: composition::GeometryModules,
 }
@@ -115,6 +116,7 @@ impl SceneConfiguration {
             schedule: Schedule::default(),
             movement: Default::default(),
             camera: None,
+            custom_camera: false,
             camera_route: None,
             visibility: composition::GeometryModules::from_world_core(world, pager)?,
         };
@@ -130,8 +132,14 @@ impl SceneConfiguration {
         a.movement.validate(world)?;
         a.schedule.restore_clocks(world)?;
         a.schedule.bind_transforms(world)?;
-        let (technique, camera) =
-            composition::assemble(world, tasks, &mut a.materials, a.visibility, a.camera)?;
+        let (technique, camera) = composition::assemble(
+            world,
+            tasks,
+            &mut a.materials,
+            a.visibility,
+            a.camera,
+            a.custom_camera,
+        )?;
         Ok(Self {
             snapshot_registry: super::snapshot_registry(),
             camera,
