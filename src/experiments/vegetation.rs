@@ -10,11 +10,8 @@ pub(super) const MODULE: SceneModule = SceneModule {
         a.camera = Some(initial_camera(world)?);
         if super::composition::enabled(world, "forest") {
             a.visibility.clustered()?;
-            a.visibility.layers.scene.push((
-                super::composition::SceneStage::Atmosphere,
-                Box::new(|g, s, view, _| {
-                    crate::render::clusters::ClusterLod::atmosphere(g, s, view)
-                }),
+            a.visibility.install_effect(std::sync::Arc::new(
+                crate::render::pipeline::composition::AerialPerspectiveEffect,
             ));
         }
         Ok(())

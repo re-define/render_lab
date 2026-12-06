@@ -81,6 +81,17 @@ impl FrameBlackboard {
         self.slots.insert(TypeId::of::<S>(), Box::new(value));
     }
 
+    pub fn get_mut_or_default<S: BlackboardSlot>(&mut self) -> &mut S::Value
+    where
+        S::Value: Default,
+    {
+        self.slots
+            .entry(TypeId::of::<S>())
+            .or_insert_with(|| Box::new(S::Value::default()))
+            .downcast_mut::<S::Value>()
+            .expect("blackboard slot type mismatch")
+    }
+
     pub fn get<S: BlackboardSlot>(&self) -> Option<&S::Value> {
         self.slots
             .get(&TypeId::of::<S>())
@@ -138,6 +149,18 @@ pub struct BackdropSlot;
 impl BlackboardSlot for BackdropSlot {
     type Value = bool;
     const NAME: &'static str = "has_backdrop";
+}
+
+pub struct ShadowMaskSlot;
+impl BlackboardSlot for ShadowMaskSlot {
+    type Value = Resource;
+    const NAME: &'static str = "shadow_mask";
+}
+
+pub struct SurfaceViewSlot;
+impl BlackboardSlot for SurfaceViewSlot {
+    type Value = crate::render::lighting::SurfaceView;
+    const NAME: &'static str = "surface_view";
 }
 
 /// Ordered execution stage for scene-space RDG effects.
@@ -242,8 +265,11 @@ impl PipelineModules {
     }
 
     pub fn add_effect(&mut self, effect: Arc<dyn EffectAlgorithm>) {
-        self.effects.push(effect);
-        self.effects.sort_by_key(|e| e.stage());
+        let id = effect.meta().id;
+        if !self.effects.iter().any(|e| e.meta().id == id) {
+            self.effects.push(effect);
+            self.effects.sort_by_key(|e| e.stage());
+        }
     }
 
     pub fn prewarm_shaders(&self, shaders: &mut Vec<Shader>) {

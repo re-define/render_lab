@@ -121,28 +121,31 @@ impl WorldLoader for DefaultWorldLoader {
             }
         }
         let mut materials = MaterialPrograms::default();
-        let (technique, camera) = if let Some((stack, camera)) =
-            crate::render::lighting::LightStack::open_modules(
-                world,
-                &mut materials,
-                &ctx.tasks,
-                crate::render::lighting::BUILTIN_LIGHT_REGISTRY,
-                |scene| {
-                    scene
-                        .setting(crate::render::lighting::restir::SETTING)
-                        .map_or(0, |raw| {
-                            crate::render::lighting::restir::color_revision(raw, 0)
-                        })
-                },
-                |_, _, _, _| Ok(()),
-            )? {
-            (Arc::new(stack) as Arc<dyn Technique>, camera)
-        } else {
-            (
-                Arc::new(crate::render::Forward::default()) as Arc<dyn Technique>,
-                Camera::fit(world)?,
-            )
+        let geometry = crate::render::pipeline::composition::GeometryModules::from_world_core(
+            world,
+            ctx.pager.clone(),
+        )?;
+        let lights = crate::render::lighting::LightStack::open_modules(
+            world,
+            &mut materials,
+            &ctx.tasks,
+            crate::render::lighting::BUILTIN_LIGHT_REGISTRY,
+            core_color_revision,
+            |_, _, _, _| Ok(()),
+        )?;
+        let (lights, light_camera) = lights.map_or((None, None), |(l, c)| (Some(l), Some(c)));
+        let camera = match light_camera {
+            Some(c) => c,
+            None => Camera::fit(world)?,
         };
+        let technique = geometry.finish(
+            lights,
+            crate::render::pipeline::composition::RenderHooks {
+                color_revision: core_color_revision,
+                prepare_rays: crate::render::pipeline::composition::prepare_core_ray_hints,
+                overlays: |_, _, _, _| Ok(()),
+            },
+        );
         let materials = Arc::new(materials);
         super::assembly::prewarm(technique.as_ref(), &materials, &ctx.pipelines, &ctx.tasks)?;
         Ok(ConfiguredWorld {
@@ -156,6 +159,18 @@ impl WorldLoader for DefaultWorldLoader {
             post_mode: post::configured_mode(world)?,
         })
     }
+}
+
+fn core_color_revision(scene: &crate::render::RenderScene) -> u64 {
+    let layout = scene
+        .setting(crate::render::lighting::COMPOSITION_SETTING)
+        .and_then(|cfg| cfg["color_revision"].as_u64())
+        .unwrap_or(0);
+    scene
+        .setting(crate::render::lighting::restir::SETTING)
+        .map_or(layout, |raw| {
+            crate::render::lighting::restir::color_revision(raw, layout)
+        })
 }
 
 /// Authored spatial sensor volume that preloads a target map on approach and switches seamlessly on entry.
@@ -1107,6 +1122,77 @@ mod tests {
             (engine.camera.target.x - 8.).abs() < 1.0,
             "auto-rebase must shift camera target into new origin frame, got {}",
             engine.camera.target.x
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn core_default_loader_configures_cluster_lod_and_regional_vsm_without_experiments()
+    -> Result<()> {
+        let mut world = World::demo();
+        world.spawn(Entity {
+            name: "Sun".into(),
+            light: Some(Box::new(crate::scene::Light::directional(
+                [1.0, 0.95, 0.9],
+                3.0,
+            ))),
+            ..Default::default()
+        });
+        let cfg_id = world.spawn(Entity {
+            name: "Core scene config".into(),
+            ..Default::default()
+        });
+        world.set_setting(
+            cfg_id,
+            crate::render::clusters::SETTING,
+            serde_json::json!(1.5),
+        );
+        world.set_setting(
+            cfg_id,
+            crate::render::lighting::shadows::REGIONAL_VSM,
+            serde_json::to_value(crate::render::lighting::shadows::RegionalVsmSettings {
+                finest_page_metres: 4.0,
+                silhouette_triangles: 128,
+            })?,
+        );
+        let materials = MaterialPrograms::default();
+        let geometry =
+            crate::render::pipeline::composition::GeometryModules::from_world_core(&world, None)?;
+        assert!(
+            !geometry.modules.shadows.is_empty(),
+            "core loader must install RegionalVsmShadowAlgorithm without experiments"
+        );
+        let technique = geometry.finish(
+            None,
+            crate::render::pipeline::composition::RenderHooks {
+                color_revision: core_color_revision,
+                prepare_rays: crate::render::pipeline::composition::prepare_core_ray_hints,
+                overlays: |_, _, _, _| Ok(()),
+            },
+        );
+        let mut shaders = Vec::new();
+        technique.prewarm_shaders(&mut shaders);
+        materials.prewarm_shaders(&mut shaders);
+        assert!(
+            !shaders.is_empty(),
+            "core assembled technique must expose prewarmable Cluster LOD & VSM shaders"
+        );
+        let snap = crate::render::Snapshot::new(
+            &world,
+            Camera::fit(&world)?,
+            [64, 64],
+            Arc::new(materials),
+        )?;
+        let graph = technique.build(&snap)?;
+        assert!(
+            graph
+                .blackboard
+                .contains::<crate::render::pipeline::BackdropSlot>()
+        );
+        assert!(
+            graph
+                .blackboard
+                .contains::<crate::render::pipeline::DisplayColorSlot>()
         );
         Ok(())
     }

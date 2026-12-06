@@ -11,6 +11,7 @@ pub enum LightingInput {
     DirectControls,
     IndirectDiffuse,
     SceneLights,
+    ShadowMask,
 }
 impl LightingInput {
     pub const DIRECT_DIFFUSE: &'static [Self] =

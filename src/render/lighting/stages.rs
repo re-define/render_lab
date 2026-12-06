@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail, ensure};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Signal {
     Surfaces,
+    ShadowMask,
     RawDirect,
     Direct,
     IndirectDiffuse,
@@ -21,9 +22,21 @@ impl LightingInput {
             Self::Environment | Self::EnvironmentControls => Signal::Environment,
             Self::Direct | Self::DirectControls => Signal::Direct,
             Self::IndirectDiffuse => Signal::IndirectDiffuse,
+            Self::ShadowMask => Signal::ShadowMask,
             Self::SceneLights => return None,
         })
     }
+}
+
+/// Generic visible-surface reconstruction handles shared across lighting stages,
+/// decoupled from ReSTIR-specific temporal reservoir history and controls.
+#[derive(Clone, Copy, Debug)]
+pub struct SurfaceView {
+    pub current: Resource,
+    pub surface_hits: Resource,
+    pub motion: Resource,
+    pub depth: Resource,
+    pub raster: [Resource; 3],
 }
 
 /// Shared per-pixel receiver data and geometry for shadow and material-hit queries.
@@ -41,6 +54,17 @@ pub struct SurfaceLighting {
     pub material_hits: Option<RayScene>,
     pub history_key: u64,
 }
+impl SurfaceLighting {
+    pub fn view(&self) -> SurfaceView {
+        SurfaceView {
+            current: self.current,
+            surface_hits: self.surface_hits,
+            motion: self.motion,
+            depth: self.depth,
+            raster: self.raster,
+        }
+    }
+}
 /// Radiance and initial candidate reservoirs produced by the selected direct estimator.
 #[derive(Clone, Copy)]
 pub struct Samples {
@@ -50,6 +74,7 @@ pub struct Samples {
 
 pub enum Contribution {
     Surfaces(Box<SurfaceLighting>),
+    ShadowMask(Resource),
     RawDirect(Samples),
     Direct(Resource, Resource),
     IndirectDiffuse(Resource),
@@ -138,6 +163,7 @@ pub(in crate::render) fn order<'a>(
 pub struct Products {
     pub(super) scene_lights: Option<Resource>,
     surfaces: Option<Box<SurfaceLighting>>,
+    shadow_mask: Option<Resource>,
     raw: Option<Samples>,
     direct: Option<(Resource, Resource)>,
     indirect: Option<Resource>,
@@ -168,6 +194,15 @@ impl Reads<'_> {
             .as_deref()
             .context("missing reconstructed lighting surfaces")
     }
+    pub fn shadow_mask(&self) -> Result<Resource> {
+        ensure!(
+            self.declared.contains(&Signal::ShadowMask),
+            "undeclared lighting input ShadowMask"
+        );
+        self.products
+            .shadow_mask
+            .context("missing pre-shading shadow mask")
+    }
 }
 impl Products {
     pub(super) fn material_input(&self, input: LightingInput) -> Option<Resource> {
@@ -180,6 +215,7 @@ impl Products {
             LightingInput::DirectControls => self.direct.map(|(_, controls)| controls),
             LightingInput::IndirectDiffuse => self.indirect,
             LightingInput::SceneLights => self.scene_lights,
+            LightingInput::ShadowMask => self.shadow_mask,
         }
     }
     pub(super) fn run(
@@ -197,7 +233,18 @@ impl Products {
             },
         )?;
         match (stage.output, output) {
-            (Signal::Surfaces, Contribution::Surfaces(scene)) => self.surfaces = Some(scene),
+            (Signal::Surfaces, Contribution::Surfaces(scene)) => {
+                graph
+                    .blackboard
+                    .publish::<crate::render::pipeline::SurfaceViewSlot>(scene.view());
+                self.surfaces = Some(scene);
+            }
+            (Signal::ShadowMask, Contribution::ShadowMask(mask)) => {
+                graph
+                    .blackboard
+                    .publish::<crate::render::pipeline::ShadowMaskSlot>(mask);
+                self.shadow_mask = Some(mask);
+            }
             (Signal::RawDirect, Contribution::RawDirect(samples)) => self.raw = Some(samples),
             (Signal::Direct, Contribution::Direct(r, c)) => self.direct = Some((r, c)),
             (Signal::IndirectDiffuse, Contribution::IndirectDiffuse(r)) => self.indirect = Some(r),
@@ -273,12 +320,13 @@ mod tests {
         let sorted = order(vec![
             stage("filter", &[RawDirect], Direct),
             stage("probes", &[], IndirectDiffuse),
-            stage("sample", &[], RawDirect),
+            stage("sample", &[ShadowMask], RawDirect),
+            stage("shadow_mask", &[], ShadowMask),
         ])
         .unwrap();
         assert_eq!(
             sorted.iter().map(|s| s.name).collect::<Vec<_>>(),
-            ["probes", "sample", "filter"]
+            ["probes", "shadow_mask", "sample", "filter"]
         );
     }
 }

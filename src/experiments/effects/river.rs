@@ -130,6 +130,7 @@ pub(super) fn deform(
     (vertices, history)
 }
 
+#[derive(Clone)]
 pub(in crate::experiments) struct Reflector {
     pub(super) id: u32,
     pub(super) surface: SurfaceBuffers,

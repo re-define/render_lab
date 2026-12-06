@@ -23,7 +23,7 @@ pub use modules::{
     AlgorithmMeta, BackdropSlot, BlackboardSlot, DepthSlot, DisplayColorSlot, EffectAlgorithm,
     EffectStage, FrameBlackboard, HdrColorSlot, MotionSlot, NullParticleAlgorithm,
     ParticleAlgorithm, ParticleStatsSlot, PipelineModules, RenderAlgorithm, RenderModuleKind,
-    VisibilitySlot,
+    ShadowMaskSlot, SurfaceViewSlot, VisibilitySlot,
 };
 use std::cell::Cell;
 use std::sync::Arc;

@@ -62,7 +62,9 @@ pub mod denoise;
 pub mod diffuse_gi;
 mod stages;
 pub(in crate::render) use stages::order;
-pub use stages::{AddLight, Contribution, Samples, Signal, SurfaceLighting, pass, pixel_buffer};
+pub use stages::{
+    AddLight, Contribution, Samples, Signal, SurfaceLighting, SurfaceView, pass, pixel_buffer,
+};
 
 pub trait Producer: Send + Sync {
     fn uses_shadow_rays(&self) -> bool {
@@ -243,6 +245,8 @@ impl LightStack {
 }
 pub(super) type Environment = ((Resource, Resource), Option<Backdrop>);
 
+const NEUTRAL_LIGHT_CONTROLS_BYTES: usize = 144;
+
 pub(in crate::render) fn evaluate(
     g: &mut FrameGraph,
     inputs: ResolveInputs,
@@ -267,10 +271,15 @@ pub(in crate::render) fn evaluate(
             let resource = signals.material_input(input);
             let resource = match resource {
                 Some(resource) => resource,
-                // Mixed kernels detect disabled controls or an empty irradiance buffer.
-                None if optional => *neutral
-                    .entry(input)
-                    .or_insert_with(|| g.input(&format!("Disabled {input:?}"), vec![0; 144])),
+                // Mixed kernels detect disabled controls, empty irradiance, or an unshadowed mask.
+                None if optional => *neutral.entry(input).or_insert_with(|| {
+                    let bytes = if input == LightingInput::ShadowMask {
+                        bytemuck::cast_slice(&[1.0f32; 4]).to_vec()
+                    } else {
+                        vec![0; NEUTRAL_LIGHT_CONTROLS_BYTES]
+                    };
+                    g.input(&format!("Disabled {input:?}"), bytes)
+                }),
                 None => anyhow::bail!("{name} requires a producer for {input:?}"),
             };
             bindings.push((resource, Access::ComputeRead));

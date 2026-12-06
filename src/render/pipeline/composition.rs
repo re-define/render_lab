@@ -1,42 +1,104 @@
-//! Composition of geometry providers, lighting and ordered scene/display contributions.
+//! Composition of geometry providers, lighting, effects and display contributions.
 use crate::render::{
-    DrawContext, Forward, FrameGraph, PosedSurface, RenderInstance, Snapshot, Technique, clusters,
+    DrawContext, Forward, FrameGraph, PosedSurface, RenderInstance, SceneLayers, Snapshot,
+    Technique, clusters,
     lighting::{self as light_stack, LightStack, shadows::ShadowAlgorithm},
-    pipeline::modules::PipelineModules,
+    pipeline::modules::{
+        AlgorithmMeta, EffectAlgorithm, EffectStage, PipelineModules, RenderAlgorithm,
+        RenderModuleKind,
+    },
 };
 use crate::scene::World;
 use anyhow::{Result, bail, ensure};
 use std::sync::Arc;
 
-pub(crate) struct SurfaceRoute<O> {
+/// Built-in aerial perspective effect for clustered / landscape scenes.
+#[derive(Default)]
+pub struct AerialPerspectiveEffect;
+
+impl RenderAlgorithm for AerialPerspectiveEffect {
+    fn meta(&self) -> AlgorithmMeta {
+        AlgorithmMeta {
+            id: "effect.aerial_perspective",
+            label: "Cluster Aerial Perspective",
+            module: RenderModuleKind::Effect,
+        }
+    }
+}
+
+impl EffectAlgorithm for AerialPerspectiveEffect {
+    fn stage(&self) -> EffectStage {
+        EffectStage::Atmosphere
+    }
+
+    fn execute(&self, g: &mut FrameGraph, s: &Snapshot, layers: SceneLayers) -> Result<()> {
+        clusters::ClusterLod::atmosphere(g, s, layers)
+    }
+}
+
+/// Custom geometry route claiming a subset of instances during visibility rendering.
+/// Routes exchange per-frame auxiliary outputs with downstream effects via [`FrameBlackboard`](crate::render::pipeline::FrameBlackboard).
+pub(crate) struct SurfaceRoute {
     pub name: &'static str,
     pub owns: fn(&Snapshot, &RenderInstance) -> bool,
-    pub draw:
-        fn(&mut FrameGraph, &mut DrawContext, &Snapshot, &RenderInstance, &mut O) -> Result<()>,
+    pub draw: fn(&mut FrameGraph, &mut DrawContext, &Snapshot, &RenderInstance) -> Result<()>,
 }
 type OrdinaryDraw = dyn Fn(&mut FrameGraph, &mut DrawContext, &Snapshot, Vec<PosedSurface<'_>>) -> Result<()>
     + Send
     + Sync;
 
 #[derive(Default)]
-pub(crate) struct GeometryModules<O> {
+pub(crate) struct GeometryModules {
     shared_pager: Option<clusters::SharedPagePool>,
     cluster: Option<Arc<clusters::ClusterLod>>,
-    routes: Vec<SurfaceRoute<O>>,
+    routes: Vec<SurfaceRoute>,
     ordinary: Option<Box<OrdinaryDraw>>,
     providers: Vec<Arc<dyn Technique>>,
     pub modules: PipelineModules,
     modules_customized: bool,
-    pub layers: Contributors<O>,
+    pub layers: Contributors,
     pub scene_shaders: Vec<crate::rdg::Shader>,
 }
-impl<O: Default> GeometryModules<O> {
+
+impl GeometryModules {
     pub(crate) fn with_pager(shared_pager: Option<clusters::SharedPagePool>) -> Self {
         Self {
             shared_pager,
             ..Default::default()
         }
     }
+
+    /// Assemble core engine geometry & shadow modules (Cluster LOD + Regional VSM + aerial perspective)
+    /// directly from authored world components without any experiment host.
+    pub(crate) fn from_world_core(
+        world: &World,
+        pager: Option<clusters::SharedPagePool>,
+    ) -> Result<Self> {
+        let mut modules = Self::with_pager(pager);
+        let has_clusters = world.first_raw_component(clusters::SETTING).is_some()
+            || world.entities.values().any(|e| e.hierarchy.is_some());
+        if has_clusters && light_stack::enabled_in_world(world, "forest") {
+            modules.clustered()?;
+            if world
+                .first_raw_component(clusters::plant::PLANT_SETTING)
+                .is_some()
+            {
+                modules.install_effect(Arc::new(AerialPerspectiveEffect));
+            }
+        }
+        if let Some((_, raw)) =
+            world.first_raw_component(crate::render::lighting::shadows::REGIONAL_VSM)
+        {
+            let settings: crate::render::lighting::shadows::RegionalVsmSettings =
+                serde_json::from_value(raw.clone())?;
+            let casters =
+                crate::render::lighting::shadows::ShadowCasters::from_world(world, settings)?;
+            let shadow = crate::render::lighting::shadows::RegionalVsmShadowAlgorithm::new(casters);
+            modules.install_shadow(Arc::new(shadow));
+        }
+        Ok(modules)
+    }
+
     pub fn clustered(&mut self) -> Result<()> {
         if self.cluster.is_none() {
             let clusters = Arc::new(match &self.shared_pager {
@@ -48,10 +110,12 @@ impl<O: Default> GeometryModules<O> {
         }
         Ok(())
     }
-    pub fn route(&mut self, technique: Arc<dyn Technique>, route: SurfaceRoute<O>) {
+
+    pub fn route(&mut self, technique: Arc<dyn Technique>, route: SurfaceRoute) {
         self.providers.push(technique);
         self.routes.push(route);
     }
+
     pub fn ordinary(
         &mut self,
         technique: Arc<dyn Technique>,
@@ -65,33 +129,33 @@ impl<O: Default> GeometryModules<O> {
         self.ordinary = Some(draw);
         Ok(())
     }
-}
-#[derive(Clone, Copy, PartialOrd, Ord, PartialEq, Eq)]
-pub(crate) enum SceneStage {
-    Reflections,
-    Atmosphere,
-}
-type ScenePass<O> = Box<
-    dyn Fn(&mut FrameGraph, &Snapshot, crate::render::SceneLayers, &O) -> Result<()> + Send + Sync,
->;
-type DisplayPass = fn(&mut FrameGraph, &Snapshot, crate::render::DisplayLayers) -> Result<()>;
-type SupplementalGeometry =
-    dyn Fn(&mut FrameGraph, &mut DrawContext, &Snapshot) -> Result<()> + Send + Sync;
-#[derive(Default)]
-pub(crate) struct Contributors<O> {
-    pub(crate) skinned_shadow_views: Vec<crate::render::geometry::CasterCoverage>,
-    pub geometry: Vec<Box<SupplementalGeometry>>,
-    pub scene: Vec<(SceneStage, ScenePass<O>)>,
-    pub display: Vec<DisplayPass>,
-}
 
-pub(crate) struct RenderHooks {
-    pub color_revision: light_stack::ColorRevisionFn,
-    pub prepare_rays: fn(&mut FrameGraph, &Snapshot) -> Result<()>,
-    pub overlays: light_stack::OverlayFn,
-}
+    /// Register any pluggable [`ShadowAlgorithm`] (VSM, ray-traced, etc.) into this pipeline.
+    pub(crate) fn install_shadow(&mut self, shadow: Arc<dyn ShadowAlgorithm>) {
+        if let Some(coverage) = shadow.caster_coverage() {
+            self.layers.skinned_shadow_views.push(coverage);
+        }
+        self.modules.add_shadow(shadow);
+        self.modules_customized = true;
+    }
 
-impl<O: Default + 'static> GeometryModules<O> {
+    /// Register a staged [`EffectAlgorithm`] executed in deterministic [`EffectStage`] order.
+    pub(crate) fn install_effect(&mut self, effect: Arc<dyn EffectAlgorithm>) {
+        self.modules.add_effect(effect);
+        self.modules_customized = true;
+    }
+
+    pub(crate) fn install_skinned_vsm(
+        &mut self,
+        cfg: crate::render::lighting::shadows::VsmConfig,
+        height_range: Option<[f32; 2]>,
+    ) -> Result<()> {
+        let algo =
+            crate::render::lighting::shadows::SkinnedVsmShadowAlgorithm::new(cfg, height_range)?;
+        self.install_shadow(Arc::new(algo));
+        Ok(())
+    }
+
     pub(crate) fn finish(
         self,
         lights: Option<LightStack>,
@@ -103,15 +167,13 @@ impl<O: Default + 'static> GeometryModules<O> {
             ordinary,
             modules,
             modules_customized,
-            mut layers,
+            layers,
             mut providers,
             scene_shaders,
             shared_pager: _,
         } = self;
-        layers.scene.sort_by_key(|(stage, _)| *stage);
         let has_contributors = modules_customized
             || !layers.geometry.is_empty()
-            || !layers.scene.is_empty()
             || !layers.display.is_empty()
             || !modules.shadows.is_empty()
             || !modules.effects.is_empty()
@@ -144,17 +206,55 @@ impl<O: Default + 'static> GeometryModules<O> {
         }
     }
 }
-struct SceneRenderer<O> {
+
+/// Populate ray-shadow hints for core ReSTIR lighting from snapshot settings.
+pub(crate) fn prepare_core_ray_hints(g: &mut FrameGraph, s: &Snapshot) -> Result<()> {
+    if let Some(cfg) = s
+        .scene
+        .setting(light_stack::restir::SETTING)
+        .map(light_stack::restir::decode)
+        .transpose()?
+    {
+        let traversal =
+            cfg.selected_rays(s.ray_caps, s.scene.setting(clusters::plant::PLANT_SETTING))?;
+        g.accel.ray_shadow_hints = Some(crate::render::RayShadowHints {
+            indirect: cfg.indirect(),
+            scene_lights: cfg.scene_lights(s),
+            pipeline_rays: traversal == crate::render::accel::Traversal::Pipeline,
+        });
+    }
+    Ok(())
+}
+
+type DisplayPass = fn(&mut FrameGraph, &Snapshot, crate::render::DisplayLayers) -> Result<()>;
+type SupplementalGeometry =
+    dyn Fn(&mut FrameGraph, &mut DrawContext, &Snapshot) -> Result<()> + Send + Sync;
+
+#[derive(Default)]
+pub(crate) struct Contributors {
+    pub(crate) skinned_shadow_views: Vec<crate::render::geometry::CasterCoverage>,
+    pub geometry: Vec<Box<SupplementalGeometry>>,
+    pub display: Vec<DisplayPass>,
+}
+
+pub(crate) struct RenderHooks {
+    pub color_revision: light_stack::ColorRevisionFn,
+    pub prepare_rays: fn(&mut FrameGraph, &Snapshot) -> Result<()>,
+    pub overlays: light_stack::OverlayFn,
+}
+
+struct SceneRenderer {
     hooks: RenderHooks,
     shaders: Vec<crate::rdg::Shader>,
     cluster: Option<Arc<clusters::ClusterLod>>,
-    routes: Vec<SurfaceRoute<O>>,
+    routes: Vec<SurfaceRoute>,
     ordinary: Option<Box<OrdinaryDraw>>,
     modules: PipelineModules,
     lights: Option<LightStack>,
-    layers: Contributors<O>,
+    layers: Contributors,
 }
-impl<O: Default + 'static> Technique for SceneRenderer<O> {
+
+impl Technique for SceneRenderer {
     fn prewarm_shaders(&self, shaders: &mut Vec<crate::rdg::Shader>) {
         shaders.extend_from_slice(&self.shaders);
     }
@@ -219,7 +319,6 @@ impl<O: Default + 'static> Technique for SceneRenderer<O> {
             .map(|l| l.layers(s, &ordinary))
             .transpose()?
             .unwrap_or_default();
-        let outputs = std::cell::RefCell::new(O::default());
         super::build_modules_with_pipeline(
             s,
             &self.modules,
@@ -238,9 +337,8 @@ impl<O: Default + 'static> Technique for SceneRenderer<O> {
                     for draw in &self.layers.geometry {
                         draw(g, t, s)?;
                     }
-                    let mut outputs = outputs.borrow_mut();
                     for (route, instance) in custom {
-                        (route.draw)(g, t, s, instance, &mut outputs)?;
+                        (route.draw)(g, t, s, instance)?;
                     }
                     Ok(())
                 };
@@ -251,13 +349,7 @@ impl<O: Default + 'static> Technique for SceneRenderer<O> {
                 }
             },
             layers,
-            |g, inputs| {
-                let products = outputs.borrow();
-                for (_, draw) in &self.layers.scene {
-                    draw(g, s, inputs, &products)?;
-                }
-                Ok(())
-            },
+            |_, _| Ok(()),
             |g, inputs| {
                 for draw in &self.layers.display {
                     draw(g, s, inputs)?;
@@ -265,26 +357,5 @@ impl<O: Default + 'static> Technique for SceneRenderer<O> {
                 (self.hooks.overlays)(g, s, inputs.ids, inputs.color)
             },
         )
-    }
-}
-impl<O: 'static> GeometryModules<O> {
-    /// Register any pluggable [`ShadowAlgorithm`] (VSM, ray-traced, etc.) into this pipeline.
-    pub(crate) fn install_shadow(&mut self, shadow: Arc<dyn ShadowAlgorithm>) {
-        if let Some(coverage) = shadow.caster_coverage() {
-            self.layers.skinned_shadow_views.push(coverage);
-        }
-        self.modules.add_shadow(shadow);
-        self.modules_customized = true;
-    }
-
-    pub(crate) fn install_skinned_vsm(
-        &mut self,
-        cfg: crate::render::lighting::shadows::VsmConfig,
-        height_range: Option<[f32; 2]>,
-    ) -> Result<()> {
-        let algo =
-            crate::render::lighting::shadows::SkinnedVsmShadowAlgorithm::new(cfg, height_range)?;
-        self.install_shadow(Arc::new(algo));
-        Ok(())
     }
 }

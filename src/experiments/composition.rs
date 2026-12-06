@@ -1,12 +1,13 @@
 //! Assembly of independently configured raster geometry, lighting and overlays.
-use super::{assembly::LIGHT_REGISTRY, effects, restir};
+use super::{assembly::LIGHT_REGISTRY, restir};
 #[cfg(test)]
-use super::{cartoon, motion, vegetation};
+use super::{cartoon, effects, motion, vegetation};
+#[cfg(test)]
+use crate::render::FrameGraph;
 use crate::{
     engine::Engine,
-    render::FrameGraph,
     render::{
-        Camera, MaterialPrograms, Snapshot, Technique,
+        Camera, MaterialPrograms, Technique,
         lighting::{self as light_stack, LightStack},
         pipeline::composition::RenderHooks,
     },
@@ -49,14 +50,9 @@ pub(super) fn light_revision(scene: &crate::render::RenderScene, layer: &str) ->
 }
 
 pub(super) type Configured = (Arc<dyn Technique>, Camera);
-pub(super) use crate::render::pipeline::composition::{SceneStage, SurfaceRoute};
-pub(super) type GeometryModules =
-    crate::render::pipeline::composition::GeometryModules<GeometryOutputs>;
-/// Visibility produces these optional records before scene-color contributors run.
-#[derive(Default)]
-pub(super) struct GeometryOutputs {
-    pub rivers: Vec<effects::river::Reflector>,
-}
+pub(super) use crate::render::pipeline::composition::{
+    GeometryModules, SurfaceRoute, prepare_core_ray_hints as prepare_rays,
+};
 pub(super) fn assemble(
     world: &World,
     tasks: &rayon::ThreadPool,
@@ -93,24 +89,6 @@ pub(super) fn assemble(
         overlays: super::draw_visibility_overlays,
     };
     Ok((geometry.finish(lights, hooks), camera))
-}
-
-fn prepare_rays(g: &mut FrameGraph, s: &Snapshot) -> Result<()> {
-    if let Some(cfg) = s
-        .scene
-        .setting(restir::SETTING)
-        .map(restir::decode)
-        .transpose()?
-    {
-        let traversal =
-            cfg.selected_rays(s.ray_caps, s.scene.setting(super::vegetation::SETTING))?;
-        g.accel.ray_shadow_hints = Some(crate::render::RayShadowHints {
-            indirect: cfg.indirect(),
-            scene_lights: cfg.scene_lights(s),
-            pipeline_rays: traversal == crate::render::accel::Traversal::Pipeline,
-        });
-    }
-    Ok(())
 }
 pub fn command(engine: &mut Engine, arg: &str) -> Result<String> {
     let args: Vec<_> = arg.split_whitespace().collect();

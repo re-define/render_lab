@@ -92,8 +92,6 @@ impl SceneConfiguration {
         pager: Option<crate::render::clusters::SharedPagePool>,
     ) -> Result<Self> {
         let has = |key| world.first_raw_component(key).is_some();
-        let has_clusters = has(crate::render::clusters::SETTING)
-            || world.entities.values().any(|e| e.hierarchy.is_some());
         let active = MODULES.iter().filter(|m| has(m.key));
         for light in LIGHT_REGISTRY {
             if let Some(check) = light.validate_device
@@ -116,7 +114,7 @@ impl SceneConfiguration {
             movement: Default::default(),
             camera: None,
             camera_route: None,
-            visibility: composition::GeometryModules::with_pager(pager),
+            visibility: composition::GeometryModules::from_world_core(world, pager)?,
         };
         crate::engine::assembly::install_simulation(
             world,
@@ -124,19 +122,6 @@ impl SceneConfiguration {
             &mut a.movement,
             has(motion::silver::contact::SETTING),
         )?;
-        if has_clusters && composition::enabled(world, "forest") {
-            a.visibility.clustered()?;
-        }
-        if let Some((_, raw)) =
-            world.first_raw_component(crate::render::lighting::shadows::REGIONAL_VSM)
-        {
-            let settings: crate::render::lighting::shadows::RegionalVsmSettings =
-                serde_json::from_value(raw.clone())?;
-            let casters =
-                crate::render::lighting::shadows::ShadowCasters::from_world(world, settings)?;
-            let shadow = crate::render::lighting::shadows::RegionalVsmShadowAlgorithm::new(casters);
-            a.visibility.install_shadow(Arc::new(shadow));
-        }
         for m in active {
             (m.install)(world, &mut a)?;
         }

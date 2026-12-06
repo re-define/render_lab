@@ -1,6 +1,39 @@
 //! Procedural water and river surface experiments sharing the engine's visibility and material passes.
 use crate::experiments::assembly::Registration as SceneModule;
 use crate::render::material_code;
+struct RiverReflectorsSlot;
+impl crate::render::pipeline::BlackboardSlot for RiverReflectorsSlot {
+    type Value = Vec<river::Reflector>;
+    const NAME: &'static str = "effects.river_reflectors";
+}
+
+struct RiverReflectionsEffect;
+impl crate::render::pipeline::RenderAlgorithm for RiverReflectionsEffect {
+    fn meta(&self) -> crate::render::pipeline::AlgorithmMeta {
+        crate::render::pipeline::AlgorithmMeta {
+            id: "effect.river_reflections",
+            label: "River Reflections",
+            module: crate::render::pipeline::RenderModuleKind::Effect,
+        }
+    }
+}
+impl crate::render::pipeline::EffectAlgorithm for RiverReflectionsEffect {
+    fn stage(&self) -> crate::render::pipeline::EffectStage {
+        crate::render::pipeline::EffectStage::Reflections
+    }
+    fn execute(
+        &self,
+        g: &mut FrameGraph,
+        s: &crate::render::Snapshot,
+        view: crate::render::SceneLayers,
+    ) -> Result<()> {
+        if let Some(rivers) = g.blackboard.get::<RiverReflectorsSlot>().cloned() {
+            river::reflections(g, s, view, &rivers);
+        }
+        Ok(())
+    }
+}
+
 pub(super) const MODULE: SceneModule = SceneModule {
     root_writers: &[],
     key: SETTING,
@@ -18,21 +51,18 @@ pub(super) const MODULE: SceneModule = SceneModule {
                 super::composition::SurfaceRoute {
                     name: "Surface effects",
                     owns: Effects::owns,
-                    draw: |g, targets, s, instance, outputs| {
+                    draw: |g, targets, s, instance| {
                         if let Some(reflector) = Effects::draw(g, targets, s, instance)? {
-                            outputs.rivers.push(reflector);
+                            g.blackboard
+                                .get_mut_or_default::<RiverReflectorsSlot>()
+                                .push(reflector);
                         }
                         Ok(())
                     },
                 },
             );
-            a.visibility.layers.scene.push((
-                super::composition::SceneStage::Reflections,
-                Box::new(|g, s, view, products| {
-                    river::reflections(g, s, view, &products.rivers);
-                    Ok(())
-                }),
-            ));
+            a.visibility
+                .install_effect(Arc::new(RiverReflectionsEffect));
         }
         Ok(())
     },
