@@ -478,7 +478,7 @@ impl Backend {
         let graph = &plan.graph;
         let slot = &mut self.slots[index];
         let requirements = resource_requirements(g, plan)?;
-        slot.prepare_layout(g, graph, &plan.image_usage, index)?;
+        slot.prepare_layout(g, plan, index)?;
         self.paged_assets
             .retain(|_, entry| entry.strong_count() > 0);
         self.resident
@@ -546,13 +546,10 @@ impl Backend {
             }
             let resource = Resource(i);
             let meta = &graph.resource_meta[i];
-            let storage_slot = slot.storage_slots[i] as usize;
+            let desc_slot = slot.descriptor_slots[i];
+            let storage_slot = slot.storage_slots[i];
             if plan.unused.contains(&resource) {
                 slot.resources[i] = Physical::Vacant;
-                slot.heap.slots[i] = None;
-                if storage_slot != i {
-                    slot.heap.slots[storage_slot] = None;
-                }
                 continue;
             }
             let tag = Purpose {
@@ -611,7 +608,9 @@ impl Backend {
                                     err.to_string(),
                                 ));
                                 slot.resources[i] = Physical::Vacant;
-                                slot.heap.slots[i] = None;
+                                if desc_slot != u32::MAX {
+                                    slot.heap.slots[desc_slot as usize] = None;
+                                }
                                 continue;
                             }
                             Err(err) => return Err(err),
@@ -628,15 +627,22 @@ impl Backend {
                     bytes <= range.size,
                     "stream binding exceeds its physical page"
                 );
-                slot.heap
-                    .write_address_range(i, range.buffer.address + range.offset, bytes);
+                if desc_slot != u32::MAX {
+                    slot.heap.write_address_range(
+                        desc_slot as usize,
+                        range.buffer.address + range.offset,
+                        bytes,
+                    );
+                }
                 slot.resources[i] = Physical::Range(range.clone());
                 continue;
             } else if let Some((source, ticket)) = plan.residency.upload_sources.get(&resource) {
                 let lease = &ticket.lease;
                 if lease.failed() {
                     slot.resources[i] = Physical::Vacant;
-                    slot.heap.slots[i] = None;
+                    if desc_slot != u32::MAX {
+                        slot.heap.slots[desc_slot as usize] = None;
+                    }
                     continue;
                 }
                 match source {
@@ -649,16 +655,20 @@ impl Backend {
                                 Physical::Vacant
                             }
                         };
-                        slot.heap.slots[i] = None;
+                        if desc_slot != u32::MAX {
+                            slot.heap.slots[desc_slot as usize] = None;
+                        }
                         continue;
                     }
                     crate::streaming::Upload::Host(data) => {
                         let range = self.staging.upload(g, data)?;
-                        slot.heap.write_address_range(
-                            i,
-                            range.buffer.address + range.offset,
-                            range.size,
-                        );
+                        if desc_slot != u32::MAX {
+                            slot.heap.write_address_range(
+                                desc_slot as usize,
+                                range.buffer.address + range.offset,
+                                range.size,
+                            );
+                        }
                         slot.resources[i] = Physical::Range(range);
                         continue;
                     }
@@ -693,11 +703,13 @@ impl Backend {
                 if let Some(header) = initial {
                     uploads.dynamic += header.len() as u64;
                 }
-                slot.heap.write_address_range(
-                    i,
-                    range.buffer.address + range.offset,
-                    *bytes as u64,
-                );
+                if desc_slot != u32::MAX {
+                    slot.heap.write_address_range(
+                        desc_slot as usize,
+                        range.buffer.address + range.offset,
+                        *bytes as u64,
+                    );
+                }
                 slot.resources[i] = Physical::Range(range.clone());
                 continue;
             }
@@ -894,7 +906,15 @@ impl Backend {
                     Storage::Buffer { bytes, .. } => *bytes as u64,
                     _ => buffer.size,
                 };
-                write_buffer_binding(&mut timing, &mut slot.heap, i, &buffer, bound);
+                if desc_slot != u32::MAX {
+                    write_buffer_binding(
+                        &mut timing,
+                        &mut slot.heap,
+                        desc_slot as usize,
+                        &buffer,
+                        bound,
+                    );
+                }
                 release_and_bind(
                     &mut timing,
                     &mut slot.resources[i],
@@ -906,7 +926,9 @@ impl Backend {
                 && let Some(sources) = requirements[i].blas_sources
             {
                 slot.resources[i] = self.static_blas.bind(g, *shape, sources, tag)?;
-                slot.heap.slots[i] = None;
+                if desc_slot != u32::MAX {
+                    slot.heap.slots[desc_slot as usize] = None;
+                }
                 continue;
             }
             let physical = PhysicalRequest {
@@ -919,9 +941,11 @@ impl Backend {
                 arenas: &frame_arenas,
             };
             if !physical.matches(&slot.resources[i], &mut timing) {
-                slot.heap.slots[i] = None;
-                if storage_slot != i {
-                    slot.heap.slots[storage_slot] = None;
+                if desc_slot != u32::MAX {
+                    slot.heap.slots[desc_slot as usize] = None;
+                }
+                if storage_slot != u32::MAX {
+                    slot.heap.slots[storage_slot as usize] = None;
                 }
                 // Destroy any prior aliased VkImage before creating a replacement on the arena.
                 release_and_bind(&mut timing, &mut slot.resources[i], Physical::Vacant);
@@ -946,14 +970,22 @@ impl Backend {
                     unreachable!()
                 };
                 b.use_bytes(*bytes as u64);
-                write_buffer_binding(&mut timing, &mut slot.heap, i, b, *bytes as u64);
+                if desc_slot != u32::MAX {
+                    write_buffer_binding(
+                        &mut timing,
+                        &mut slot.heap,
+                        desc_slot as usize,
+                        b,
+                        *bytes as u64,
+                    );
+                }
             }
             if let Physical::Image(image, ..) = &slot.resources[i] {
-                if plan.image_usage[i].descriptor_sampled {
-                    slot.heap.write_image(i, image, false);
+                if desc_slot != u32::MAX && plan.image_usage[i].descriptor_sampled {
+                    slot.heap.write_image(desc_slot as usize, image, false);
                 }
-                if plan.image_usage[i].descriptor_storage {
-                    slot.heap.write_image(storage_slot, image, true);
+                if storage_slot != u32::MAX && plan.image_usage[i].descriptor_storage {
+                    slot.heap.write_image(storage_slot as usize, image, true);
                 }
             }
         }
@@ -992,6 +1024,11 @@ impl Backend {
         let slot = &mut self.slots[index];
         let graph = &plan.graph;
         let g = &self.gpu;
+        let mut blas_scratch_cursor = 0u64;
+        let mut tlas_scratch_peak = 0u64;
+        let mut max_align = 1u64;
+        let mut blas_offsets: Vec<(usize, u64)> = Vec::new();
+        let mut tlas_targets: Vec<usize> = Vec::new();
         for step in &plan.steps {
             let p = &graph.passes[step.index];
             match p.op {
@@ -1004,6 +1041,13 @@ impl Backend {
                                     .flatten(),
                                 resident_source(plan, b.topology),
                             );
+                            if blas.needs_build {
+                                let align = blas.scratch_alignment.max(1);
+                                max_align = max_align.max(align);
+                                let off = blas_scratch_cursor.next_multiple_of(align);
+                                blas_offsets.push((b.output.0, off));
+                                blas_scratch_cursor = off + blas.scratch_size;
+                            }
                         }
                     }
                 }
@@ -1034,6 +1078,12 @@ impl Backend {
                         unreachable!()
                     };
                     tlas.prepare_tlas(records, rebuild)?;
+                    if tlas.needs_build {
+                        let align = tlas.scratch_alignment.max(1);
+                        max_align = max_align.max(align);
+                        tlas_scratch_peak = tlas_scratch_peak.max(tlas.scratch_size);
+                        tlas_targets.push(output.0);
+                    }
                 }
                 _ => (),
             }
@@ -1049,7 +1099,7 @@ impl Backend {
                         && d.push.len() % 4 == 0,
                     "invalid push data size"
                 );
-                let key = (d.shader, d.bindings.len());
+                let key = pipeline::pass_pipeline_key(graph, p).unwrap();
                 if let std::collections::hash_map::Entry::Vacant(e) = self.pipes.entry(key) {
                     e.insert(
                         self.pipelines
@@ -1066,6 +1116,40 @@ impl Backend {
                         .all(|(&n, limit)| n <= limit),
                     "dispatch exceeds device limits"
                 );
+            }
+        }
+        slot.as_scratch_addrs.clear();
+        let peak_scratch = blas_scratch_cursor.max(tlas_scratch_peak);
+        if peak_scratch > 0 {
+            let required = peak_scratch + max_align - 1;
+            let grow = slot.as_scratch.as_ref().is_none_or(|b| b.size < required);
+            if grow {
+                let cap = required
+                    .checked_next_power_of_two()
+                    .unwrap_or(required)
+                    .max(64 << 10);
+                slot.as_scratch = Some(Buffer::device(
+                    g,
+                    cap,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                    Purpose {
+                        slot: Some(index),
+                        ..Class::BuildScratch.named("Pooled AS build scratch")
+                    },
+                )?);
+            }
+            let base = slot
+                .as_scratch
+                .as_ref()
+                .unwrap()
+                .address
+                .next_multiple_of(max_align);
+            for (res_idx, offset) in blas_offsets {
+                slot.as_scratch_addrs.insert(res_idx, base + offset);
+            }
+            for res_idx in tlas_targets {
+                // TLAS builds always depend on all BLAS builds completing first, so they reuse offset 0.
+                slot.as_scratch_addrs.insert(res_idx, base);
             }
         }
         Ok(())

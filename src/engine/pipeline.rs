@@ -3,7 +3,7 @@ use super::{FrameResult, FrameTarget, Input};
 use crate::{
     rdg::ViewId,
     render::{FramePlan, post},
-    rhi::{Backend, Frame, ManagedMemory, RayCapabilities},
+    rhi::{Backend, Frame, ManagedMemory, NullRhiBackend, RayCapabilities, RhiBackend},
 };
 use anyhow::{Result, anyhow};
 use rayon::ThreadPool;
@@ -132,6 +132,21 @@ impl Pipeline {
         pool: &Arc<ThreadPool>,
         settings: super::EngineSettings,
     ) -> Result<(Self, DeviceInfo)> {
+        Self::start_with_factory(pool, settings, Backend::open)
+    }
+
+    pub(super) fn start_headless(
+        pool: &Arc<ThreadPool>,
+        settings: super::EngineSettings,
+    ) -> Result<(Self, DeviceInfo)> {
+        Self::start_with_factory(pool, settings, || Ok(NullRhiBackend::new()))
+    }
+
+    fn start_with_factory<B: RhiBackend + 'static>(
+        pool: &Arc<ThreadPool>,
+        settings: super::EngineSettings,
+        open: impl FnOnce() -> Result<B> + Send + 'static,
+    ) -> Result<(Self, DeviceInfo)> {
         let (input, scenes) = mpsc::sync_channel(1);
         let (out, plans) = mpsc::sync_channel(1);
         let (ready, startup) = mpsc::sync_channel(1);
@@ -144,7 +159,7 @@ impl Pipeline {
             let shared = shared.clone();
             thread::Builder::new()
                 .name("lab-rhi".into())
-                .spawn(move || run_rhi(plans, ready, &shared, settings))?
+                .spawn(move || run_rhi(plans, ready, &shared, settings, open))?
         };
         let mut pipeline = Self {
             admission: Default::default(),
@@ -196,13 +211,14 @@ impl Drop for Pipeline {
     }
 }
 
-fn run_rhi(
+fn run_rhi<B: RhiBackend>(
     plans: Receiver<Submission>,
     ready: SyncSender<Result<DeviceInfo, String>>,
     shared: &Shared,
     settings: super::EngineSettings,
+    open: impl FnOnce() -> Result<B>,
 ) {
-    let mut backend = match Backend::open() {
+    let mut backend = match open() {
         Ok(b) => b,
         Err(e) => {
             let _ = ready.send(Err(format!("{e:#}")));
@@ -211,7 +227,7 @@ fn run_rhi(
     };
     if ready
         .send(Ok(DeviceInfo {
-            pipelines: backend.pipelines.clone(),
+            pipelines: backend.pipelines(),
             dlss_unavailable: backend.dlss_unavailable(),
             stream_adapter: backend.stream_adapter(),
             buffer_atomic64: backend.buffer_atomic64(),
@@ -269,7 +285,7 @@ fn run_rhi(
                 }
                 let result = match target {
                     FrameTarget::Window { handle, .. } => {
-                        backend.enqueue(plan, &shared.pool, handle)
+                        backend.enqueue(plan, &shared.pool, Some(handle))
                     }
                     FrameTarget::GpuOnly => backend.enqueue(plan, &shared.pool, None),
                     FrameTarget::Readback => backend.execute(plan, &shared.pool).map(Some),

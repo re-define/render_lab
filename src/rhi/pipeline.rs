@@ -1,9 +1,31 @@
 use super::*;
-use device::{COLOR, DEPTH, Gpu};
+use device::Gpu;
 use std::sync::{Mutex, OnceLock, RwLock};
 use vulkanalia::vk::KhrRayTracingPipelineExtensionDeviceCommands;
 
-type Variant = (Shader, usize);
+/// Full pipeline cache key: shader binary identity, heap binding count, and (for graphics
+/// passes) declarative attachment formats, rasterization, depth, and blending state.
+pub(super) type PipelineKey = (Shader, usize, Option<GraphicsPipelineDesc>);
+
+/// Resolve the effective [`GraphicsPipelineDesc`] for a pass (`Some` for `Op::Draw`, `None` otherwise).
+pub(super) fn pass_pipeline_key(graph: &Graph, pass: &Pass) -> Option<PipelineKey> {
+    let program = pass.op.program()?;
+    let gfx = match &pass.op {
+        Op::Draw { color, depth, .. } => {
+            let desc = pass.pipeline_desc.unwrap_or_else(|| GraphicsPipelineDesc {
+                color_format: graph
+                    .image_desc(*color)
+                    .map_or(ImageFormat::Visibility, |d| d.format),
+                depth_format: graph.image_desc(*depth).map(|d| d.format),
+                ..Default::default()
+            });
+            Some(desc)
+        }
+        _ => None,
+    };
+    Some((program.shader, program.bindings.len(), gfx))
+}
+
 #[derive(Default)]
 struct PipelineSlot {
     value: OnceLock<Arc<Pipeline>>,
@@ -11,20 +33,30 @@ struct PipelineSlot {
 }
 
 /// Device-local pipelines may be created while the RHI retires or records a previous frame.
-pub(crate) struct PipelineLibrary {
-    gpu: Arc<Gpu>,
+pub struct PipelineLibrary {
+    gpu: Option<Arc<Gpu>>,
     stride: u32,
-    slots: RwLock<HashMap<Variant, Arc<PipelineSlot>>>,
+    slots: RwLock<HashMap<PipelineKey, Arc<PipelineSlot>>>,
 }
 impl PipelineLibrary {
     pub(super) fn new(gpu: Arc<Gpu>, stride: u32) -> Self {
         Self {
-            gpu,
+            gpu: Some(gpu),
             stride,
             slots: RwLock::default(),
         }
     }
-    pub(super) fn get(&self, key: Variant) -> Option<Arc<Pipeline>> {
+
+    /// Headless no-op library used by [`super::NullRhiBackend`]; never touches Vulkan.
+    pub(crate) fn noop() -> Self {
+        Self {
+            gpu: None,
+            stride: 0,
+            slots: RwLock::default(),
+        }
+    }
+
+    pub(super) fn get(&self, key: PipelineKey) -> Option<Arc<Pipeline>> {
         let slots = self.slots.read().unwrap();
         slots
             .get(&key)
@@ -32,47 +64,56 @@ impl PipelineLibrary {
             .or_else(|| {
                 let reflected = key.0.reflected_binding_count().ok()?;
                 (reflected <= key.1)
-                    .then(|| slots.get(&(key.0, reflected))?.value.get().cloned())
+                    .then(|| slots.get(&(key.0, reflected, key.2))?.value.get().cloned())
                     .flatten()
             })
     }
-    fn is_warm(slots: &HashMap<Variant, Arc<PipelineSlot>>, key: Variant) -> bool {
+    fn is_warm(slots: &HashMap<PipelineKey, Arc<PipelineSlot>>, key: PipelineKey) -> bool {
         slots.get(&key).is_some_and(|s| s.value.get().is_some())
             || key.0.reflected_binding_count().ok().is_some_and(|r| {
                 r <= key.1
                     && slots
-                        .get(&(key.0, r))
+                        .get(&(key.0, r, key.2))
                         .is_some_and(|s| s.value.get().is_some())
             })
     }
-    pub(crate) fn warm_shaders(
+    pub fn warm_shaders(
         &self,
         shaders: &[Shader],
         pool: &rayon::ThreadPool,
     ) -> Result<PipelineWarmup> {
+        let Some(gpu) = &self.gpu else {
+            return Ok(Default::default());
+        };
         let variants = shaders
             .iter()
             .copied()
             .filter(|shader| match shader {
-                Shader::RayTracing(..) => self.gpu.ray_caps.pipeline,
+                Shader::RayTracing(..) => gpu.ray_caps.pipeline,
                 Shader::ClusterShadows(..) | Shader::ClusterRays(..) => {
-                    self.gpu.ray_caps.pipeline && self.gpu.ray_caps.clusters
+                    gpu.ray_caps.pipeline && gpu.ray_caps.clusters
                 }
                 Shader::Compute(..)
                 | Shader::Mesh(..)
                 | Shader::VertexFragment(..)
                 | Shader::TaskMesh(..) => true,
             })
-            .map(|shader| Ok((shader, shader.reflected_binding_count()?)))
+            .map(|shader| {
+                let gfx = shader.is_graphics().then(GraphicsPipelineDesc::default);
+                Ok((shader, shader.reflected_binding_count()?, gfx))
+            })
             .collect::<Result<Vec<_>>>()?;
         self.warm(variants.into_iter(), pool)
     }
-    pub(crate) fn warm_plan(
+    pub fn warm_plan(
         &self,
         plan: &FrameSubmission,
         pool: &rayon::ThreadPool,
     ) -> Result<PipelineWarmup> {
-        if !self.gpu.ray_caps.inline {
+        let Some(gpu) = &self.gpu else {
+            return Ok(Default::default());
+        };
+        if !gpu.ray_caps.inline {
             ensure!(
                 !plan
                     .graph()
@@ -82,19 +123,21 @@ impl PipelineLibrary {
                 "compute ray queries require VK_KHR_ray_query"
             );
         }
-        let variants = plan
-            .graph()
+        let graph = plan.graph();
+        let variants = graph
             .passes
             .iter()
-            .filter_map(|p| p.op.program())
-            .map(|d| (d.shader, d.bindings.len()));
+            .filter_map(|p| pass_pipeline_key(graph, p));
         self.warm(variants, pool)
     }
     fn warm(
         &self,
-        variants: impl Iterator<Item = Variant>,
+        variants: impl Iterator<Item = PipelineKey>,
         pool: &rayon::ThreadPool,
     ) -> Result<PipelineWarmup> {
+        let Some(gpu) = &self.gpu else {
+            return Ok(Default::default());
+        };
         let missing: std::collections::HashSet<_> = {
             let slots = self.slots.read().unwrap();
             variants
@@ -114,12 +157,12 @@ impl PipelineLibrary {
         let started = Instant::now();
         let created = pool.install(|| {
             jobs.into_par_iter()
-                .map(|((shader, count), slot)| {
+                .map(|((shader, count, gfx), slot)| {
                     let _guard = slot.init.lock().unwrap();
                     if slot.value.get().is_some() {
                         return Ok::<_, anyhow::Error>(0);
                     }
-                    let pipe = Pipeline::new(&self.gpu, shader, count, self.stride)?;
+                    let pipe = Pipeline::new(gpu, shader, count, gfx, self.stride)?;
                     slot.value.get_or_init(|| Arc::new(pipe));
                     Ok(1)
                 })
@@ -144,7 +187,13 @@ impl Drop for Pipeline {
     }
 }
 impl Pipeline {
-    pub fn new(g: &Arc<Gpu>, shader: Shader, binding_count: usize, stride: u32) -> Result<Self> {
+    pub fn new(
+        g: &Arc<Gpu>,
+        shader: Shader,
+        binding_count: usize,
+        graphics_desc: Option<GraphicsPipelineDesc>,
+        stride: u32,
+    ) -> Result<Self> {
         ensure!(
             binding_count <= g.heap.max_push_data_size as usize / 4,
             "too many descriptor bindings"
@@ -258,29 +307,74 @@ impl Pipeline {
                     pipe
                 }
                 Shader::Mesh(..) | Shader::VertexFragment(..) | Shader::TaskMesh(..) => {
+                    let desc = graphics_desc.unwrap_or_default();
+                    let polygon_mode = match desc.polygon_mode {
+                        PolygonMode::Fill => vk::PolygonMode::FILL,
+                        PolygonMode::Line => vk::PolygonMode::LINE,
+                    };
+                    let cull_mode = match desc.cull_mode {
+                        CullMode::None => vk::CullModeFlags::NONE,
+                        CullMode::Front => vk::CullModeFlags::FRONT,
+                        CullMode::Back => vk::CullModeFlags::BACK,
+                    };
+                    let depth_compare_op = match desc.depth_compare {
+                        CompareOp::Never => vk::CompareOp::NEVER,
+                        CompareOp::Less => vk::CompareOp::LESS,
+                        CompareOp::Equal => vk::CompareOp::EQUAL,
+                        CompareOp::LessOrEqual => vk::CompareOp::LESS_OR_EQUAL,
+                        CompareOp::Greater => vk::CompareOp::GREATER,
+                        CompareOp::NotEqual => vk::CompareOp::NOT_EQUAL,
+                        CompareOp::GreaterOrEqual => vk::CompareOp::GREATER_OR_EQUAL,
+                        CompareOp::Always => vk::CompareOp::ALWAYS,
+                    };
                     let viewport = vk::PipelineViewportStateCreateInfo::builder()
                         .viewport_count(1)
                         .scissor_count(1);
                     let raster = vk::PipelineRasterizationStateCreateInfo::builder()
-                        .polygon_mode(vk::PolygonMode::FILL)
+                        .polygon_mode(polygon_mode)
+                        .cull_mode(cull_mode)
+                        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
                         .line_width(1.);
                     let ms = vk::PipelineMultisampleStateCreateInfo::builder()
                         .rasterization_samples(vk::SampleCountFlags::_1);
                     let depth = vk::PipelineDepthStencilStateCreateInfo::builder()
-                        .depth_test_enable(true)
-                        .depth_write_enable(true)
-                        .depth_compare_op(vk::CompareOp::GREATER_OR_EQUAL);
-                    let attachment = vk::PipelineColorBlendAttachmentState::builder()
-                        .color_write_mask(vk::ColorComponentFlags::all());
+                        .depth_test_enable(desc.depth_test)
+                        .depth_write_enable(desc.depth_write)
+                        .depth_compare_op(depth_compare_op);
+                    let attachment = match desc.blend_mode {
+                        BlendMode::Opaque => vk::PipelineColorBlendAttachmentState::builder()
+                            .color_write_mask(vk::ColorComponentFlags::all()),
+                        BlendMode::AlphaBlend => vk::PipelineColorBlendAttachmentState::builder()
+                            .blend_enable(true)
+                            .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+                            .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                            .color_blend_op(vk::BlendOp::ADD)
+                            .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                            .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+                            .alpha_blend_op(vk::BlendOp::ADD)
+                            .color_write_mask(vk::ColorComponentFlags::all()),
+                        BlendMode::Additive => vk::PipelineColorBlendAttachmentState::builder()
+                            .blend_enable(true)
+                            .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+                            .dst_color_blend_factor(vk::BlendFactor::ONE)
+                            .color_blend_op(vk::BlendOp::ADD)
+                            .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                            .dst_alpha_blend_factor(vk::BlendFactor::ONE)
+                            .alpha_blend_op(vk::BlendOp::ADD)
+                            .color_write_mask(vk::ColorComponentFlags::all()),
+                    };
                     let attachments = [attachment.build()];
                     let blend =
                         vk::PipelineColorBlendStateCreateInfo::builder().attachments(&attachments);
                     let dynamic = vk::PipelineDynamicStateCreateInfo::builder()
                         .dynamic_states(&[vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR]);
-                    let colors = [COLOR];
+                    let colors = [Image::format_aspect(desc.color_format).0];
+                    let depth_format = desc
+                        .depth_format
+                        .map_or(vk::Format::UNDEFINED, |f| Image::format_aspect(f).0);
                     let mut rendering = vk::PipelineRenderingCreateInfo::builder()
                         .color_attachment_formats(&colors)
-                        .depth_attachment_format(DEPTH);
+                        .depth_attachment_format(depth_format);
                     let vertex_input = vk::PipelineVertexInputStateCreateInfo::builder();
                     let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::builder()
                         .topology(vk::PrimitiveTopology::TRIANGLE_LIST);

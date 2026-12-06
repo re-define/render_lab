@@ -39,8 +39,12 @@ pub(super) struct Acceleration {
     pub shape: AccelerationShape,
     flags: vk::BuildAccelerationStructureFlagsKHR,
     backing: Buffer,
+    /// Dedicated one-shot scratch buffer used only for static BLASes (released on first retirement).
+    /// Dynamic BLAS/TLAS builds share a pooled per-`FrameSlot` scratch buffer instead.
     scratch: Option<Buffer>,
-    scratch_address: u64,
+    pub scratch_address: u64,
+    pub scratch_size: u64,
+    pub scratch_alignment: u64,
     instance: Option<Buffer>,
     source: Option<BuildSource>,
     pub needs_build: bool,
@@ -90,6 +94,7 @@ impl StaticCache {
             g,
             shape,
             vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE,
+            true,
             Purpose { slot: None, ..tag },
         )?;
         let scratch = acceleration.scratch.take();
@@ -167,13 +172,14 @@ impl Acceleration {
             vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE
                 | vk::BuildAccelerationStructureFlagsKHR::ALLOW_UPDATE
         };
-        Self::new_with_flags(gpu, shape, flags, tag)
+        Self::new_with_flags(gpu, shape, flags, false, tag)
     }
 
     pub fn new_with_flags(
         gpu: &Arc<Gpu>,
         shape: AccelerationShape,
         flags: vk::BuildAccelerationStructureFlagsKHR,
+        own_scratch: bool,
         tag: Purpose<'_>,
     ) -> Result<Self> {
         unsafe {
@@ -219,17 +225,26 @@ impl Acceleration {
                 },
             )?;
             let alignment =
-                u64::from(properties.min_acceleration_structure_scratch_offset_alignment);
-            let scratch = Buffer::device(
-                gpu,
-                (sizes.build_scratch_size.max(sizes.update_scratch_size) + alignment - 1).max(16),
-                vk::BufferUsageFlags::STORAGE_BUFFER,
-                Purpose {
-                    class: Class::BuildScratch,
-                    ..tag
-                },
-            )?;
-            let scratch_address = scratch.address.next_multiple_of(alignment);
+                u64::from(properties.min_acceleration_structure_scratch_offset_alignment).max(1);
+            let scratch_size = sizes
+                .build_scratch_size
+                .max(sizes.update_scratch_size)
+                .max(16);
+            let (scratch, scratch_address) = if own_scratch {
+                let buf = Buffer::device(
+                    gpu,
+                    scratch_size + alignment - 1,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                    Purpose {
+                        class: Class::BuildScratch,
+                        ..tag
+                    },
+                )?;
+                let addr = buf.address.next_multiple_of(alignment);
+                (Some(buf), addr)
+            } else {
+                (None, 0)
+            };
             let instance = if matches!(shape, AccelerationShape::Instances { .. }) {
                 Some(Buffer::new(
                     gpu,
@@ -263,8 +278,10 @@ impl Acceleration {
                 flags,
                 update: false,
                 backing,
-                scratch: Some(scratch),
+                scratch,
                 scratch_address,
+                scratch_size,
+                scratch_alignment: alignment,
                 instance,
                 source: None,
                 needs_build: true,
@@ -314,16 +331,16 @@ impl Acceleration {
         self.instance.as_ref().unwrap().address.next_multiple_of(16)
     }
 
-    pub unsafe fn record(gpu: &Gpu, cmd: vk::CommandBuffer, batch: &[(&Self, u64, u64)]) {
+    pub unsafe fn record(gpu: &Gpu, cmd: vk::CommandBuffer, batch: &[(&Self, u64, u64, u64)]) {
         for chunk in batch.chunks(256) {
             let geometries: Vec<[vk::AccelerationStructureGeometryKHR; 1]> = chunk
                 .iter()
-                .map(|&(acc, v_addr, i_addr)| [geometry(acc.shape, v_addr, i_addr)])
+                .map(|&(acc, v_addr, i_addr, _)| [geometry(acc.shape, v_addr, i_addr)])
                 .collect();
             let infos: Vec<vk::AccelerationStructureBuildGeometryInfoKHR> = chunk
                 .iter()
                 .zip(&geometries)
-                .map(|(&(acc, _, _), geom)| {
+                .map(|(&(acc, _, _, scratch_addr), geom)| {
                     vk::AccelerationStructureBuildGeometryInfoKHR::builder()
                         .type_(level(acc.shape))
                         .flags(acc.flags)
@@ -340,14 +357,14 @@ impl Acceleration {
                         .dst_acceleration_structure(acc.raw)
                         .geometries(geom)
                         .scratch_data(vk::DeviceOrHostAddressKHR {
-                            device_address: acc.scratch_address,
+                            device_address: scratch_addr,
                         })
                         .build()
                 })
                 .collect();
             let ranges: Vec<[vk::AccelerationStructureBuildRangeInfoKHR; 1]> = chunk
                 .iter()
-                .map(|&(acc, _, _)| {
+                .map(|&(acc, _, _, _)| {
                     [vk::AccelerationStructureBuildRangeInfoKHR {
                         primitive_count: acc.shape.count(),
                         ..Default::default()

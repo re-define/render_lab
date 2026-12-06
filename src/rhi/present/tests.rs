@@ -119,7 +119,7 @@ fn presents_and_resizes_with_optional_frame_capture() -> Result<()> {
             "Read diagnostic after selecting output",
             crate::rdg::Op::HostRead(diagnostic),
         );
-        let frame = gpu.execute_to(graph.compile()?, &pool, Some(owner.0))?;
+        let frame = gpu.execute_to(graph.compile()?, &pool, Some(WindowHandle::win32(owner.0)))?;
         let target = gpu.slots[0].resources[output.0].buffer();
         assert_eq!(target.prefer_host_cached, capture);
         assert!(
@@ -201,7 +201,10 @@ fn presents_and_resizes_with_optional_frame_capture() -> Result<()> {
         taa_seq.assign(taa_settings, &tech, &mut snapshot);
         let mut graph = tech.build(&snapshot)?;
         graph.present()?;
-        assert!(gpu.enqueue(graph.compile()?, &pool, owner.0)?.is_none());
+        assert!(
+            gpu.enqueue(graph.compile()?, &pool, WindowHandle::win32(owner.0))?
+                .is_none()
+        );
     }
     // Frame slots may occupy the same committed heap. Their writable ranges must be disjoint.
     let scratch = |slot: usize| {
@@ -270,7 +273,10 @@ fn presents_and_resizes_with_optional_frame_capture() -> Result<()> {
             }
             let output = g.present()?;
             g.pass("Capture static BLAS sharing", Op::HostRead(output));
-            assert!(gpu.enqueue(g.compile()?, &pool, owner.0)?.is_none());
+            assert!(
+                gpu.enqueue(g.compile()?, &pool, WindowHandle::win32(owner.0))?
+                    .is_none()
+            );
         }
         let first = gpu.retire_next().unwrap()?;
         let second = gpu.retire_next().unwrap()?;
@@ -357,7 +363,11 @@ fn scratch_slots_reorder_drop_grow_and_shrink_across_in_flight_frames() -> Resul
             );
             graph.set_output(output);
             graph.present()?;
-            assert!(backend.enqueue(graph.compile()?, &pool, owner.0)?.is_none());
+            assert!(
+                backend
+                    .enqueue(graph.compile()?, &pool, WindowHandle::win32(owner.0))?
+                    .is_none()
+            );
             let submission = backend.pending.back().unwrap();
             let index = submission.slot;
             let memory = &submission.managed;
@@ -465,7 +475,7 @@ fn texture_asset_versions_isolate_in_flight_texels_and_reuse_retired_allocations
         g.set_output(output);
         g.present()?;
         g.pass("Capture texels for this submission", Op::HostRead(output));
-        let completed = gpu.enqueue(g.compile()?, &pool, window.0)?;
+        let completed = gpu.enqueue(g.compile()?, &pool, WindowHandle::win32(window.0))?;
         let slot = gpu.pending.back().unwrap().slot;
         Ok((
             completed,
@@ -546,14 +556,18 @@ fn preserve_pending_capture_on_budget_failure(hwnd: isize, pool: &rayon::ThreadP
         .total();
     let budget = initial + (64 << 20);
     backend.set_device_local_budget(Some(budget))?;
-    let reference = backend.execute_to(plan(original)?, pool, Some(hwnd))?;
+    let reference = backend.execute_to(plan(original)?, pool, Some(WindowHandle::win32(hwnd)))?;
     assert!(reference.counters["PBR pixels"] > 0 && reference.counters["Toon pixels"] > 0);
     // The HDR buffer for this view alone requires 96 MiB.
     let larger = [3072, 2048];
     let mut sequence = reference.sequence;
     for submitted in [1, 2] {
         for _ in 0..submitted {
-            assert!(backend.enqueue(plan(original)?, pool, hwnd)?.is_none());
+            assert!(
+                backend
+                    .enqueue(plan(original)?, pool, WindowHandle::win32(hwnd))?
+                    .is_none()
+            );
         }
         let cap = backend
             .gpu
@@ -565,7 +579,7 @@ fn preserve_pending_capture_on_budget_failure(hwnd: isize, pool: &rayon::ThreadP
             .total();
         backend.set_device_local_budget(Some(cap))?;
         let rejected = backend
-            .enqueue(plan(larger)?, pool, hwnd)
+            .enqueue(plan(larger)?, pool, WindowHandle::win32(hwnd))
             .err()
             .context("expected larger attachments to exceed budget")?;
         assert!(
@@ -602,7 +616,11 @@ fn preserve_pending_capture_on_budget_failure(hwnd: isize, pool: &rayon::ThreadP
             "could not resize test viewport"
         );
     }
-    assert!(backend.enqueue(plan(larger)?, pool, hwnd)?.is_none());
+    assert!(
+        backend
+            .enqueue(plan(larger)?, pool, WindowHandle::win32(hwnd))?
+            .is_none()
+    );
     let resumed = backend
         .retire_next()
         .context("missing recovered capture")??;
@@ -668,13 +686,17 @@ fn compare_resident_updates(hwnd: isize, pool: &rayon::ThreadPool) -> Result<()>
             let output = g.present()?;
             g.pass("Capture resident updates", crate::rdg::Op::HostRead(output));
             if synchronous {
-                let f = device.execute_to(g.compile()?, pool, Some(hwnd))?;
+                let f = device.execute_to(g.compile()?, pool, Some(WindowHandle::win32(hwnd)))?;
                 if step >= 2 {
                     assert_eq!(f.counters["PBR pixels"], 0);
                 }
                 images.push(f.pixels);
             } else {
-                assert!(device.enqueue(g.compile()?, pool, hwnd)?.is_none());
+                assert!(
+                    device
+                        .enqueue(g.compile()?, pool, WindowHandle::win32(hwnd))?
+                        .is_none()
+                );
                 if step % 2 == 1 {
                     for _ in 0..2 {
                         let f = device.retire_next().unwrap()?;

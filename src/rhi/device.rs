@@ -36,9 +36,24 @@ pub(super) struct ImageAliasReq {
     pub memory_type: u32,
 }
 
+/// Discovered Vulkan queue family indices for graphics, dedicated async compute, and DMA transfer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueueFamilies {
+    pub graphics: u32,
+    pub compute: u32,
+    pub transfer: u32,
+    pub has_dedicated_compute: bool,
+    pub has_dedicated_transfer: bool,
+}
+
 pub(super) struct Gpu {
     pub dev: vulkanalia::Device,
     pub queues: Vec<vk::Queue>,
+    pub queue_families: QueueFamilies,
+    #[allow(dead_code)]
+    pub dedicated_compute_queue: Option<vk::Queue>,
+    #[allow(dead_code)]
+    pub dedicated_transfer_queue: Option<vk::Queue>,
     pub physical: vk::PhysicalDevice,
     pub family: u32,
     pub name: String,
@@ -287,6 +302,25 @@ impl Gpu {
                 }) else {
                     continue;
                 };
+                let dedicated_compute = families.iter().enumerate().find_map(|(idx, props)| {
+                    (idx != family
+                        && props.queue_count > 0
+                        && props.queue_flags.contains(vk::QueueFlags::COMPUTE)
+                        && !props.queue_flags.contains(vk::QueueFlags::GRAPHICS)
+                        && props.timestamp_valid_bits > 0)
+                        .then_some(idx as u32)
+                });
+                let dedicated_transfer = families.iter().enumerate().find_map(|(idx, props)| {
+                    (idx != family
+                        && Some(idx as u32) != dedicated_compute
+                        && props.queue_count > 0
+                        && props.queue_flags.contains(vk::QueueFlags::TRANSFER)
+                        && !props
+                            .queue_flags
+                            .intersects(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
+                        && props.timestamp_valid_bits > 0)
+                        .then_some(idx as u32)
+                });
                 let mut heap = vk::PhysicalDeviceDescriptorHeapPropertiesEXT::default();
                 ins.get_physical_device_properties2(
                     pd,
@@ -305,10 +339,29 @@ impl Gpu {
                     Err(e) => return Err(e.into()),
                 };
                 let priorities = vec![1.; q.queue_count.min(queue_count) as usize];
-                let queues = [vk::DeviceQueueCreateInfo::builder()
-                    .queue_family_index(family as u32)
-                    .queue_priorities(&priorities)
-                    .build()];
+                let dedicated_priority = [1.0_f32];
+                let mut queues = vec![
+                    vk::DeviceQueueCreateInfo::builder()
+                        .queue_family_index(family as u32)
+                        .queue_priorities(&priorities)
+                        .build(),
+                ];
+                if let Some(compute_family) = dedicated_compute {
+                    queues.push(
+                        vk::DeviceQueueCreateInfo::builder()
+                            .queue_family_index(compute_family)
+                            .queue_priorities(&dedicated_priority)
+                            .build(),
+                    );
+                }
+                if let Some(transfer_family) = dedicated_transfer {
+                    queues.push(
+                        vk::DeviceQueueCreateInfo::builder()
+                            .queue_family_index(transfer_family)
+                            .queue_priorities(&dedicated_priority)
+                            .build(),
+                    );
+                }
                 let mut exts = vec![
                     c"VK_EXT_descriptor_heap".as_ptr(),
                     c"VK_KHR_swapchain".as_ptr(),
@@ -504,10 +557,23 @@ impl Gpu {
                 let queues = (0..priorities.len())
                     .map(|i| dev.get_device_queue(family as u32, i as u32))
                     .collect();
+                let dedicated_compute_queue = dedicated_compute.map(|f| dev.get_device_queue(f, 0));
+                let dedicated_transfer_queue =
+                    dedicated_transfer.map(|f| dev.get_device_queue(f, 0));
+                let queue_families = QueueFamilies {
+                    graphics: family as u32,
+                    compute: dedicated_compute.unwrap_or(family as u32),
+                    transfer: dedicated_transfer.unwrap_or(family as u32),
+                    has_dedicated_compute: dedicated_compute.is_some(),
+                    has_dedicated_transfer: dedicated_transfer.is_some(),
+                };
                 let pipeline_cache = super::pipeline_cache::PipelineCache::open(&dev, &props)?;
                 return Ok(Arc::new(Self {
                     dev,
                     queues,
+                    queue_families,
+                    dedicated_compute_queue,
+                    dedicated_transfer_queue,
                     allocator: std::sync::Mutex::new(Allocator::new(config)),
                     image_req_cache: Default::default(),
                     physical: pd,

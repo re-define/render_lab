@@ -62,7 +62,10 @@ pub struct InitialView {
 #[derive(Clone, Copy)]
 enum FrameTarget {
     Readback,
-    Window { handle: isize, capture: bool },
+    Window {
+        handle: crate::rhi::WindowHandle,
+        capture: bool,
+    },
     GpuOnly,
 }
 
@@ -110,7 +113,7 @@ pub struct Engine {
     pub(crate) cluster_pager: crate::render::clusters::SharedPagePool,
     pub capture_viewport: bool,
     pub materials: Arc<crate::render::MaterialPrograms>,
-    pub(crate) window: Option<isize>,
+    pub(crate) window: Option<crate::rhi::WindowHandle>,
     pub world: Arc<World>,
     pub residency: Option<crate::scene::regions::Residency>,
     pub camera: Camera,
@@ -147,8 +150,35 @@ impl Engine {
         Ok(engine)
     }
 
+    /// Open a world in Vulkan-free headless mode backed by [`crate::rhi::NullRhiBackend`].
+    /// Runs full ECS simulation, scene extraction, and RDG compilation without a GPU driver.
+    pub fn open_headless(mut world: World) -> Result<Self> {
+        let loader = transition::DefaultWorldLoader;
+        loader.restore(&mut world)?;
+        let mut engine =
+            Self::start_workers_mode(world, Arc::new(crate::render::Forward::default()), true)?;
+        let config = loader.configure(&engine.world, &engine.transition_context())?;
+        config.apply(&mut engine);
+        Ok(engine)
+    }
+
+    /// Create a Vulkan-free headless engine with an explicit rendering technique.
+    pub fn new_headless(world: World, technique: Arc<dyn Technique>) -> Result<Self> {
+        let mut engine = Self::start_workers_mode(world, technique, true)?;
+        engine.camera = Camera::fit(&engine.world)?;
+        Ok(engine)
+    }
+
     /// Start the pipeline before the caller applies its scene-specific camera and systems.
-    pub(crate) fn start_workers(mut world: World, technique: Arc<dyn Technique>) -> Result<Self> {
+    pub(crate) fn start_workers(world: World, technique: Arc<dyn Technique>) -> Result<Self> {
+        Self::start_workers_mode(world, technique, false)
+    }
+
+    fn start_workers_mode(
+        mut world: World,
+        technique: Arc<dyn Technique>,
+        headless: bool,
+    ) -> Result<Self> {
         crate::render::clusters::archive::register_scene_cluster_loader();
         world.validate()?;
         crate::movement::validate_configuration()?;
@@ -170,7 +200,11 @@ impl Engine {
                 .thread_name(|i| format!("lab-task-{i}"))
                 .build()?,
         );
-        let (pipeline, device) = Pipeline::start(&tasks, settings)?;
+        let (pipeline, device) = if headless {
+            Pipeline::start_headless(&tasks, settings)?
+        } else {
+            Pipeline::start(&tasks, settings)?
+        };
         let cluster_pager = crate::render::clusters::new_shared_page_pool()?;
         let extraction = SceneExtractor::default().with_pose_workers(tasks.clone());
         Ok(Self {
@@ -644,10 +678,23 @@ impl Engine {
         self.pipeline.submit(frame)?;
         Ok(true)
     }
+    /// Attach a typed platform window handle for swapchain presentation.
+    ///
+    /// # Safety
+    /// The window owner must keep the underlying native window alive until the engine stops.
+    pub unsafe fn set_viewport_handle(&mut self, handle: crate::rhi::WindowHandle) {
+        self.window = match handle {
+            crate::rhi::WindowHandle::Headless => None,
+            other => Some(other),
+        };
+    }
+
     /// # Safety
     /// The window owner must keep this Win32 child alive until the engine has stopped.
     pub unsafe fn set_viewport_window(&mut self, hwnd: isize) {
-        self.window = Some(hwnd);
+        unsafe {
+            self.set_viewport_handle(crate::rhi::WindowHandle::win32(hwnd));
+        }
     }
     /// Enable before driving a benchmark. Render admission applies backpressure when the
     /// ordered reader falls behind; simulation continues advancing on each tick.

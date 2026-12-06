@@ -1,6 +1,7 @@
 //! RHI-owned queues, independently recorded command pools and timeline-retired frame resources.
 #![allow(unsafe_op_in_unsafe_fn)]
 mod allocator;
+mod backend;
 mod clusters;
 mod device;
 #[cfg(lab_directstorage)]
@@ -32,6 +33,8 @@ mod transient_buffer_tests;
 mod transient_heap;
 
 pub use crate::rdg::PipelineWarmup;
+pub use backend::{NullRhiBackend, RhiBackend};
+pub use device::QueueFamilies;
 pub use execution::{FrameResidency, FrameSubmission};
 pub use frame::{
     AllocationInfo, Frame, FrameCounters, FrameMemory, FrameProfile, PassReport,
@@ -43,8 +46,9 @@ use heap::HeapBinding;
 use memory::Class;
 pub use memory::{AllocationActivity, ManagedMemory, MemoryBreakdown};
 use pipeline::Pipeline;
-pub(crate) use pipeline::PipelineLibrary;
+pub use pipeline::PipelineLibrary;
 use prepare::{ResidentBuffer, ResidentKey};
+pub use present::WindowHandle;
 use purposes::Purpose;
 pub use purposes::PurposeMemory;
 use record::Recorder;
@@ -156,7 +160,7 @@ pub struct Backend {
     pending: VecDeque<Submitted>,
     completed: VecDeque<Frame>,
     pub(crate) pipelines: Arc<PipelineLibrary>,
-    pipes: HashMap<(Shader, usize), Arc<Pipeline>>,
+    pipes: HashMap<pipeline::PipelineKey, Arc<Pipeline>>,
     page_retirement: Arc<std::sync::mpsc::Sender<(u64, usize)>>,
     retired_pages: std::sync::mpsc::Receiver<(u64, usize)>,
     stream_roots: BTreeSet<ResidentKey>,
@@ -208,6 +212,10 @@ impl Backend {
 
     pub fn buffer_atomic64(&self) -> bool {
         self.gpu.buffer_atomic64
+    }
+
+    pub fn queue_families(&self) -> QueueFamilies {
+        self.gpu.queue_families
     }
 
     pub fn open() -> Result<Self> {
@@ -294,7 +302,7 @@ impl Backend {
         &mut self,
         plan: FrameSubmission,
         tasks: &rayon::ThreadPool,
-        window: Option<isize>,
+        window: Option<WindowHandle>,
     ) -> Result<Frame> {
         let result = self
             .submit_frame(plan, tasks, window, 0)
@@ -312,7 +320,7 @@ impl Backend {
         &mut self,
         plan: FrameSubmission,
         tasks: &rayon::ThreadPool,
-        window: impl Into<Option<isize>>,
+        window: impl Into<Option<WindowHandle>>,
     ) -> Result<Option<Frame>> {
         if self.pending.len() == self.slots.len() {
             let completed = self.retire_submitted().expect("full frame queue")?;
@@ -393,7 +401,7 @@ impl Backend {
         &mut self,
         mut plan: FrameSubmission,
         tasks: &rayon::ThreadPool,
-        window: Option<isize>,
+        window: Option<WindowHandle>,
         index: usize,
     ) -> Result<Submitted> {
         let frame_start = Instant::now();
@@ -403,11 +411,11 @@ impl Backend {
         };
         let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.;
         let mut surface_create_ms = 0.;
-        if let Some(hwnd) = window
-            && self.surface.as_ref().is_none_or(|s| s.window != hwnd)
+        if let Some(handle) = window
+            && self.surface.as_ref().is_none_or(|s| s.window != handle)
         {
             let start = Instant::now();
-            self.surface = Some(present::Surface::new(&self.gpu, hwnd)?);
+            self.surface = Some(present::Surface::new(&self.gpu, handle)?);
             surface_create_ms = ms(start);
         }
         let stage = Instant::now();
@@ -456,7 +464,9 @@ impl Backend {
         let query_pool = slot.prepare_queries(plan.steps.len())?;
         let recording_start = Instant::now();
         let dirs = &slot.resources;
+        let descriptor_slots = &slot.descriptor_slots;
         let storage_slots = &slot.storage_slots;
+        let as_scratch_addrs = &slot.as_scratch_addrs;
         let heap = slot.heap.bind;
         let pipelines = &self.pipes;
         let recorders = &mut slot.recorders[..layout.chunks.len()];
@@ -479,7 +489,9 @@ impl Backend {
                     base_rank: range.start,
                     query_pool,
                     res: dirs,
+                    descriptor_slots,
                     storage_slots,
+                    as_scratch_addrs,
                     heap: &heap,
                     pipes: pipelines,
                     image: acquired,

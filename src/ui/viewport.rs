@@ -220,6 +220,10 @@ impl Viewport {
             }
         }
     }
+    pub fn window_handle(&self) -> render_lab::rhi::WindowHandle {
+        render_lab::rhi::WindowHandle::win32(self.hwnd)
+    }
+
     pub fn extent(&self) -> Option<[u32; 2]> {
         let [_, _, w, h] = self.rect.get();
         (w > 0 && h > 0).then_some([w as u32, h as u32])

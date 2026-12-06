@@ -769,7 +769,7 @@ pub fn run(mut engine: Engine, console: Console, mode: WindowMode) {
                             true
                         });
                         unsafe {
-                            engine.set_viewport_window(viewport.hwnd);
+                            engine.set_viewport_handle(viewport.window_handle());
                         }
                         let last_world_epoch = engine.world_epoch;
                         let last_region_origin = engine.world.region_origin;

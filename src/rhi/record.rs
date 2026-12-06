@@ -10,14 +10,17 @@ pub(super) struct RecordInput<'a> {
     pub(super) base_rank: usize,
     pub(super) query_pool: vk::QueryPool,
     pub(super) res: &'a [Physical],
+    pub(super) descriptor_slots: &'a [u32],
     pub(super) storage_slots: &'a [u32],
+    pub(super) as_scratch_addrs: &'a HashMap<usize, u64>,
     pub(super) heap: &'a vk::BindHeapInfoEXT,
-    pub(super) pipes: &'a HashMap<(Shader, usize), Arc<Pipeline>>,
+    pub(super) pipes: &'a HashMap<pipeline::PipelineKey, Arc<Pipeline>>,
     pub(super) image: Option<present::Acquired>,
 }
 
 pub(super) struct Recorder {
     pub(super) barriers_count: [usize; 3],
+    pub(super) render_passes_recorded: usize,
     pub(super) gpu: Arc<Gpu>,
     pub(super) pool: vk::CommandPool,
     pub(super) cmd: vk::CommandBuffer,
@@ -32,6 +35,7 @@ impl Recorder {
             )?;
             let mut r = Self {
                 barriers_count: [0; 3],
+                render_passes_recorded: 0,
                 gpu: g.clone(),
                 pool,
                 cmd: vk::CommandBuffer::null(),
@@ -153,9 +157,11 @@ pub(super) fn scope(a: Access) -> (S, A, L) {
 struct RecordContext<'a> {
     plan: &'a Plan,
     res: &'a [Physical],
+    descriptor_slots: &'a [u32],
     storage_slots: &'a [u32],
+    as_scratch_addrs: &'a HashMap<usize, u64>,
     heap: &'a vk::BindHeapInfoEXT,
-    pipes: &'a HashMap<(Shader, usize), Arc<Pipeline>>,
+    pipes: &'a HashMap<pipeline::PipelineKey, Arc<Pipeline>>,
     image: Option<present::Acquired>,
 }
 
@@ -266,7 +272,9 @@ impl Recorder {
             base_rank,
             query_pool,
             res,
+            descriptor_slots,
             storage_slots,
+            as_scratch_addrs,
             heap,
             pipes,
             image,
@@ -281,18 +289,232 @@ impl Recorder {
                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
         )?;
         self.barriers_count = [0; 3];
+        self.render_passes_recorded = 0;
         let cx = RecordContext {
             plan,
             res,
+            descriptor_slots,
             storage_slots,
+            as_scratch_addrs,
             heap,
             pipes,
             image,
         };
-        for (offset, step) in steps.iter().enumerate() {
-            self.record_step(&cx, step, query_pool, base_rank + offset)?;
+        let queue_count = self.gpu.queues.len().min(plan.queue_limit);
+        let mut offset = 0;
+        while offset < steps.len() {
+            if let Op::Draw { color, depth, .. } = plan.graph.passes[steps[offset].index].op {
+                let mut end = offset + 1;
+                while end < steps.len() {
+                    let next = &steps[end];
+                    let pass = &plan.graph.passes[next.index];
+                    let q = queues::physical_queue(pass.queue, queue_count);
+                    let intra_after = pass.after.iter().any(|&id| {
+                        queues::physical_queue(plan.graph.passes[id].queue, queue_count) == q
+                    });
+                    let only_same_attachment_barriers = next.barriers.iter().all(|b| {
+                        (b.resource == color
+                            && b.to == Access::ColorLoad
+                            && b.from
+                                .iter()
+                                .all(|a| matches!(a, Access::ColorClear | Access::ColorLoad)))
+                            || (b.resource == depth
+                                && b.to == Access::DepthLoad
+                                && b.from
+                                    .iter()
+                                    .all(|a| matches!(a, Access::DepthClear | Access::DepthLoad)))
+                    });
+                    if matches!(
+                        pass.op,
+                        Op::Draw {
+                            color: c2,
+                            depth: d2,
+                            clear: false,
+                            ..
+                        } if c2 == color && d2 == depth
+                    ) && only_same_attachment_barriers
+                        && !intra_after
+                    {
+                        end += 1;
+                    } else {
+                        break;
+                    }
+                }
+                self.record_draw_batch(&cx, &steps[offset..end], query_pool, base_rank + offset)?;
+                offset = end;
+            } else {
+                self.record_step(&cx, &steps[offset], query_pool, base_rank + offset)?;
+                offset += 1;
+            }
         }
         d.end_command_buffer(cmd)?;
+        Ok(())
+    }
+
+    unsafe fn bind_program(&self, cx: &RecordContext<'_>, pass: &Pass, p: &Dispatch) {
+        let d = &self.gpu.dev;
+        let cmd = self.cmd;
+        let point = match p.shader {
+            Shader::Mesh(..) | Shader::TaskMesh(..) | Shader::VertexFragment(..) => {
+                vk::PipelineBindPoint::GRAPHICS
+            }
+            Shader::RayTracing(..) | Shader::ClusterShadows(..) | Shader::ClusterRays(..) => {
+                vk::PipelineBindPoint::RAY_TRACING_KHR
+            }
+            _ => vk::PipelineBindPoint::COMPUTE,
+        };
+        let key = pipeline::pass_pipeline_key(&cx.plan.graph, pass).unwrap();
+        d.cmd_bind_pipeline(cmd, point, cx.pipes[&key].1);
+        d.cmd_bind_resource_heap_ext(cmd, cx.heap);
+        let mut data = p
+            .bindings
+            .iter()
+            .flat_map(|&(r, access)| {
+                let slot = if access.is_storage_image() {
+                    cx.storage_slots[r.0]
+                } else {
+                    cx.descriptor_slots[r.0]
+                };
+                debug_assert_ne!(
+                    slot,
+                    u32::MAX,
+                    "bound resource missing descriptor heap slot"
+                );
+                slot.to_ne_bytes()
+            })
+            .collect::<Vec<_>>();
+        data.extend(&p.push);
+        if let Op::TraceRays { tlas, .. } | Op::RayQuery { tlas, .. } = pass.op {
+            let Physical::Acceleration(tlas) = &cx.res[tlas.0] else {
+                unreachable!()
+            };
+            data.extend(tlas.address.to_ne_bytes());
+        }
+        if !data.is_empty() {
+            d.cmd_push_data_ext(
+                cmd,
+                &vk::PushDataInfoEXT {
+                    data: vk::HostAddressRangeConstEXT {
+                        address: data.as_ptr().cast(),
+                        size: data.len(),
+                    },
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    /// Batch consecutive compatible `Op::Draw` steps sharing `(color, depth)` targets into a single
+    /// `vkCmdBeginRendering` / `vkCmdEndRendering` render pass.
+    unsafe fn record_draw_batch(
+        &mut self,
+        cx: &RecordContext<'_>,
+        batch: &[Step],
+        query_pool: vk::QueryPool,
+        base_rank: usize,
+    ) -> Result<()> {
+        let first_step = &batch[0];
+        let first_pass = &cx.plan.graph.passes[first_step.index];
+        let Op::Draw {
+            color,
+            depth,
+            clear,
+            ..
+        } = first_pass.op
+        else {
+            unreachable!()
+        };
+        let gpu = self.gpu.clone();
+        let d = &gpu.dev;
+        let cmd = self.cmd;
+        self.barriers(cx.plan, first_step, cx.res);
+        let color_desc = cx.plan.graph.image_desc(color).unwrap();
+        let [width, height] = color_desc.extent;
+        let load = if clear {
+            vk::AttachmentLoadOp::CLEAR
+        } else {
+            vk::AttachmentLoadOp::LOAD
+        };
+        let clear_color = match color_desc.format {
+            ImageFormat::Visibility => vk::ClearColorValue { uint32: [0; 4] },
+            _ => vk::ClearColorValue { float32: [0.0; 4] },
+        };
+        let colors = [vk::RenderingAttachmentInfo::builder()
+            .image_view(cx.res[color.0].attachment_view())
+            .image_layout(L::COLOR_ATTACHMENT_OPTIMAL)
+            .load_op(load)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .clear_value(vk::ClearValue { color: clear_color })
+            .build()];
+        let z = vk::RenderingAttachmentInfo::builder()
+            .image_view(cx.res[depth.0].attachment_view())
+            .image_layout(L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+            .load_op(load)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .clear_value(vk::ClearValue {
+                depth_stencil: vk::ClearDepthStencilValue {
+                    depth: 0.,
+                    stencil: 0,
+                },
+            });
+        let rect = vk::Rect2D {
+            extent: vk::Extent2D { width, height },
+            ..Default::default()
+        };
+        d.cmd_begin_rendering(
+            cmd,
+            &vk::RenderingInfo::builder()
+                .render_area(rect)
+                .layer_count(1)
+                .color_attachments(&colors)
+                .depth_attachment(&z),
+        );
+        self.render_passes_recorded += 1;
+        d.cmd_set_viewport(
+            cmd,
+            0,
+            &[vk::Viewport {
+                width: width as f32,
+                height: height as f32,
+                max_depth: 1.,
+                ..Default::default()
+            }],
+        );
+        d.cmd_set_scissor(cmd, 0, &[rect]);
+        for (i, step) in batch.iter().enumerate() {
+            let rank = base_rank + i;
+            let pass = &cx.plan.graph.passes[step.index];
+            d.cmd_write_timestamp2(cmd, S::TOP_OF_PIPE, query_pool, 2 * rank as u32);
+            if gpu.checkpoints {
+                use vulkanalia::vk::NvDeviceDiagnosticCheckpointsExtensionDeviceCommands;
+                d.cmd_set_checkpoint_nv(cmd, pass.name.as_ptr().cast());
+            }
+            let Op::Draw {
+                ref program, count, ..
+            } = pass.op
+            else {
+                unreachable!()
+            };
+            self.bind_program(cx, pass, program);
+            match count {
+                DrawCount::Vertices {
+                    vertices,
+                    instances,
+                    first_vertex,
+                    first_instance,
+                } => d.cmd_draw(cmd, vertices, instances, first_vertex, first_instance),
+                DrawCount::Mesh([x, y, z]) => d.cmd_draw_mesh_tasks_ext(cmd, x, y, z),
+                DrawCount::MeshIndirect { args, offset } => d.cmd_draw_mesh_tasks_indirect_ext(
+                    cmd,
+                    cx.res[args.0].buffer().raw,
+                    cx.res[args.0].buffer_offset() + offset,
+                    1,
+                    12,
+                ),
+            }
+            d.cmd_write_timestamp2(cmd, S::BOTTOM_OF_PIPE, query_pool, 2 * rank as u32 + 1);
+        }
+        d.cmd_end_rendering(cmd);
         Ok(())
     }
 
@@ -306,10 +528,10 @@ impl Recorder {
         let RecordContext {
             plan,
             res,
-            storage_slots,
-            heap,
+            as_scratch_addrs,
             pipes,
             image,
+            ..
         } = *cx;
         let gpu = self.gpu.clone();
         let d = &gpu.dev;
@@ -320,127 +542,13 @@ impl Recorder {
             d.cmd_set_checkpoint_nv(cmd, plan.graph.passes[step.index].name.as_ptr().cast());
         }
         self.barriers(plan, step, res);
-        let op = &plan.graph.passes[step.index].op;
+        let pass = &plan.graph.passes[step.index];
+        let op = &pass.op;
         if let Some(p) = op.program() {
-            let point = match p.shader {
-                Shader::Mesh(..) | Shader::TaskMesh(..) | Shader::VertexFragment(..) => {
-                    vk::PipelineBindPoint::GRAPHICS
-                }
-                Shader::RayTracing(..) | Shader::ClusterShadows(..) | Shader::ClusterRays(..) => {
-                    vk::PipelineBindPoint::RAY_TRACING_KHR
-                }
-                _ => vk::PipelineBindPoint::COMPUTE,
-            };
-            d.cmd_bind_pipeline(cmd, point, pipes[&(p.shader, p.bindings.len())].1);
-            d.cmd_bind_resource_heap_ext(cmd, heap);
-            let mut data = p
-                .bindings
-                .iter()
-                .flat_map(|&(r, access)| {
-                    let slot = if access.is_storage_image() {
-                        storage_slots[r.0]
-                    } else {
-                        r.0 as u32
-                    };
-                    slot.to_ne_bytes()
-                })
-                .collect::<Vec<_>>();
-            data.extend(&p.push);
-            if let Op::TraceRays { tlas, .. } | Op::RayQuery { tlas, .. } = *op {
-                let Physical::Acceleration(tlas) = &res[tlas.0] else {
-                    unreachable!()
-                };
-                data.extend(tlas.address.to_ne_bytes());
-            }
-            if !data.is_empty() {
-                d.cmd_push_data_ext(
-                    cmd,
-                    &vk::PushDataInfoEXT {
-                        data: vk::HostAddressRangeConstEXT {
-                            address: data.as_ptr().cast(),
-                            size: data.len(),
-                        },
-                        ..Default::default()
-                    },
-                );
-            }
+            self.bind_program(cx, pass, p);
         }
         match *op {
-            Op::Draw {
-                program: _,
-                color,
-                depth,
-                clear,
-                count,
-                ..
-            } => {
-                let [width, height] = plan.graph.image_desc(color).unwrap().extent;
-                let load = if clear {
-                    vk::AttachmentLoadOp::CLEAR
-                } else {
-                    vk::AttachmentLoadOp::LOAD
-                };
-                let colors = [vk::RenderingAttachmentInfo::builder()
-                    .image_view(res[color.0].attachment_view())
-                    .image_layout(L::COLOR_ATTACHMENT_OPTIMAL)
-                    .load_op(load)
-                    .store_op(vk::AttachmentStoreOp::STORE)
-                    .clear_value(vk::ClearValue {
-                        color: vk::ClearColorValue { uint32: [0; 4] },
-                    })
-                    .build()];
-                let z = vk::RenderingAttachmentInfo::builder()
-                    .image_view(res[depth.0].attachment_view())
-                    .image_layout(L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
-                    .load_op(load)
-                    .store_op(vk::AttachmentStoreOp::STORE)
-                    .clear_value(vk::ClearValue {
-                        depth_stencil: vk::ClearDepthStencilValue {
-                            depth: 0.,
-                            stencil: 0,
-                        },
-                    });
-                let rect = vk::Rect2D {
-                    extent: vk::Extent2D { width, height },
-                    ..Default::default()
-                };
-                d.cmd_begin_rendering(
-                    cmd,
-                    &vk::RenderingInfo::builder()
-                        .render_area(rect)
-                        .layer_count(1)
-                        .color_attachments(&colors)
-                        .depth_attachment(&z),
-                );
-                d.cmd_set_viewport(
-                    cmd,
-                    0,
-                    &[vk::Viewport {
-                        width: width as f32,
-                        height: height as f32,
-                        max_depth: 1.,
-                        ..Default::default()
-                    }],
-                );
-                d.cmd_set_scissor(cmd, 0, &[rect]);
-                match count {
-                    DrawCount::Vertices {
-                        vertices,
-                        instances,
-                        first_vertex,
-                        first_instance,
-                    } => d.cmd_draw(cmd, vertices, instances, first_vertex, first_instance),
-                    DrawCount::Mesh([x, y, z]) => d.cmd_draw_mesh_tasks_ext(cmd, x, y, z),
-                    DrawCount::MeshIndirect { args, offset } => d.cmd_draw_mesh_tasks_indirect_ext(
-                        cmd,
-                        res[args.0].buffer().raw,
-                        res[args.0].buffer_offset() + offset,
-                        1,
-                        12,
-                    ),
-                }
-                d.cmd_end_rendering(cmd);
-            }
+            Op::Draw { .. } => unreachable!("Op::Draw handled by record_draw_batch"),
             Op::RayQuery {
                 groups: [x, y, z], ..
             }
@@ -470,7 +578,7 @@ impl Recorder {
                 };
                 let key = pipes
                     .iter()
-                    .find(|((shader, _), _)| shader.supports_clusters())
+                    .find(|((shader, _, _), _)| shader.supports_clusters())
                     .context("missing cluster-capable RT pipeline")?
                     .1;
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::RAY_TRACING_KHR, key.1);
@@ -494,11 +602,17 @@ impl Recorder {
             Op::BuildBlas { ref builds } => {
                 let mut pending = Vec::with_capacity(builds.len());
                 for b in builds {
-                    let (acceleration, build) = match &res[b.output.0] {
-                        Physical::StaticBlas { blas, scratch } => {
-                            (&blas.acceleration, scratch.is_some())
-                        }
-                        Physical::Acceleration(a) => (a.as_ref(), a.needs_build),
+                    let (acceleration, build, scratch_addr) = match &res[b.output.0] {
+                        Physical::StaticBlas { blas, scratch } => (
+                            &blas.acceleration,
+                            scratch.is_some(),
+                            blas.acceleration.scratch_address,
+                        ),
+                        Physical::Acceleration(a) => (
+                            a.as_ref(),
+                            a.needs_build,
+                            as_scratch_addrs.get(&b.output.0).copied().unwrap_or(0),
+                        ),
                         _ => unreachable!(),
                     };
                     if build {
@@ -506,6 +620,7 @@ impl Recorder {
                             acceleration,
                             res[b.vertices.0].address() + b.vertex_offset,
                             res[b.indices.0].address(),
+                            scratch_addr,
                         ));
                     }
                 }
@@ -518,10 +633,16 @@ impl Recorder {
                     unreachable!()
                 };
                 if acceleration.needs_build {
+                    let scratch_addr = as_scratch_addrs.get(&output.0).copied().unwrap_or(0);
                     ray::Acceleration::record(
                         &self.gpu,
                         cmd,
-                        &[(acceleration.as_ref(), acceleration.instance_address(), 0)],
+                        &[(
+                            acceleration.as_ref(),
+                            acceleration.instance_address(),
+                            0,
+                            scratch_addr,
+                        )],
                     );
                 }
             }
@@ -530,7 +651,7 @@ impl Recorder {
                 extent,
                 ..
             } => {
-                pipes[&(program.shader, program.bindings.len())]
+                pipes[&(program.shader, program.bindings.len(), None)]
                     .2
                     .as_ref()
                     .unwrap()

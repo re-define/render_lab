@@ -297,9 +297,17 @@ fn storage_image_write_rmw_and_mixed_sampled_descriptor_slots_work_on_gpu() -> R
     assert!(sub.image_usage[img.0].descriptor_storage);
     assert!(sub.image_usage[img.0].descriptor_sampled);
     let frame = gpu.execute(sub, &workers)?;
-    assert!(
-        gpu.slots[0].storage_slots[img.0] as usize >= gpu.slots[0].resources.len(),
-        "mixed storage+sampled image must receive an auxiliary storage descriptor slot"
+    let slot = &gpu.slots[0];
+    assert_ne!(slot.descriptor_slots[img.0], u32::MAX);
+    assert_ne!(slot.storage_slots[img.0], u32::MAX);
+    assert_ne!(
+        slot.descriptor_slots[img.0], slot.storage_slots[img.0],
+        "mixed storage+sampled image must receive distinct sampled and storage descriptor slots"
+    );
+    assert_eq!(
+        slot.descriptor_slots[output.0],
+        u32::MAX,
+        "copy-only readback buffer must be skipped by compact descriptor slot assignment"
     );
     let readback: &[[f32; 4]] = bytemuck::cast_slice(&frame.pixels);
     for (idx, px) in readback.iter().enumerate() {
@@ -311,5 +319,104 @@ fn storage_image_write_rmw_and_mixed_sampled_descriptor_slots_work_on_gpu() -> R
             "pixel {idx} mismatch: {px:?}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn headless_engine_runs_simulation_and_render_graph_without_vulkan() -> Result<()> {
+    let mut engine = crate::engine::Engine::open_headless(crate::scene::World::demo())?;
+    assert!(engine.tick(1.0 / 60.0, [64, 48])?);
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    let frame = loop {
+        if let Some(res) = engine.take_frame() {
+            break res.map_err(anyhow::Error::msg)?;
+        }
+        anyhow::ensure!(Instant::now() < deadline, "headless engine frame timed out");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    assert_eq!(frame.extent, [64, 48]);
+    assert_eq!(frame.pixels.len(), 64 * 48 * 4);
+    assert_eq!(frame.profile.view_id, crate::rdg::ViewId::PRIMARY);
+    assert!(!frame.passes.is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan 1.4 mesh shaders and descriptor heaps"]
+fn consecutive_compatible_draws_batch_into_single_render_pass_and_discover_queues() -> Result<()> {
+    use crate::render::Technique;
+    let mut gpu = Backend::open()?;
+    let workers = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
+    let families = gpu.queue_families();
+    assert_eq!(families.graphics, gpu.gpu.family);
+    let world = crate::scene::World::demo();
+    let mut extractor = crate::render::SceneExtractor::default();
+    let snap = extractor.snapshot(
+        &world,
+        crate::render::Camera::fit(&world)?,
+        [64, 64],
+        Default::default(),
+    )?;
+    let technique = crate::render::Forward::default();
+    let mut graph = technique.build(&snap)?;
+    // Duplicate the first Op::Draw immediately after itself with `clear: false` (same targets)
+    // to prove consecutive compatible draws merge into a single vkCmdBeginRendering render pass.
+    if let Some(first_draw_idx) = graph
+        .passes
+        .iter()
+        .position(|p| matches!(p.op, Op::Draw { .. }))
+    {
+        let mut second = match &graph.passes[first_draw_idx].op {
+            Op::Draw {
+                program,
+                color,
+                depth,
+                count,
+                ..
+            } => Op::Draw {
+                program: program.clone(),
+                color: *color,
+                depth: *depth,
+                clear: false,
+                count: *count,
+            },
+            _ => unreachable!(),
+        };
+        let second_pass = Pass {
+            phase: graph.passes[first_draw_idx].phase,
+            queue: graph.passes[first_draw_idx].queue,
+            name: "Batched follow-up draw".into(),
+            scope: Vec::new(),
+            pipeline_desc: graph.passes[first_draw_idx].pipeline_desc,
+            op: std::mem::replace(&mut second, Op::HostRead(Resource(0))),
+            after: Vec::new(),
+        };
+        graph.passes.insert(first_draw_idx + 1, second_pass);
+        for pass in &mut graph.passes[first_draw_idx + 2..] {
+            for dep in &mut pass.after {
+                if *dep > first_draw_idx {
+                    *dep += 1;
+                }
+            }
+        }
+    }
+    let draw_count = graph
+        .passes
+        .iter()
+        .filter(|p| matches!(p.op, Op::Draw { .. }))
+        .count();
+    assert!(draw_count >= 2);
+    let plan = graph.compile()?;
+    let frame = gpu.execute(plan, &workers)?;
+    assert_eq!(frame.extent, [64, 64]);
+    let render_passes: usize = gpu.slots[0]
+        .recorders
+        .iter()
+        .map(|r| r.render_passes_recorded)
+        .sum();
+    assert!(
+        render_passes < draw_count,
+        "expected compatible draws ({draw_count}) to merge into fewer render passes ({render_passes})"
+    );
     Ok(())
 }

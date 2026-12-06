@@ -7,6 +7,45 @@ use vk::{
     KhrWin32SurfaceExtensionInstanceCommands,
 };
 
+/// Platform-abstracted native presentation surface handle (replaces raw `isize` handles).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WindowHandle {
+    Win32 { hwnd: isize, hinstance: isize },
+    Headless,
+}
+
+impl WindowHandle {
+    /// Construct a Win32 presentation handle using the current executable module `HINSTANCE`.
+    pub fn win32(hwnd: isize) -> Self {
+        let hinstance = unsafe {
+            windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) as isize
+        };
+        Self::Win32 { hwnd, hinstance }
+    }
+
+    /// Construct a typed `WindowHandle` from a `raw_window_handle::RawWindowHandle`.
+    pub fn from_raw(raw: raw_window_handle::RawWindowHandle) -> Result<Self> {
+        match raw {
+            raw_window_handle::RawWindowHandle::Win32(handle) => {
+                let hinstance =
+                    handle.hinstance.map_or_else(
+                        || unsafe {
+                            windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(
+                                std::ptr::null(),
+                            ) as isize
+                        },
+                        |h| h.get(),
+                    );
+                Ok(Self::Win32 {
+                    hwnd: handle.hwnd.get(),
+                    hinstance,
+                })
+            }
+            other => anyhow::bail!("unsupported window handle platform: {other:?}"),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Acquired {
     image: vk::Image,
@@ -86,7 +125,7 @@ struct RetiredSwapchain {
 
 pub(super) struct Surface {
     gpu: Arc<Gpu>,
-    pub window: isize,
+    pub window: WindowHandle,
     surface: vk::SurfaceKHR,
     chain: vk::SwapchainKHR,
     images: Vec<vk::Image>,
@@ -99,13 +138,19 @@ pub(super) struct Surface {
     timing: Option<DisplayTiming>,
 }
 impl Surface {
-    pub fn new(g: &Arc<Gpu>, window: isize) -> Result<Self> {
+    pub fn new(g: &Arc<Gpu>, window: WindowHandle) -> Result<Self> {
+        let WindowHandle::Win32 { hwnd, hinstance } = window else {
+            anyhow::bail!("cannot create a Vulkan swapchain surface for a headless handle")
+        };
         unsafe {
+            let resolved_hinstance = if hinstance == 0 {
+                windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) as _
+            } else {
+                hinstance as _
+            };
             let info = vk::Win32SurfaceCreateInfoKHR {
-                hwnd: window as _,
-                hinstance: windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(
-                    std::ptr::null(),
-                ) as _,
+                hwnd: hwnd as _,
+                hinstance: resolved_hinstance,
                 ..Default::default()
             };
             let surface = g.instance().create_win32_surface_khr(&info, None)?;

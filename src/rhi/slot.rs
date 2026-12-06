@@ -318,10 +318,16 @@ pub(super) struct FrameSlot {
     pub query_pool: vk::QueryPool,
     query_capacity: u32,
     pub resources: Vec<Physical>,
-    /// Heap descriptor index for `STORAGE_IMAGE` bindings of each resource.
-    /// Reuses `r.0` when an image is not also bound as `SAMPLED_IMAGE`, or allocates an
-    /// auxiliary slot at `resources.len() + k` when both descriptor types are needed.
+    /// Compact descriptor heap index for primary (buffer / sampled image) bindings of each resource,
+    /// or `u32::MAX` when the resource is never bound in a shader descriptor.
+    pub descriptor_slots: Vec<u32>,
+    /// Compact descriptor heap index for `STORAGE_IMAGE` bindings of each resource,
+    /// or `u32::MAX` when the resource is never bound as a storage image.
     pub storage_slots: Vec<u32>,
+    /// Pooled per-frame-slot device-local scratch buffer shared by all dynamic BLAS/TLAS builds.
+    pub as_scratch: Option<Buffer>,
+    /// Assigned device scratch address per dynamic acceleration resource in this frame.
+    pub as_scratch_addrs: HashMap<usize, u64>,
     pub image_arenas: Vec<Arc<device::ImageArena>>,
     pub address_scratch: Vec<u64>,
     layout: Vec<SlotKey>,
@@ -335,7 +341,10 @@ impl FrameSlot {
             query_pool: vk::QueryPool::null(),
             query_capacity: 0,
             resources: Vec::new(),
+            descriptor_slots: Vec::new(),
             storage_slots: Vec::new(),
+            as_scratch: None,
+            as_scratch_addrs: HashMap::new(),
             image_arenas: Vec::new(),
             recorders: Vec::new(),
             address_scratch: Vec::new(),
@@ -372,31 +381,59 @@ impl FrameSlot {
 
     pub fn clear(&mut self) {
         self.resources.clear();
+        self.descriptor_slots.clear();
         self.storage_slots.clear();
+        self.as_scratch = None;
+        self.as_scratch_addrs.clear();
         self.image_arenas.clear();
         self.layout.clear();
         self.heap.clear();
     }
 
+    /// Assign compact descriptor heap slots strictly for shader-bound resources (skipping
+    /// acceleration structures, copy/staging-only buffers, indirect-only args, and unused items).
     pub fn prepare_layout(
         &mut self,
         g: &Arc<Gpu>,
-        graph: &Graph,
-        image_usage: &[ImageUsage],
+        plan: &FrameSubmission,
         index: usize,
     ) -> Result<()> {
-        let mut next_aux = graph.resources.len();
-        self.storage_slots.clear();
-        self.storage_slots.reserve(graph.resources.len());
-        for (i, usage) in image_usage.iter().enumerate() {
-            if usage.descriptor_storage && usage.descriptor_sampled {
-                self.storage_slots.push(next_aux as u32);
-                next_aux += 1;
-            } else {
-                self.storage_slots.push(i as u32);
+        let graph = &plan.graph;
+        let count = graph.resources.len();
+        let mut needs_primary = vec![false; count];
+        let mut needs_storage = vec![false; count];
+        for pass in &graph.passes {
+            if let Some(program) = pass.op.program() {
+                for &(r, access) in &program.bindings {
+                    if access.is_storage_image() {
+                        needs_storage[r.0] = true;
+                    } else {
+                        needs_primary[r.0] = true;
+                    }
+                }
             }
         }
-        if self.heap.slots.len() < next_aux {
+        self.descriptor_slots.clear();
+        self.storage_slots.clear();
+        self.descriptor_slots.resize(count, u32::MAX);
+        self.storage_slots.resize(count, u32::MAX);
+        let mut next_slot = 0u32;
+        for (i, &needed) in needs_primary.iter().enumerate() {
+            if !needed || plan.unused.contains(&Resource(i)) {
+                continue;
+            }
+            self.descriptor_slots[i] = next_slot;
+            next_slot += 1;
+        }
+        for (i, &needed) in needs_storage.iter().enumerate() {
+            if !needed || plan.unused.contains(&Resource(i)) {
+                continue;
+            }
+            self.storage_slots[i] = next_slot;
+            next_slot += 1;
+        }
+        let needed = (next_slot as usize).max(1);
+        if self.heap.slots.len() < needed {
             // A descriptor heap reservation stays bound even after timeline retirement.
             // Release every recording, including passes absent from the new graph,
             // before the allocator can reuse the old heap's address for either self.
@@ -408,7 +445,6 @@ impl FrameSlot {
             }
             // Streaming changes the resource count near every upload. Grow in tiers so
             // adding one page does not replace the slot's hardware heap each time.
-            let needed = next_aux;
             let capacity = needed.checked_next_power_of_two().unwrap_or(needed);
             self.heap = Heap::new(g, capacity, index).or_else(|err| {
                 if capacity == needed {
@@ -417,6 +453,9 @@ impl FrameSlot {
                     Heap::new(g, needed, index)
                 }
             })?;
+        }
+        if (next_slot as usize) < self.heap.slots.len() {
+            self.heap.slots[next_slot as usize..].fill(None);
         }
         self.bind_layout(graph);
         Ok(())
@@ -457,7 +496,6 @@ impl FrameSlot {
             self.resources.push(item);
             self.layout.push(key);
         }
-        self.heap.slots[prefix..].fill(None);
     }
 }
 
