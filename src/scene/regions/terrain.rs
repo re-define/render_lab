@@ -1,10 +1,53 @@
-//! Range pages carry placement rows. Terrain samples referenced by those rows are loaded
-//! and verified on the same worker before the contact page becomes visible to simulation.
+//! Range pages carry placement rows. Terrain samples and RLRP v3 content dependencies
+//! referenced by those rows are loaded and verified on the same worker before the page
+//! becomes visible to simulation.
 use super::archive::digest;
 use super::*;
-use crate::physics::HeightField;
+use crate::assets::registry::{AssetDigest, AssetKind, TypedAssetPayload};
 use glam::Vec2;
 pub(super) const SOURCE: &str = "engine.regions.heightfield_source";
+
+/// Pure schema-compatible heightfield representation for region cooking, bounds, and page decoding
+/// without importing `crate::physics`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct RegionHeightField {
+    pub size: [u32; 2],
+    pub spacing: Vec2,
+    pub heights: Arc<[f32]>,
+    pub layers: u32,
+}
+
+impl RegionHeightField {
+    pub(super) fn validate(&self) -> Result<()> {
+        ensure!(
+            self.size.iter().all(|v| *v >= 2)
+                && (self.size[0] as usize).checked_mul(self.size[1] as usize)
+                    == Some(self.heights.len())
+                && self.spacing.is_finite()
+                && self.spacing.min_element() > 0.
+                && self.heights.iter().all(|v| v.is_finite()),
+            "invalid heightfield"
+        );
+        Ok(())
+    }
+
+    pub(super) fn local_bounds(&self) -> (Vec3, Vec3) {
+        let mut lo_y = f32::INFINITY;
+        let mut hi_y = f32::NEG_INFINITY;
+        for &h in self.heights.iter() {
+            lo_y = lo_y.min(h);
+            hi_y = hi_y.max(h);
+        }
+        (
+            Vec3::new(0., lo_y, 0.),
+            Vec3::new(
+                (self.size[0] - 1) as f32 * self.spacing.x,
+                hi_y,
+                (self.size[1] - 1) as f32 * self.spacing.y,
+            ),
+        )
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct FieldSource {
@@ -48,17 +91,30 @@ pub(super) fn source(p: &Prototype) -> Result<Option<FieldSource>> {
 }
 
 impl Prototype {
-    /// Cook the immutable sample array into the same content-addressed directory as placement pages.
-    pub fn heightfield(directory: &Path, name: String, field: &HeightField) -> Result<Self> {
+    /// Cook an immutable heightfield sample array into the content-addressed region directory.
+    pub fn from_heightfield_samples(
+        directory: &Path,
+        name: String,
+        size: [u32; 2],
+        spacing: Vec2,
+        layers: u32,
+        heights: &[f32],
+    ) -> Result<Self> {
+        let field = RegionHeightField {
+            size,
+            spacing,
+            heights: Arc::from(heights),
+            layers,
+        };
         field.validate()?;
-        let bytes: Vec<_> = field.heights.iter().flat_map(|h| h.to_le_bytes()).collect();
-        let bounds = field.local_bounds();
+        let bytes: Vec<_> = heights.iter().flat_map(|h| h.to_le_bytes()).collect();
+        let (lo, hi) = field.local_bounds();
         let source = FieldSource {
             digest: digest(&bytes),
-            height_range: [bounds.lo.y, bounds.hi.y],
-            size: field.size,
-            spacing: field.spacing,
-            layers: field.layers,
+            height_range: [lo.y, hi.y],
+            size,
+            spacing,
+            layers,
         };
         source.extent()?;
         archive::publish(directory, &source.digest, &bytes)?;
@@ -81,10 +137,49 @@ impl Prototype {
     }
 }
 
+fn digest_hex(digest: &AssetDigest) -> String {
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn decode_dependency(directory: &Path, dep: pack::PackDependency) -> Result<TypedAssetPayload> {
+    let key = digest_hex(&dep.digest);
+    let path = directory.join(&key);
+    let bytes = fs::read(&path)
+        .with_context(|| format!("missing region package dependency {}", path.display()))?;
+    match dep.kind {
+        AssetKind::Mesh => Ok(TypedAssetPayload::Mesh(Arc::new(serde_json::from_slice(
+            &bytes,
+        )?))),
+        AssetKind::Texture => Ok(TypedAssetPayload::Texture(Arc::new(
+            serde_json::from_slice(&bytes)?,
+        ))),
+        AssetKind::Material => Ok(TypedAssetPayload::Material(Arc::new(
+            serde_json::from_slice(&bytes)?,
+        ))),
+        AssetKind::Skin => Ok(TypedAssetPayload::Skin(Arc::new(serde_json::from_slice(
+            &bytes,
+        )?))),
+        AssetKind::Animation => Ok(TypedAssetPayload::Animation(Arc::new(
+            serde_json::from_slice(&bytes)?,
+        ))),
+        AssetKind::ClusterMesh => {
+            let clod_path = path.with_extension("clod");
+            let loaded = visual::load_cluster_file(&clod_path)?;
+            Ok(TypedAssetPayload::ClusterMesh(Arc::new(loaded)))
+        }
+    }
+}
+
 pub(super) struct DecodedPage {
     rows: Arc<[Placement]>,
     pub(super) dependencies: Vec<super::pack::PackDependency>,
-    pub(super) fields: BTreeMap<u32, HeightField>,
+    pub(super) payloads: BTreeMap<AssetDigest, TypedAssetPayload>,
+    pub(super) fields: BTreeMap<u32, RegionHeightField>,
 }
 impl std::ops::Deref for DecodedPage {
     type Target = [Placement];
@@ -134,7 +229,7 @@ impl DecodedPage {
                     "invalid heightfield samples {}",
                     s.digest
                 );
-                let field = HeightField {
+                let field = RegionHeightField {
                     size: s.size,
                     spacing: s.spacing,
                     layers: s.layers,
@@ -144,17 +239,24 @@ impl DecodedPage {
                         .collect(),
                 };
                 field.validate()?;
-                let bounds = field.local_bounds();
+                let (lo, hi) = field.local_bounds();
                 ensure!(
-                    [bounds.lo.y, bounds.hi.y] == s.height_range,
+                    [lo.y, hi.y] == s.height_range,
                     "heightfield range differs from archived bounds"
                 );
                 fields.insert(row.prototype, field);
             }
         }
+        let mut payloads = BTreeMap::new();
+        for &dep in &dependencies {
+            if let std::collections::btree_map::Entry::Vacant(e) = payloads.entry(dep.digest) {
+                e.insert(decode_dependency(&index.directory, dep)?);
+            }
+        }
         Ok(Self {
             rows,
             dependencies,
+            payloads,
             fields,
         })
     }

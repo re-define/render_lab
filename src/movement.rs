@@ -5,8 +5,45 @@ use crate::scene::{Id, Mobility, MotionPolicy, PhysicsParticipation, World};
 use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Quat, Vec2, Vec3};
 
-/// Register movement validation, policy-transition, and floating-origin rebase hooks with
-/// `scene::hooks` (idempotent, runs once per process).
+/// Remap local prefab entity IDs stored inside movement components on placement activation.
+pub(crate) fn remap_prefab_references(
+    entity: &mut crate::scene::Entity,
+    map: &dyn Fn(Id) -> Id,
+) -> Result<()> {
+    macro_rules! component {
+        ($key:expr, $ty:ty, $remap:expr) => {
+            if let Some(raw) = entity.components.get_mut($key) {
+                let mut value: $ty = serde_json::from_value(raw.clone())?;
+                $remap(&mut value);
+                *raw = serde_json::to_value(value)?;
+            }
+        };
+    }
+    component!(
+        character::CHARACTER_BODY,
+        character::CharacterBody,
+        |v: &mut character::CharacterBody| v.remap_supports(map)
+    );
+    component!(
+        linear::LINEAR_BODY,
+        linear::LinearBody,
+        |v: &mut linear::LinearBody| v.support = v.support.map(map)
+    );
+    component!(
+        character::PROPOSED,
+        character::ProposedMotion,
+        |v: &mut character::ProposedMotion| v.remap_attachments(map)
+    );
+    component!(
+        character::RESOLVED,
+        character::ResolvedMotion,
+        |v: &mut character::ResolvedMotion| v.support = v.support.map(map)
+    );
+    Ok(())
+}
+
+/// Register movement validation, policy-transition, prefab-remapping, and floating-origin rebase
+/// hooks with `scene::hooks` (idempotent, runs once per process).
 pub fn register_scene_hooks() {
     static REGISTERED: std::sync::Once = std::sync::Once::new();
     REGISTERED.call_once(|| {
@@ -15,6 +52,7 @@ pub fn register_scene_hooks() {
         crate::scene::hooks::register_default_motion_policy_hook(
             linear::transfer_velocity_on_policy_change,
         );
+        crate::scene::hooks::register_default_prefab_references(remap_prefab_references);
     });
 }
 
@@ -215,6 +253,18 @@ impl MovementControls {
         ids.dedup();
         ids
     }
+}
+
+impl crate::scene::regions::ActorDrivers for MovementControls {
+    fn candidates(&self, world: &World) -> Vec<Id> {
+        MovementControls::candidates(self, world)
+    }
+    fn target(&self, world: &World) -> Option<Id> {
+        MovementControls::target(self, world)
+    }
+}
+
+impl MovementControls {
     pub(crate) fn validate(&self, world: &World) -> Result<()> {
         if self.drivers.len() > 1 {
             for id in self.candidates(world) {

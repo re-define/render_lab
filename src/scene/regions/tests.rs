@@ -1190,7 +1190,12 @@ fn actor_at_simulation_boundary_does_not_wait_on_a_neighbour_outside_its_window(
     rt.policy.actor_radius = 80.;
     rt.policy.activate_radius = 7.;
     settle(&mut rt, &mut w, &[Vec3::ZERO], &[])?;
-    rt.advance_drivers(&mut w, &[Vec3::ZERO], &Default::default(), 0.)?;
+    rt.advance_drivers(
+        &mut w,
+        &[Vec3::ZERO],
+        &crate::movement::MovementControls::default(),
+        0.,
+    )?;
     assert!(w.entities.contains_key(&FIRST));
     assert!(!w.entities.contains_key(&(FIRST + 1)));
     assert!(w.region_contact_ready(FIRST));
@@ -1198,7 +1203,12 @@ fn actor_at_simulation_boundary_does_not_wait_on_a_neighbour_outside_its_window(
     w.set_typed_component(FIRST + 1, "game.animation.phase", 0.25f32);
     settle(&mut rt, &mut w, &[], &[])?;
     settle(&mut rt, &mut w, &[Vec3::ZERO], &[])?;
-    rt.advance_drivers(&mut w, &[Vec3::ZERO], &Default::default(), 0.)?;
+    rt.advance_drivers(
+        &mut w,
+        &[Vec3::ZERO],
+        &crate::movement::MovementControls::default(),
+        0.,
+    )?;
     assert!(matches!(
         w.placement_state(FIRST + 1)?,
         Some(PlacementState::Dormant { .. })
@@ -2054,6 +2064,67 @@ fn measure_sector_hibernation(
         (times[3] + times[4]) * 0.5,
         times[7],
         mem_bytes as f64 / 1024.
+    );
+    Ok(())
+}
+
+#[test]
+fn residency_loads_and_releases_rlrp_v3_package_dependencies() -> Result<()> {
+    use crate::assets::registry::AssetKind;
+    let dir = tempfile::tempdir()?;
+    let mut w = world(dir.path())?;
+
+    let mut index = (*w.regions.clone().unwrap()).clone();
+    let region_idx = index
+        .regions
+        .iter()
+        .position(|r| r.tile == [0, 0] && r.contact)
+        .expect("contact region at [0, 0]");
+    let rows: Vec<Placement> = vec![Placement::identified(0, 0, Mat4::IDENTITY)];
+
+    // Write a real content-addressed Mesh dependency file inside `index.directory`
+    // and replace cell [0, 0]'s pack with an RLRP v3 page declaring that dependency.
+    let mesh = crate::assets::primitives::cube();
+    let mesh_bytes = serde_json::to_vec(&mesh)?;
+    let dep_digest: [u8; 32] = Sha256::digest(&mesh_bytes).into();
+    let hex: String = dep_digest.iter().map(|b| format!("{b:02x}")).collect();
+    std::fs::write(index.directory.join(&hex), &mesh_bytes)?;
+
+    let v3_bytes = pack::encode_with_deps(
+        &rows,
+        &[pack::PackDependency {
+            kind: AssetKind::Mesh,
+            digest: dep_digest,
+        }],
+    );
+    let page_digest: String = Sha256::digest(&v3_bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let pack_name = page_digest.clone();
+    std::fs::write(index.directory.join(&pack_name), &v3_bytes)?;
+    let region = &mut index.regions[region_idx];
+    region.pack = pack_name;
+    region.offset = 0;
+    region.stored_bytes = v3_bytes.len();
+    region.digest = page_digest;
+    w.regions = Some(Arc::new(index));
+
+    let mut rt = Residency::open(&w)?.unwrap();
+    assert_eq!(w.assets.meshes.len(), 0);
+    settle(&mut rt, &mut w, &[Vec3::ZERO], &[Vec3::ZERO])?;
+    assert_eq!(
+        w.assets.meshes.len(),
+        1,
+        "RLRP v3 dependency must be committed into WorldAssets on page load"
+    );
+
+    // Move far away so cell [0, 0] evicts and releases its dependency lease.
+    settle(&mut rt, &mut w, &[Vec3::X * 2000.], &[Vec3::X * 2000.])?;
+    assert_eq!(
+        w.assets.meshes.len(),
+        0,
+        "RLRP v3 dependency lease must be released when page unloads"
     );
     Ok(())
 }

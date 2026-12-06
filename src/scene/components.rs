@@ -97,8 +97,7 @@ impl World {
         let existed = self
             .entities
             .pool
-            .column_mut::<T>(key, rows)
-            .upsert_in_place(id, value);
+            .upsert_in_place::<T>(key, rows, id, value);
         if !existed {
             self.entities.clear_mixed_owners();
         }

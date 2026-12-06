@@ -174,7 +174,9 @@ impl SceneExtractor {
                     .iter()
                     .any(|id| !world.substep_history.contains_key(id)));
         let assets_changed = !Arc::ptr_eq(&self.last_asset_meshes, &world.assets.meshes)
-            || !Arc::ptr_eq(&self.last_asset_clusters, &world.assets.clusters);
+            || !Arc::ptr_eq(&self.last_asset_clusters, &world.assets.clusters)
+            || !Arc::ptr_eq(&self.last_asset_textures, &world.assets.textures)
+            || !Arc::ptr_eq(&self.last_asset_materials, &world.assets.materials);
         if !self.pending_visual
             && !interp_dirty
             && !assets_changed
@@ -187,7 +189,10 @@ impl SceneExtractor {
         let mut scene = previous.as_ref().clone();
         scene.stats = ExtractionStats::default();
         let next_pooled = if assets_changed {
-            use crate::assets::registry::{ASSET_CLUSTER_BASE, ASSET_MESH_BASE};
+            use crate::assets::registry::{
+                ASSET_CLUSTER_BASE, ASSET_MATERIAL_BASE, ASSET_MESH_BASE, ASSET_SUBNAMESPACE_MASK,
+                ASSET_TEXTURE_BASE,
+            };
             let meshes = Arc::make_mut(&mut scene.meshes);
             let mut pooled = BTreeMap::new();
             for (h, mesh) in world.assets.meshes.iter() {
@@ -213,6 +218,20 @@ impl SceneExtractor {
             // evicted instances.
             for (key, asset) in &pooled {
                 meshes.insert(*key, asset.clone());
+            }
+            if !Arc::ptr_eq(&self.last_asset_textures, &world.assets.textures) {
+                let textures = Arc::make_mut(&mut scene.textures);
+                textures.retain(|id, _| (id & ASSET_SUBNAMESPACE_MASK) != ASSET_TEXTURE_BASE);
+                for (h, tex) in world.assets.textures.iter() {
+                    textures.insert(ASSET_TEXTURE_BASE | h.bits(), tex.clone());
+                }
+            }
+            if !Arc::ptr_eq(&self.last_asset_materials, &world.assets.materials) {
+                let materials = Arc::make_mut(&mut scene.materials);
+                materials.retain(|id, _| (id.0 & ASSET_SUBNAMESPACE_MASK) != ASSET_MATERIAL_BASE);
+                for (h, mat) in world.assets.materials.iter() {
+                    materials.insert(MaterialId(ASSET_MATERIAL_BASE | h.bits()), mat.clone());
+                }
             }
             Some(pooled)
         } else {
@@ -250,6 +269,8 @@ impl SceneExtractor {
             });
             self.last_asset_meshes = world.assets.meshes.clone();
             self.last_asset_clusters = world.assets.clusters.clone();
+            self.last_asset_textures = world.assets.textures.clone();
+            self.last_asset_materials = world.assets.materials.clone();
         }
         visited.extend(&structural);
         let mut updates = TransformEdits::default();

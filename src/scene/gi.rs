@@ -67,7 +67,7 @@ impl GiHitMaterial {
         let texture = |source: GiTexture| -> Result<()> {
             if let GiTexture::Texture(id) = source {
                 ensure!(
-                    world.entities.get(&id).is_some_and(|e| e.texture.is_some()),
+                    world.resolve_texture(id).is_some(),
                     "missing GI texture {id}"
                 );
             }

@@ -19,6 +19,13 @@ pub fn register_cluster_loader(loader: ClusterLoader) {
     let _ = CLUSTER_LOADER.set(loader);
 }
 
+pub(super) fn load_cluster_file(path: &Path) -> Result<ClusterMesh> {
+    let loader = CLUSTER_LOADER
+        .get()
+        .context("missing visual cluster loader; register via render::clusters::archive")?;
+    loader(path)
+}
+
 fn parse_digest(hex: &str) -> Result<AssetDigest> {
     ensure!(hex.len() == 64, "invalid visual asset digest length");
     let mut out = [0u8; 32];

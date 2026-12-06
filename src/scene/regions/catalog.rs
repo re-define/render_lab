@@ -6,7 +6,7 @@ use staging::Budget;
 
 pub(super) struct ContactTemplate {
     pub template: Prototype,
-    pub shape: Option<crate::physics::BoxCollider>,
+    pub shape: Option<ContactBox>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

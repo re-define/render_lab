@@ -1,11 +1,5 @@
 //! Owned nodes use local slots in the prefab and stable IDs in a running world.
 use super::*;
-use crate::movement::{
-    character::{
-        CHARACTER_BODY, CharacterBody, PROPOSED, ProposedMotion, RESOLVED, ResolvedMotion,
-    },
-    linear::{LINEAR_BODY, LinearBody},
-};
 use std::{cell::Cell, sync::Weak};
 
 const MEMBER_BASE: u64 = 0xc000_0000_0000_0000;
@@ -158,26 +152,6 @@ fn resolve(entity: &mut Entity, root: Id, count: usize, hooks: &[PrefabReference
         i.material = i.material.map(map);
         i.geometry_assets = i.geometry_assets.map(map);
     }
-    macro_rules! component {
-        ($key:expr,$ty:ty,$body:expr) => {
-            if let Some(raw) = entity.components.get($key) {
-                let mut v: $ty = serde_json::from_value(raw.clone())?;
-                ($body)(&mut v);
-                entity
-                    .components
-                    .insert($key.into(), serde_json::to_value(v)?);
-            }
-        };
-    }
-    component!(CHARACTER_BODY, CharacterBody, |v: &mut CharacterBody| v
-        .remap_supports(map));
-    component!(LINEAR_BODY, LinearBody, |v: &mut LinearBody| v.support =
-        v.support.map(map));
-    component!(PROPOSED, ProposedMotion, |v: &mut ProposedMotion| v
-        .remap_attachments(map));
-    component!(RESOLVED, ResolvedMotion, |v: &mut ResolvedMotion| v
-        .support =
-        v.support.map(map));
     crate::scene::hooks::run_default_prefab_references(entity, &map)?;
     for hook in hooks {
         hook(entity, &map)?;
@@ -308,9 +282,12 @@ impl WorldIndex {
         for e in std::iter::once(&entity).chain(members.iter().map(|(_, state, _)| state)) {
             if let Some(i) = &e.instance {
                 ensure!(
-                    lookup(i.mesh).is_some_and(|e| e.mesh.is_some())
-                        && i.material
-                            .is_none_or(|id| lookup(id).is_some_and(Entity::has_material))
+                    (lookup(i.mesh).is_some_and(|e| e.mesh.is_some())
+                        || world.resolve_mesh(i.mesh).is_some())
+                        && i.material.is_none_or(|id| {
+                            lookup(id).is_some_and(Entity::has_material)
+                                || world.resolve_has_material(id)
+                        })
                         && i.geometry_assets.is_none_or(
                             |id| lookup(id).is_some_and(|e| e.geometry_assets.is_some())
                         ),
@@ -318,11 +295,12 @@ impl WorldIndex {
                 );
             }
             ensure!(
-                e.skin_binding
-                    .is_none_or(|id| lookup(id).is_some_and(|e| e.skin.is_some()))
-                    && e.skin
-                        .as_ref()
-                        .is_none_or(|s| s.joints.iter().all(|&id| lookup(id).is_some()))
+                e.skin_binding.is_none_or(|id| {
+                    lookup(id).is_some_and(|e| e.skin.is_some()) || world.resolve_skin(id).is_some()
+                }) && e
+                    .skin
+                    .as_ref()
+                    .is_none_or(|s| s.joints.iter().all(|&id| lookup(id).is_some()))
                     && e.animation
                         .as_ref()
                         .is_none_or(|ts| ts.iter().all(|t| lookup(t.target).is_some())),

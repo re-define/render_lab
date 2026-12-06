@@ -24,6 +24,16 @@ struct Surface {
     applied: Vec<f32>,
 }
 
+pub(super) fn remap_references(e: &mut Entity, map: &dyn Fn(Id) -> Id) -> Result<()> {
+    if let Some(raw) = e.components.get_mut(SURFACE) {
+        let mut s: Surface = serde_json::from_value(raw.clone())?;
+        s.node = map(s.node);
+        s.base = map(s.base);
+        *raw = serde_json::to_value(s)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn store(w: &mut World, base: Id, deltas: Vec<Delta>) -> Result<()> {
     if deltas.is_empty() {
         return Ok(());

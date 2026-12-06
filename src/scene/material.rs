@@ -132,6 +132,7 @@ impl Entity {
                     .get(&i.definition)
                     .filter(|e| e.material_instance.is_none())
                     .and_then(|e| e.material.as_deref())
+                    .or_else(|| world.resolve_material(i.definition))
                     .with_context(|| format!("missing material definition {}", i.definition))?;
                 Ok(Some(std::borrow::Cow::Owned(i.resolve(parent))))
             }
@@ -190,17 +191,12 @@ impl Material {
             "invalid PBR parameters"
         );
         if let Some(id) = self.texture {
-            ensure!(
-                world.entities.get(&id).is_some_and(|e| e.texture.is_some()),
-                "missing texture {id}"
-            );
+            ensure!(world.resolve_texture(id).is_some(), "missing texture {id}");
         }
         if let Some(map) = self.pbr_map {
             let t = map.texture();
             let tex = world
-                .entities
-                .get(&t)
-                .and_then(|e| e.texture.as_ref())
+                .resolve_texture(t)
                 .with_context(|| format!("missing PBR texture {t}"))?;
             ensure!(
                 !matches!(map, PbrMap::SurfacePalette(_)) || tex.height == 2,
@@ -216,7 +212,7 @@ impl Material {
         );
         for id in [s.normal, s.emissive].into_iter().flatten() {
             ensure!(
-                world.entities.get(&id).is_some_and(|e| e.texture.is_some()),
+                world.resolve_texture(id).is_some(),
                 "missing surface texture {id}"
             );
         }

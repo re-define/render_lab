@@ -274,6 +274,8 @@ impl SceneExtractor {
             cursor: None,
             last_asset_meshes: Default::default(),
             last_asset_clusters: Default::default(),
+            last_asset_textures: Default::default(),
+            last_asset_materials: Default::default(),
             dependencies: Default::default(),
         }
     }

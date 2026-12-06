@@ -355,6 +355,40 @@ impl Entities {
                 .get(&id)
                 .is_some_and(|e| e.components.contains_key(key))
     }
+
+    /// Dense zero-allocation typed query over all entities hydrated in column `key`.
+    pub fn query_typed<'a, T: 'static>(
+        &'a self,
+        key: &'static str,
+    ) -> Result<Box<dyn Iterator<Item = (Id, &'a T)> + 'a>> {
+        let Some(col) = self.pool.column::<T>(key)? else {
+            return Ok(Box::new(std::iter::empty()));
+        };
+        Ok(Box::new(col.iter()))
+    }
+
+    /// Dense typed join over entities hydrated in both columns `key_a` and `key_b`.
+    /// Iterates the smaller column and performs O(1) sparse lookups into the larger column.
+    pub fn query_typed_pair<'a, A: 'static, B: 'static>(
+        &'a self,
+        key_a: &'static str,
+        key_b: &'static str,
+    ) -> Result<Box<dyn Iterator<Item = (Id, &'a A, &'a B)> + 'a>> {
+        let (Some(col_a), Some(col_b)) =
+            (self.pool.column::<A>(key_a)?, self.pool.column::<B>(key_b)?)
+        else {
+            return Ok(Box::new(std::iter::empty()));
+        };
+        if col_a.len() <= col_b.len() {
+            Ok(Box::new(col_a.iter().filter_map(move |(id, a)| {
+                col_b.get(id).map(|b| (id, a, b))
+            })))
+        } else {
+            Ok(Box::new(col_b.iter().filter_map(move |(id, b)| {
+                col_a.get(id).map(|a| (id, a, b))
+            })))
+        }
+    }
     /// Clone an entity row with any hydrated typed components materialized onto `Entity::components`.
     pub fn export_entity(&self, id: Id) -> Result<Option<Entity>> {
         let Some(mut row) = self.rows.get(&id).cloned() else {
@@ -500,6 +534,10 @@ impl Entities {
     }
     /// A raw row edit may alter several fields. Asset layouts and extension membership
     /// use full reconciliation; sparse rows are checked against their old bindings.
+    ///
+    /// Note: callers that add/remove structural components via `&mut Entity` should prefer
+    /// `set_typed_component` / `remove_typed_component` or call `sync_signature` afterwards so
+    /// archetype chunk groups stay aligned.
     pub fn get_mut(&mut self, id: &Id) -> Option<&mut Entity> {
         if !self.rows.contains_key(id) {
             return None;
@@ -508,8 +546,14 @@ impl Entities {
         self.hierarchy_revision = self.hierarchy_revision.wrapping_add(1);
         self.raw_owners.take();
         self.mixed_owners.take();
+        let demoted = {
+            let row = Arc::make_mut(&mut self.rows).get_mut(id)?;
+            self.pool.demote_entity(*id, &mut row.components)
+        };
+        if demoted {
+            self.sync_signature(*id);
+        }
         let row = Arc::make_mut(&mut self.rows).get_mut(id)?;
-        self.pool.demote_entity(*id, &mut row.components);
         if Self::inspectable(row) {
             self.journal.write(*id, Write::Inspect);
         } else {

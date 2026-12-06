@@ -74,9 +74,10 @@ impl<T: Clone + Serialize + Send + Sync + 'static> UndoBatch for UndoTypedBatch<
                         world.entities.clear_raw_owners();
                     }
                     let rows = Arc::make_mut(&mut world.entities.rows);
-                    let col = world.entities.pool.column_mut::<T>(self.key, rows);
-                    let existed = col.contains(id);
-                    col.restore_value(id, value);
+                    let existed = world
+                        .entities
+                        .pool
+                        .restore_value::<T>(self.key, rows, id, value);
                     if !existed {
                         world.entities.clear_mixed_owners();
                         world.entities.sync_signature(id);
@@ -196,8 +197,7 @@ impl<T: Clone + Serialize + Send + Sync + 'static> StagedBatch for TypedBatch<T>
             let prior = world
                 .entities
                 .pool
-                .column_mut::<T>(self.key, rows)
-                .upsert_capturing(id, value);
+                .upsert_capturing::<T>(self.key, rows, id, value);
             if prior.is_none() {
                 world.entities.clear_mixed_owners();
             }

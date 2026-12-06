@@ -25,7 +25,7 @@ pub struct Changes {
     #[serde(skip)]
     pub(super) displaced: BTreeMap<[i64; 2], usize>,
     #[serde(skip)]
-    pub(super) shapes: BTreeMap<Id, Option<crate::physics::BoxCollider>>,
+    pub(super) shapes: BTreeMap<Id, Option<ContactBox>>,
 }
 impl<'de> Deserialize<'de> for Changes {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
@@ -49,7 +49,7 @@ impl Changes {
     pub(in crate::scene) fn is_empty(&self) -> bool {
         self.records.is_empty()
     }
-    fn cells_of(v: &Override, shape: Option<crate::physics::BoxCollider>) -> Option<Vec<[i64; 2]>> {
+    fn cells_of(v: &Override, shape: Option<ContactBox>) -> Option<Vec<[i64; 2]>> {
         spatial_cells(footprint(shape, v.entity.local)).map(|cells| {
             cells
                 .into_iter()

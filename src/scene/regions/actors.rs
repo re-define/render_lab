@@ -2,6 +2,12 @@
 use super::*;
 use std::{collections::HashMap, ops::Range};
 
+/// Query surface for controlled actor candidates, decoupled from `crate::movement`.
+pub trait ActorDrivers {
+    fn candidates(&self, world: &World) -> Vec<Id>;
+    fn target(&self, world: &World) -> Option<Id>;
+}
+
 /// Viewpoints and live placement leases keep nearby regional actors in simulation.
 pub(super) struct Focus {
     pub(super) points: Vec<Vec3>,
@@ -81,7 +87,7 @@ impl Residency {
         &mut self,
         world: &mut World,
         views: &[Vec3],
-        movement: &crate::movement::MovementControls,
+        movement: &impl ActorDrivers,
         dt: f32,
     ) -> Result<()> {
         let started = Instant::now();
@@ -90,12 +96,12 @@ impl Residency {
         ids.extend_from_slice(
             world
                 .entities
-                .component_owners(crate::movement::linear::LINEAR_BODY),
+                .component_owners(crate::scene::keys::LINEAR_BODY),
         );
         ids.extend_from_slice(
             world
                 .entities
-                .component_owners(crate::movement::character::CHARACTER_BODY),
+                .component_owners(crate::scene::keys::CHARACTER_BODY),
         );
         ids.sort_unstable();
         ids.dedup();

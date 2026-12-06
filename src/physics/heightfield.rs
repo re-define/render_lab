@@ -85,6 +85,25 @@ impl HeightField {
     }
 }
 
+impl crate::scene::regions::Prototype {
+    /// Cook an immutable [`HeightField`] into the same content-addressed directory as placement pages.
+    pub fn heightfield(
+        directory: &std::path::Path,
+        name: String,
+        field: &HeightField,
+    ) -> Result<Self> {
+        field.validate()?;
+        Self::from_heightfield_samples(
+            directory,
+            name,
+            field.size,
+            field.spacing,
+            field.layers,
+            &field.heights,
+        )
+    }
+}
+
 impl World {
     pub fn set_heightfield(&mut self, id: Id, h: HeightField) -> Result<()> {
         ensure!(

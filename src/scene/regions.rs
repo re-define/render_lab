@@ -15,6 +15,7 @@ use std::{
 };
 
 mod actors;
+pub use actors::ActorDrivers;
 mod archive;
 mod catalog;
 mod coarse;
@@ -93,29 +94,88 @@ fn distance2(a: Vec3, b: Vec3) -> f32 {
 pub(crate) fn within_visual_radius(eye: Vec3, position: Vec3, radius: f32) -> bool {
     distance2(eye, position) <= radius * radius
 }
+/// Local-space contact bounding box used by region spatial indexing without importing `physics`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct ContactBox {
+    pub center: Vec3,
+    pub half_extents: Vec3,
+}
+
+impl ContactBox {
+    pub(super) fn box_transform(self, model: Mat4) -> Mat4 {
+        model
+            * Mat4::from_scale_rotation_translation(
+                self.half_extents * 2.,
+                glam::Quat::IDENTITY,
+                self.center,
+            )
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct RawBoxCollider {
+    center: Vec3,
+    half_extents: Vec3,
+}
+impl Default for RawBoxCollider {
+    fn default() -> Self {
+        Self {
+            center: Vec3::ZERO,
+            half_extents: Vec3::splat(0.5),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct RawCapsule {
+    radius: f32,
+    height: f32,
+}
+impl Default for RawCapsule {
+    fn default() -> Self {
+        Self {
+            radius: 0.35,
+            height: 1.8,
+        }
+    }
+}
+
 /// Union supported contact shapes in the entity frame before projecting into the page.
-fn contact_shape(e: &Entity) -> Result<Option<crate::physics::BoxCollider>> {
-    use crate::physics::{BoxCollider, CAPSULE, COLLIDER, Capsule, HEIGHTFIELD, HeightField};
+pub(super) fn contact_shape(e: &Entity) -> Result<Option<ContactBox>> {
+    use crate::scene::keys::{CAPSULE, COLLIDER, HEIGHTFIELD};
     let mut lo = Vec3::splat(f32::INFINITY);
     let mut hi = -lo;
     if let Some(v) = e.components.get(COLLIDER) {
-        let shape = BoxCollider::deserialize(v)?;
-        shape.validate()?;
+        let shape = RawBoxCollider::deserialize(v)?;
+        ensure!(
+            shape.center.is_finite()
+                && shape.half_extents.is_finite()
+                && shape.half_extents.min_element() > 0.,
+            "invalid collider bounds"
+        );
         lo = shape.center - shape.half_extents;
         hi = shape.center + shape.half_extents;
     }
     if let Some(v) = e.components.get(CAPSULE) {
-        let capsule = Capsule::deserialize(v)?;
-        capsule.validate()?;
+        let capsule = RawCapsule::deserialize(v)?;
+        ensure!(
+            capsule.radius.is_finite()
+                && capsule.radius > 0.
+                && capsule.height.is_finite()
+                && capsule.height >= 2. * capsule.radius,
+            "invalid upright capsule"
+        );
         lo = lo.min(Vec3::new(-capsule.radius, 0., -capsule.radius));
         hi = hi.max(Vec3::new(capsule.radius, capsule.height, capsule.radius));
     }
     if let Some(v) = e.components.get(HEIGHTFIELD) {
-        let h = HeightField::deserialize(v)?;
+        let h = terrain::RegionHeightField::deserialize(v)?;
         h.validate()?;
-        let bounds = h.local_bounds();
-        lo = lo.min(bounds.lo);
-        hi = hi.max(bounds.hi);
+        let (h_lo, h_hi) = h.local_bounds();
+        lo = lo.min(h_lo);
+        hi = hi.max(h_hi);
     }
     if let Some(source) = e.components.get(terrain::SOURCE) {
         let source: terrain::FieldSource = serde_json::from_value(source.clone())?;
@@ -123,10 +183,9 @@ fn contact_shape(e: &Entity) -> Result<Option<crate::physics::BoxCollider>> {
         lo = lo.min(Vec3::new(0., source.height_range[0], 0.));
         hi = hi.max(Vec3::new(extent.x, source.height_range[1], extent.y));
     }
-    Ok(lo.is_finite().then(|| BoxCollider {
+    Ok(lo.is_finite().then(|| ContactBox {
         center: (lo + hi) * 0.5,
         half_extents: (hi - lo) * 0.5,
-        ..Default::default()
     }))
 }
 /// Mark an interactive placement as an independently migrating simulation actor.
@@ -142,8 +201,8 @@ fn actor_template(entity: &Entity) -> bool {
         return true;
     }
     [
-        crate::movement::character::CHARACTER_BODY,
-        crate::movement::linear::LINEAR_BODY,
+        crate::scene::keys::CHARACTER_BODY,
+        crate::scene::keys::LINEAR_BODY,
     ]
     .iter()
     .any(|&key| entity.components.contains_key(key))
@@ -154,13 +213,13 @@ fn regional_actor(p: &Prototype) -> bool {
 /// Optional render binding for an actor drawn by the region instance batch.
 /// Stored alongside simulation state so its last pose survives demotion and migration.
 pub const PROXY_MESH: &str = "engine.regions.proxy_mesh";
-fn prototype_shapes(prototypes: &[Prototype]) -> Result<Vec<Option<crate::physics::BoxCollider>>> {
+fn prototype_shapes(prototypes: &[Prototype]) -> Result<Vec<Option<ContactBox>>> {
     prototypes
         .iter()
         .map(|p| contact_shape(&p.entity))
         .collect()
 }
-fn footprint(shape: Option<crate::physics::BoxCollider>, model: Mat4) -> [f32; 4] {
+fn footprint(shape: Option<ContactBox>, model: Mat4) -> [f32; 4] {
     let (center, ext) = if let Some(shape) = shape {
         let m = shape.box_transform(model);
         (
@@ -215,7 +274,7 @@ pub(super) struct LiveRow {
     birth: u64,
     prototype: u32,
     original: Entity,
-    shape: Option<crate::physics::BoxCollider>,
+    shape: Option<ContactBox>,
     members: Vec<(Id, Entity)>,
 }
 #[derive(Clone, Copy, PartialEq)]
@@ -473,7 +532,7 @@ pub struct Residency {
     coarse_stream: coarse::CoarseStream,
     catalog: catalog::Catalog,
     staging: staging::Budget,
-    shapes: BTreeMap<u32, Option<crate::physics::BoxCollider>>,
+    shapes: BTreeMap<u32, Option<ContactBox>>,
     leases: BTreeMap<Id, std::sync::Weak<()>>,
     previous_actors: actors::ActorContacts,
     actor_scratch: actors::ActorContacts,
@@ -724,9 +783,9 @@ impl World {
     }
     fn invalidate_region_bindings(&mut self, id: Id) {
         for key in [
-            crate::physics::COLLIDER,
-            crate::physics::HEIGHTFIELD,
-            crate::physics::CAPSULE,
+            crate::scene::keys::COLLIDER,
+            crate::scene::keys::HEIGHTFIELD,
+            crate::scene::keys::CAPSULE,
         ] {
             if self.entities.has_component(id, key) {
                 self.binding_changed(key);
@@ -956,11 +1015,10 @@ impl Residency {
             if wanted.contains(&id) {
                 let committed = result.and_then(|rows| {
                     if let Some(ticket) = ticket {
-                        let empty = BTreeMap::new();
                         let accepted = self.dep_manager.commit_load(
                             ticket,
                             &rows.dependencies,
-                            &empty,
+                            &rows.payloads,
                             world.assets_mut(),
                         )?;
                         ensure!(accepted, "stale region package ticket");

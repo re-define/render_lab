@@ -140,7 +140,7 @@ pub(super) fn run_default_placement_rebase(world: &mut World, id: Id, shift: Vec
     Ok(changed)
 }
 
-pub(super) fn run_default_prefab_references(
+pub(crate) fn run_default_prefab_references(
     entity: &mut Entity,
     map: &dyn Fn(Id) -> Id,
 ) -> Result<()> {

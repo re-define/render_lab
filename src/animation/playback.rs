@@ -103,6 +103,7 @@ pub(crate) fn remap_entity_references(e: &mut Entity, map: &dyn Fn(Id) -> Id) ->
             state.clip = map(state.clip);
         }
     })?;
+    morph::remap_references(e, map)?;
     ragdoll::remap_references(e, map)
 }
 fn remap_component<T: serde::de::DeserializeOwned + Serialize>(

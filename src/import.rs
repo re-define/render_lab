@@ -90,18 +90,162 @@ fn texture_from_image(image: gltf::image::Data) -> Result<Texture> {
     })
 }
 
-/// Build into a temporary world so a bad primitive never partially changes the live scene.
-pub fn import(target: &mut World, path: &Path) -> Result<Vec<Id>> {
-    let (doc, buffers, images) =
-        gltf::import(path).with_context(|| format!("opening {}", path.display()))?;
-    let mut w = target.clone();
-    let mut textures = Vec::new();
-    for image in images {
-        textures.push(w.spawn(Entity {
-            texture: Some(Arc::new(texture_from_image(image)?)),
-            ..Default::default()
-        }));
+/// Validated, self-contained imported scene graph ready to merge into any live [`World`]
+/// without cloning the target world or invalidating its change journal.
+pub struct ImportedScene {
+    world: World,
+    roots: Vec<Id>,
+}
+
+impl ImportedScene {
+    /// Inspect the staged world before merging.
+    pub fn staged_world(&self) -> &World {
+        &self.world
     }
+
+    /// Root entity IDs inside the staged world (before target-world ID remapping).
+    pub fn staged_roots(&self) -> &[Id] {
+        &self.roots
+    }
+
+    /// Merge all staged entities in-place into `target`, allocating fresh target IDs and
+    /// preserving `target`'s `Entities` change journal, regions, clocks, and existing assets.
+    pub fn merge_into(self, target: &mut World) -> Result<Vec<Id>> {
+        let mut ordered_ids: Vec<Id> = self.world.entities.keys().copied().collect();
+        ordered_ids.sort_unstable();
+        let base_id = target
+            .entities
+            .max_global_id()
+            .map_or(1, |k| k.checked_add(1).expect("entity IDs exhausted"));
+        let id_map: BTreeMap<Id, Id> = ordered_ids
+            .iter()
+            .enumerate()
+            .map(|(offset, &old)| {
+                let new = base_id
+                    .checked_add(offset as u64)
+                    .expect("entity IDs exhausted");
+                assert!(
+                    new < crate::scene::regions::FIRST,
+                    "persistent entity IDs exhausted"
+                );
+                (old, new)
+            })
+            .collect();
+        let remap = |id: Id| id_map.get(&id).copied().unwrap_or(id);
+
+        let mut prepared = Vec::with_capacity(ordered_ids.len());
+        for old_id in ordered_ids {
+            let mut entity = self
+                .world
+                .entities
+                .export_entity(old_id)?
+                .context("missing staged imported entity")?;
+            remap_imported_entity(&mut entity, &remap)?;
+            prepared.push((id_map[&old_id], entity));
+        }
+
+        for (new_id, entity) in prepared {
+            target.entities.insert(new_id, entity);
+        }
+        Ok(self.roots.into_iter().map(remap).collect())
+    }
+}
+
+fn remap_imported_entity(entity: &mut Entity, map: &dyn Fn(Id) -> Id) -> Result<()> {
+    entity.parent = entity.parent.map(map);
+    entity.skin_binding = entity.skin_binding.map(map);
+    if let Some(g) = &mut entity.geometry_assets {
+        let g = Arc::make_mut(g);
+        g.source_mesh = map(g.source_mesh);
+        g.shadow_mesh = g.shadow_mesh.map(map);
+    }
+    if let Some(i) = &mut entity.material_instance {
+        i.definition = map(i.definition);
+        i.parameters.texture = i.parameters.texture.map(map);
+        i.parameters.emissive = i.parameters.emissive.map(map);
+        i.parameters.normal = i.parameters.normal.map(map);
+        if let Some(p) = &mut i.parameters.pbr_map {
+            p.remap(map);
+        }
+    }
+    if let Some(m) = &mut entity.material {
+        m.texture = m.texture.map(map);
+        m.surface.normal = m.surface.normal.map(map);
+        m.surface.emissive = m.surface.emissive.map(map);
+        if let Some(p) = &mut m.pbr_map {
+            p.remap(map);
+        }
+        m.gi_hit.remap_textures(map);
+    }
+    if let Some(s) = &mut entity.skin {
+        for j in &mut s.joints {
+            *j = map(*j);
+        }
+    }
+    if let Some(tracks) = &mut entity.animation {
+        for t in Arc::make_mut(tracks) {
+            t.target = map(t.target);
+        }
+    }
+    if let Some(i) = &mut entity.instance {
+        i.mesh = map(i.mesh);
+        i.material = i.material.map(map);
+        i.geometry_assets = i.geometry_assets.map(map);
+    }
+    crate::animation::playback::remap_entity_references(entity, map)?;
+    crate::scene::hooks::run_default_prefab_references(entity, map)
+}
+
+/// Extensible asset-format importer producing an isolated, validated [`ImportedScene`].
+pub trait AssetImporter: Send + Sync {
+    fn extensions(&self) -> &[&str];
+    fn load(&self, path: &Path) -> Result<ImportedScene>;
+}
+
+/// Built-in glTF 2.0 / GLB scene importer.
+pub struct GltfImporter;
+
+impl AssetImporter for GltfImporter {
+    fn extensions(&self) -> &[&str] {
+        &["gltf", "glb"]
+    }
+
+    fn load(&self, path: &Path) -> Result<ImportedScene> {
+        let (doc, buffers, images) =
+            gltf::import(path).with_context(|| format!("opening {}", path.display()))?;
+        load_gltf_document(&doc, &buffers, images)
+    }
+}
+
+fn load_gltf_document(
+    doc: &gltf::Document,
+    buffers: &[gltf::buffer::Data],
+    images: Vec<gltf::image::Data>,
+) -> Result<ImportedScene> {
+    use sha2::{Digest, Sha256};
+
+    let mut w = World::default();
+
+    // Deduplicate identical decoded images by SHA-256 content hash so duplicate texture slots
+    // share one texture entity and Arc payload.
+    let mut textures = Vec::with_capacity(images.len());
+    let mut texture_by_hash: BTreeMap<[u8; 32], Id> = BTreeMap::new();
+    for image in images {
+        let tex = texture_from_image(image)?;
+        let mut hasher = Sha256::new();
+        hasher.update(tex.width.to_le_bytes());
+        hasher.update(tex.height.to_le_bytes());
+        hasher.update(&tex.rgba);
+        let digest: [u8; 32] = hasher.finalize().into();
+        let id = *texture_by_hash.entry(digest).or_insert_with(|| {
+            w.spawn(Entity {
+                texture: Some(Arc::new(tex)),
+                ..Default::default()
+            })
+        });
+        textures.push(id);
+    }
+
     let materials = doc
         .materials()
         .map(|m| {
@@ -156,6 +300,60 @@ pub fn import(target: &mut World, path: &Path) -> Result<Vec<Id>> {
             })
         })
         .collect::<Vec<_>>();
+
+    // Determine active scene nodes and every ancestor/joint/animation target needed by them so
+    // unreferenced orphan nodes are pruned before spawning.
+    let scene = doc
+        .default_scene()
+        .or_else(|| doc.scenes().next())
+        .context("no glTF scene")?;
+    let mut stack: Vec<_> = scene.nodes().collect();
+    let mut active = BTreeSet::new();
+    while let Some(n) = stack.pop() {
+        if active.insert(n.index()) {
+            stack.extend(n.children());
+        }
+    }
+    let mut referenced_nodes = active.clone();
+    let mut used_skins = BTreeSet::new();
+    for n in doc.nodes() {
+        if active.contains(&n.index())
+            && let Some(s) = n.skin()
+        {
+            used_skins.insert(s.index());
+        }
+    }
+    let mut parent_index: BTreeMap<usize, usize> = BTreeMap::new();
+    for n in doc.nodes() {
+        for c in n.children() {
+            parent_index.insert(c.index(), n.index());
+        }
+    }
+    let mark_with_ancestors = |idx: usize, set: &mut BTreeSet<usize>| {
+        let mut cursor = Some(idx);
+        while let Some(cur) = cursor {
+            if !set.insert(cur) {
+                break;
+            }
+            cursor = parent_index.get(&cur).copied();
+        }
+    };
+    for s in doc.skins() {
+        if used_skins.contains(&s.index()) {
+            for j in s.joints() {
+                mark_with_ancestors(j.index(), &mut referenced_nodes);
+            }
+        }
+    }
+    for anim in doc.animations() {
+        for c in anim.channels() {
+            let idx = c.target().node().index();
+            if referenced_nodes.contains(&idx) {
+                mark_with_ancestors(idx, &mut referenced_nodes);
+            }
+        }
+    }
+
     let mut meshes = BTreeMap::new();
     for mesh in doc.meshes() {
         for p in mesh.primitives() {
@@ -249,37 +447,44 @@ pub fn import(target: &mut World, path: &Path) -> Result<Vec<Id>> {
             crate::animation::playback::morph::store(&mut w, id, targets)?;
         }
     }
-    let nodes = doc
-        .nodes()
-        .map(|n| {
-            let id = w.spawn(Entity {
-                name: n.name().unwrap_or("Node").into(),
-                local: Mat4::from_cols_array_2d(&n.transform().matrix()),
-                ..Default::default()
-            });
-            if let gltf::scene::Transform::Decomposed {
+
+    let mut nodes: Vec<Option<Id>> = vec![None; doc.nodes().len()];
+    for n in doc.nodes() {
+        if !referenced_nodes.contains(&n.index()) {
+            continue;
+        }
+        let id = w.spawn(Entity {
+            name: n.name().unwrap_or("Node").into(),
+            local: Mat4::from_cols_array_2d(&n.transform().matrix()),
+            ..Default::default()
+        });
+        if let gltf::scene::Transform::Decomposed {
+            translation,
+            rotation,
+            scale,
+        } = n.transform()
+        {
+            crate::animation::playback::store_singular_rest(
+                &mut w,
+                id,
                 translation,
                 rotation,
                 scale,
-            } = n.transform()
-            {
-                crate::animation::playback::store_singular_rest(
-                    &mut w,
-                    id,
-                    translation,
-                    rotation,
-                    scale,
-                );
-            }
-            id
-        })
-        .collect::<Vec<_>>();
+            );
+        }
+        nodes[n.index()] = Some(id);
+    }
+
     let mut clips = Vec::new();
     for animation in doc.animations() {
         use gltf::animation::util::ReadOutputs;
         let tracks = animation
             .channels()
-            .map(|c| {
+            .filter_map(|c| {
+                let target = nodes[c.target().node().index()]?;
+                Some((c, target))
+            })
+            .map(|(c, target)| {
                 let r = c.reader(|b| Some(&buffers[b.index()].0));
                 let times = r
                     .read_inputs()
@@ -299,52 +504,57 @@ pub fn import(target: &mut World, path: &Path) -> Result<Vec<Id>> {
                     gltf::animation::Interpolation::CubicSpline => Interpolation::CubicSpline,
                 };
                 Ok(Track {
-                    target: nodes[c.target().node().index()],
+                    target,
                     times,
                     values,
                     interpolation,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        clips.push(w.spawn(Entity {
-            name: animation.name().unwrap_or("Animation").into(),
-            animation: Some(Arc::new(tracks)),
+        if !tracks.is_empty() {
+            clips.push(w.spawn(Entity {
+                name: animation.name().unwrap_or("Animation").into(),
+                animation: Some(Arc::new(tracks)),
+                ..Default::default()
+            }));
+        }
+    }
+
+    let mut skins: Vec<Option<Id>> = vec![None; doc.skins().len()];
+    for s in doc.skins() {
+        if !used_skins.contains(&s.index()) {
+            continue;
+        }
+        let joints = s
+            .joints()
+            .map(|n| nodes[n.index()].expect("referenced skin joint"))
+            .collect::<Vec<_>>();
+        let inverse_bind = s
+            .reader(|b| Some(&buffers[b.index()].0))
+            .read_inverse_bind_matrices()
+            .map(|m| m.map(|x| Mat4::from_cols_array_2d(&x)).collect())
+            .unwrap_or_else(|| vec![Mat4::IDENTITY; joints.len()]);
+        skins[s.index()] = Some(w.spawn(Entity {
+            skin: Some(Box::new(Skin {
+                joints,
+                inverse_bind,
+            })),
             ..Default::default()
         }));
     }
-    let skins = doc
-        .skins()
-        .map(|s| {
-            let joints = s.joints().map(|n| nodes[n.index()]).collect::<Vec<_>>();
-            let inverse_bind = s
-                .reader(|b| Some(&buffers[b.index()].0))
-                .read_inverse_bind_matrices()
-                .map(|m| m.map(|x| Mat4::from_cols_array_2d(&x)).collect())
-                .unwrap_or_else(|| vec![Mat4::IDENTITY; joints.len()]);
-            w.spawn(Entity {
-                skin: Some(Box::new(Skin {
-                    joints,
-                    inverse_bind,
-                })),
-                ..Default::default()
-            })
-        })
-        .collect::<Vec<_>>();
-    let scene = doc
-        .default_scene()
-        .or_else(|| doc.scenes().next())
-        .context("no glTF scene")?;
-    let roots = scene.nodes().map(|n| nodes[n.index()]).collect();
-    let mut stack: Vec<_> = scene.nodes().collect();
-    let mut active = BTreeSet::new();
-    while let Some(n) = stack.pop() {
-        if active.insert(n.index()) {
-            stack.extend(n.children());
-        }
-    }
+
+    let roots = scene
+        .nodes()
+        .map(|n| nodes[n.index()].expect("scene root node"))
+        .collect();
     for n in doc.nodes() {
+        let Some(node_id) = nodes[n.index()] else {
+            continue;
+        };
         for c in n.children() {
-            w.entities.get_mut(&nodes[c.index()]).unwrap().parent = Some(nodes[n.index()]);
+            if let Some(child_id) = nodes[c.index()] {
+                w.entities.get_mut(&child_id).unwrap().parent = Some(node_id);
+            }
         }
         if !active.contains(&n.index()) {
             continue;
@@ -353,14 +563,14 @@ pub fn import(target: &mut World, path: &Path) -> Result<Vec<Id>> {
             for p in m.primitives() {
                 let mesh = crate::animation::playback::morph::instantiate(
                     &mut w,
-                    nodes[n.index()],
+                    node_id,
                     meshes[&(m.index(), p.index())],
                     n.weights().or_else(|| m.weights()),
                 )?;
                 w.spawn(Entity {
                     name: format!("{} / {}", m.name().unwrap_or("Mesh"), p.index()),
-                    parent: Some(nodes[n.index()]),
-                    skin_binding: n.skin().map(|s| skins[s.index()]),
+                    parent: Some(node_id),
+                    skin_binding: n.skin().map(|s| skins[s.index()].expect("referenced skin")),
                     instance: Some(Instance::new(
                         mesh,
                         p.material().index().map(|i| materials[i]),
@@ -374,8 +584,13 @@ pub fn import(target: &mut World, path: &Path) -> Result<Vec<Id>> {
         crate::animation::playback::attach(&mut w, &clips)?;
     }
     w.validate()?;
-    *target = w;
-    Ok(roots)
+    Ok(ImportedScene { world: w, roots })
+}
+
+/// Build into an isolated [`ImportedScene`], validate, and merge in-place into `target`
+/// so a bad primitive never partially changes the live scene and the live journal is preserved.
+pub fn import(target: &mut World, path: &Path) -> Result<Vec<Id>> {
+    GltfImporter.load(path)?.merge_into(target)
 }
 
 #[cfg(test)]
@@ -413,5 +628,109 @@ mod tests {
             .is_err()
         );
         Ok(())
+    }
+
+    #[test]
+    fn import_merges_in_place_preserving_journal_and_pruning_orphan_nodes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let gltf_path = dir.path().join("mini.gltf");
+        // Single triangle buffer (3 * 3 * 4 = 36 bytes), inline base64 data URI, plus one orphan node.
+        let mut bytes = Vec::new();
+        for v in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for c in v {
+                bytes.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let b64 = encode_base64(&bytes);
+        let json = format!(
+            r#"{{
+              "asset": {{ "version": "2.0" }},
+              "scene": 0,
+              "scenes": [{{ "nodes": [0] }}],
+              "nodes": [
+                {{ "name": "VisibleTri", "mesh": 0 }},
+                {{ "name": "OrphanUnusedNode" }}
+              ],
+              "meshes": [{{
+                "name": "TriMesh",
+                "primitives": [{{ "attributes": {{ "POSITION": 0 }} }}]
+              }}],
+              "buffers": [{{ "uri": "data:application/octet-stream;base64,{b64}", "byteLength": 36 }}],
+              "bufferViews": [{{ "buffer": 0, "byteOffset": 0, "byteLength": 36 }}],
+              "accessors": [{{
+                "bufferView": 0,
+                "componentType": 5126,
+                "count": 3,
+                "type": "VEC3",
+                "min": [0, 0, 0],
+                "max": [1, 1, 0]
+              }}]
+            }}"#
+        );
+        std::fs::write(&gltf_path, json)?;
+
+        let mut world = World::demo();
+        let existing_id = world.spawn(Entity {
+            name: "ExistingNode".into(),
+            ..Default::default()
+        });
+        world.set_typed_component(existing_id, "test.keep", 42u32);
+        let assets_before = world.assets.meshes.clone();
+        let before_count = world.entities.len();
+
+        // A failing import must leave the target world and its change cursor completely untouched.
+        let cursor_before_fail = world.entities.cursor();
+        let bad_path = dir.path().join("broken.gltf");
+        std::fs::write(&bad_path, "{ not valid gltf")?;
+        assert!(import(&mut world, &bad_path).is_err());
+        assert_eq!(world.entities.len(), before_count);
+        assert!(world.entities.changes(&cursor_before_fail).is_some());
+
+        // A valid import merges in-place without cloning `target`: existing assets & typed columns
+        // stay intact, and unreferenced orphan glTF nodes are pruned.
+        let roots = import(&mut world, &gltf_path)?;
+        assert_eq!(roots.len(), 1);
+        assert!(world.entities.len() > before_count);
+        assert!(Arc::ptr_eq(&world.assets.meshes, &assets_before));
+        assert_eq!(
+            world
+                .typed_component::<u32>(existing_id, "test.keep")?
+                .as_deref(),
+            Some(&42u32)
+        );
+        assert!(
+            !world
+                .entities
+                .values()
+                .any(|e| e.name == "OrphanUnusedNode"),
+            "orphan unreferenced glTF node must not be spawned"
+        );
+        world.validate()?;
+        Ok(())
+    }
+
+    fn encode_base64(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+            let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((n >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(n & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
     }
 }

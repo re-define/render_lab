@@ -417,6 +417,14 @@ pub struct SceneExtractor {
             crate::assets::registry::ClusterMesh,
         >,
     >,
+    last_asset_textures:
+        Arc<crate::assets::registry::AssetRegistry<crate::assets::registry::AssetDigest, Texture>>,
+    last_asset_materials: Arc<
+        crate::assets::registry::AssetRegistry<
+            crate::assets::registry::AssetDigest,
+            crate::scene::MaterialDefinition,
+        >,
+    >,
     dependencies: Dependencies,
 }
 
@@ -461,6 +469,8 @@ impl SceneExtractor {
         self.cursor = None;
         self.last_asset_meshes = Default::default();
         self.last_asset_clusters = Default::default();
+        self.last_asset_textures = Default::default();
+        self.last_asset_materials = Default::default();
         self.dependencies = Dependencies::default();
     }
     pub fn snapshot(
@@ -567,10 +577,20 @@ impl SceneExtractor {
         }
         self.last_asset_meshes = world.assets.meshes.clone();
         self.last_asset_clusters = world.assets.clusters.clone();
+        self.last_asset_textures = world.assets.textures.clone();
+        self.last_asset_materials = world.assets.materials.clone();
         let mut geometry_assets = BTreeMap::new();
         let mut render_materials = BTreeMap::new();
+        for (h, mat) in world.assets.materials.iter() {
+            let key = MaterialId(crate::assets::registry::ASSET_MATERIAL_BASE | h.bits());
+            render_materials.insert(key, mat.clone());
+        }
         let mut texture_pages = BTreeMap::new();
         let mut textures = BTreeMap::new();
+        for (h, tex) in world.assets.textures.iter() {
+            let key = crate::assets::registry::ASSET_TEXTURE_BASE | h.bits();
+            textures.insert(key, tex.clone());
+        }
         let mut skin_indices = BTreeMap::new();
         let mut lights = vec![];
         let mut light_count = 0;
@@ -647,7 +667,7 @@ impl SceneExtractor {
                 .context("missing render instance mesh")?;
             if let Some(id) = instance.material {
                 ensure!(
-                    world.entities.get(&id).is_some_and(Entity::has_material),
+                    world.resolve_has_material(id),
                     "missing render instance material {id}"
                 );
             }
@@ -820,11 +840,7 @@ impl SceneExtractor {
     }
 
     fn update_palette(&mut self, world: &World, id: Id) -> Result<bool> {
-        let skin = world
-            .entities
-            .get(&id)
-            .and_then(|entity| entity.skin.as_ref())
-            .context("missing skin binding")?;
+        let skin = world.resolve_skin(id).context("missing skin binding")?;
         ensure!(
             skin.joints.len() == skin.inverse_bind.len(),
             "invalid skin palette"

@@ -19,9 +19,9 @@ impl Prototype {
                 && self.entity.animation.is_none()
                 && self.entity.light.is_none()
                 && [
-                    crate::physics::COLLIDER,
-                    crate::physics::CAPSULE,
-                    crate::physics::HEIGHTFIELD,
+                    crate::scene::keys::COLLIDER,
+                    crate::scene::keys::CAPSULE,
+                    crate::scene::keys::HEIGHTFIELD,
                 ]
                 .iter()
                 .any(|&k| c.contains_key(k))
@@ -674,15 +674,7 @@ impl WorldIndex {
                 p.entity.parent.is_none(),
                 "world prototype must be a local simulation template"
             );
-            if let Some(c) = p.entity.components.get(crate::physics::COLLIDER) {
-                serde_json::from_value::<crate::physics::BoxCollider>(c.clone())?.validate()?;
-            }
-            if let Some(h) = p.entity.components.get(crate::physics::HEIGHTFIELD) {
-                serde_json::from_value::<crate::physics::HeightField>(h.clone())?.validate()?;
-            }
-            if let Some(c) = p.entity.components.get(crate::physics::CAPSULE) {
-                serde_json::from_value::<crate::physics::Capsule>(c.clone())?.validate()?;
-            }
+            let _ = contact_shape(&p.entity)?;
         }
         Ok(())
     }

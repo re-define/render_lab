@@ -460,6 +460,69 @@ impl World {
             _ => self.entities.get(&id).and_then(|e| e.mesh.as_ref()),
         }
     }
+    /// Resolve a texture reference from either `WorldAssets::textures` or an entity row.
+    pub fn resolve_texture(&self, id: Id) -> Option<&Arc<Texture>> {
+        use crate::assets::registry::{ASSET_SUBNAMESPACE_MASK, ASSET_TEXTURE_BASE, AssetHandle};
+        if (id & ASSET_SUBNAMESPACE_MASK) == ASSET_TEXTURE_BASE {
+            self.assets.textures.get_arc(AssetHandle::from_bits(id))
+        } else {
+            self.entities.get(&id).and_then(|e| e.texture.as_ref())
+        }
+    }
+    /// Resolve a material definition from either `WorldAssets::materials` or an entity row.
+    pub fn resolve_material(&self, id: Id) -> Option<&Material> {
+        use crate::assets::registry::{ASSET_MATERIAL_BASE, ASSET_SUBNAMESPACE_MASK, AssetHandle};
+        if (id & ASSET_SUBNAMESPACE_MASK) == ASSET_MATERIAL_BASE {
+            self.assets.materials.get(AssetHandle::from_bits(id))
+        } else {
+            self.entities.get(&id).and_then(|e| e.material.as_deref())
+        }
+    }
+    /// Whether `id` resolves to a valid material (pooled definition or entity material/instance).
+    pub fn resolve_has_material(&self, id: Id) -> bool {
+        use crate::assets::registry::{ASSET_MATERIAL_BASE, ASSET_SUBNAMESPACE_MASK, AssetHandle};
+        if (id & ASSET_SUBNAMESPACE_MASK) == ASSET_MATERIAL_BASE {
+            self.assets
+                .materials
+                .get(AssetHandle::from_bits(id))
+                .is_some()
+        } else {
+            self.entities.get(&id).is_some_and(Entity::has_material)
+        }
+    }
+    /// Resolve a skin definition from either `WorldAssets::skins` or an entity row.
+    pub fn resolve_skin(&self, id: Id) -> Option<&Skin> {
+        use crate::assets::registry::{ASSET_SKIN_BASE, ASSET_SUBNAMESPACE_MASK, AssetHandle};
+        if (id & ASSET_SUBNAMESPACE_MASK) == ASSET_SKIN_BASE {
+            self.assets.skins.get(AssetHandle::from_bits(id))
+        } else {
+            self.entities.get(&id).and_then(|e| e.skin.as_deref())
+        }
+    }
+    /// Resolve an animation clip from either `WorldAssets::animations` or an entity row.
+    pub fn resolve_animation(&self, id: Id) -> Option<&Arc<Vec<Track>>> {
+        use crate::assets::registry::{ASSET_ANIMATION_BASE, ASSET_SUBNAMESPACE_MASK, AssetHandle};
+        if (id & ASSET_SUBNAMESPACE_MASK) == ASSET_ANIMATION_BASE {
+            self.assets.animations.get_arc(AssetHandle::from_bits(id))
+        } else {
+            self.entities.get(&id).and_then(|e| e.animation.as_ref())
+        }
+    }
+    /// Dense typed query over all entities currently hydrated in typed column `key`.
+    pub fn query_typed<'a, T: 'static>(
+        &'a self,
+        key: &'static str,
+    ) -> Result<Box<dyn Iterator<Item = (Id, &'a T)> + 'a>> {
+        self.entities.query_typed::<T>(key)
+    }
+    /// Dense typed join over all entities hydrated in both columns `key_a` and `key_b`.
+    pub fn query_typed_pair<'a, A: 'static, B: 'static>(
+        &'a self,
+        key_a: &'static str,
+        key_b: &'static str,
+    ) -> Result<Box<dyn Iterator<Item = (Id, &'a A, &'a B)> + 'a>> {
+        self.entities.query_typed_pair::<A, B>(key_a, key_b)
+    }
     pub(crate) fn has_cluster_or_plant_mesh(&self, id: Id) -> bool {
         use crate::assets::registry::{ASSET_CLUSTER_BASE, ASSET_NAMESPACE_MASK};
         if (id & ASSET_NAMESPACE_MASK) == ASSET_CLUSTER_BASE {
@@ -593,7 +656,7 @@ impl World {
                 );
                 if let Some(m) = i.material {
                     ensure!(
-                        self.entities.get(&m).is_some_and(Entity::has_material),
+                        self.resolve_has_material(m),
                         "entity {id}: missing material"
                     );
                 }
@@ -650,10 +713,7 @@ impl World {
                 );
             }
             if let Some(s) = e.skin_binding {
-                ensure!(
-                    self.entities.get(&s).is_some_and(|e| e.skin.is_some()),
-                    "entity {id}: missing skin"
-                );
+                ensure!(self.resolve_skin(s).is_some(), "entity {id}: missing skin");
             }
             if let Some(tracks) = &e.animation {
                 for track in tracks.iter() {

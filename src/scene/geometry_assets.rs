@@ -46,9 +46,8 @@ impl GeometryAssets {
             "empty geometry assets"
         );
         let source = world
-            .entities
-            .get(&self.source_mesh)
-            .and_then(|e| e.mesh.as_deref())
+            .resolve_mesh(self.source_mesh)
+            .map(|m| m.as_ref())
             .context("missing geometry asset source mesh")?;
         if let Some(b) = self.local_bounds {
             let actual = LocalBounds::from_mesh(source)?;
@@ -63,9 +62,7 @@ impl GeometryAssets {
         }
         if let Some(proxy) = self.shadow_mesh {
             let mesh = world
-                .entities
-                .get(&proxy)
-                .and_then(|e| e.mesh.as_ref())
+                .resolve_mesh(proxy)
                 .context("missing shadow proxy mesh")?;
             ensure!(
                 !mesh.indices.is_empty()

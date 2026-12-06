@@ -5,12 +5,19 @@ use crate::scene::{
 };
 use std::{collections::BTreeMap, sync::Arc};
 
+/// High 8-bit ID namespaces for pooled `WorldAssets` handles (generations occupy bits 32..56).
+pub const ASSET_TEXTURE_BASE: u64 = 0x8000_0000_0000_0000;
+pub const ASSET_MATERIAL_BASE: u64 = 0x8100_0000_0000_0000;
+pub const ASSET_SKIN_BASE: u64 = 0x8200_0000_0000_0000;
+pub const ASSET_ANIMATION_BASE: u64 = 0x8300_0000_0000_0000;
 /// High 4-bit ID namespace for pooled `WorldAssets::meshes` handles.
 pub const ASSET_MESH_BASE: u64 = 0xb000_0000_0000_0000;
 /// High 4-bit ID namespace for pooled `WorldAssets::clusters` handles.
 /// Distinct from `VISUAL_BASE` (`0xa...`), `ASSET_MESH_BASE` (`0xb...`), and prefab `MEMBER_BASE` (`0xc...`/`0xd...`).
 pub const ASSET_CLUSTER_BASE: u64 = 0xe000_0000_0000_0000;
 pub const ASSET_NAMESPACE_MASK: u64 = 0xf000_0000_0000_0000;
+pub const ASSET_SUBNAMESPACE_MASK: u64 = 0xff00_0000_0000_0000;
+const GENERATION_MASK: u64 = 0x00ff_ffff;
 
 pub struct AssetHandle<T> {
     slot: u32,
@@ -44,7 +51,7 @@ impl<T> AssetHandle<T> {
     pub fn from_bits(bits: u64) -> Self {
         Self {
             slot: bits as u32,
-            generation: ((bits >> 32) & 0x0fff_ffff) as u32,
+            generation: ((bits >> 32) & GENERATION_MASK) as u32,
             asset_type: std::marker::PhantomData,
         }
     }
@@ -188,8 +195,8 @@ impl<K: Ord + Clone, T> AssetRegistry<K, T> {
         }
         self.by_key.remove(&item.key);
         slot.live = None;
-        // The upper four bits are reserved by the world's runtime resource namespaces.
-        if slot.generation < 0x0fff_ffff {
+        // The upper eight bits are reserved by the world's runtime resource namespaces.
+        if u64::from(slot.generation) < GENERATION_MASK {
             slot.generation += 1;
             self.free.push(h.slot);
         }
@@ -208,6 +215,7 @@ pub enum AssetKind {
     Material = 3,
     Skin = 4,
     Animation = 5,
+    ClusterMesh = 6,
 }
 impl AssetKind {
     pub fn from_u8(v: u8) -> Option<Self> {
@@ -217,6 +225,7 @@ impl AssetKind {
             3 => Some(Self::Material),
             4 => Some(Self::Skin),
             5 => Some(Self::Animation),
+            6 => Some(Self::ClusterMesh),
             _ => None,
         }
     }
@@ -229,6 +238,21 @@ pub enum TypedAssetHandle {
     Material(AssetHandle<MaterialDefinition>),
     Skin(AssetHandle<Skin>),
     Animation(AssetHandle<Vec<Track>>),
+    ClusterMesh(AssetHandle<ClusterMesh>),
+}
+
+impl TypedAssetHandle {
+    /// Encode this typed asset handle into the scene's unified 64-bit `Id` namespace.
+    pub fn entity_id(self) -> u64 {
+        match self {
+            Self::Mesh(h) => ASSET_MESH_BASE | h.bits(),
+            Self::Texture(h) => ASSET_TEXTURE_BASE | h.bits(),
+            Self::Material(h) => ASSET_MATERIAL_BASE | h.bits(),
+            Self::Skin(h) => ASSET_SKIN_BASE | h.bits(),
+            Self::Animation(h) => ASSET_ANIMATION_BASE | h.bits(),
+            Self::ClusterMesh(h) => ASSET_CLUSTER_BASE | h.bits(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -238,6 +262,7 @@ pub enum TypedAssetPayload {
     Material(Arc<MaterialDefinition>),
     Skin(Arc<Skin>),
     Animation(Arc<Vec<Track>>),
+    ClusterMesh(Arc<ClusterMesh>),
 }
 impl TypedAssetPayload {
     pub fn kind(&self) -> AssetKind {
@@ -247,6 +272,7 @@ impl TypedAssetPayload {
             Self::Material(_) => AssetKind::Material,
             Self::Skin(_) => AssetKind::Skin,
             Self::Animation(_) => AssetKind::Animation,
+            Self::ClusterMesh(_) => AssetKind::ClusterMesh,
         }
     }
 }
@@ -325,6 +351,10 @@ impl WorldAssets {
                 let (h, fresh) = self.animations_mut().acquire(digest, v);
                 (TypedAssetHandle::Animation(h), fresh)
             }
+            TypedAssetPayload::ClusterMesh(v) => {
+                let (h, fresh) = self.clusters_mut().acquire(digest, v);
+                (TypedAssetHandle::ClusterMesh(h), fresh)
+            }
         }
     }
 
@@ -335,6 +365,7 @@ impl WorldAssets {
             TypedAssetHandle::Material(h) => self.materials_mut().release(h),
             TypedAssetHandle::Skin(h) => self.skins_mut().release(h),
             TypedAssetHandle::Animation(h) => self.animations_mut().release(h),
+            TypedAssetHandle::ClusterMesh(h) => self.clusters_mut().release(h),
         }
     }
 
