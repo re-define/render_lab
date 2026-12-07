@@ -25,6 +25,7 @@ impl LightingInput {
         Self::DirectControls,
         Self::IndirectDiffuse,
         Self::SceneLights,
+        Self::ShadowMask,
     ];
 }
 
@@ -53,6 +54,12 @@ pub(super) struct MaterialKernel {
     pub label: &'static str,
     pub shader: MaterialCode,
     pub scene_lit: Option<MaterialCode>,
+}
+impl MaterialKernel {
+    pub(in crate::render) fn consumes_shadow_mask(&self, scene_lit_active: bool) -> bool {
+        self.lighting.contains(&LightingInput::ShadowMask)
+            || (scene_lit_active && self.scene_lit.is_some())
+    }
 }
 impl Default for MaterialPrograms {
     fn default() -> Self {

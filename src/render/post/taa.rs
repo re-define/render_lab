@@ -19,7 +19,6 @@ impl RenderAlgorithm for TaaPostAlgorithm {
     fn prewarm_shaders(&self, shaders: &mut Vec<Shader>) {
         shaders.extend([
             Shader::Compute(super::super::spirv!("taa.comp")),
-            Shader::Compute(super::super::spirv!("taa_store.comp")),
             Shader::Compute(super::super::spirv!("taa_debug.comp")),
             Shader::Compute(super::super::spirv!("motion_view.comp")),
         ]);
@@ -78,19 +77,35 @@ impl PostProcessAlgorithm for TaaPostAlgorithm {
             );
             return Ok(Output::DisplayDebug(output));
         }
-        // Storage identity is per viewport (`ViewId`) and extent. Content validity travels with
-        // the GPU samples so an unsubmitted reset frame cannot resurrect old history.
+        // Ping-pong double-buffered history per viewport (`ViewId`) and extent eliminates the
+        // extra full-screen `taa_store.comp` copy pass.
         let view_mix = u64::from(frame.view_id().0).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        let history = graph.history_buffer(
-            "Temporal history color and depth",
-            u64::from_be_bytes(*b"TAAcolor") ^ view_mix,
+        let flip = (frame.history_slot() & 1) != 0;
+        let hist_a = graph.history_buffer(
+            "Temporal history color and depth A",
+            u64::from_be_bytes(*b"TAAcolrA") ^ view_mix,
             16 + count * 16,
         );
-        let tags = graph.history_buffer(
-            "Temporal history surface tags",
-            u64::from_be_bytes(*b"TAAtags ") ^ view_mix,
+        let hist_b = graph.history_buffer(
+            "Temporal history color and depth B",
+            u64::from_be_bytes(*b"TAAcolrB") ^ view_mix,
+            16 + count * 16,
+        );
+        let tags_a = graph.history_buffer(
+            "Temporal history surface tags A",
+            u64::from_be_bytes(*b"TAAtagsA") ^ view_mix,
             count * 4,
         );
+        let tags_b = graph.history_buffer(
+            "Temporal history surface tags B",
+            u64::from_be_bytes(*b"TAAtagsB") ^ view_mix,
+            count * 4,
+        );
+        let (prev_history, next_history, prev_tags, next_tags) = if flip {
+            (hist_b, hist_a, tags_b, tags_a)
+        } else {
+            (hist_a, hist_b, tags_a, tags_b)
+        };
         let view = View {
             flags: [
                 width,
@@ -130,38 +145,11 @@ impl PostProcessAlgorithm for TaaPostAlgorithm {
                         (inputs.depth, S),
                         (view, R),
                         (inputs.color, R),
-                        (history, R),
-                        (tags, R),
+                        (prev_history, R),
+                        (prev_tags, R),
                         (output, W),
-                    ],
-                    push: vec![],
-                },
-                groups,
-            },
-        );
-        graph.pass_in(
-            PassPhase::Post,
-            "Store temporal AA history",
-            Op::Compute {
-                program: Dispatch {
-                    shader: Shader::Compute(include_bytes!(concat!(
-                        env!("OUT_DIR"),
-                        "/taa_store.comp.spv"
-                    ))),
-                    bindings: vec![
-                        (inputs.motion, R),
-                        (inputs.depth, S),
-                        (view, R),
-                        (
-                            if debug == DebugView::Reprojection {
-                                inputs.color
-                            } else {
-                                output
-                            },
-                            R,
-                        ),
-                        (history, W),
-                        (tags, W),
+                        (next_history, W),
+                        (next_tags, W),
                     ],
                     push: vec![],
                 },

@@ -1,5 +1,5 @@
 #define LIGHTING_MATERIAL
-#define RESOLVE_BINDING_BYTES 56
+#define RESOLVE_BINDING_BYTES 60
 #include "materials/resolve.slang"
 #include "lighting/restir/restir_types.slang"
 #define IBL_TABLES 8
@@ -19,17 +19,22 @@ struct PointLightControlsData {
 [[vk::binding(12, 0)]] StructuredBuffer<float4> indirectLight;
 #define SCENE_LIGHT_BINDING 13
 #include "common/scene_lights.slang"
+[[vk::binding(14, 0)]] StructuredBuffer<float> shadowMask;
 
 float3 shadeLighting(uint pixel, float3 albedo, float3 position, float3 n, float3 v, Instance obj) {
     if ((obj.tex.w & LIGHT_EMITTER) != 0u) return albedo * 4.0;
     uint indirectCount;
     uint indirectStride;
     indirectLight.GetDimensions(indirectCount, indirectStride);
+    uint maskCount;
+    uint maskStride;
+    shadowMask.GetDimensions(maskCount, maskStride);
+    float sunVis = (maskCount > 4u && pixel < maskCount) ? shadowMask[pixel] : shadowMask[0];
     float directScale = pointLightControlsBuf[0].directControls.x;
     float3 bounce = pixel < indirectCount
         ? indirectLight[pixel].rgb * (directScale > 0.0 ? directScale : 1.0)
         : float3(0.0);
-    float3 lighting = directScale > 0.0 ? direct[pixel].color.rgb * directScale : float3(0.0);
+    float3 lighting = directScale > 0.0 ? direct[pixel].color.rgb * (directScale * sunVis) : float3(0.0);
     float transmission = 0.0;
 #ifdef CEL
     float energy = luma(lighting);

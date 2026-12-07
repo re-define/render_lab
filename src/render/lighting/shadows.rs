@@ -17,7 +17,9 @@ pub(in crate::render) fn prewarm(shaders: &mut Vec<crate::rdg::Shader>) {
         Shader::Compute(spirv!("vsm_raster_skinned.comp")),
         Shader::Compute(spirv!("vsm_raster.comp")),
         Shader::Compute(spirv!("skinned_vsm_resolve.comp")),
+        Shader::Compute(spirv!("skinned_vsm_mask.comp")),
         Shader::Compute(spirv!("regional_vsm_resolve.comp")),
+        Shader::Compute(spirv!("regional_vsm_mask.comp")),
     ]);
 }
 
@@ -129,6 +131,62 @@ pub(crate) enum SunReceivers {
 }
 
 impl VirtualShadowMap {
+    /// Emit a pre-shading per-pixel linear `[0, 1]` directional sun shadow mask (`f32[]`) so
+    /// material shaders modulate direct sunlight only without darkening GI, IBL, or emissives.
+    pub(crate) fn resolve_mask(
+        self,
+        g: &mut FrameGraph,
+        snapshot: &Snapshot,
+        ids: Resource,
+        depth: Resource,
+        receivers: SunReceivers,
+    ) -> Resource {
+        let count = snapshot.extent[0] as usize * snapshot.extent[1] as usize;
+        let mask = g.local_buffer("Directional VSM shadow mask", count.max(1) * 4);
+        let mut bindings = vec![
+            (ids, SAMPLE),
+            (depth, SAMPLE),
+            (mask, W),
+            (self.frame, R),
+            (self.table, R),
+            (self.pool, R),
+        ];
+        let (phase, name, shader, push): (_, _, &'static [u8], Vec<u8>) = match receivers {
+            SunReceivers::Skinned { height_range } => (
+                PassPhase::Lighting,
+                "Resolve dynamic VSM sun shadow mask",
+                spv!("skinned_vsm_mask.comp"),
+                bytemuck::bytes_of(&height_range).to_vec(),
+            ),
+            SunReceivers::Regional { counters } => {
+                bindings.push((counters, RW));
+                (
+                    PassPhase::Lighting,
+                    "Resolve streamed sun shadow mask",
+                    spv!("regional_vsm_mask.comp"),
+                    Vec::new(),
+                )
+            }
+        };
+        g.pass_in(
+            phase,
+            name,
+            Op::Compute {
+                program: Dispatch {
+                    shader: Shader::Compute(shader),
+                    bindings,
+                    push,
+                },
+                groups: [
+                    snapshot.extent[0].div_ceil(8),
+                    snapshot.extent[1].div_ceil(8),
+                    1,
+                ],
+            },
+        );
+        mask
+    }
+
     pub(crate) fn resolve(
         self,
         g: &mut FrameGraph,

@@ -102,8 +102,13 @@ fn main() {
         ),
         // Post-processing
         target("tone_map.comp", "post/tone_map.slang", "compute"),
+        variant(
+            "tone_map_image.comp",
+            "post/tone_map.slang",
+            "compute",
+            &["-DINPUT_IMAGE"],
+        ),
         target("taa.comp", "post/taa.slang", "compute"),
-        variant("taa_store.comp", "post/taa.slang", "compute", &["-DSTORE"]),
         variant(
             "taa_debug.comp",
             "post/taa.slang",
@@ -632,10 +637,22 @@ fn main() {
             "lighting/shadows/skinned_vsm_resolve.slang",
             "compute",
         ),
+        variant(
+            "skinned_vsm_mask.comp",
+            "lighting/shadows/skinned_vsm_resolve.slang",
+            "compute",
+            &["-DMASK_OUTPUT"],
+        ),
         target(
             "regional_vsm_resolve.comp",
             "lighting/shadows/regional_vsm_resolve.slang",
             "compute",
+        ),
+        variant(
+            "regional_vsm_mask.comp",
+            "lighting/shadows/regional_vsm_resolve.slang",
+            "compute",
+            &["-DMASK_OUTPUT"],
         ),
         target(
             "shadow_cut_cost.comp",

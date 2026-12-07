@@ -39,9 +39,6 @@ impl PostProcessAlgorithm for DlssPostAlgorithm {
         let image = |g: &mut FrameGraph, name, format, extent| {
             g.resource(name, Storage::Image(ImageDesc::new(extent, format)))
         };
-        let buffer = |g: &mut FrameGraph, name, [width, height]: [u32; 2], stride| {
-            g.local_buffer(name, width as usize * height as usize * stride)
-        };
         let color = image(
             graph,
             "DLSS input color",
@@ -98,14 +95,8 @@ impl PostProcessAlgorithm for DlssPostAlgorithm {
                 jitter: frame.jitter,
             }),
         );
-        let unpack = buffer(graph, "DLSS packed output color", output_extent, 16);
-        graph.pass(
-            "Copy DLSS output to frame color",
-            Op::ReadPixels {
-                image: output,
-                buffer: unpack,
-            },
-        );
-        Ok(Output::SceneRadiance(unpack))
+        // Return the DLSS Rgba32Float output image directly so tone_map_image.comp reads it
+        // without an intermediate full-screen Op::ReadPixels copy.
+        Ok(Output::SceneRadiance(output))
     }
 }

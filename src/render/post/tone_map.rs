@@ -7,7 +7,7 @@ use crate::{
         spirv,
     },
 };
-use Access::{ComputeRead as R, ComputeWrite as W};
+use Access::{ComputeRead as R, ComputeSample as S, ComputeWrite as W};
 
 /// ACES filmic HDR-to-sRGB BGRA tone-mapping algorithm.
 #[derive(Default)]
@@ -23,7 +23,10 @@ impl RenderAlgorithm for AcesToneMapAlgorithm {
     }
 
     fn prewarm_shaders(&self, shaders: &mut Vec<Shader>) {
-        shaders.push(Shader::Compute(spirv!("tone_map.comp")));
+        shaders.extend([
+            Shader::Compute(spirv!("tone_map.comp")),
+            Shader::Compute(spirv!("tone_map_image.comp")),
+        ]);
     }
 }
 
@@ -47,15 +50,23 @@ pub(crate) fn tone_map(g: &mut FrameGraph, output: Resource) -> Resource {
             initial: None,
         },
     );
-    g.prefer_local_buffer(output);
+    let is_image = g.image_desc(output).is_some();
+    if !is_image {
+        g.prefer_local_buffer(output);
+    }
     g.prefer_local_buffer(ldr);
+    let (shader, input_access): (&'static [u8], Access) = if is_image {
+        (spirv!("tone_map_image.comp"), S)
+    } else {
+        (spirv!("tone_map.comp"), R)
+    };
     g.pass_in(
         PassPhase::Post,
         "Tone map linear scene color",
         Op::Compute {
             program: Dispatch {
-                shader: Shader::Compute(spirv!("tone_map.comp")),
-                bindings: vec![(output, R), (ldr, W)],
+                shader: Shader::Compute(shader),
+                bindings: vec![(output, input_access), (ldr, W)],
                 push: bytemuck::bytes_of(&[w, h]).to_vec(),
             },
             groups: [w.div_ceil(8), h.div_ceil(8), 1],

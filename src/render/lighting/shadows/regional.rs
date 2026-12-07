@@ -136,6 +136,7 @@ struct ShadowView {
     streamed: silhouettes::Streamed,
     proxies: cache::ProxyCache,
     bins: Option<PageBins>,
+    last_sun_dir: Option<Vec3>,
 }
 
 struct PageBins {
@@ -424,7 +425,23 @@ impl ShadowCasters {
     ) -> Result<VirtualShadowMap> {
         let stage = FrameGraph::profile_start();
         let (anchor, world_offset, _) = self.anchor.lock().unwrap().resolve(s.region_origin);
-        let basis = self.cfg.light_space();
+        // Track dynamic directional sun updates per frame rather than freezing at world load.
+        let live_sun_dir = s
+            .scene
+            .lights
+            .entries
+            .iter()
+            .find(|l| l.kind == LightKind::Directional)
+            .map(|l| (-l.direction).normalize_or_zero())
+            .filter(|dir| dir.length_squared() > 0.5);
+        let effective_cfg = match live_sun_dir {
+            Some(dir) if dir.distance_squared(self.cfg.sun_direction) > 1e-8 => VsmConfig {
+                sun_direction: dir,
+                ..self.cfg
+            },
+            _ => self.cfg,
+        };
+        let basis = effective_cfg.light_space();
         let center = basis
             .transform_point3(s.camera.eye() + world_offset)
             .truncate();
@@ -433,10 +450,17 @@ impl ShadowCasters {
             proxies,
             bins,
             streamed,
+            last_sun_dir,
         } = views.entry(s.view_id).or_default();
+        if last_sun_dir
+            .is_some_and(|prev| prev.distance_squared(effective_cfg.sun_direction) > 1e-8)
+        {
+            *proxies = cache::ProxyCache::default();
+        }
+        *last_sun_dir = Some(effective_cfg.sun_direction);
         streamed.update_catalog(&s.scene.meshes);
-        let bins = bins.get_or_insert_with(|| PageBins::new(self.cfg, center));
-        bins.reset(self.cfg, center);
+        let bins = bins.get_or_insert_with(|| PageBins::new(effective_cfg, center));
+        bins.reset(effective_cfg, center);
         // A promoted live instance and its proxy must never both cast a shadow.
         g.shadows.shadow_proxy_pages =
             proxies.append(self, s, anchor, basis, bins, selection != Casters::Proxies);
@@ -472,7 +496,7 @@ impl ShadowCasters {
             };
             shape
                 .project(inst.model, world_offset, basis)
-                .bin(bins, self.cfg);
+                .bin(bins, effective_cfg);
         }
         let mut rows = Vec::with_capacity(PAGES);
         let mut members = Vec::with_capacity(bins.pages.iter().map(|bin| bin.members.len()).sum());
@@ -485,14 +509,30 @@ impl ShadowCasters {
             ]);
             members.extend_from_slice(&bin.members);
         }
-        // Page coordinates can repeat after a distant rebase. A different anchor must
-        // address a different history even when the caster signatures match.
+        // Page coordinates can repeat after a distant rebase or sun rotation. Mix anchor and
+        // dynamic sun orientation into the history generation so stale depths never leak.
+        let sun_sig = if effective_cfg
+            .sun_direction
+            .distance_squared(self.cfg.sun_direction)
+            > 1e-8
+        {
+            let [sx, sy, sz] = effective_cfg
+                .sun_direction
+                .to_array()
+                .map(|v| (v * 4096.0).round() as i32 as u64);
+            sx.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                ^ sy.wrapping_mul(0xbf58_476d_1ce4_e5b9).rotate_left(19)
+                ^ sz.wrapping_mul(0x94d0_49bb_1331_11eb).rotate_left(41)
+        } else {
+            0
+        };
         let generation = self.generation
+            ^ sun_sig
             ^ (anchor[0] as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
             ^ (anchor[1] as u64)
                 .wrapping_mul(0xbf58_476d_1ce4_e5b9)
                 .rotate_left(31);
-        let core = VsmCore::prepare_anchored(g, s, self.cfg, generation, stats, world_offset);
+        let core = VsmCore::prepare_anchored(g, s, effective_cfg, generation, stats, world_offset);
         if members.is_empty() {
             members.push(0);
         }
@@ -541,6 +581,36 @@ impl ShadowCasters {
         );
         g.profile_end("regional_shadow_map", stage);
         Ok(core.output())
+    }
+
+    pub(crate) fn build_mask(
+        &self,
+        g: &mut FrameGraph,
+        s: &Snapshot,
+        ids: Resource,
+        depth: Resource,
+    ) -> Result<Resource> {
+        let stats = g.input("Regional sun shadow counters", vec![0; 116]);
+        let map = self.map(g, s, depth, stats)?;
+        let mask = map.resolve_mask(g, s, ids, depth, SunReceivers::Regional { counters: stats });
+        g.pass(
+            "Read regional sun shadow coverage",
+            Op::Counters {
+                buffer: stats,
+                first: 21,
+                labels: vec![
+                    "Sun shadow pages requested",
+                    "Sun shadow cache hits",
+                    "Sun shadow dirty pages",
+                    "Sun shadow empty pages",
+                    "Sun shadow deferred pages",
+                    "Sun shadowed pixels",
+                    "Sun shadow uncovered interior pixels",
+                    "Sun shadow parent-filter pixels",
+                ],
+            },
+        );
+        Ok(mask)
     }
 
     pub fn draw(&self, g: &mut FrameGraph, s: &Snapshot, layers: SceneLayers) -> Result<()> {

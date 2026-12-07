@@ -183,6 +183,7 @@ pub struct TemporalFrame {
     changed_region_assets: std::collections::BTreeSet<Id>,
     key: u64,
     color_generation: u64,
+    history_slot: u64,
     pub jitter: [f32; 2],
     pub(crate) jitter_delta: [f32; 2],
     pub(super) output_extent: [u32; 2],
@@ -324,6 +325,9 @@ impl TemporalFrame {
     }
     pub fn color_generation(&self) -> u64 {
         self.color_generation
+    }
+    pub fn history_slot(&self) -> u64 {
+        self.history_slot
     }
     pub fn mode(&self) -> Mode {
         self.mode
@@ -480,6 +484,7 @@ pub(crate) struct Sequence {
     deformation: Option<PreviousDeformation>,
     generation: u64,
     color_generation: u64,
+    history_slot: u64,
     sample: usize,
 }
 
@@ -630,6 +635,8 @@ impl Sequence {
                 }
             }
         }
+        let history_slot = self.history_slot;
+        self.history_slot = self.history_slot.wrapping_add(1);
         view.temporal = Some(TemporalFrame {
             view_id: view.view_id,
             changed_region_assets,
@@ -637,6 +644,7 @@ impl Sequence {
             previous_regions: previous.map(|p| p.regions.clone()),
             key,
             color_generation: self.color_generation,
+            history_slot,
             jitter,
             jitter_delta: previous.map_or([0.; 2], |old| {
                 [old.jitter[0] - jitter[0], old.jitter[1] - jitter[1]]
@@ -688,8 +696,8 @@ pub(in crate::render) fn prewarm(shaders: &mut Vec<crate::rdg::Shader>) {
     use crate::{rdg::Shader, render::spirv};
     shaders.extend([
         Shader::Compute(spirv!("tone_map.comp")),
+        Shader::Compute(spirv!("tone_map_image.comp")),
         Shader::Compute(spirv!("taa.comp")),
-        Shader::Compute(spirv!("taa_store.comp")),
         Shader::Compute(spirv!("dlss_input.comp")),
     ]);
 }
@@ -802,11 +810,14 @@ mod tests {
                 plan.graph().resources[output.0].0,
                 "Tone-mapped BGRA pixels"
             );
-            let history = plan.graph().passes[resolve].op.program().unwrap().bindings[4].0;
+            let bindings = &plan.graph().passes[resolve].op.program().unwrap().bindings;
+            let prev_history = bindings[4].0;
+            let next_history = bindings[7].0;
             Ok((
                 frame.key,
                 frame.jitter,
-                plan.graph().history_key(history).unwrap(),
+                plan.graph().history_key(prev_history).unwrap(),
+                plan.graph().history_key(next_history).unwrap(),
             ))
         };
         let camera = Camera::default();
@@ -814,11 +825,14 @@ mod tests {
         let second = build(camera, [128, 80])?;
         assert_eq!(first.0, second.0);
         assert_ne!(first.1, second.1);
+        assert_eq!(second.2, first.3);
+        assert_eq!(second.3, first.2);
         let mut moved = camera;
         moved.look(2., 0.);
         let cut = build(moved, [128, 80])?;
         assert_ne!(cut.0, second.0);
-        assert_eq!(cut.2, second.2);
+        assert_eq!(cut.2, first.2);
+        assert_eq!(cut.3, first.3);
         assert_eq!(cut.1, first.1);
         let resized = build(moved, [130, 81])?;
         assert_ne!(resized.0, cut.0);
@@ -1144,15 +1158,18 @@ mod tests {
                 .iter()
                 .any(|p| matches!(p.op, crate::rdg::Op::WritePixels { .. }))
         );
+        // DLSS output image is read directly by tone_map_image.comp (no ReadPixels staging copy).
         assert!(
-            pass("Copy DLSS output to frame color")
-                .parents
-                .contains(&eval.index)
+            !plan
+                .graph()
+                .passes
+                .iter()
+                .any(|p| matches!(p.op, crate::rdg::Op::ReadPixels { .. }))
         );
         assert!(
             pass("Tone map linear scene color")
                 .parents
-                .contains(&pass("Copy DLSS output to frame color").index)
+                .contains(&eval.index)
         );
         assert_eq!(
             plan.graph().resources[output.0].0,

@@ -22,26 +22,66 @@ struct ClassifyParams {
 };
 [[vk::push_constant]] ClassifyParams p;
 
+static const uint LOCAL_BINS = 32u;
+groupshared uint gBinCount[LOCAL_BINS];
+#ifdef SCATTER
+groupshared uint gBinBase[LOCAL_BINS];
+#endif
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
-void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
-    uint2 xy = dispatchThreadID.xy;
-    if (any(xy >= p.size)) return;
-    uint i = xy.y * p.size.x + xy.x;
-    uint2 visibility = visibilityAt(xy);
-    uint object = visibility.x;
-    if (object == 0u) {
-#ifndef SCATTER
-        data[i] = float4(pow(unpackUnorm4x8(visibility.y == 1u ? 0xff33283bu : p.background).bgr, float3(2.2)), 1.0);
-#endif
-        return;
+void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex) {
+    if (groupIndex < LOCAL_BINS) {
+        gBinCount[groupIndex] = 0u;
     }
-    uint bin = objectItems[object - 1u].obj.routing.x;
+    GroupMemoryBarrierWithGroupSync();
+
+    uint2 xy = dispatchThreadID.xy;
+    bool inBounds = all(xy < p.size);
+    uint i = xy.y * p.size.x + xy.x;
+    uint bin = 0xffffffffu;
+    uint localSlot = 0u;
+    if (inBounds) {
+        uint2 visibility = visibilityAt(xy);
+        uint object = visibility.x;
+        if (object == 0u) {
+#ifndef SCATTER
+            data[i] = float4(pow(unpackUnorm4x8(visibility.y == 1u ? 0xff33283bu : p.background).bgr, float3(2.2)), 1.0);
+#endif
+        } else {
+            bin = objectItems[object - 1u].obj.routing.x;
+            if (bin < LOCAL_BINS) {
+                InterlockedAdd(gBinCount[bin], 1u, localSlot);
+            } else {
 #ifdef SCATTER
-    uint slot;
-    InterlockedAdd(bins[bin].z, 1u, slot);
-    data[bins[bin].y + slot] = i;
+                uint slot;
+                InterlockedAdd(bins[bin].z, 1u, slot);
+                data[bins[bin].y + slot] = i;
 #else
-    InterlockedAdd(bins[bin].x, 1u);
+                InterlockedAdd(bins[bin].x, 1u);
+#endif
+            }
+        }
+    }
+
+    GroupMemoryBarrierWithGroupSync();
+
+    if (groupIndex < LOCAL_BINS) {
+        uint count = gBinCount[groupIndex];
+        if (count != 0u) {
+#ifdef SCATTER
+            InterlockedAdd(bins[groupIndex].z, count, gBinBase[groupIndex]);
+#else
+            InterlockedAdd(bins[groupIndex].x, count);
+#endif
+        }
+    }
+
+#ifdef SCATTER
+    GroupMemoryBarrierWithGroupSync();
+    if (bin < LOCAL_BINS) {
+        uint slot = gBinBase[bin] + localSlot;
+        data[bins[bin].y + slot] = i;
+    }
 #endif
 }

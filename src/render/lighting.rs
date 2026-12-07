@@ -212,7 +212,7 @@ impl Technique for LightStack {
         (self.color_revision)(scene)
     }
     fn needs_surface_motion(&self, s: &Snapshot) -> bool {
-        self.active(s).any(|p| p.needs_motion(s))
+        self.modules.post_override.is_some() || self.active(s).any(|p| p.needs_motion(s))
     }
     fn build(&self, s: &Snapshot) -> Result<FrameGraph> {
         let surfaces = Forward::default().posed_surfaces(s, |_| true)?;
@@ -255,6 +255,12 @@ pub(in crate::render) fn evaluate(
 ) -> Result<(FrameLighting, Option<Environment>)> {
     let mut materials = Vec::new();
     let mut signals = stages::Products::default();
+    if let Some(&mask) = g
+        .blackboard
+        .get::<crate::render::pipeline::modules::ShadowMaskSlot>()
+    {
+        signals.seed_shadow_mask(mask);
+    }
     for layer in layers {
         signals.run(layer, g, inputs)?;
     }
@@ -295,10 +301,18 @@ mod tests {
 
     #[test]
     fn custom_bin_uses_its_declared_resources_in_shader_order() -> Result<()> {
-        let world = World::demo();
+        let mut world = World::demo();
         let mut programs = MaterialPrograms::default();
         let shader = include_bytes!(concat!(env!("OUT_DIR"), "/character_gi.comp.spv"));
-        programs.register_lighting("Independent material", shader, LightingInput::INDIRECT)?;
+        let id =
+            programs.register_lighting("Independent material", shader, LightingInput::INDIRECT)?;
+        world.spawn(crate::scene::Entity {
+            material: Some(Box::new(crate::scene::Material {
+                shading: id,
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
         let view = Snapshot::new(&world, Camera::fit(&world)?, [32, 32], Arc::new(programs))?;
         let modules = PipelineModules::default();
         let build = |layers| {

@@ -409,7 +409,12 @@ impl ParticleAlgorithm for GpuComputeParticleAlgorithm {
                 total_spawn,
                 frame_index as u32,
             ],
-            flags: [u32::from(needs_reset), MAX_PER_TILE, 0, 0],
+            flags: [
+                u32::from(needs_reset),
+                MAX_PER_TILE,
+                u32::from(!run_simulation),
+                0,
+            ],
         };
 
         // Use resolution-independent geometry history so viewport resizes preserve live particles.
@@ -443,6 +448,11 @@ impl ParticleAlgorithm for GpuComputeParticleAlgorithm {
         );
         let counters_buf = g.input("Particle frame counters", vec![0u8; 64]);
         g.prefer_local_buffer(counters_buf);
+        let bin_indirect_buf = g.input(
+            "Particle bin indirect",
+            bytemuck::cast_slice(&[1u32, 1, 1, 0]).to_vec(),
+        );
+        g.prefer_local_buffer(bin_indirect_buf);
         let projected_buf = g.local_buffer(
             "Projected particles",
             (capacity as usize) * PROJECTED_STRIDE_BYTES,
@@ -472,6 +482,7 @@ impl ParticleAlgorithm for GpuComputeParticleAlgorithm {
                             (depth, S),
                             (particles_dst, W),
                             (counters_buf, RW),
+                            (bin_indirect_buf, RW),
                         ],
                         push: Vec::new(),
                     },
@@ -491,6 +502,7 @@ impl ParticleAlgorithm for GpuComputeParticleAlgorithm {
                                 (emitters_buf, R),
                                 (particles_dst, RW),
                                 (counters_buf, RW),
+                                (bin_indirect_buf, RW),
                             ],
                             push: Vec::new(),
                         },
@@ -501,29 +513,36 @@ impl ParticleAlgorithm for GpuComputeParticleAlgorithm {
         }
 
         // Pass 3: Publish active particle count + project & bin into 16x16 screen tiles.
-        g.pass_in(
-            PassPhase::Shade,
-            "GPU particles: project & bin",
+        // Simulated views dispatch indirectly strictly over live particle workgroups.
+        let bin_program = Dispatch {
+            shader: Shader::Compute(spirv!("particle_bin.comp")),
+            bindings: vec![
+                (params_buf, R),
+                (emitters_buf, R),
+                (particles_dst, R),
+                (counters_buf, RW),
+                (history_state, RW),
+                (projected_buf, W),
+                (tile_counts_buf, RW),
+                (tile_lists_buf, W),
+            ],
+            push: Vec::new(),
+        };
+        let bin_op = if run_simulation {
+            Op::ComputeIndirect {
+                program: bin_program,
+                args: bin_indirect_buf,
+                offset: 0,
+            }
+        } else {
             Op::Compute {
-                program: Dispatch {
-                    shader: Shader::Compute(spirv!("particle_bin.comp")),
-                    bindings: vec![
-                        (params_buf, R),
-                        (emitters_buf, R),
-                        (particles_dst, R),
-                        (counters_buf, RW),
-                        (history_state, W),
-                        (projected_buf, W),
-                        (tile_counts_buf, RW),
-                        (tile_lists_buf, W),
-                    ],
-                    push: Vec::new(),
-                },
+                program: bin_program,
                 groups: sim_groups,
-            },
-        );
+            }
+        };
+        g.pass_in(PassPhase::Shade, "GPU particles: project & bin", bin_op);
 
-        // Pass 4: Per-tile depth-tested soft-particle HDR composition into linear scene color.
+        // Pass 4: Per-tile depth-sorted soft-particle HDR composition (1 16x16 workgroup per tile).
         g.pass_in(
             PassPhase::Shade,
             "GPU particles: soft HDR shade",
@@ -540,7 +559,7 @@ impl ParticleAlgorithm for GpuComputeParticleAlgorithm {
                     ],
                     push: Vec::new(),
                 },
-                groups: [width.div_ceil(8), height.div_ceil(8), 1],
+                groups: [tiles_x, tiles_y, 1],
             },
         );
 

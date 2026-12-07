@@ -7,6 +7,7 @@
 [[vk::binding(4, 0)]] Texture2D<float> sceneDepth;
 [[vk::binding(5, 0)]] RWStructuredBuffer<Particle> particlesDst;
 [[vk::binding(6, 0)]] RWStructuredBuffer<uint> frameCounters;
+[[vk::binding(7, 0)]] RWStructuredBuffer<uint> binIndirectArgs;
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
@@ -117,5 +118,6 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
     InterlockedAdd(frameCounters[0], 1u, dst);
     if (dst < capacity) {
         particlesDst[dst] = p;
+        InterlockedMax(binIndirectArgs[0], (dst + 64u) / 64u);
     }
 }

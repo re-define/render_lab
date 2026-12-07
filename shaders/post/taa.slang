@@ -20,26 +20,7 @@ inline uint pixelIndex(uint2 p) {
     return p.y * temporalView[0].flags.x + p.x;
 }
 
-#ifdef STORE
-// Layout: uint4 metadata at slot 0 (bytes 0..15), followed by float4 samples[] at slot i + 1 (bytes 16 + 16*i).
-[[vk::binding(4, 0)]] RWStructuredBuffer<uint4> historyData;
-[[vk::binding(5, 0)]] RWStructuredBuffer<uint> tags;
-
-[shader("compute")]
-[numthreads(8, 8, 1)]
-void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
-    uint4 flags = temporalView[0].flags;
-    uint2 xy = dispatchThreadID.xy;
-    if (any(xy >= flags.xy)) return;
-    uint i = pixelIndex(xy);
-    float depth = depthImage.Load(int3(int2(xy), 0));
-    uint motionFlags = motion[i].flags;
-    uint historyFlags = ((motionFlags & MOTION_REACTIVE) != 0u ? 1u : 0u) | (motionFlags & MOTION_WIND);
-    historyData[i + 1u] = uint4(asuint(readColor(i)), (asuint(depth) & ~3u) | historyFlags);
-    tags[i] = motion[i].currentTag;
-    if (i == 0u) historyData[0] = uint4(temporalView[0].historyStamp.xyz, 0u);
-}
-#else
+// Ping-pong double-buffered temporal history eliminates the separate full-screen copy pass.
 // Layout: uint4 metadata at slot 0 (bytes 0..15), followed by float4 samples[] at slot i + 1 (bytes 16 + 16*i).
 [[vk::binding(4, 0)]] StructuredBuffer<uint4> historyData;
 [[vk::binding(5, 0)]] StructuredBuffer<uint> tags;
@@ -55,6 +36,18 @@ inline void writeColor(uint i, float3 rgb) {
     result[i] = packUnorm4x8(float4(rgb.bgr, 1.0));
 }
 #endif
+
+[[vk::binding(7, 0)]] RWStructuredBuffer<uint4> nextHistoryData;
+[[vk::binding(8, 0)]] RWStructuredBuffer<uint> nextTags;
+
+inline void storeNextHistory(uint2 xy, uint i, float3 storedRgb, MotionSample rawMotion) {
+    float depth = depthImage.Load(int3(int2(xy), 0));
+    uint motionFlags = rawMotion.flags;
+    uint historyFlags = ((motionFlags & MOTION_REACTIVE) != 0u ? 1u : 0u) | (motionFlags & MOTION_WIND);
+    nextHistoryData[i + 1u] = uint4(asuint(storedRgb), (asuint(depth) & ~3u) | historyFlags);
+    nextTags[i] = rawMotion.currentTag;
+    if (i == 0u) nextHistoryData[0] = uint4(temporalView[0].historyStamp.xyz, 0u);
+}
 
 inline float3 currentColor(uint2 xy) {
     uint4 flags = temporalView[0].flags;
@@ -105,14 +98,17 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
     uint2 xy = dispatchThreadID.xy;
     if (any(xy >= flags.xy)) return;
     uint i = pixelIndex(xy);
-    MotionSample sampleValue = motion[i];
+    MotionSample rawMotion = motion[i];
+    MotionSample sampleValue = rawMotion;
     float3 unavailable = float3(1.0, 0.05, 0.65);
     bool debug = flags.w == 2u;
+    float3 rawCurrent = readColor(i);
     float3 current = currentColor(xy);
     float3 fallback = debug ? unavailable : current;
     uint4 metadata = historyData[0];
     if (sampleValue.previousDepth < 0.0 || historyStamp.w != 0u || any(metadata.xyz != historyStamp.xyz)) {
         writeColor(i, fallback);
+        storeNextHistory(xy, i, debug ? rawCurrent : fallback, rawMotion);
         return;
     }
     if (!debug) sampleValue = dilateMotion(xy, sampleValue);
@@ -120,6 +116,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
     float2 old = float2(xy) + sampleValue.offset;
     if (any(old < float2(-0.5)) || any(old > float2(flags.xy) - 0.5)) {
         writeColor(i, fallback);
+        storeNextHistory(xy, i, debug ? rawCurrent : fallback, rawMotion);
         return;
     }
 
@@ -162,6 +159,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
     }
     if (confidence <= 1e-5) {
         writeColor(i, fallback);
+        storeNextHistory(xy, i, debug ? rawCurrent : fallback, rawMotion);
         return;
     }
     float3 reprojected = history / confidence;
@@ -169,6 +167,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
         float3 difference = abs(current - reprojected);
         float error = max(difference.r, max(difference.g, difference.b));
         writeColor(i, float3(1.0, 0.55, 0.10) * clamp(error * 4.0, 0.0, 1.0));
+        storeNextHistory(xy, i, rawCurrent, rawMotion);
         return;
     }
 
@@ -187,6 +186,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
     float stable = (flags.z != 0u && (wind || (!tracked && !reactive)))
         ? 1.0 - smoothstep(0.25, 1.0, velocity) : 0.0;
     float blend = lerp(0.88, 0.94, stable) * confidence / (1.0 + 0.05 * max(velocity - 1.0, 0.0));
-    writeColor(i, lerp(current, clipped, blend));
+    float3 resolved = lerp(current, clipped, blend);
+    writeColor(i, resolved);
+    storeNextHistory(xy, i, resolved, rawMotion);
 }
-#endif

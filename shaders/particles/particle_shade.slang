@@ -7,21 +7,85 @@
 [[vk::binding(4, 0)]] Texture2D<float> sceneDepth;
 [[vk::binding(5, 0)]] RWStructuredBuffer<float4> hdrColor;
 
+groupshared uint sIdx[128];
+groupshared float sDepth[128];
+groupshared uint sHasAlpha;
+
 [shader("compute")]
-[numthreads(8, 8, 1)]
-void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
+[numthreads(16, 16, 1)]
+void main(
+    uint3 dispatchThreadID : SV_DispatchThreadID,
+    uint3 groupID : SV_GroupID,
+    uint groupIndex : SV_GroupIndex
+) {
     ParticleFrameParams fp = frameParams[0];
-    uint2 xy = dispatchThreadID.xy;
-    if (xy.x >= fp.dims.x || xy.y >= fp.dims.y) {
+    uint tx = groupID.x;
+    uint ty = groupID.y;
+    if (tx >= fp.dims.z || ty >= fp.dims.w) {
+        return;
+    }
+    uint tileId = ty * fp.dims.z + tx;
+    uint maxPerTile = min(fp.flags.y, 128u);
+    uint count = min(tileCounts[tileId], maxPerTile);
+    if (count == 0u) {
         return;
     }
 
-    uint tx = xy.x / PARTICLE_TILE_SIZE;
-    uint ty = xy.y / PARTICLE_TILE_SIZE;
-    uint tileId = ty * fp.dims.z + tx;
-    uint maxPerTile = fp.flags.y;
-    uint count = min(tileCounts[tileId], maxPerTile);
-    if (count == 0u) {
+    if (groupIndex == 0u) {
+        sHasAlpha = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint tileBase = tileId * fp.flags.y;
+    if (groupIndex < 128u) {
+        if (groupIndex < count) {
+            uint pIdx = tileLists[tileBase + groupIndex];
+            ProjectedParticle pp = projected[pIdx];
+            sIdx[groupIndex] = pIdx;
+            sDepth[groupIndex] = pp.centerRadiusDepth.w;
+            if ((asuint(pp.meta.y) & PARTICLE_FLAG_ALPHA_BLEND) != 0u) {
+                InterlockedOr(sHasAlpha, 1u);
+            }
+        } else {
+            sIdx[groupIndex] = 0xffffffffu;
+            sDepth[groupIndex] = -1.0;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // Sort alpha-blended tiles front-to-back (descending reverse-Z depth) in shared memory
+    // so over/under alpha compositing is order-independent and flicker-free.
+    if (sHasAlpha != 0u && count > 1u) {
+        uint n = 1u;
+        while (n < count && n < 128u) {
+            n <<= 1u;
+        }
+        for (uint k = 2u; k <= n; k <<= 1u) {
+            for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+                if (groupIndex < n) {
+                    uint ixj = groupIndex ^ j;
+                    if (ixj > groupIndex) {
+                        bool descending = (groupIndex & k) == 0u;
+                        float da = sDepth[groupIndex];
+                        float db = sDepth[ixj];
+                        uint ia = sIdx[groupIndex];
+                        uint ib = sIdx[ixj];
+                        bool aAfterB = (da < db) || (da == db && ia > ib);
+                        if (descending ? aAfterB : !aAfterB) {
+                            sDepth[groupIndex] = db;
+                            sDepth[ixj] = da;
+                            sIdx[groupIndex] = ib;
+                            sIdx[ixj] = ia;
+                        }
+                    }
+                }
+                GroupMemoryBarrierWithGroupSync();
+            }
+        }
+    }
+
+    uint2 xy = dispatchThreadID.xy;
+    if (xy.x >= fp.dims.x || xy.y >= fp.dims.y) {
         return;
     }
 
@@ -36,9 +100,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
     float3 accumAlphaRgb = float3(0.0, 0.0, 0.0);
     float transmittance = 1.0;
 
-    uint tileBase = tileId * maxPerTile;
     for (uint i = 0u; i < count; ++i) {
-        uint pIdx = tileLists[tileBase + i];
+        uint pIdx = sIdx[i];
         ProjectedParticle pp = projected[pIdx];
 
         // Reverse-Z occlusion test (larger NDC depth = closer to camera).

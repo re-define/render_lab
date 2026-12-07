@@ -14,15 +14,20 @@
 void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
     ParticleFrameParams fp = frameParams[0];
     uint capacity = fp.counts.x;
-    uint aliveCount = min(frameCounters[0], capacity);
+    bool readOnlyView = fp.flags.z != 0u;
+    uint aliveCount = readOnlyView
+        ? (historyState[1] == PARTICLE_MAGIC ? min(historyState[0], capacity) : 0u)
+        : min(frameCounters[0], capacity);
     uint idx = dispatchThreadID.x;
 
     // Publish finalized alive count to persistent history buffer and host-readable stats slot.
     if (idx == 0u) {
-        historyState[0] = aliveCount;
-        historyState[1] = PARTICLE_MAGIC;
-        historyState[2] = fp.counts.w;
-        historyState[3] = fp.counts.y;
+        if (!readOnlyView) {
+            historyState[0] = aliveCount;
+            historyState[1] = PARTICLE_MAGIC;
+            historyState[2] = fp.counts.w;
+            historyState[3] = fp.counts.y;
+        }
         frameCounters[1] = aliveCount;
     }
 

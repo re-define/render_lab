@@ -122,6 +122,9 @@ impl Technique for VisibilityRenderer {
         Self::prewarm_base_shaders(shaders);
         self.modules.prewarm_shaders(shaders);
     }
+    fn needs_surface_motion(&self, _snapshot: &Snapshot) -> bool {
+        self.modules.post_override.is_some()
+    }
     fn build(&self, s: &Snapshot) -> Result<FrameGraph> {
         self.build_with_atlas(s, Atlas::cached(&s.scene)?)
     }
@@ -295,6 +298,17 @@ pub(crate) fn build_frame_with_staged_modules(
     if let Some(motion) = inputs.motion {
         g.blackboard.publish::<MotionSlot>(motion);
     }
+    // Pre-shade directional shadow mask: lets VSM modulate direct sunlight only while
+    // preserving GI, IBL, sky ambient, point lights, and emissive surfaces.
+    let mut pre_shaded_shadows = Vec::new();
+    for (idx, shadow) in modules.shadows.iter().enumerate() {
+        if g.blackboard.get::<ShadowMaskSlot>().is_none()
+            && let Some(mask) = shadow.build_shadow_mask(&mut g, s, inputs, depth)?
+        {
+            g.blackboard.publish::<ShadowMaskSlot>(mask);
+            pre_shaded_shadows.push(idx);
+        }
+    }
     let lighting = lighting(&mut g, inputs)?;
     let color = modules
         .material
@@ -314,8 +328,10 @@ pub(crate) fn build_frame_with_staged_modules(
     };
     // Canonical ordered scene stages:
     // 1. Shadows -> 2. Sky backdrop -> 3. Reflections -> 4. Particles -> 5. Atmosphere -> 6. Transparency
-    for shadow in &modules.shadows {
-        shadow.apply(&mut g, s, scene_layers)?;
+    for (idx, shadow) in modules.shadows.iter().enumerate() {
+        if !pre_shaded_shadows.contains(&idx) {
+            shadow.apply(&mut g, s, scene_layers)?;
+        }
     }
     for effect in modules
         .effects

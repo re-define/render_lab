@@ -1,15 +1,40 @@
 //! Pluggable shadow-algorithm interface (VSM clipmaps, ray-traced shadows, or disabled).
 
 use crate::{
-    rdg::Shader,
+    rdg::{Resource, Shader},
     render::{
         FrameGraph, SceneLayers, Snapshot,
         geometry::CasterCoverage,
         lighting::shadows::{self, Casters, ShadowCasters, SunReceivers, VsmConfig},
         pipeline::modules::{AlgorithmMeta, RenderAlgorithm, RenderModuleKind},
+        visibility::ResolveInputs,
     },
 };
 use anyhow::Result;
+
+/// True when every active scene material consumes a pre-shading [`LightingInput::ShadowMask`]
+/// (either via `LightingInput::MIXED` / custom `ShadowMask` inputs, or scene-lit built-in PBR/Toon).
+fn scene_consumes_shadow_mask(s: &Snapshot) -> bool {
+    let kernels = &s.materials.kernels;
+    let scene_lit_active = s.scene.lights.present;
+    let mut any_checked = false;
+    for mat in s.scene.materials.values() {
+        if let Ok(bin) = s.materials.bin(&mat.shading)
+            && let Some(kernel) = kernels.get(bin as usize)
+        {
+            any_checked = true;
+            if !kernel.consumes_shadow_mask(scene_lit_active) {
+                return false;
+            }
+        }
+    }
+    if !any_checked {
+        return kernels
+            .first()
+            .is_some_and(|k| k.consumes_shadow_mask(scene_lit_active));
+    }
+    true
+}
 
 /// Encapsulates a concrete shadow generation & application pipeline over RDG.
 ///
@@ -24,7 +49,21 @@ pub trait ShadowAlgorithm: RenderAlgorithm {
         None
     }
 
-    /// Emit all RDG shadow-building and shadow-resolve passes for the current frame.
+    /// Optional pre-shading directional shadow mask producer returning a per-pixel `[0, 1]`
+    /// visibility buffer (`f32[]`) published to [`ShadowMaskSlot`] so material shaders modulate
+    /// direct sunlight only. Returns `Ok(None)` to fall back to post-shading [`Self::apply`].
+    fn build_shadow_mask(
+        &self,
+        _g: &mut FrameGraph,
+        _s: &Snapshot,
+        _inputs: ResolveInputs,
+        _depth: Resource,
+    ) -> Result<Option<Resource>> {
+        Ok(None)
+    }
+
+    /// Emit post-shading RDG shadow-building and shadow-resolve passes when pre-shading
+    /// [`Self::build_shadow_mask`] is not active.
     fn apply(&self, g: &mut FrameGraph, s: &Snapshot, layers: SceneLayers) -> Result<()>;
 }
 
@@ -56,6 +95,19 @@ impl RenderAlgorithm for RegionalVsmShadowAlgorithm {
 impl ShadowAlgorithm for RegionalVsmShadowAlgorithm {
     fn caster_coverage(&self) -> Option<CasterCoverage> {
         Some(self.casters.coverage())
+    }
+
+    fn build_shadow_mask(
+        &self,
+        g: &mut FrameGraph,
+        s: &Snapshot,
+        inputs: ResolveInputs,
+        depth: Resource,
+    ) -> Result<Option<Resource>> {
+        if !scene_consumes_shadow_mask(s) {
+            return Ok(None);
+        }
+        Ok(Some(self.casters.build_mask(g, s, inputs.ids, depth)?))
     }
 
     fn apply(&self, g: &mut FrameGraph, s: &Snapshot, layers: SceneLayers) -> Result<()> {
@@ -98,6 +150,32 @@ impl RenderAlgorithm for SkinnedVsmShadowAlgorithm {
 impl ShadowAlgorithm for SkinnedVsmShadowAlgorithm {
     fn caster_coverage(&self) -> Option<CasterCoverage> {
         Some(self.cfg.caster_coverage())
+    }
+
+    fn build_shadow_mask(
+        &self,
+        g: &mut FrameGraph,
+        s: &Snapshot,
+        inputs: ResolveInputs,
+        depth: Resource,
+    ) -> Result<Option<Resource>> {
+        if !scene_consumes_shadow_mask(s) || !s.scene.instances.iter().any(|inst| inst.is_skinned())
+        {
+            return Ok(None);
+        }
+        let map = self
+            .casters
+            .project_map(g, s, (depth, None), None, Casters::Skinned)?;
+        let mask = map.resolve_mask(
+            g,
+            s,
+            inputs.ids,
+            depth,
+            SunReceivers::Skinned {
+                height_range: self.height_range,
+            },
+        );
+        Ok(Some(mask))
     }
 
     fn apply(&self, g: &mut FrameGraph, s: &Snapshot, layers: SceneLayers) -> Result<()> {

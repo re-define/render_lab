@@ -205,6 +205,10 @@ impl Reads<'_> {
     }
 }
 impl Products {
+    pub(super) fn seed_shadow_mask(&mut self, mask: Resource) {
+        self.shadow_mask.get_or_insert(mask);
+    }
+
     pub(super) fn material_input(&self, input: LightingInput) -> Option<Resource> {
         match input {
             LightingInput::Environment => self.environment.map(|((data, _), _)| data),

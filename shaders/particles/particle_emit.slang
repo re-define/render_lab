@@ -4,6 +4,7 @@
 [[vk::binding(1, 0)]] StructuredBuffer<EmitterDesc> emitters;
 [[vk::binding(2, 0)]] RWStructuredBuffer<Particle> particlesDst;
 [[vk::binding(3, 0)]] RWStructuredBuffer<uint> frameCounters;
+[[vk::binding(4, 0)]] RWStructuredBuffer<uint> binIndirectArgs;
 
 inline void buildOrthonormalBasis(float3 n, out float3 t, out float3 b) {
     float3 up = abs(n.y) < 0.99 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0);
@@ -96,6 +97,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
     if (dst >= fp.counts.x) {
         return;
     }
+    InterlockedMax(binIndirectArgs[0], (dst + 64u) / 64u);
 
     Particle p;
     p.posAge = float4(pos, initialAge);

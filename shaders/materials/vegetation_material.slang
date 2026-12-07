@@ -1,7 +1,8 @@
 #ifdef SCENE_LIGHTING
 #define SCENE_LIGHT_BINDING 8
 #include "common/scene_lights.slang"
-#define RESOLVE_BINDING_BYTES 36
+[[vk::binding(9, 0)]] StructuredBuffer<float> shadowMask;
+#define RESOLVE_BINDING_BYTES 40
 #endif
 #ifdef RIVER_GROUND
 #define FILTERED_BASE_COLOR
@@ -13,6 +14,8 @@
 [[vk::binding(8, 0)]] StructuredBuffer<Radiance> directLight;
 [[vk::binding(10, 0)]] StructuredBuffer<float4> indirectLight;
 #define RESOLVE_BINDING_BYTES 44
+#define PIXEL_POSITION_MATERIAL
+#elif defined(SCENE_LIGHTING)
 #define PIXEL_POSITION_MATERIAL
 #else
 #define POSITION_MATERIAL
@@ -53,7 +56,7 @@ inline float3 lightFoliage(float3 normal, float3 L) {
 }
 
 float3 shadePosition(
-#ifdef GI_STUDY
+#if defined(GI_STUDY) || defined(SCENE_LIGHTING)
     uint pixel,
 #endif
     float3 albedo,
@@ -129,6 +132,10 @@ float3 shadePosition(
 #else
     float3 illumination = lerp(float3(0.20, 0.24, 0.26), float3(0.38, 0.41, 0.43), max(normal.y, 0.0)) * skyWeight;
 #ifdef SCENE_LIGHTING
+    uint maskCount = 0u;
+    uint maskStride = 0u;
+    shadowMask.GetDimensions(maskCount, maskStride);
+    float sunVis = (maskCount > 4u && pixel < maskCount) ? shadowMask[pixel] : shadowMask[0];
     uint count = sceneLightHeader().x;
     for (uint i = 0u; i < count; ++i) {
         SceneLight light = sceneLightAt(i);
@@ -136,7 +143,8 @@ float3 shadePosition(
         float distanceToLight;
         float3 energy = lightAt(light, position, L, distanceToLight);
         illumination += skyEnergy(light) * skyWeight;
-        illumination += energy * lightFoliage(normal, L);
+        float vis = light.positionKind.w < 0.5 ? sunVis : 1.0;
+        illumination += energy * vis * lightFoliage(normal, L);
     }
 #else
     illumination += float3(1.35, 1.16, 0.87) * lightFoliage(normal, normalize(float3(-0.42, 0.73, 0.55)));

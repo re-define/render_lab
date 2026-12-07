@@ -46,7 +46,15 @@ impl SkinnedJobs {
             core.allocate_and_clear(g, bins);
             return;
         }
+        // Size the job ring dynamically to the active skinned triangle budget (power-of-two
+        // bucketed for stable RHI slot recycling) instead of unconditionally allocating 4 MiB.
+        let total_chunks: u64 = rows[1..].iter().map(|r| u64::from(r[1].div_ceil(64))).sum();
+        let max_jobs = (total_chunks.saturating_mul(8))
+            .checked_next_power_of_two()
+            .unwrap_or(u64::from(MAX_SKINNED_VSM_JOBS))
+            .clamp(1024, u64::from(MAX_SKINNED_VSM_JOBS)) as u32;
         rows[0][0] = active_count;
+        rows[0][1] = max_jobs;
         let vert_table = g.address_slice_table(vert_ptrs);
         let face_table = g.address_table(face_ptrs);
         let surfaces_buf = g.input(
@@ -54,7 +62,7 @@ impl SkinnedJobs {
             bytemuck::cast_slice(&rows).to_vec(),
         );
         let bounds = g.local_buffer("Skinned VSM surface bounds", active_count as usize * 16);
-        let jobs = g.local_buffer("Skinned VSM raster jobs", MAX_SKINNED_VSM_JOBS as usize * 8);
+        let jobs = g.local_buffer("Skinned VSM raster jobs", max_jobs as usize * 8);
         let job_count = g.input("Skinned VSM job count", vec![0; 4]);
         let job_indirect = g.input(
             "Skinned VSM raster indirect",
