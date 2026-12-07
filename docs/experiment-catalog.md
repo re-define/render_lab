@@ -2,12 +2,14 @@
 
 运行 `cargo run --release --locked -- --list-experiments` 列出可直接新建的实验。预设名由同一个注册表提供给 CLI 和文档一致性测试。[预设实现](../src/presets.rs)
 
-| 预设 | 场景内容 |
-| --- | --- |
-| `citadel` | 地形、遗迹、森林、水体、NPC、物理竞技场与组合光照。可用 `--npcs 0` 单独观察环境开销。 |
-| `highlands` | 翠岭朝圣道。默认主轴长 8,192 米，每个道路格配置 14 名行人，相机视觉半径 864 米，预取外延 192 米。沿线组合簇级几何、体素植被、太阳虚拟阴影、运动角色和物理场景。[场景参数](../config/highlands.json) · [驻留与巡游测量](architecture/seamless-large-world.md) |
-| `windward-reach` | [潮汐港穿越验收](windward-reach.md)。12.288 × 1.056 公里海岸、3,072 名居民、分区港村与体素树冠。镜头先看巡检员越过 1,024 米分区边界，再沿港口往返约 4.1 公里。 |
-| `mistwood` | [雾溪森林](mistwood.md)。3.072 × 3.072 公里，混交林、河谷、林下草丛、巡逻角色、地形碰撞及远景树冠。支持 `--npcs 0..32` 和 `--tour`。 |
+| 预设 | 场景内容 | 详细渲染流程 |
+| --- | --- | --- |
+| `citadel` | 地形、遗迹、森林、水体、NPC、物理竞技场与组合光照。可用 `--npcs 0` 单独观察环境开销。[性能基准](citadel-benchmark.md) | [Citadel 渲染流程](scenes/citadel-pipeline.md) |
+| `highlands` | 翠岭朝圣道。默认主轴长 8,192 米，每个道路格配置 14 名行人，相机视觉半径 864 米，预取外延 192 米。沿线组合簇级几何、体素植被、太阳虚拟阴影、运动角色和物理场景。[场景参数](../config/highlands.json) · [驻留与巡游测量](architecture/seamless-large-world.md) | [Highlands 渲染流程](scenes/highlands-pipeline.md) |
+| `windward-reach` | [潮汐港穿越验收](windward-reach.md)。12.288 × 1.056 公里海岸、3,072 名居民、分区港村与体素树冠。镜头先看巡检员越过 1,024 米分区边界，再沿港口往返约 4.1 公里。 | [Windward Reach 渲染流程](scenes/windward-reach-pipeline.md) |
+| `mistwood` | [雾溪森林](mistwood.md)。3.072 × 3.072 公里，混交林、河谷、林下草丛、巡逻角色、地形碰撞及远景树冠。支持 `--npcs 0..32` 和 `--tour`。 | [Mistwood 渲染流程](scenes/mistwood-pipeline.md) |
+
+全部场景的横向对比与共享核心 RDG 骨架见[全实验场景渲染流程总览](scenes/README.md)。
 
 ```powershell
 cargo run --release --locked -- --experiment citadel --npcs 16
