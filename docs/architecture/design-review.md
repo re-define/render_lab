@@ -1,21 +1,35 @@
-# 全引擎分模块设计审查与架构改进路线（2026-12-07 现况基线）
+# 全引擎分模块设计审查与架构改进路线（2026-12-07 现况更新）
 
-本文基于当前 `HEAD`（P0/P1/P2 框架重构与蒙皮池连续打包合入之后）的实代码静态度量和逐模块深审编写，**不包含已解决的历史债**（历史闭环记录见[引擎重构进度](refactor-progress.md)）。每一项问题均对应当前代码中的真实数据结构、控制流、并发边界或实测性能热点，并按模块分层给出可执行改进方向。关于多几何统一机制另见[多几何统一管线](unified-geometry.md)，Citadel 实测热点另见[Citadel 性能与复现](../citadel-benchmark.md)。
+本文最初基于 `dcb740f` 的全仓静态度量和逐模块深审编写；2026-12-07 随后完成了**原生 RTX Mega Geometry（Milestone 1）与 Batch 1 / Batch 2 / Batch 3 全部引擎核心改进**（提交 `1a53cae`–`ba947fd`），下方第 0 节已刷新为最新实测基线，并新增“已闭环改进摘要”标注本轮已解决的项。历史闭环记录见[引擎重构进度](refactor-progress.md)，多几何统一机制见[多几何统一管线](unified-geometry.md)，Citadel 实测前后对比见[Citadel 性能与复现](../citadel-benchmark.md)。
 
 ---
 
 ## 0. 代码库定量全景与依赖结构
 
-| 维度 | 当前实测基线 | 关键观察 |
+| 维度 | 2026-12-07 最新基线（`ba947fd`） | 较 `dcb740f` 变化与关键观察 |
 | --- | --- | --- |
-| 代码规模 | **375** 个 `.rs` 文件 / **127,001** 总行（**91,771** 生产行）+ **167** 个 `.slang` 文件（162 个 SPIR-V 目标）+ 1,416 行 `build.rs` | `render`（21.8k 生产行）、`experiments`（16.0k）、`scene`（11.2k）、`rhi`（10.7k）占核心体量 65% |
-| 顶层模块强连通分量（SCC） | **仅 1 组**：`assets <-> scene`（其余 16/18 顶层模块严格无环） | `sim` 实际依赖 `scene`（与 `src/lib.rs` L0 标注不符）；`movement -> animation::playback::ragdoll::OWNER` 存在 L2 横向依赖 |
-| `experiments/` 内部环 | **4 组场景环**（`assembly <-> {citadel, highlands, mistwood, windward}`）+ `assembly <-> composition` + `composition <-> {effects, vegetation}` | 根因是核心引擎缺少 `SceneModuleRegistry`，场景装配插件机制仍滞留在 `experiments/` |
-| 最大单体生产文件（≥ 850 行） | `scene/regions.rs`(1,338)、`rhi/prepare.rs`(1,188)、`render/geometry/clusters/gpu.rs`(1,166)、`sim/context.rs`(1,132)、`rhi/device.rs`(1,076)、`sim.rs`(1,015)、`scene.rs`(933)、`engine/transition.rs`(926)、`render/geometry.rs`(896)、`ui.rs`(888)、`render/scene.rs`(885)、`scene/entity_rows.rs`(882)、`console.rs`(875)、`audio.rs`(861) | 集中于区域流送、RHI 准备/设备、集群 GPU 调度、模拟上下文与宿主入口 |
+| 代码规模 | **380** 个 `.rs` 文件 / **133,530** 总行 + **168** 个 `.slang` 文件（**166** 个 `shaders/manifest.toml` 目标）+ **809** 行 `build.rs` | `build.rs` 由 1,416 行压降至 **809 行（-43%）**，着色器清单全部外置至 `shaders/manifest.toml` 并生成类型化 `OUT_DIR/shaders.rs` 与跨 profile 内容寻址缓存 |
+| 顶层模块强连通分量（SCC） | **0 组环、0 个非平凡 SCC**（全部 18/18 顶层模块严格无环 DAG！） | 消除全仓唯一顶层环 `assets <-> scene`（`WorldAssets` 归 `scene::assets`）；彻底解除 `movement -> animation` 横向耦合（`movement -> [config, physics, scene, sim]`）；`config` 与 `rdg` 保持零上行依赖 |
+| `experiments/` 内部环 | 4 组实验场景环（`assembly <-> {citadel, highlands, mistwood, windward}`） | 核心引擎已在 `src/engine/assembly.rs` 提供 `SceneModule` / `SceneModuleRegistry` 与显式 `SpringOwner`（本轮严格不重构实验场景目录，实验侧可后续平滑迁移） |
+| GPU 管线与加速结构能力 | 原生 5 操作 `VK_NV_cluster_acceleration_structure` + `VK_NV_partitioned_acceleration_structure` PTLAS + 真 3 队列族（Graphics/Async Compute/DMA Transfer） | Citadel 160 NPC `resource_barriers` 2,050 → **320（-84.4%）**，`Reused CLAS` 7.6% → **~82%**，`gpu_span_ms` 27.72 → **22.51 ms（-18.8%）**，`compile_ms` 2.30 → **1.28 ms（-44.2%）**，`record_ms` 0.75 → **0.39 ms（-47.7%）** |
+
+## 已闭环改进摘要（2026-12-07 · Milestone 1 + Batch 1 / 2 / 3）
+
+| 批次 | 提交 | 本轮已解决的核心架构与性能问题 |
+| --- | --- | --- |
+| **Milestone 1 · 原生 RTX Mega Geometry** | `1a53cae` · `ba947fd` | 补齐 5 操作 `VK_NV_cluster_acceleration_structure`（模板、实例化、Multi-CBLAS、`MOVE_OBJECTS`）+ `VK_NV_partitioned_acceleration_structure` PTLAS + 8 位 `cullMask` + `GEOMETRY_OPAQUE_BIT_NV` + 距离分级风时量化；RHI 按形态回收簇/PTLAS 分配并对隐式 CLAS 按 64v/64t 定容消除虚假驱动重分配 |
+| **Batch 1 · 核心正确性与生命周期（P0）** | `f535685` | 修复 `import` 动画引用双重重映射、`publication` 与 `ASSET_TEXTURE_BASE` 64 位 ID 命名空间碰撞、RLRP v3 `decode_dependency` SHA-256 校验与 `.clod` 路径、`World::rebase_regions` 原子回滚、`CAPSULE` 碰撞缓存失效与 `History::rebased`、`RenderScene::rebased` 点光源/粒子原点平移、`Streamer::select` 满池回包排空与多页逐页 CRC32、`PooledPage::drop` 防锁中毒、后台切图独立 `SharedPagePool` 与取消令牌、异步 `import` 增量合并进活体世界、3D 音频居中平移与后端声部回收、`ui/viewport.rs` 条件编译与 `dyn ViewportSurface`、录制 `create_dir_all` 与原子截图落盘 |
+| **Batch 2A · RDG 核心优化** | `c91a84a` | `Barrier::from` 改为 `Copy` 的 `AccessMask(u64)`；新增 `Access::ComputeDisjointWrite` 与 `ImageSubresource`（mip/layer）屏障；16 槽 LRU 裁剪后不可变 `FrameTemplate` 缓存 + 零分配结构指纹（剔除易变 AS 计数）与命中跳过 SPIR-V 校验 |
+| **Batch 2B · RHI 核心优化** | `59384eb` | 专用宿主可见缓冲（含描述符堆）启用持久映射消除逐帧 `vkMapMemory`/`vkUnmapMemory`；`Recorder` 栈数组 push data + 管线/堆去重 + 检查器报告开关门控；`PipelineKey` 按反射签名规范化与预热后异步落盘 `PipelineCache`；真正创建并使用专用 Async Compute / DMA Transfer 硬件队列族与 QFOT；VMA 风格渐进块增长 + `prefers_dedicated_allocation` + `VK_EXT_memory_priority` + 锁外驱动分配；池化 `StaticBlas` 与簇 AS Scratch + 静态 BLAS 宽限保留；补齐 `RhiBackend` 接口 |
+| **Batch 2C · 渲染管线性能优化** | `0127539` | 材质分箱切至 `Access::ComputeDisjointWrite` 并发写、`classify.slang` 工作组 `groupshared` 局部直方图归约、跳过零使用 bin 并保留 `Op::Counters`；VSM 迁至着色前输出 `ShadowMaskSlot` 仅调制直接太阳光、支持动态太阳方向与按需 `SkinnedJobs` 容量；TAA 改为 Ping-Pong 双历史消除 `taa_store.comp`；DLSS 接入直读 `Texture2D<float4>` 的 `tone_map_image.comp` 消除 `Op::ReadPixels`；解除 `post_override` 不当门控；GPU 粒子按发射器独立隔离、间接 `aliveCount` 派发与 16×16 瓦片 `groupshared` 降序 Reverse-Z 双调深度排序 |
+| **Batch 3A · 模块解耦与 L0/L1/L3 边界** | `5be190b` | 将 `WorldAssets`/`AssetRegistry`/`SharedAssets` 迁至 `src/scene/assets.rs` 彻底消除全仓唯一顶层环 `assets <-> scene`（0 SCC）；`sim -> scene` 类型化批提交/捕获/回滚收拢至 `scene::changes` 与 `World::is_clock_paused`，接入跨时钟 `SimResource` 写冲突校验并收紧 `world_with_hierarchy`；在 `src/engine/assembly.rs` 引入 `SceneModule`/`SceneModuleRegistry`/`SpringOwner` 并始终为含碰撞体世界注册 `WORLD_QUERY`；修复副视图 `Readback` 不排空交换链在途帧并透传真实 `ViewId`；补齐 L0 `SimulationConfig` 显式注入、错误聚合、统一 `config::streaming` 并将 L0→L2 测试迁至 `tests/simulation_config.rs` |
+| **Batch 3B · 物理/移动/动画/渲染模块化与构建系统** | `90b5359` | 物理补齐真实 Sutherland–Hodgman OBB 面裁剪、累计切向摩擦 `accumulated_jt` 库仑锥夹紧、BVH `capsule_index` 与全几何 `PhysicsBackend::depenetrate_sphere`；通过 `scene::keys::RAGDOLL_OWNER` 与 `RootMotionAdapter` 彻底解耦 `movement -> animation`，贯通 `MovementInput`、`FacingMode`、人群分离墙体回夹与动态 `BoxCollider` 多点 OBB 角冲量碰撞；动画支持脱离 `PLAYER` 的独立布娃娃、拆分 `SkeletonRig`/`HumanoidSemantics`、泛化 `PhysicalChains`、升级 `UafPoseGraphSystem` 支持真实 glTF `Track`、动态角色缓存、持久 `InertialState`、`SimLod` 与并行求值；`PipelineModules` 接通全部 12 类 `RenderModuleKind`、消除 `EffectStage` 重叠、接入黑板消费、拆解 `Restir` 为可组合阶段；`build.rs` 抽出全部 166 目标至 `shaders/manifest.toml`、移除 `config/citadel.json` 编译期耦合与 Cargo 沙盒越界 DLL 拷贝、增加跨 profile 共享 `.spv` 缓存 |
+
+> 下文保留原始分模块逐项审查记录作为架构上下文与剩余长期治理（如大文件继续拆分、Slang `module`/`import` 迁移、实验侧向 `SceneModuleRegistry` 迁徙、多光源分簇网格与流式音频解码）的参考基线。
 
 ---
 
-## 全局改进优先级总览（仅列当前实存项）
+## 全局改进优先级总览（原始 `dcb740f` 审查基线）
 
 | 优先级 | 核心主题 | 涉及模块 |
 | --- | --- | --- |

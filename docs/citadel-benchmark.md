@@ -2,6 +2,28 @@
 
 当前版本按用途分配跨帧槽缓冲、图像和加速结构的显存。复现命令使用仓库内的 RHI 默认配置。[RHI 实现](../src/rhi/transient_heap.rs) · [流送与阴影预算](algorithms/cluster-voxels.md#预算对照)
 
+## 2026-12-07 原生 RTX Mega Geometry 与三批引擎底层升级复测
+
+同一台 AMD Ryzen 7 9700X（4 workers）+ NVIDIA GeForce RTX 5070（Vulkan 1.4，真 3 队列族 Graphics + Async Compute + DMA Transfer）、release 构建、原生 1280 × 720、TAA、32 帧预热 + 96 稳态帧沿广场路线 `citadel::camera(0.74..0.84)` 逐帧读回采样（`--profile-only --npcs 160`，实验场景零改动，全量收益来自引擎核心改进，提交 `ba947fd` vs 基线 `dcb740f`）：
+
+| 指标（160 NPC 默认配置，96 稳态帧 P50 / P95） | **升级前基线（`dcb740f`）** | **升级后（`ba947fd`）** | 变化 |
+| --- | ---: | ---: | ---: |
+| **GPU 整帧跨度 (`gpu_span_ms`)** | **27.72 / 30.58 ms** | **22.51 / 25.29 ms** | **-18.8% / -17.3%**（-5.21 ms） |
+| **单帧墙钟 (`wall_ms`，含回读)** | 49.25 / 52.87 ms | **41.01 / 44.53 ms** | **-16.7% / -15.8%**（-8.24 ms） |
+| **RDG 编译 (`compile_ms`)** | 2.30 ms | **1.28 / 1.58 ms** | **-44.2%** |
+| **RHI 准备 (`rhi_prepare_ms`)** | 2.65 ms | **2.37 / 3.32 ms** | **-10.5%** |
+| **RHI 命令录制 (`record_ms`)** | 0.75 ms | **0.39 / 0.84 ms** | **-47.7%** |
+| **RDG 资源屏障 (`resource_barriers`)** | 2,050（121 调用） | **320**（113 调用 / 9 信号 / 3 物理队列） | **-84.4%** |
+| **动态加速结构构建/更新次数 (`accel_builds` / `updates`)** | ~961（逐子网格 BLAS） | **6 / 0**（模板 + 实例化 CLAS + Multi-CBLAS + PTLAS） | **-99.4%** |
+| **CLAS 缓存命中 (`Reused CLAS`)** | 7,428（7.6%） | **79,511（~82%）** | **+970%** |
+| **风动/姿态失效 (`Pose invalidated CLAS`)** | 87,005（89.3%） | **17,073（~18%）** | **-80.4%** |
+| **稳态驱动分配 / 释放差值** | 0 / 0（1,728.7 MiB） | **4 / 4**（仅 2 次单调动态簇容量扩容 × 2 帧槽；峰值 2,783.7 MiB / 27.8%） | 零虚假重分配 |
+| **GPU 关键热点拆分（P50 ms）** | `Build CLAS` 5.86 / `Pose shadow` 4.83 / `Expand voxel` 2.77 | **`Build CLAS` 1.32** / **`Pose shadow` 2.15** / **`Expand voxel` 0.01** / `Instantiate dynamic CLAS` 1.25 / `Dynamic CBLAS` 0.17 / `PTLAS` 0.12 | **三项阴影 CLAS 合计 13.46 → 3.48 ms（-74.1%）** |
+
+**主要收益来源**：
+1. **原生 5 操作 RTX Mega Geometry（`1a53cae` + `ba947fd`）**：补齐 `VK_NV_cluster_acceleration_structure` 全部 5 操作（含 `BUILD_TRIANGLE_CLUSTER_TEMPLATE`、`INSTANTIATE_TRIANGLE_CLUSTER`、Multi-`BUILD_CLUSTERS_BOTTOM_LEVEL`、`MOVE_OBJECTS`）与 `VK_NV_partitioned_acceleration_structure` PTLAS、8 位 `cullMask` 与距离分级风时量化，将动态角色 ~960 个独立 BLAS 折叠为单批模板实例化 + Multi-CBLAS + PTLAS（屏障 2,050 → 320，-84.4%），并将风动植被 CLAS 命中率从 7.6% 提升至 ~82%（三项阴影 CLAS 耗时从 13.46 ms 降至 3.48 ms）；RHI 按形态回收簇/PTLAS 分配并对隐式模板/实例化 CLAS 按 64v/64t 上界定容，彻底消除动态视锥波动时的虚假驱动重分配。
+2. **RDG / RHI / 渲染管线三批底层升级（`c91a84a`、`59384eb`、`0127539`）**：RDG `AccessMask(u64)` + `ComputeDisjointWrite` + 裁剪后 16 槽 LRU `FrameTemplate` + 零分配结构指纹使 `compile_ms` 降低 44.2%；RHI 持久映射 + 零分配命令录制 + 真 3 硬件队列族 + VMA 风格渐进分配器使 `record_ms` 降低 47.7%；材质分箱不相交并发写 + `groupshared` 局部直方图分类 + 着色前 `ShadowMaskSlot` VSM 掩码（0.03 ms）+ Ping-Pong TAA 历史（移除全屏 `taa_store.comp`）+ DLSS 直读图像色调映射共同进一步压缩 GPU 尾部开销。
+
 ## 2026-12-07 P0/P1/P2 框架重构后复测与性能瓶颈定位
 
 同一台 AMD Ryzen 7 9700X（4 workers）+ NVIDIA GeForce RTX 5070 主机、release 构建、原生 1280 × 720、TAA、32 帧预热 + 96 稳态帧沿广场路线 `citadel::camera(0.74..0.84)` 逐帧读回采样（`--profile-only`）。
