@@ -1,148 +1,268 @@
-# 全引擎分模块设计审查与遗留问题清单
+# 全引擎分模块设计审查与架构改进路线（2026-12-07 现况基线）
 
-本文基于当前代码实现，对 `src/` 下全部核心与实验模块进行逐模块设计审查。所有问题均对应当前代码中的真实数据结构、控制流或性能热点，并按影响范围给出改进方向与全局优先级。关于多几何表示的统一机制与 10 处管线接缝，另见[多几何统一管线](unified-geometry.md)。
-
-## 全局优先级总览
-
-| 优先级 | 核心主题 | 涉及模块 |
-| --- | --- | --- |
-| **P0** | ~~完成 `WorldAssets` 与 RLRP v3 依赖管理生产接入，消除 `VisualStream` 每扇区日志失效，瘦身 `Entity` 结构体~~（✅ 已完成） | `scene` · `scene::regions` · `assets` · `import` |
-| **P0** | ~~治理大世界 RSS 泄漏与主线程尖峰：`EntityRows` 空组回收与 `incarnations` 分轨、`regions::changed()` 零 JSON 脏检查、`rebase_regions()` 就地平移、`Schedule` 子步 `UndoArena` 零 `Arc::new` 热路径~~（✅ 已完成） | `scene` · `scene::regions` · `engine` |
-| **P0** | ~~RDG 开放 Storage Image 写入，消除 DLSS 与 Compute 体素全屏缓冲↔图像拷贝，并补齐 Post 阶段体素深度种子合并~~（✅ 已完成） | `rdg` · `render::post` · `render::geometry` · `rhi` |
-| **P0** | ~~将核心引擎能力从 `experiments/` 内化至核心层：废弃 `forest_stream`、ReSTIR DI 运行时迁入 `render::lighting::restir`、通用 UAF 动画运行时宿主迁入 `animation::runtime`、核心 Cluster LOD + VSM 装配迁入 `DefaultWorldLoader`~~（✅ 核心能力已完成；卡通/水面/植被等特定演示内容留在 `experiments/`） | `experiments` · `render::lighting` · `animation` · `engine` |
-| **P0** | ~~解耦跨层依赖环与渲染管线双骨架/有状态单例：全仓顶层生产双向环由 17 组降至仅余 1 组（`assets <-> scene` 数据模型对），消除 `DEFAULT_MODULES` 全局单例、统一单编排骨架并接通全部 12 类 `RenderModuleKind` 算法接口，将多视图泛化为任意 N 视图 `ViewId(u32)`~~（✅ 已完成） | `scene` · `assets` · `config` · `sim` · `rdg` · `rhi` · `render` · `engine` · `console` |
-| **P0** | ~~统一流送磁盘服务与预算仲裁、增量 VT 注册、批量拷页，将 DirectStorage Vulkan 互操作下沉至 `rhi/directstorage.rs`，引入 `RootId(u64)`、IEEE CRC32 与背压计数~~（✅ 已完成） | `streaming` · `rhi` · `render::pipeline` |
-| **P1** | ~~消除渲染/RHI 热点串行与卡顿：地址表 $O(1)$ 去重、`buffer_ranges`、`outline.rs` 常驻边、容量迟滞、批量描述符写入、零停顿 NGX/交换链退役、合并查询池、结构化 `SlotKey`、非着色器资源描述符槽紧凑化、连续 `Op::Draw` 合批、多队列族发现与动态 AS Scratch 帧槽池化~~（✅ 已完成） | `render` · `rhi` |
-| **P1** | ~~拆分 `movement` 与 `physics` 循环职责：提取 L0 `sim`、`PhysicsBackend` 与 `physics/rigid.rs` 刚体解算，解耦 `physics <-> movement` 与 `animation <-> movement`，泛化 `RigMap`/`PhysicalLimbs`/`MovementInput`；VSM 接入预着色 `ShadowMaskSlot`~~（✅ 框架解耦完成；迭代多点接触流形/XPBD 求解器升级列为后续算法项） | `sim` · `movement` · `physics` · `animation` · `render::lighting` |
-| **P1** | ~~修复 `console.rs` 链式 `CommandOutcome`/引号分词/异步任务与英文输出；将 `ui.rs` 引擎推进移出 `Render::render()`、移除逐帧 JSON 反射与字符串抓取，抽象 `ViewportSurface` 与 `SceneInspector`~~（✅ 已完成；剩余 `render::scene` 自由槽位增量提取优化） | `render::scene` · `console` · `ui` |
-| **P2** | ~~泛化 RDG（统一 `ResourceMeta`、`VertexFragment`/`TaskMesh`、`GraphicsPipelineDesc`、`VALIDATE_CACHE`、`Arc<Template>`、裁剪后屏障重建）与 RHI（`RhiBackend`/`NullRhiBackend`、类型化 `WindowHandle`）；去除全部双视图硬编码、修复 FreeFly TAA 误重置、清理 `config`/`cli`/`audio`/`recording`/`lib.rs` 工程债~~（✅ 已完成；剩余 `build.rs` 矩阵自动化与 `render::scene` 光源相对坐标优化） | `rdg` · `rhi` · `render` · `config` · `cli` · `audio` · `recording` |
+本文基于当前 `HEAD`（P0/P1/P2 框架重构与蒙皮池连续打包合入之后）的实代码静态度量和逐模块深审编写，**不包含已解决的历史债**（历史闭环记录见[引擎重构进度](refactor-progress.md)）。每一项问题均对应当前代码中的真实数据结构、控制流、并发边界或实测性能热点，并按模块分层给出可执行改进方向。关于多几何统一机制另见[多几何统一管线](unified-geometry.md)，Citadel 实测热点另见[Citadel 性能与复现](../citadel-benchmark.md)。
 
 ---
 
-## 1. `scene`（ECS 存储、`Entity`、`TypedPool`、变更日志）
+## 0. 代码库定量全景与依赖结构
 
-- **P0 · ~~`WorldAssets` 接入生产链路~~（✅ 视觉扇区与簇网格已接入）**：[src/assets/registry.rs](../../src/assets/registry.rs) 已扩展 `ClusterMesh` 池并分配独立高位命名空间（`ASSET_MESH_BASE = 0xb000...`、`ASSET_CLUSTER_BASE = 0xe000...`）；[src/scene/regions/visual.rs](../../src/scene/regions/visual.rs) 与 [src/render/scene/incremental.rs](../../src/render/scene/incremental.rs) 已全面接入 `WorldAssets` 增量同步（保留旧资源实体反序列化兼容）。
-- **P0 · ~~`Entity` 巨型结构体瘦身~~（✅ 已完成：736 B → ≤ 288 B）**：[src/scene.rs](../../src/scene.rs) 已将 4 个冷重字段（`material`、`material_instance`、`light`、`skin`）装箱为 `Option<Box<T>>`，`Chunk<Entity>::CAPACITY` 由 21 提升至 54 且完全兼容旧 JSON 存档往返。
-- **P0 · ~~`EntityRows` 元数据与 `incarnations` 单调增长（大世界 RSS 爬升根因之一）~~（✅ 已修复）**：[src/scene/entity_rows.rs](../../src/scene/entity_rows.rs) 已实现 `free_groups` 空组回收复用与 `maybe_shrink_index()` 分片负载缩容，[src/scene/changes.rs](../../src/scene/changes.rs) 已拆分 `highest_global_id` 与 `highest_regional_id` 避免区域摆放 ID 锁存全局 `incarnations`。
-- **P0 · ~~`scene` 上行依赖环与 `EntityRows` 脏位/反序列化缺陷~~（✅ 已修复）**：新增 [src/scene/keys.rs](../../src/scene/keys.rs) 统一承载核心组件键与可扩展叶白名单，新增 [src/scene/hooks.rs](../../src/scene/hooks.rs) 提供 `SpatialResource`、`ClusterLoader`、`WorldValidator`、`MotionPolicyHook`、`WorldRebaseHook`、`PlacementRebaseHook`，彻底消除非测试 `src/scene/**` 对 `render` 与 `animation` 的上行引用及 `CollisionWorld`/`CrowdSnapshot` 硬编码下转型；同步修复 [src/scene/entity_rows.rs](../../src/scene/entity_rows.rs) 中 `detach_from_chunk` 在 `swap_remove` 时丢失末行脏位且残留尾位、以及 `EntityRows::deserialize` 未按实体签名重建 `StorageGroup` 的两处缺陷。
-- **P1 · `TypedPool` + `ComponentSet` 双轨存储与日志失效陷阱**：`Entities::clone()` 重置 `journal` 身份，任何克隆后替换 `World` 的操作（`import`、`rebase_regions`、`reconfigure_world`）都迫使下游提取全量重建；`get_mut()` / `values_mut()`（`editable_rows()`）会将类型化组件降级回 JSON `ComponentSet` 并作废 `journal` 与 `proxy_edits`；`TypedPool::has_any_for_entity` / `entity_keys`（[src/scene/pool.rs](../../src/scene/pool.rs)）每次签名或序列化都线性扫描全部列槽位。**方向**：为每实体维护活跃列位图，逐步淘汰核心引擎组件的 JSON 双轨存根，以就地事务编辑替代克隆替换。
+| 维度 | 当前实测基线 | 关键观察 |
+| --- | --- | --- |
+| 代码规模 | **375** 个 `.rs` 文件 / **127,001** 总行（**91,771** 生产行）+ **167** 个 `.slang` 文件（162 个 SPIR-V 目标）+ 1,416 行 `build.rs` | `render`（21.8k 生产行）、`experiments`（16.0k）、`scene`（11.2k）、`rhi`（10.7k）占核心体量 65% |
+| 顶层模块强连通分量（SCC） | **仅 1 组**：`assets <-> scene`（其余 16/18 顶层模块严格无环） | `sim` 实际依赖 `scene`（与 `src/lib.rs` L0 标注不符）；`movement -> animation::playback::ragdoll::OWNER` 存在 L2 横向依赖 |
+| `experiments/` 内部环 | **4 组场景环**（`assembly <-> {citadel, highlands, mistwood, windward}`）+ `assembly <-> composition` + `composition <-> {effects, vegetation}` | 根因是核心引擎缺少 `SceneModuleRegistry`，场景装配插件机制仍滞留在 `experiments/` |
+| 最大单体生产文件（≥ 850 行） | `scene/regions.rs`(1,338)、`rhi/prepare.rs`(1,188)、`render/geometry/clusters/gpu.rs`(1,166)、`sim/context.rs`(1,132)、`rhi/device.rs`(1,076)、`sim.rs`(1,015)、`scene.rs`(933)、`engine/transition.rs`(926)、`render/geometry.rs`(896)、`ui.rs`(888)、`render/scene.rs`(885)、`scene/entity_rows.rs`(882)、`console.rs`(875)、`audio.rs`(861) | 集中于区域流送、RHI 准备/设备、集群 GPU 调度、模拟上下文与宿主入口 |
 
-## 2. `scene::regions`（大世界分区驻留、包格式、浮动原点）
+---
 
-- **P0 · ~~RLRP v3 依赖表与 `PackageDependencyManager` 接入实际流送~~（✅ 已完成）**：[src/scene/regions/archive.rs](../../src/scene/regions/archive.rs) 已切换为 `pack::decode_with_deps`，[src/scene/regions.rs](../../src/scene/regions.rs) 的 `Residency::service_pages` 已接入 `PackageDependencyManager`（`begin_load`/`commit_load`/`cancel_load`/`unload`）。
-- **P0 · ~~`VisualStream` 绕过 `WorldAssets` 与每扇区作废 ECS 日志~~（✅ 已修复）**：[src/scene/regions/visual.rs](../../src/scene/regions/visual.rs) 移除私有缓存与假网格实体，直接向 `WorldAssets` 发布网格并通过 `discard_batch` 卸载；[src/scene/changes.rs](../../src/scene/changes.rs) 将 `RECEIVER_ONLY`/`REGIONAL_HLOD`/`HIDDEN` 纳入 `plain_leaf`，视觉扇区装卸全程保持 `Entities::journal` 有效与增量提取。
-- **P0 · ~~休眠与存档脏检查依赖完整 JSON 序列化比对~~（✅ 已修复）**：[src/scene/regions.rs](../../src/scene/regions.rs) 与 [src/scene/regions/prefab.rs](../../src/scene/regions/prefab.rs) 已改为 `unchanged_fields` + `unchanged_with_pool` 结构化与 `TypedPool::raw_json` 零序列化快路径，未修改预制体成员跳过 `export_entity()`。
-- **P0 · ~~`rebase_regions()` 整世界深克隆造成 RSS 翻倍~~（✅ 已修复）**：[src/scene/regions/origin.rs](../../src/scene/regions/origin.rs) 在无自定义可失败 `rebase_hooks` 时执行就地平移，并通过 `Entities::shift_animation_tracks()` 避开 `get_mut()` 降级与日志重置（保留自定义 hook 的原子回滚护栏）。
-- **P1 · ~~全局双线程 I/O 队列不可取消，滞留暂存预算~~（✅ 已修复）**：[src/scene/regions/io.rs](../../src/scene/regions/io.rs) 与 [src/scene/regions/staging.rs](../../src/scene/regions/staging.rs) 已接入原子取消令牌并在 `visual.rs` / `coarse.rs` 中取消越界任务，短路读盘、LZ4 与 SHA-256 并即刻返还预算。
-- **P2 · ~~`WorldIndex::object_cell()` 每次同步开文件做磁盘二分~~（✅ 已缓解，句柄已复用）**：[src/scene/regions/archive.rs](../../src/scene/regions/archive.rs) 已在 `WorldIndex` 上复用文件句柄与长度缓存，消除每次查询的 `File::open` 系统调用（后续可进一步常驻稀疏块索引）。
+## 全局改进优先级总览（仅列当前实存项）
 
-## 3. `assets` 与 `import`
+| 优先级 | 核心主题 | 涉及模块 |
+| --- | --- | --- |
+| **P0 · 正确性与数据安全** | 修复 `import` 动画引用双重重映射损坏、`publication` 无键代理与 `ASSET_TEXTURE_BASE` 64 位 ID 命名空间碰撞、RLRP v3 `decode_dependency` 漏校验与 `.clod` 路径缺陷、`World::rebase_regions`/`RenderScene::rebased`/`History::rebased` 原子性与漏平移、`CAPSULE` 碰撞缓存失效遗漏、流送池满时 `results` 通道卡死与多页无 CRC32、后台切图共享活体 `cluster_pager` 竞态及 `cancel()` 主线程阻塞、异步 `import` 覆盖活体世界、居中 3D 音频永不平移与后端声部表泄漏 | `import` · `scene` · `assets` · `physics` · `streaming` · `engine` · `console` · `audio` · `render::scene` |
+| **P0 · 核心帧性能瓶颈** | 治理 Citadel GPU/CPU 两大主热点：（1）风动/蒙皮 CLAS 缓存连续时间击穿（89.3% 失效，13.46 ms）与 131K 原子溢出扫描；（2）160 NPC × 6 = ~960 个动态 `Mesh BLAS` 造成的 ~1,920 条 RDG 屏障与构图开销；RDG 改用 `AccessMask(u64)` + BLAS 组屏障 + 缓存裁剪后不可变模板（跳过命中深拷贝与重跑 SPIR-V 校验）；修复 VSM 着色后乘暗失真、材质分箱 `ComputeReadWrite` 假串行与 `classify.slang` 逐像素全局原子热点；消除 RHI `Heap::flush` 逐帧 `vkMapMemory`/`vkUnmapMemory`、`Recorder::bind_program` 重复绑定/堆分配与 `retire.rs` 逐帧调试字符串格式化 | `render::geometry::clusters` · `render::accel` · `render::lighting` · `render::material` · `rdg` · `rhi` |
+| **P0 · 架构边界与可组合性** | 打破 `assets <-> scene` 唯一顶层环；收拢 `sim/context.rs` 对 `Entities` 内部的穿透修改；将 `PipelineModules` 补全至真正统一的可插拔架构并拆解巨型 `Restir` 生产者；补齐核心 `UafPoseGraphSystem` 真实片段/骨架/并行求值；将 `SceneModuleRegistry` 提升至 `engine` 以打破 `experiments/assembly` 双向环；为 `ui/viewport.rs` 补齐跨平台条件编译与 `dyn ViewportSurface`；去除 `build.rs` 764 行手工矩阵与 `config/citadel.json` 编译期耦合 | `assets` · `scene` · `sim` · `render::pipeline` · `animation` · `engine` · `experiments` · `ui` · `build.rs` |
+| **P1 · 扩展性、硬件利用与保真度** | RHI 启用真实 `dedicated_compute` / `dedicated_transfer` 硬件队列族与 QFOT、补齐 VMA 级渐进块增长/`prefers_dedicated_allocation`/优先级提示与静态/簇 AS Scratch 池化、规范 `PipelineKey` 与增量落盘 `PipelineCache`；RDG 支持不相交并发写标注与图像子资源（mip/layer）屏障；物理动态盒-世界 OBB 碰撞、累计切向摩擦/Sutherland–Hodgman 裁剪、合并重复 `CollisionWorld` 发布器；`render::scene` 增量簇/蒙皮自由槽与增量提取；粒子独立发射器隔离与深度排序；`DiskIoService` 与 `regions/io` 可取消/可关闭改造；统一 `config/streaming.json` 与显式依赖注入 `SimulationConfig` | `rhi` · `rdg` · `physics` · `movement` · `render::*` · `streaming` · `scene::regions` · `config` |
+| **P2 · 模块拆分、工具链与工程质量** | 拆分超 900 行单体文件（`regions.rs`、`prepare.rs`、`device.rs`、`clusters/gpu.rs`、`sim/context.rs`、`console.rs`、`ui.rs` 等）；`build.rs` 外部化清单 + 类型化着色器代码生成 + 共享跨 profile 缓存 + 迁移 Slang `module`/`import` 替代 309 处 `#include`；将植被材质、河流水面、卡通描边与 RVO 人群转向从 `experiments/` 扶正至核心层；完善 `RhiBackend`/`PhysicsBackend`/`AssetImporter` 接口覆盖度；改进控制台命令表/历史滚动与录制无阻塞退出 | 全仓各层 |
 
-- **P1 · `AssetRegistry` 暴露位命名空间约束（✅ 5 池独立 `Arc` CoW 已完成）**：[src/assets/registry.rs](../../src/assets/registry.rs) 已将 `WorldAssets` 5 张池表分别 `Arc` 包装以实现细粒度 CoW；仍保留 `0x0fff_ffff` 槽位代数上限以兼容 `visual.rs` 命名空间，且尚未覆盖 `SurfaceVertices`、`GeometryAssets`、`TexturePages`、`PlantGeometry`、`Meshlet`/`ClusterNode`。**方向**：解耦句柄与 `Id` 命名空间，补全缺失资产类型。
-- **P2 · `cooked_bytes()` 磁盘缓存无上限且同步全量 SHA-256**：[src/assets.rs](../../src/assets.rs) 向临时目录写入最高 256 MiB 的 `.blob` 且永不淘汰，命中时在调用线程同步读取并计算整文件 SHA-256，写盘失败则静默丢弃。**方向**：引入基于容量/LRU 的缓存清理策略与更轻量的本地校验和。
-- **P1 · `import::import()` 克隆整世界、无去重且遗留孤立实体**：[src/import.rs](../../src/import.rs) 入口克隆整个 `World` 并全量 `validate()` 后替换原世界（重置 `journal`）；对重复导入的 glTF 零去重；同时生成未挂入默认场景的孤立节点与纹理实体；`texture_from_image` 静默将 16/32 位浮点图压成 8 位 RGBA8，并忽略 `occlusionTexture`、`KHR_texture_transform` 与采样器参数。**方向**：先在独立子图校验再就地合并，按可达节点裁剪资源并经 `WorldAssets` 去重。
+---
 
-## 4. `engine`（主循环、调度器、渲染管线交接、地图切换）
+## 1. L0 基础层：`config`
 
-- **P0 · ~~`Schedule` 子步回滚在热路径逐实体 `Arc::new`~~（✅ 已修复）**：[src/scene/pool.rs](../../src/scene/pool.rs) 将 `TypedColumn<T>::dense_values` 改为内联 `Vec<T>`（列级 `Arc` 负责快照 CoW），[src/scene/changes.rs](../../src/scene/changes.rs) 增加 `apply_typed_existing_in_place` 消除无回滚批的 `Vec<Id>` 分配，[src/sim/context.rs](../../src/sim/context.rs) 将 `PreviousTyped` 内联并按 `TypeId` 复用 `UndoTypedBatch<T>` 缓冲，子步高频更新实现零 `Arc::new` 分配。
-- **P1 · `pipeline.rs` 准入释放过早与轮询等待**：[src/engine/pipeline.rs](../../src/engine/pipeline.rs) 的单 `AtomicBool` 准入槽在构图线程取出快照瞬间即释放（早于构图和 GPU 提交），叠加两段 `sync_channel(1)` 与 GPU 队列可堆积 3–4 帧延迟；交互模式下 `Completions::full()` 恒返回 `false` 并静默覆盖未消费帧；`run_rhi()` 依赖超时轮询推进 GPU 退休，[src/engine.rs](../../src/engine.rs) 的 `refine_view()` 以 1 ms `sleep` 忙等，且所有异步退休帧硬编码标记为主视图 `false`。**方向**：将准入信号量与实际 GPU 退休绑定以封顶端到端延迟，用条件变量/事件替代 1 ms 轮询，按真实视图标签报告退休。
-- **P1 · `transition.rs` 分离后台线程且切换世界未清理 `cluster_pager`**：[src/engine/transition.rs](../../src/engine/transition.rs) 的 `begin_preload()` 派生游离 OS 线程 `"lab-map-load"` 且不保存 `JoinHandle`，取消或销毁 `Engine` 后线程仍继续运行并持有管线库和页池引用；`prepare_background()` 内部以 1 ms 循环轮询驻留；`commit_prepared()` 切换世界时不清空 `engine.cluster_pager` 中的旧世界页；`reconfigure_world()` 替换 `self.world` 后未同步更新 `residency`/`extraction`/`world_epoch`；`step_portals()` 每 tick 重新分配并求逆全部传送门矩阵。**方向**：托管预加载线程并支持析构等待/取消，切世界时重置旧世界流送页，按 `hierarchy_revision` 缓存静态传送门逆矩阵。
-- **P2 · `engine/assembly.rs` 依赖隐式注册分支顺序**：[src/engine/assembly.rs](../../src/engine/assembly.rs) 通过 `eager_linear` / `external_turntables` / `planar` 等条件分支维持系统执行次序，而非用 `SystemOrder::after` 显式声明。**方向**：改为声明式依赖边，消除顺序脆弱性。
+- **现状优势**：`#[serde(deny_unknown_fields)]` 与显式范围/有限性校验严格（[src/config.rs](../../src/config.rs)、[src/config/regions.rs](../../src/config/regions.rs)、[src/config/simulation.rs](../../src/config/simulation.rs)），内置 `include_str!` 兜底保证离线/无外部目录可启动，`RENDER_LAB_CONFIG_DIR` 支持外部覆盖。
+- **当前设计问题**：
+  1. **P0 · 全局服务定位器与多线程覆写断层**：[src/config/simulation.rs](../../src/config/simulation.rs) 将 `PHYSICS`/`MOVEMENT`/`ANIMATION` 设为全局 `LazyLock` 并以 `thread_local! OVERRIDE` 实现 `with_simulation_config`，仅影响调用线程；Rayon 工作线程或后台线程在模拟循环内读取时静默回退全局值。
+  2. **P1 · `config/streaming.json` 双重归属与静默错延**：`config/streaming.json` 同时在 [src/config/regions.rs](../../src/config/regions.rs) 与 [src/streaming/settings.rs](../../src/streaming/settings.rs) 被嵌入解析（且前者关闭了 `deny_unknown_fields`）；`Rhi::standby_submissions` 与 `SharedLimits` 未校验；`config::simulation::validate()` 链式 `.or()` 吞掉后续模块错误；`config::module()` 采用目录级截断而非文件级回退，且 `config::rhi()`/`Regions::load()` 每次同步读盘无缓存。
+  3. **P2 · L0 测试反向依赖 L2**：[src/config/simulation.rs](../../src/config/simulation.rs) 的单元测试直接引入 `crate::animation`/`movement`/`physics` 并派生子进程。
+- **改进方向**：为 `SimulationConfig` 提供 `load_from_dir`/`embedded`/`Default` 并显式注入 `World` 与系统构造；在 L0 建立单一 `config::streaming` 归属并聚合返回全部校验错误；将 L2 集成断言移出 L0 模块测试。
 
-## 5. `movement` 与 `physics`
+---
 
-- **P1 · `movement` 与 `physics` 职责循环交叉且刚体公式重复**：
-  - [src/physics.rs](../../src/physics.rs) 校验物理组件时反向读取 `movement::linear::LinearBody`；
-  - [src/movement/linear.rs](../../src/movement/linear.rs) 负责水化所有 `physics` 组件；
-  - [src/movement/linear/pairs.rs](../../src/movement/linear/pairs.rs) 在 `movement` 模块内实现了 OBB-OBB SAT、盒-胶囊、胶囊-胶囊窄相检测与刚体冲量求解；
-  - [src/movement/character/contact.rs](../../src/movement/character/contact.rs) 再次重复实现 `inverse_inertia` / 有效质量 / 库仑摩擦冲量计算；
-  - 组件键前缀混用 `lab.physics.*`（[src/physics/platforms.rs](../../src/physics/platforms.rs)）与 `engine.physics.*`（[src/physics/collision.rs](../../src/physics/collision.rs)）。
-  - **方向**：将刚体动力学、窄相检测与统一接触冲量收敛进 `src/physics/`，令 `src/movement/` 专注输入驱动、`MovementControls` 与角色运动策略，并统一组件前缀为 `engine.physics.*`。
-- **P1 · 刚体接触求解与扫掠的保真度局限**：
-  - `pairs.rs` 仅求单接触点且只做单轮非迭代冲量求解，无热启动、无睡眠、无接触岛，堆叠刚体无法稳定静止；
-  - [src/movement/linear/collide.rs](../../src/movement/linear/collide.rs) 的 `body_proxy()` 将动态 `BoxCollider` 替换为内切直立胶囊去碰撞静态世界，丢失盒体角点且对静态地面/斜坡产生**零角动量力矩**；
-  - 角色与线性刚体交互不对称（角色单向推刚体，刚体窄相忽略角色）；
-  - [src/physics/sweep.rs](../../src/physics/sweep.rs) 固定 24 步保守前进不收敛时返回 `None`（静默穿透），非直立盒回退全测 12 三角 + 12 棱；[src/physics/support.rs](../../src/physics/support.rs) 仅取单一最朝上面并以零半径点扫掠支撑面。
-  - **方向**：升级为多点接触流形 + 迭代序贯冲量（或 XPBD）求解器并支持直接盒-世界碰撞与接触睡眠。
-- **P1 · 三份重复 `CollisionWorld` 发布与隐藏缓存副作用**：[src/physics/world.rs](../../src/physics/world.rs) 与 [src/physics/world/publishers.rs](../../src/physics/world/publishers.rs) 维护三份独立碰撞世界快照；`DynamicPublisher` 依赖 `transform_targets()` 偷偷填充 `Mutex<Option<Cache>>` 供 `run()` 消费，且 `publish_snapshot()` 每次有碰撞体移动就重新分配多组 `Vec`；`BoxIndex`（[src/physics/collision.rs](../../src/physics/collision.rs)）使用中位数划分而非 SAH，超阈值后整树重建；[src/physics/articulation.rs](../../src/physics/articulation.rs) 硬编码 2 节链与 `0.025 m` 半径并每步分配 `Vec`。**方向**：同一固定时钟域共享一份增量更新的动态 BVH（DBVT）与复用暂存缓冲，消除 `transform_targets` 副作用依赖。
+## 2. L1 模拟调度层：`sim`
 
-## 6. `animation`
+- **现状优势**：[src/sim/plan.rs](../../src/sim/plan.rs) 基于声明读写与实体集合重叠自动生成确定性并行计划；[src/sim/context.rs](../../src/sim/context.rs) 具备可复用零分配子步 `UndoArena` 与批量类型化写合并。
+- **当前设计问题**：
+  1. **P0 · `sim/context.rs` 严重穿透 `scene::Entities` 内部与分区耦合**：`UndoTypedBatch::restore`、`TypedBatch::apply_timed` 与 `Undo::RawComponent::restore` 直接操作 `world.entities.rows`、`pool`、`clear_raw_owners()`、`sync_signature()` 与 `mark_dirty()`，多处重复维护 `World::set_typed_if_present` 的不变量；[src/sim.rs](../../src/sim.rs) 的 `Schedule::tick` 直接读取 `world.partition.waiting` 与 `contact_clocks`，将流送分区耦合进了通用时钟循环（且 `src/lib.rs` 仍误标为 L0）。
+  2. **P1 · 跨时钟写冲突校验未接入且 `TransformBindings` 存在越权口**：`Schedule::validate_cross_clock_writes` 全仓零调用，且忽略 `World`/`LocalTransform`/`LocalTransformsById`/`Mesh` 冲突；`Schedule::shared_service<T>` 完全脱离 `SystemAccess` 冲突分析；[src/sim/transforms.rs](../../src/sim/transforms.rs) 的 `world_with_hierarchy` 对仅声明 `LocalTransformsById` 的系统直接暴露完整 `&World`；`Schedule::finish_tick` 在 `dispatch_due` 返回 `Err` 时仍推进 `world.time_seconds`；`run_substep` 计时相减未用 `saturating_sub`。
+  3. **P2 · 热路径线性扫描与超大文件**：`SystemAccess::require` 每次组件访问线性扫描切片；`Segment::group` 每次绑定变更都预构造 `format!` 冲突说明字符串；`Change::Whole` 回滚整份克隆 `World`；[src/sim.rs](../../src/sim.rs)（1,015 行）与 [src/sim/context.rs](../../src/sim/context.rs)（1,168 行）职责过重。
+- **改进方向**：把类型化提交/捕获/回滚封装回 `scene::Entities`/`World`，以 `World::is_clock_paused(name)` 替代直接读 `partition.waiting`；将扩展后的跨时钟写冲突校验接入 `Schedule::validate()`；收紧 `world_with_hierarchy` 权限，冲突说明改为按需延迟格式化，并将 `sim/context.rs` 拆分为 `context.rs`、`commit.rs`、`undo.rs`。
 
-- **P0 · ~~UAF 通用运行时宿主滞留实验目录~~（✅ 已扶正至 `src/animation/runtime/`，剩余与 `playback` 深度融合）**：[src/animation/runtime.rs](../../src/animation/runtime.rs) 已整合通用 `PoseGraphCache`、`EvalScratch`、`MotionSearchIndex`（24-D/6-D PCA KD-tree 与扫描检索）、参数化 `LocomotionRates`/`travel`、`describe/edit/configure_physical_limbs`、`execute_evaluation_plan`、`apply_lod_transition` 与独立核心组件 `UafPoseGraphActor` / `UafPoseGraphSystem`，并接入 `engine/assembly.rs` 水化与装配；[src/experiments/motion/silver/](../../src/experiments/motion/silver/) 已瘦身为角色专有状态机与资产配置薄壳。**后续方向**：与 [src/animation/playback.rs](../../src/animation/playback.rs) 统一播放调度桥接。
-- **P1 · 核心骨骼与物理肢体硬编码银狼规格**：[src/animation/rig.rs](../../src/animation/rig.rs) 的 `HumanoidRig::bind()` 强制要求手部存在唯一 `fingertip_name` 与 `PalmMarker`，导致任意普通人形骨架无法绑定；[src/animation/physical.rs](../../src/animation/physical.rs) 硬编码 `[LimbIsland; 3]`（忽略 `secondary_arm`）和躯干胶囊高度 `hip + 0.06..0.36 m`；`vm.rs` 仅支持旋转通道与 1D 混合空间。**方向**：令指尖/掌心标记可选，由骨架元数据驱动物理肢体链与躯干包围体，并扩展完整 TRS 通道。
-- **P1 · `morph.rs` 与 `ragdoll.rs` 扩展性不足**：[src/animation/playback/morph.rs](../../src/animation/playback/morph.rs) 权重变化时在 CPU 克隆整份 `Mesh` 并触发全量 GPU 重传，且缺少显式 `SystemOrder::after`；[src/animation/playback/ragdoll.rs](../../src/animation/playback/ragdoll.rs) 要求手填静态 `colliders: Vec<Id>` 而非查询 `CollisionWorld`（直接穿过大世界流送地形与区域盒体），且跑在可变步长帧时钟上。**方向**：morph 改由 GPU Compute/蒙皮阶段叠加；ragdoll 迁至固定物理时钟并接入 `CollisionWorld`。
+---
 
-## 7. `render::scene`（场景提取、增量更新、快照与浮动原点）
+## 3. L1 资产与导入层：`assets` 与 `import`
 
-- **P1 · 增量提取对簇/蒙皮增删与未注册组件过于保守**：
-  - [src/render/scene/leaf_edits.rs](../../src/render/scene/leaf_edits.rs) 拒绝一切涉及蒙皮实例、Cluster LOD 实例（且插入与删除判定条件不对称）、非叶节点或同帧父子同生的增量编辑，导致流送激活或 NPC 生成频繁回退 `SceneExtractor::rebuild`；非尾部普通叶增删也会重排全部 `GeometryRoutes` 与 `InstancePages`；
-  - [src/render/scene/incremental.rs](../../src/render/scene/incremental.rs) 遇到任何未在 `SnapshotRegistry` 注册的原始组件写操作即回退全量重建，且空闲帧为了清零 `ExtractionStats` 还会多克隆一次 `RenderScene`，并硬编码特判 `clusters::REGION_BINDINGS_SETTING`。
-  - **方向**：用自由槽表解耦 GPU 绘制索引与排序实体 ID，支持簇与蒙皮的增量槽位增删；仅对白名单渲染组件响应变更；将 `ExtractionStats` 移出 `RenderScene` 相等判断。
-- **P2 · `TransformCache` 空洞不回收与 `VisualBudget` 盲区**：[src/render/scene/transforms.rs](../../src/render/scene/transforms.rs) 为保护稠密 DFS 区间从不复用 `0..dense_len` 内的空洞；`VisualBudget` 仅节流带 `PoseSpace` 的蒙皮，世界空间蒙皮完全绕过预算；Rayon 派发前仍遍历全部调色板。
-- **P1 · `RenderScene::rebased` 全量深拷贝且漏移光源**：[src/render/scene.rs](../../src/render/scene.rs) 与 [src/render/scene/pages.rs](../../src/render/scene/pages.rs) 在浮动原点平移时深拷贝所有实例并重建模型缓冲（`Sequence::rebase` 最多调用两次），且未平移 `self.lights` 里的点光源位置。**方向**：以世界原点偏移量驱动着色器相对相机坐标，免去全量克隆并统一光源平移。
-- **P2 · `Snapshot` 上帝结构与副作用 I/O**：[src/render/scene/view.rs](../../src/render/scene/view.rs) 的 `Snapshot` 混杂场景、设备能力、区域流送、时序状态与环境变量开关；`SceneExtractor::snapshot()` 内部按需读盘加载配置 JSON；`SnapshotComponent` 持有 `FrameGraph` 回调造成反向耦合。**方向**：拆分为 `RenderView` / `DeviceContext` / `RegionVisibility` 并由初始化显式注入配置。
+### 3.1 `assets`
+- **现状优势**：`SharedAssets<K, T>`（[src/assets.rs](../../src/assets.rs)）弱引用去重并按单键串行构建；`AssetRegistry<K, T>`（[src/assets/registry.rs](../../src/assets/registry.rs)）提供带代数句柄与内容寻址的 `WorldAssets` 6 池。
+- **当前设计问题**：
+  1. **P0 · 全仓唯一顶层依赖环 `assets <-> scene` & L4 内容混入**：[src/assets/registry.rs](../../src/assets/registry.rs) 引入 `scene` 的 8 个载荷类型，[src/assets.rs](../../src/assets.rs) / [src/assets/primitives.rs](../../src/assets/primitives.rs) 直接操作 `World`/`Entity`；[src/assets/library.rs](../../src/assets/library.rs) 硬编码 `SILVER_WOLF`/`DRAGON` 路径，[src/assets/foliage/](../../src/assets/foliage/)（966 行）将 L4 植物品种和着色器 UV 约定放在 L1（且 `exposure::bake` 在退化网格上存在除零 OOB panic、`foliage::rig` 存在未检查下标）。
+  2. **P1 · ID 位命名空间与 `scene` 耦合、手动引用计数与查找开销**：`AssetRegistry` 硬编码 `ASSET_TEXTURE_BASE..ASSET_CLUSTER_BASE` 掩码（且与 `scene/regions/publication.rs` 发生碰撞）；代数截断为 24 位耗尽后槽位永久泄漏；`leases: usize` 无 RAII 守卫；`by_key: BTreeMap<[u8; 32], ...>` 重复存 32 字节摘要并用红黑树查找；`spawn_image_texture` 依赖传递性 `gltf` 特性启用 PNG/JPEG（`Cargo.toml` 仅显式开启 `"hdr"`）。
+  3. **P2 · 无界磁盘缓存与锁中毒 panic**：`cooked_bytes` 向 `temp_dir()/render-lab-derived-v1` 写盘无容量上限/淘汰，命中时在调用线程同步全量 SHA-256 并二次拷贝 `Vec -> Arc<[u8]>`；`SharedAsset::acquire` 跨 `build()` 持锁且 `.lock().unwrap()`。
+- **改进方向**：令 `assets` 拥有纯载荷类型（`Mesh`/`Texture`/`MaterialDefinition`/`Skin`/`Track`/`PlantGeometry`/`ClusterMesh`）与 `AssetRegistry`，彻底剥离 `World`/`Entity` 依赖以打破 `assets <-> scene` 环；将 `library.rs`/`foliage/`/`stone_pattern` 迁往内容层；改用摘要前缀哈希表 + RAII 租约守卫 + 有界 LRU 磁盘缓存。
 
-## 8. `render::geometry` 与 `render::visibility`
+### 3.2 `import`
+- **现状优势**：`ImportedScene` 先在隔离 `World` 中构建并 `validate()`，再事务性 `merge_into` 目标世界，保持 `Entities::journal` 完整并去重文件内相同贴图、裁剪未引用节点。
+- **当前设计问题**：
+  1. **P0 · 活跃数据损坏 Bug — 动画引用双重重映射**：[src/import.rs](../../src/import.rs) 的 `remap_imported_entity` 先直接调用 `animation::playback::remap_entity_references`，紧接着调用 `run_default_prefab_references`——而 [src/animation/playback.rs](../../src/animation/playback.rs) 已将同一函数注册进了默认钩子。一旦注册生效并向非空小世界导入带动画 glTF，旧新 ID 区间重叠会导致动画/蒙皮/变形/布娃娃 ID 被**二次偏移损坏**。
+  2. **P1 · 重复的 `Entity` 重映射逻辑、`AssetImporter` 未接线与 JSON 降级**：`remap_imported_entity` 原样复制了 [src/scene/regions/prefab.rs](../../src/scene/regions/prefab.rs) 的 40 行字段重映射；`import.rs` 有 5 处直连 `animation::playback`；`AssetImporter` trait 缺少注册表分发，`import()` 硬编码 `GltfImporter`；`merge_into` 走 `export_entity` 把类型化组件降级为原始 JSON、绕过 `WorldAssets` 仍建旧实体行，且用 `assert!`/`expect` 处理 ID 溢出、用 `unwrap_or(id)` 静默别名未映射 ID。
+  3. **P2 · 孤立资源未裁剪与纹理信息丢失**：只裁剪了未引用节点，所有 `images`/`materials`/`meshes` 仍全部解码；glTF 下标访问无越界保护；`texture_from_image` 将 HDR/16 位截断为 RGBA8 并把 2 通道贴图扩成 `[R, R, R, G]`（破坏双通道法线/ORM）；368 行 `load_gltf_document` 单线程同步执行。
+- **改进方向**：立即移除重复调用修复双重重映射并补回归测试；在 `scene` 提炼唯一 `Entity::remap_ids` 供 `import` 与 `prefab` 共享；建立 `ImporterRegistry`，`merge_into` 改用 `Result` 并直入 `WorldAssets`；按可达性裁剪资源并支持并行解码与 2 通道/16 位/HDR 贴图。
 
-- **P0 · ~~`forest_stream` 平行几何路径冗余~~（✅ 已退役）**：原 `experiments/vegetation/streaming.rs`、`config/woodland.json`、`examples/world_residency.rs` 与 19 个专用着色器已整体移除，森林与远景树冠统一归口 `ClusterLod` + `material::streamed`。
-- **P1 · ~~可见性与运动地址表的 $O(S^2)$ 线性去重~~（✅ 已修复）**：[src/render/visibility.rs](../../src/render/visibility.rs) 的 `SurfaceRecords` 与 [src/render/visibility/motion.rs](../../src/render/visibility/motion.rs) 的 `motion::Table` 已配对 `HashMap<AddressEntry, u32>` 实现 $O(1)$ 去重。
-- **P1 · ~~`SkinBatches` 缺 `buffer_ranges` 导致 RDG 假串行~~（✅ 已修复）**：[src/render/geometry/skin.rs](../../src/render/geometry/skin.rs) 的 `SkinBatches::finish` 已按合并后的连续字节区间调用 `g.buffer_ranges()`，多蒙皮网格现并行执行。
-- **P1 · 最坏上界工作列表与双视图硬编码**：[src/render/geometry/clusters/gpu.rs](../../src/render/geometry/clusters/gpu.rs) 对 BVH 节点、簇队列与砖任务按常驻最坏上界静态预分配，且逐 BVH 层级发射独立 `ComputeIndirect` 产生多层屏障；[src/render/geometry/clusters.rs](../../src/render/geometry/clusters.rs) 的 `region_tables` 与 `hiz_origin` 硬编码长度 2 的数组，仅支持主/副两视图。**方向**：改用有界自适配工作池与按 `ViewId` 索引的视图状态。
-- **P1 · 体素 64 位原子限制与 2× 全屏拷贝（✅ `brick_resolve_job.comp` 已补入预热列表）**：[src/render/geometry/clusters/gpu/bricks.rs](../../src/render/geometry/clusters/gpu/bricks.rs) 受限于 RDG 禁写 Storage Image，Compute 体素额外占 20 B/px 中间缓冲并做两次全屏 `Op::WritePixels`；总命中槽超 32 位时退化为 `brick_resolve_job.comp` 二次 DDA；此外 `brick_seed.comp` 仅在 Main 阶段执行而未在 Post 三角后合并深度，使 Post 体素无法对 Post 三角执行 DDA 早期深度剔除；[shaders/materials/surface.slang](../../shaders/materials/surface.slang) 逐像素/逐顶点求 `transpose(inverse(mat3(...)))`。**方向**：开放 Storage Image 写入，在 Post 三角后合并 `winners` 深度，预存法线矩阵或四元数。
+---
 
-## 9. `render::material`、`lighting`、`accel`、`post`、`pipeline`、`outline`
+## 4. L1 世界与分区流送层：`scene` 与 `scene::regions`
 
-- **P1 · 材质分箱 RDG 假串行与空 bin 冗余派发**：[src/render/material/shading.rs](../../src/render/material/shading.rs) 每个材质 bin 都对同一 `Linear HDR scene color` 声明 `ComputeReadWrite` 导致全部分箱串行，且对当前场景未使用的已注册着色核照样发射间接派发与计数器回读；[src/render/material.rs](../../src/render/material.rs) 的 `replace_builtin` 原地篡改内置 PBR/Toon 程序，`bin()` 线性扫描核表。**方向**：支持 RDG 不相交散射写标注，跳过零使用核，分离光照模式程序表。
-- **P1 · VSM 三套分裂、着色后乘暗失真与静态太阳方向**：[src/render/lighting/shadows.rs](../../src/render/lighting/shadows.rs) 与 [src/render/lighting/shadows/regional.rs](../../src/render/lighting/shadows/regional.rs) 存在区域、蒙皮和 `forest_stream` 三套 VSM 装配；`VirtualShadowMap::resolve` 在 `material::shade` 之后直接乘暗 `layers.color`，错误压暗环境光、GI 与自发光；太阳方向仅在建场时固化；[src/render/lighting/shadows/skinned.rs](../../src/render/lighting/shadows/skinned.rs) 无条件分配 4 MiB 蒙皮作业缓冲；CPU 每帧 $O(\text{instances})$ 扫描且硬编码双视图。**方向**：统一各类投影体并将 VSM 作为 `LightingInput::ShadowMap` 接入光照栈仅调制直射太阳项，逐帧读取场景光源太阳方向并按需定容。
-- **P0 · ~~核心光照与 `experiments` 层次倒挂、渲染管线双骨架与有状态全局单例、`render -> engine` 控制台依赖环~~（✅ 已完成）**：ReSTIR DI 核心运行时（`RestirDirectAlgorithm`、`geometry.rs`、`graph.rs`、`ray_scene.rs`）已完整迁入 [src/render/lighting/restir.rs](../../src/render/lighting/restir.rs) 与 [src/render/lighting/restir/graph.rs](../../src/render/lighting/restir/graph.rs)，并接入 `BUILTIN_LIGHT_REGISTRY` 与 `DefaultWorldLoader`；移除 [src/render/pipeline.rs](../../src/render/pipeline.rs) 中的全局 `DEFAULT_MODULES` 单例，合并统一帧骨架 `build_frame_with_staged_modules`（含 `BackdropSlot` 与 `ViewId`），修复 `GeometryModules::finish()` 丢弃自定义模块与粒子跨视图/缩容丢失问题；将 `ibl`/`restir`/`particles` 控制台命令迁入 `src/console/`，解除 `render` 对 `Engine` 控制台命令的反向依赖（仅余 `clusters/plant.rs` 实现 `engine::SimulationSystem`）。
-- **P1 · CLAS 世界空间重建成本（✅ `accel::gather` 已启用 `buffer_ranges` 并行化）**：[src/render/accel.rs](../../src/render/accel.rs) 的 `gather()` 已通过 `buffer_ranges` 声明不相交字节区间恢复 GPU 并行收集；但 [src/render/geometry/clusters/gpu/mega.rs](../../src/render/geometry/clusters/gpu/mega.rs) 仍每帧把 CLAS 顶点变换到世界空间并构建单一巨型 `Forest cluster BLAS`（上限 ~80 MiB，原点平移击穿缓存），静态索引缓存 `RESIDENT_RAY_INDICES` 仍为全局指针哈希表。**方向**：静态刚体 CLAS 改为对象/格局部空间 + TLAS 变换复用。
-- **P0 · DLSS 3× 全屏拷贝与 FreeFly TAA 误重置**：[src/render/post/ngx.rs](../../src/render/post/ngx.rs) 因 RDG 不支持 Storage Image，每帧额外执行 `dlss_input.comp` → `WritePixels`（颜色）→ `WritePixels`（运动）→ `Op::Dlss` → `ReadPixels`（输出）；[src/render/post.rs](../../src/render/post.rs) 用轨道臂长 `camera.distance` 判断切镜，在 `FreeFly` 模式下造成误重置；[src/render/post/taa.rs](../../src/render/post/taa.rs) 使用全局固定键 `b"TAAcolor"` / `b"TAAtags "`。**方向**：开放 RDG Storage Image 消除 3× 拷贝，改用瞬移标记与视锥重叠判定切镜，历史键纳入 `ViewId`。
-- **P1 · ~~`outline.rs` 静态边拓扑每帧重传~~（✅ 已修复常驻缓存，剩余批处理绘制）**：[src/render/outline.rs](../../src/render/outline.rs) 已将 `"Silhouette edges"` 与 `"Incident faces"` 切换为 `g.resident_input(...)` 接入常驻缓存（后续可进一步批处理多物体描边绘制）。
+- **现状优势**：`EntityRows` 按 `(region, signature)` 打包 16 KiB CoW 块并支持空组回收与代数 `EntitySlot`；`TypedPool` 带每实体 64 位活跃槽位图与懒 JSON 投影；`scene/regions` 具备 RLRP v3 LZ4 列页、增量覆盖层与浮动原点框架。
+- **当前设计问题**：
+  1. **P0 · 64 位 `Id` 位段碰撞**：10 个位命名空间散落在 5 个文件，[src/scene/regions/publication.rs](../../src/scene/regions/publication.rs) 合成的无键粗代理 ID（`1 << 63` 起）与 [src/assets/registry.rs](../../src/assets/registry.rs) 的 `ASSET_TEXTURE_BASE`（`0x8000_...` 起）发生重叠。
+  2. **P0 · `World::rebase_regions` 非原子回滚 & 全局 `RwLock` 钩子热路径开销**：[src/scene/regions/origin.rs](../../src/scene/regions/origin.rs) 仅依据 `self.partition.rebase_hooks.is_empty()` 决定是否就地平移，忽略了 `DEFAULT_REGION_REBASE_HOOKS`/`DEFAULT_WORLD_REBASE_HOOKS`，默认钩子出错会把世界留在半平移状态；[src/scene/hooks.rs](../../src/scene/hooks.rs) 维护 6 个全局 `RwLock<Vec<fn>>`，在激活/休眠/平移热循环中逐实体加锁克隆 `Vec`，并存在隐式初始化顺序依赖（未注册物理模块时 `World::validate()` 静默跳过校验）。
+  3. **P0 · RLRP v3 依赖加载缺陷**：[src/scene/regions/terrain.rs](../../src/scene/regions/terrain.rs) 的 `decode_dependency` 不校验 SHA-256；`AssetKind::ClusterMesh` 先读无后缀路径导致仅有 `.clod` 时必败；非簇资产用 `serde_json` 编解码；`DecodedPage::bytes` 漏算 `payloads` 内存；`WorldIndex::cook_with_sector_size` 尚未产出 v3 依赖表（仅单测覆盖）。
+  4. **P1 · 三轨组件存储陷阱与 `World::clone()` 开销**：组件散落于 `TypedPool`、`ComponentSet::Typed`、`ComponentSet::Raw` 三层；公开的 `World::query_typed` 会静默跳过未水化/已降级组件，而 `hydrate_components` 却是 `pub(crate)`；`TypedPool::ensure_slot` 遇 `TypeId` 冲突静默降级；`Entities::insert_in_region` 每次插入分配临时 `TypedPool::default()`；`World::clone()` 重置 `journal` 并深拷贝 `entity_masks`/`RegionRuntime`；`Chunk<T>::dirty: u64` 生产代码零读取却在清零后诱发多余的 16 KiB CoW 块克隆。
+  5. **P1 · `scene/regions` I/O 阻塞、高度场 JSON 膨胀与租约泄漏**：`Residency::service_pages` 与 `Catalog::advance` 仍向永生双线程 [src/scene/regions/io.rs](../../src/scene/regions/io.rs) 提交不可取消任务；[src/scene/regions/archive.rs](../../src/scene/regions/archive.rs) 的 `WorldIndex::object_cell` 在世界线程同步 `seek`/`read_exact` 磁盘二分；[src/scene/regions/lifecycle.rs](../../src/scene/regions/lifecycle.rs) 激活时把二进制 `RegionHeightField`（最高 $2^{20}$ 浮点）转成巨型 `serde_json::Value` DOM；[src/scene/regions/visual.rs](../../src/scene/regions/visual.rs) 将视觉行插入 `region: None` 且 `Residency` 析构时泄漏 `WorldAssets` 租约与 `visual_rows`；`regions.rs` 重复定义 `RawBoxCollider`/`RawCapsule` 并硬编码与 `config/physics.json` 不同的默认值。
+  6. **P2 · 单体过胖**：[src/scene.rs](../../src/scene.rs)（955 行）、[src/scene/changes.rs](../../src/scene/changes.rs)（1,209 行）、[src/scene/entity_rows.rs](../../src/scene/entity_rows.rs)（1,063 行）与 [src/scene/regions.rs](../../src/scene/regions.rs)（1,340 行 + 16 子模块）体量过大。
+- **改进方向**：建立统一 `scene::id` 命名空间定义并将粗代理移至独立无碰撞前缀（如 `0x9000_...`）；修复 `decode_dependency` 校验/路径/二进制编码与字节计数；用绑定在 `World` 上的不可变 `Arc<HookTable>` 替代全局 `RwLock` 钩子并修复 `rebase_regions` 事务性；高度场激活直入 `TypedPool`、共享 `physics` 碰撞体 POD 描述、`service_pages`/`Catalog` 接入可取消任务并增加 `Residency::close` 显式释放租约；逐步将 `scene/regions` 拆为独立平级模块。
 
-## 10. `streaming`（虚拟页流送与 DirectStorage）
+---
 
-- **P0 · ~~四套割裂流送体系与贪心预算饿死~~（✅ 已完成统一与治理）**：
-  - ✅ 退役 `forest_stream` 独立流送与图集；
-  - ✅ [src/streaming/disk.rs](../../src/streaming/disk.rs) 将全部 `Streamer` 收敛至全局唯一 `DiskIoService::shared()` 后台线程与共享 8 MiB `PageSlabPool`；
-  - ✅ [src/render/material/streamed.rs](../../src/render/material/streamed.rs) 与 [src/streaming.rs](../../src/streaming.rs) 通过 `Streamer::replace_packages` 与 `Library::reuse` 实现增量纹理注册，保留存活物理页租约；
-  - ✅ [src/render/pipeline/stream_resources.rs](../../src/render/pipeline/stream_resources.rs) 实现 Cluster-LOD 与虚拟纹理间的公平 work-conserving 预算仲裁，并将每帧多页上传合并为单个 `Op::CopyImportedBuffers` RDG 传输 pass。
-- **P0 · ~~`Streamer::select` $O(N)$ 扫描与 `disk.rs` 错退 panic~~（✅ 已修复；剩余非核心优化）**：
-  - ✅ [src/streaming.rs](../../src/streaming.rs) 已改为单次预扫 + $O(1)$ 空槽弹出；
-  - ✅ [src/streaming/disk.rs](../../src/streaming/disk.rs) 已修复 DirectStorage 错退 panic 并封顶宿主块缓存；
-  - 剩余：[src/streaming/feedback.rs](../../src/streaming/feedback.rs) 硬上限 `MAX_UNITS = 16384` 与双视图硬编码；DirectStorage 轮询仍用 1 ms 睡眠（可换 Win32 事件）；[src/streaming/texture.rs](../../src/streaming/texture.rs) 未压缩 RGBA8 虚拟纹理瓦片（可引入 BC7/BC5）。
+## 5. L1 流式传输层：`streaming`
 
-## 11. `rdg`（渲染依赖图编译、裁剪与缓存）
+- **现状优势**：`Lease`/`CopyTicket`/`Permit`/`Selection` 将磁盘 I/O 与 GPU 搬运完成证明解耦；[src/streaming/policy.rs](../../src/streaming/policy.rs) 支持祖先优先继承、整组预留与公平轮转；`replace_packages` 在包变更时保活驻留页租约。
+- **当前设计问题**：
+  1. **P0 · 物理池满时 I/O 回包队列饿死/泄漏**：[src/streaming.rs](../../src/streaming.rs) 的 `Streamer::select` 仅在 `while live_slots < self.budget.pool_pages` 内部调用 `self.results.try_recv()`；当全部槽位被在途帧租约占满时，已取消、不再需要或出错的回包永远不被排空，卡死 `self.pending` 并永久锁住 `Permit` 与 64 KiB `PooledPage` slab。
+  2. **P0 · 多页级别与 DirectStorage 零完整性校验**：[src/streaming/package.rs](../../src/streaming/package.rs) 的 `Package::cook` 仅对 `bytes.len() <= PAGE_BYTES` 记录 `crc32`，全部多页细节级（> 64 KiB）`crc32: None`；`package::crc32` 采用逐位循环且跑在单线程 I/O 线程上；DirectStorage 路径跳过校验。
+  3. **P1 · 单线程永生 `DiskIoService`、`Drop` 中 `unwrap` 中止与格式缺口**：[src/streaming/disk.rs](../../src/streaming/disk.rs) 单线程 `"lab-page-io"` 串行化全部集群与虚拟纹理读盘及 CRC，仅在下一批请求到达时才清理失效文件句柄，DirectStorage 模式以 1 ms 轮询并 `eprintln!` 输出错误；`PooledPage::drop` 内 `.lock().unwrap()` 在锁中毒时会触发 double-panic abort；`directstorage::Reader::open` 假定 `dstorage.dll` 位于 `current_exe()` 同级（测试二进制下失败）；`.index` 将二进制根载荷存为 JSON 整数数组膨胀 ~4×；[src/streaming/texture.rs](../../src/streaming/texture.rs) 写死 `TileFormat::Rgba8` 且 `.tail` 无格式头、与 `.pages` 非原子发布。
+  4. **P2 · 单体 `Streamer::select`（376 行）与无界 `Metrics::seen`**：`policy.rs` 的 `Metrics::seen: BTreeSet<Key>` 只增不减；每帧 `select()` 克隆 `minimum` 并分配多个临时 `Vec`/红黑树；`lib.rs` 声明 `pub(crate) mod streaming` 但子模块仍大量 `pub`，单测上行依赖 `rdg`/`render`。
+- **改进方向**：在 `Streamer::select` 中无条件排空 `self.results`（立即释放取消/出错/淘汰项的 `Permit` 与 slab）；为每个 64 KiB 页存储 CRC32 并升级查表/硬件 CRC32；改造 `DiskIoService` 支持有界并发、显式句柄清理与无 `unwrap` 的 `PooledPage::drop`；将 `.index` 迁至二进制格式、给 `.tail` 加版本与 `TileFormat` 头支持 BC7/BC5，并拆分 `Streamer::select`。
 
-- **P0 · SPIR-V 校验器显式禁止 Storage Image 写入**：[src/rdg/spirv/descriptors.rs](../../src/rdg/spirv/descriptors.rs) 的 `Kind::Image { sampled: false, .. } => false` 直接拒绝计算着色器 `imageStore`（尽管 [src/rhi/heap.rs](../../src/rhi/heap.rs) 已实现 `STORAGE_IMAGE` 描述符），是导致 DLSS 3× 拷贝与体素 2× 拷贝的系统性根源。**方向**：在 `rdg::types`、`validate.rs`、`descriptors.rs` 与 `rhi/record.rs` 贯通 `ComputeImageWrite` / `ComputeImageReadWrite` 与 `GENERAL` 布局转换。
-- **P1 · 调度缓存脆弱、命中仍深拷贝且裁剪晚于屏障计算**：
-  - [src/rdg/schedule_cache.rs](../../src/rdg/schedule_cache.rs) 4 槽缓存要求 pass 数、资源数与全部 `Resource` 下标完全一致，任意单页流送拷贝即令所有后续下标偏移而全盘未命中；
-  - [src/rdg/compile.rs](../../src/rdg/compile.rs) 即使命中模板仍深拷贝 `steps`、`written`、`images`、`uses`，随后 [src/rdg/liveness.rs](../../src/rdg/liveness.rs) 才做死 pass 裁剪（既无法缓存裁剪结果，又可能在裁剪后留下已删 pass 引入的陈旧屏障）；
-  - 每帧（含缓存命中）重复执行 `spirv::validate_bindings`（加 `RwLock` 读锁并分配 `Vec`）；
-  - [src/rdg.rs](../../src/rdg.rs) 的 `expanded_uses` 将 `AddressTable` 内全部流送页展开进每个读者的 `pass_uses`，极易突破 65,536 上限（静默禁用模板缓存）并诱发 RHI 跨队列二次扫描。
-  - **方向**：先裁剪再算屏障并缓存不可变 `Arc<Template>`；将完整 SPIR-V 绑定校验下沉至调试构建或按 `(Shader, 绑定签名)` 缓存；对只读页表用代次组句柄替代逐页展开。
+---
 
-## 12. `rhi`（Vulkan 执行、描述符堆、内存池、队列与呈现）
+## 6. L1 渲染依赖图：`rdg`
 
-- **P0 · ~~帧路径中的同步停顿~~（✅ 核心停顿已消除；剩余未预热变体同步编译）**：
-  - ✅ [src/rhi/ngx.rs](../../src/rhi/ngx.rs) 与 [src/rhi/ngx_bridge.cpp](../../src/rhi/ngx_bridge.cpp) 拆分 NGX 句柄所有权并按队列时间线延迟退役，彻底移除 `evaluate()` 中的两处 `device_wait_idle()`；
-  - ✅ [src/rhi/present.rs](../../src/rhi/present.rs)、[src/rhi/queues.rs](../../src/rhi/queues.rs) 与 [src/rhi/mod.rs](../../src/rhi/mod.rs) 移除 `Surface::recreate()` 的 `queue_wait_idle`，旧交换链延迟 4 帧退役；并将全部并行场景命令缓冲录制前移至 `acquire_next_image_khr` 之前与 WSI 获取重叠；
-  - ✅ [src/rhi/device.rs](../../src/rhi/device.rs)、[src/rhi/slot.rs](../../src/rhi/slot.rs) 与 [src/rhi/retire.rs](../../src/rhi/retire.rs) 启用 Vulkan 1.2 `host_query_reset`，每帧槽合并单一查询池并在退役时通过单次 `WITH_AVAILABILITY` 批量读回（仅在未就绪时回退 `WAIT`）；
-  - 剩余：[src/rhi/mod.rs](../../src/rhi/mod.rs) 遇未预热变体仍在 RHI 线程同步编译管线。
-- **P1 · ~~精确字节复用震荡与慢速流送页退役~~（✅ 已修复；剩余独占 AS Scratch）**：
-  - ✅ [src/rhi/prepare.rs](../../src/rhi/prepare.rs) 已对非精确缓冲与 `reuse.groups` 启用容量迟滞（`bytes <= cap <= max(2 * bytes, 256)`）并在 `Rows::upload` 使用 `mapped_prefix`；
-  - ✅ [src/rhi/retire.rs](../../src/rhi/retire.rs) 已将每帧退役流送页上限由 8 提升至 256；
-  - 剩余：[src/rhi/ray.rs](../../src/rhi/ray.rs) 为每个动态 `Acceleration` 永久保留独占 `scratch` 缓冲，未按帧内瞬态复用。
-- **P1 · ~~`rhi -> render` 依赖环、`FrameSlot` 字符串键与多视图历史互踩~~（✅ 核心已解耦；剩余非着色器资源槽紧凑化）**：新增 [src/rdg/execution.rs](../../src/rdg/execution.rs) 与 [src/rhi/execution.rs](../../src/rhi/execution.rs)（`FrameSubmission` / `FrameResidency`），使 `src/rhi/` 生产代码对 `crate::render` 引用归零；[src/rhi/heap.rs](../../src/rhi/heap.rs) 通过 `Heap::flush` 单次批量写入脏描述符；[src/rhi/slot.rs](../../src/rhi/slot.rs) 已用零分配静态结构键 `SlotKey` 替代 `(String, owner, occurrence)` 字符串匹配；[src/rhi/prepare.rs](../../src/rhi/prepare.rs) 与 [src/rhi/queues.rs](../../src/rhi/queues.rs) 引入 `HISTORY_GRACE_FRAMES = 4` 宽限保留，防止交替多视图驱逐暖历史。**后续方向**：为非着色器资源跳过描述符槽分配。
-- **P2 · ~~`queues.rs` 逐帧字符串克隆与 $O(U^2)$ 跨队列等待扫描~~（✅ 已修复；剩余双视图硬编码）**：[src/rhi/queues.rs](../../src/rhi/queues.rs) 的 `PassCostHistory` 已改为 `[HashMap<Box<str>, f64>; 16]` 零分配 `&str` 查询，`Timelines::submit` 大 pass 跨队列扫描已优化至 $O(U)$；[src/rhi/mod.rs](../../src/rhi/mod.rs) 仍硬编码双视图历史停放并维护两份管线缓存映射。**方向**：以 `HashMap<ViewId, ViewState>` 取代双槽数组。
+- **现状优势**：`ResourceMeta` 收拢元数据，纯 Rust SPIR-V 反射完整校验 Storage Image、多维视图、推送常量偏移与窄化读写，支持子区间并发（`NormalizedRanges`）与死 pass 裁剪后屏障重建。
+- **当前设计问题**：
+  1. **P0 · `Arc<Template>` 命中仍深拷贝、裁剪前缓存迫使每帧重算屏障与重复校验**：[src/rdg/compile.rs](../../src/rdg/compile.rs) 命中 `Arc<Template>` 后立刻深拷贝 `steps`/`written`/`images`/`uses` 4 张向量（含每条 `Barrier::from: Vec<Access>`）；[src/rdg/schedule_cache.rs](../../src/rdg/schedule_cache.rs) 缓存的是**死 pass 裁剪前**的计划，导致 [src/rdg/liveness.rs](../../src/rdg/liveness.rs) 在命中时仍每帧重跑活跃分析与 `rebuild_barriers_and_usage`；`Compiler::lookup` 未判空就先构造 `NormalizedRanges`、在 4 槽队列线性比对并对每 pass 调用 `p.op.uses()` 分配 `Vec`/`BTreeSet`，且因把精确 `AccelerationShape` 计数纳入形状键导致动态场景极易失配；即使命中也每帧重跑 `spirv::validate_bindings`（全局 `RwLock` + `Vec` 键分配）。
+  2. **P0 · 逐 BLAS 屏障爆炸与 `Vec<Access>` 堆分配**：`Op::uses()` 把 `BuildTlas`/`TraceRays`/`RayQuery` 中的全部 BLAS 展开为独立 `(Resource, Access)`，Citadel 160 NPC 产生 ~1,920 条独立 `Barrier` 对象（每条内含堆分配 `from: Vec<Access>`），尽管 Vulkan 录制期会折叠为单个全局 `vk::MemoryBarrier2`；同时 `compile_with` 与 `rebuild_barriers_and_usage` 重复实现同一套屏障推导逻辑。
+  3. **P1 · 缺少不相交并发写标注与图像子资源屏障**：`Access` 无无序/不相交并发写变体，导致可见性材质分箱写同一 HDR 目标被迫全串行；`ranges.rs` 与 `Barrier` 仅支持 `Storage::Buffer`，不支持按 mip/layer 跟踪与转换图像布局（无法在单张 `Image` 上原地生成 mipmap 或分面渲染 cubemap）。
+  4. **P2 · 图 IR 泄漏厂商/渲染器细节**：`Op::Dlss`、`Op::BuildClusters`/`BuildClusterBottom`、`ClusterCache`、`is_asset_table` 侵入核心 IR；[src/rdg/execution.rs](../../src/rdg/execution.rs) 混入 `ExtractionStats`/`PostProcessState` 等高层渲染字段；`Graph::pass_in` 按 `Op` 写死队列。
+- **改进方向**：将 `Barrier::from` 改为 `Copy` 的 `AccessMask(u64)`，统一单套屏障推导，引入逻辑 BLAS-Set/按 `(src_mask, dst_mask)` 折叠非图像屏障消除 ~1,920 条冗余屏障；缓存**裁剪后**不可变 `Arc<CompiledTopology>` + 轻量每帧覆层，增加结构指纹哈希（剔除易变 AS 计数、零分配遍历 `uses`）、扩容 LRU 至 16–32 槽并把 SPIR-V 绑定校验结果纳入模板缓存；新增 `Access::ComputeDisjointWrite` 与图像子资源范围视图；将业务遥测迁出 `rdg/execution.rs`。
 
-## 13. `experiments`、`presets`、`console`、`ui`、`config`、`cli`、`audio`、`recording` 与 `build.rs`
+---
 
-- **P0 · 剩余通用场景装配与材质基础能力仍在 `experiments/`（✅ ReSTIR 与 UAF 运行时宿主已迁入核心）**：当前核心库对 `experiments`/`presets` 保持零反向引用，ReSTIR DI（[src/render/lighting/restir.rs](../../src/render/lighting/restir.rs)）、通用 UAF 动画运行时宿主（[src/animation/runtime.rs](../../src/animation/runtime.rs)）以及 `ibl`/`restir`/`particles` 控制台命令已内化至核心并接入 `DefaultWorldLoader`；但 `ClusterLod` + `REGIONAL_VSM` 通用场景装配（[src/experiments/assembly.rs](../../src/experiments/assembly.rs)、[src/experiments/composition.rs](../../src/experiments/composition.rs)）、卡通/面部 SDF（[src/experiments/cartoon.rs](../../src/experiments/cartoon.rs)）、水面/河道（[src/experiments/effects.rs](../../src/experiments/effects.rs)）及植被风动材质（[src/experiments/vegetation.rs](../../src/experiments/vegetation.rs)）仍在 `src/experiments/` 下，[src/experiments/assembly.rs](../../src/experiments/assembly.rs) 硬编码了 `assets/citadel/` URI 解析，[src/experiments/inspect.rs](../../src/experiments/inspect.rs) 硬编码 `"lab.windward_reach"` / `"lab.highlands"` / `cartoon` / `silver`。**方向**：继续将通用材质与场景装配提升至 `engine` / `render`，用能力注册表替代 `inspect.rs` 与 `presets.rs` 中的场景名硬编码，`src/experiments/` 仅保留地图与基准装配。
-- **P1 · `console.rs` 扩展返回值语义与参数解析（✅ `lod`/`lodview` 全世界降级已修复）**：[src/console.rs](../../src/console.rs) 中 `lod` / `lodview` 已改用 `first_raw_component` + `set_setting`，不再触发 `editable_rows()` 降级全世界 `TypedPool`；仍遗留 `import` 命令二次克隆 `World`、引号剥离不支持带空格路径加选项，以及 `CommandExtension::execute` 用 `Result<Option<String>>` 混用语义。**方向**：引入 shell 风格参数分词与显式 `CommandOutcome` 枚举。
-- **P1 · `ui.rs` 在 `Render::render` 中驱动引擎与 Win32 强绑定**：[src/ui.rs](../../src/ui.rs) 直接在 GPUI `Render::render()` 内推进输入、`engine.tick()`、帧消费和 `hud.update()`，任何按键或点击触发的 `cx.notify()` 都会在同一刷新周期内多跑一次 `tick()`；直接依赖 `experiments::inspect`，且靠匹配 pass 名称字符串判断 TAA/DLAA/DLSS；[src/ui/viewport.rs](../../src/ui/viewport.rs) 直接调用 Win32 `WS_POPUP` 子类化窗口且无平台抽象。**方向**：将引擎步进迁出 `Render::render` 到独立帧调度回调，通过宿主扩展 trait 解耦 `inspect`，在 `FrameProfile` 暴露类型化后处理状态。
-- **P2 · `config` / `cli` / `audio` / `recording` / `build.rs` 工程债**：
-  - [src/config.rs](../../src/config.rs) 与 [src/config/simulation.rs](../../src/config/simulation.rs) 将物理/运动/动画设为全局不可变 `LazyLock`（无法热重载或进程内单测），却在 `rhi`/`streaming`/`WorldIndex` 反序列化中反复读盘解析 JSON，且发布版仍回退编译主机路径 `CARGO_MANIFEST_DIR/config`；
-  - [src/cli.rs](../../src/cli.rs) 在参数校验期即调用 `create_dir_all`，且未拦截 `--capture` 混用 `--fps`/`--duration`；
-  - [src/audio.rs](../../src/audio.rs) 首次播放时在主线程同步打开音频设备、无声部抢占、无 3D 空间化与模拟事件总线；
-  - [src/recording.rs](../../src/recording.rs) 硬编码 `LIVE_FPS = 30`、相对 CWD 查找 `target/tools/ffmpeg.exe`、未捕获 FFmpeg `stderr` 且 `Drop` 阻塞 UI 线程；
-  - [build.rs](../../build.rs) 维护 170+ 手工着色器矩阵、单独为 `citadel.json` 生成 `builtin_presets.rs`，并跨越 `OUT_DIR` 祖先路径直接向 `target/` 拷贝 DirectStorage DLL。
+## 7. L1 Vulkan 硬件抽象层：`rhi`
+
+- **现状优势**：基于 Vulkan 1.4 与 `VK_EXT_descriptor_heap` 批量写入、动态渲染连续 `Op::Draw` 自动合批、时间线信号量、Rayon 并行录命令、校验和持久化 `VkPipelineCache`、跨队列向量时钟 `transient::Reuse` 与 `ImageArena` 别名，以及 `StreamPagePool` 在线压缩。
+- **当前设计问题**：
+  1. **P0 · 描述符堆逐帧 `vkMapMemory`/`vkUnmapMemory` 与录制/退役热路径堆分配**：[src/rhi/allocator.rs](../../src/rhi/allocator.rs) 将 `Class::Infrastructure` 排除出池化，导致 [src/rhi/heap.rs](../../src/rhi/heap.rs) 的 `Heap::flush` 每帧触发 `vkMapMemory` + `vkUnmapMemory` 系统调用；[src/rhi/record.rs](../../src/rhi/record.rs) 的 `Recorder::bind_program` 每 pass 重复绑定资源堆与管线、堆分配 push data `Vec<u8>` 并重复查表，且 `BuildClusters` 线性扫描管线表、任何队内 `pass.after` 边与 `Op::Dlss` 均发射全局 `ALL_COMMANDS` 停顿；[src/rhi/retire.rs](../../src/rhi/retire.rs) 每帧无条件重新调用 `pass.op.uses()` 并格式化全部屏障/资源调试字符串，即使无检查器消费。
+  2. **P0 · `PipelineKey` 重复编译与 `PipelineCache` 仅析构落盘**：[src/rhi/pipeline.rs](../../src/rhi/pipeline.rs) 按调用方 `bindings.len()` 而非反射绑定数查表导致同着色器编译多份 `VkPipeline`，`warm_shaders` 只预热默认图形状态，单次编译未合批且不复用 `VkShaderModule`；未预热变体仍在 RHI 线程同步阻塞编译；[src/rhi/pipeline_cache.rs](../../src/rhi/pipeline_cache.rs) 仅在 `Gpu::drop` 写盘，崩溃即丢失预热成果。
+  3. **P1 · 专用 Async Compute / DMA Transfer 队列发现但从未创建使用**：[src/rhi/device.rs](../../src/rhi/device.rs) 发现了专用计算与传输族，但 `vk::DeviceCreateInfo` 仅在单一通用族创建队列，`Recorder` 仅在通用族建命令池且写死 `QUEUE_FAMILY_IGNORED`（无 QFOT）；`PassCostHistory` 写死 16 长度数组。
+  4. **P1 · 显存分配器与光追/簇 AS Scratch 差距**：[src/rhi/allocator.rs](../../src/rhi/allocator.rs) 仅有 `<= 128 KiB → 2 MiB` / `> 128 KiB → 128 MiB` 两档（256 KiB 缓冲即开 128 MiB 块），忽略 `prefers_dedicated_allocation`，缺 `VK_EXT_memory_priority` 与全局块碎片整理，持有全局 `Mutex` 跨越 `vkAllocateMemory`/`vkFreeMemory` 并线性扫描块表；`StaticCache`（[src/rhi/ray.rs](../../src/rhi/ray.rs)）和 `clusters::Allocation`（[src/rhi/clusters.rs](../../src/rhi/clusters.rs)）仍各自持有独占 `scratch`（未共用 `FrameSlot::as_scratch`），`StaticCache` 无宽限帧保留导致短时剔除即销毁重建，TLAS 实例缓冲放非本地内存且永不做周期性全量重编（refit 退化），CLAS `versions` 常驻宿主可见内存；RDG 模板命中时 `FrameSlot::prepare_layout` 与 `transient::Reuse` 仍每帧全量重跑。
+  5. **P2 · `RhiBackend` 接口不完整且泄漏 Vulkan 类型 & 超大文件**：[src/rhi/backend.rs](../../src/rhi/backend.rs) 缺失 `prewarm_plan`/`execute_to`/`set_device_local_budget`/`set_stream_budget`/`queue_families` 且直接返回具体 Vulkan `Arc<PipelineLibrary>`；[src/rhi/present.rs](../../src/rhi/present.rs) 写死 4 帧延迟退役与 Win32 表面；`prepare.rs`(1,188)、`device.rs`(1,076)、`queues.rs`(1,038)、`record.rs`(842) 过于庞大。
+- **改进方向**：对专用宿主可见缓冲（含 `Heap::_buffer`）启用持久映射；在 `Recorder` 跟踪已绑资源堆/管线、用栈数组 `[u8; 256]` 替代 push data `Vec`；将 `retire.rs` 报告格式化置于显式检查器开关后；按反射签名规范 `PipelineKey`、批量创建并预热后异步落盘 `PipelineCache`；在 `Gpu::open` 真正创建专用计算/传输队列与 QFOT；升级分配器为 VMA 风格渐进块增长、移出锁外驱动调用并池化静态/簇 AS Scratch；补全并去 Vulkan 化 `RhiBackend` 并拆分大文件。
+
+---
+
+## 8. L2 模拟子系统：`physics`、`movement`、`animation`、`audio`
+
+### 8.1 `physics`
+- **现状优势**：确定性 SI 物理原语、连续直立胶囊扫掠（支持动平台/转台/弹簧/高度场）、动态刚体扫描-剪枝宽相与 4 迭代序贯冲量基础已就位。
+- **当前设计问题**：
+  1. **P0 · `CAPSULE` 缓存失效遗漏 & `History::rebased` 漏移局部字段**：[src/physics/world/publishers.rs](../../src/physics/world/publishers.rs) 与三处碰撞发布注册均只跟踪 `COLLIDER`/`HEIGHTFIELD` 版本与读权限，遗漏 `CAPSULE`；[src/physics/world/history.rs](../../src/physics/world/history.rs) 在原点平移后仅移 `p.world.w_axis`，未平移根节点 `local`/`local_face`/`angular_drive`。
+  2. **P1 · 三套重复 `CollisionWorld` 发布 & 刚体求解器保真度缺口**：`CHARACTER_COLLISION`/`LINEAR_COLLISION`/`WORLD_QUERY` 三套发布器重复计算变换与支撑面，`capsules` 查询为 $O(N)$ 线性扫描；[src/physics/rigid.rs](../../src/physics/rigid.rs) 缺少接触热启动与累计切向摩擦夹紧（`accumulated_jt`）、OBB 流形仅在对齐 `< 5.7°` 时生成且用 AABB 投影代替 Sutherland–Hodgman 裁剪（倾斜或盒-胶囊退化为单点）、无持久休眠岛与旋转位置修正、静态世界接触无力矩。
+  3. **P2 · `PhysicsBackend` 采用度低 & 硬编码 2 节链**：`PhysicsBackend` 仅被 `ragdoll.rs` 一处生产代码使用；[src/physics/articulation.rs](../../src/physics/articulation.rs) 硬编码 2 节 `[Vec3; 3]` 链、魔法半径且每步堆分配求逆 `ContactBox`；[src/physics/platforms.rs](../../src/physics/platforms.rs) 遗留无引用的 `ENGINE_SPRING`/`ENGINE_TURNTABLE` 别名。
+- **改进方向**：立即修复 `CAPSULE` 追踪与 `History::rebased`；合并同固定时钟下的共享碰撞世界快照并将胶囊纳入 `BoxIndex`；在 `rigid.rs` 补齐 `accumulated_jt` 摩擦、Sutherland–Hodgman 裁剪与静态 OBB 接触；泛化 `LimbIsland` 为 N 节链并扩充 `PhysicsBackend` 接口。
+
+### 8.2 `movement`
+- **现状优势**：`ProposedMotion -> CharacterMover -> ResolvedMotion` 编号握手支持确定性并行解算与存档恢复；`MovementControls` 解耦相机参考系输入。
+- **当前设计问题**：
+  1. **P0 · 线性刚体对静态世界仍用直立胶囊代理**：[src/movement/linear/collide.rs](../../src/movement/linear/collide.rs) 的 `body_proxy` 将动态 `BoxCollider` 近似为内切直立胶囊碰撞世界几何，丢失角点/朝向且对静态地面/斜坡产生零角冲量。
+  2. **P1 · `MovementInput` 通道未贯通与人群分离穿墙风险**：[src/movement.rs](../../src/movement.rs) 的 `MovementDriver::apply` 仍只接收 `AnalogMove`，`MovementControls::apply_input` 忽略 `vertical`/`sprint`/`actions` 且硬编码直接改 `world.character_body(id)` 跳跃；`PlanarControl` 忽略 `FacingMode`；[src/movement/character/system.rs](../../src/movement/character/system.rs) 的 `separate_crowd` 在碰撞滑动后直接改位置，可能把角色推入墙体或离地。
+  3. **P2 · `movement -> animation` 横向耦合**：`CharacterMover` 直接读取 `crate::animation::playback::ragdoll::OWNER` 跳过布娃娃角色。
+- **改进方向**：动态盒-世界碰撞接入 `physics::rigid` 多点 OBB 接触与角冲量；`MovementDriver::apply` 直收 `MovementInput`，`PlanarControl` 响应 `FacingMode`，人群分离后增加墙体回夹；用通用 `scene`/`movement` 根控制挂起标记替代对 `ragdoll::OWNER` 的依赖。
+
+### 8.3 `animation`
+- **现状优势**：UAF（`AnimNext`）数据导向核心（`PoseGraph -> PoseProgram -> EvaluationPlan`、`InertialState`、`SyncGroupTable`、`SimLod`）结构清晰，零分配 `EvalScratch` 与稀疏子树刷新设计良好。
+- **当前设计问题**：
+  1. **P0 · `runtime` 与 `playback` 双轨分裂，核心 `UafPoseGraphSystem` 仍是空壳**：两套系统跑在不同时钟（`playback::Players` 跑帧时钟 vs `UafPoseGraphSystem` 跑固定时钟）且重复实现相位同步与混合；[src/animation/runtime/evaluator.rs](../../src/animation/runtime/evaluator.rs) 传空 `channels`/`clips`、旋转采样恒返 `IDENTITY`、用 `empty_rig` 与 `NoopHooks`（静默丢弃足底/手部 IK 与物理肢体）、每步清空 `lod_transition`、串行执行且不支持动态生成角色——真正完整的 UAF 片段评估仍滞留在 `experiments/motion/silver/contact/display_pose.rs`。
+  2. **P1 · 人形拓扑与实验硬编码残留**：[src/animation/rig.rs](../../src/animation/rig.rs) 与 [src/animation/physical.rs](../../src/animation/physical.rs) 仍硬编码双足 `[LimbIsland; 3]`（忽略 `secondary_arm`、仅第 0 条链做躯干防穿）；[src/animation/ik.rs](../../src/animation/ik.rs) 写死双足与伸手参数；[src/animation/runtime/physical_limbs.rs](../../src/animation/runtime/physical_limbs.rs) 混入实验 CLI 语法；[src/animation/runtime/search.rs](../../src/animation/runtime/search.rs) 写死 24-D 特征与 `python tools/motion_index.py` 报错。
+  3. **P1/P2 · CPU 变形网格全量克隆与布娃娃局限**：[src/animation/playback/morph.rs](../../src/animation/playback/morph.rs) 在权重变化时于 CPU 串行克隆整份 `Mesh` 触发全量 GPU 重传且不重算法线/切线；[src/animation/playback/ragdoll.rs](../../src/animation/playback/ragdoll.rs) 依赖 `playback::PLAYER` 导致 UAF 角色不可布娃娃，且自动碰撞回退（6 m 半径盒体查询）忽略高度场与胶囊、纯 PBD 缺关节角限。
+- **改进方向**：将 glTF `Track`/`ClipBank`、动态 `BoundSystems`、持久 `InertialState`、并行求值与 `SimLod` 接入核心 `UafPoseGraphSystem` 收编 `playback::Players`；拆分通用 `SkeletonRig` 与可选 `HumanoidSemantics`，泛化 `PhysicalLimbs` 为 `Vec<ChainSpec>`；`ragdoll` 脱离 `PLAYER` 并接入高度场/胶囊查询；morph 迁至 GPU 计算预 pass。
+
+### 8.4 `audio`
+- **现状优势**：`AudioBackend` 支持 `RodioBackend`/`MemoryAudioBackend`/`NullAudioBackend` 自动降级、混音总线与设备中断恢复。
+- **当前设计问题**：
+  1. **P0 · 初始居中空间声源永不声像平移 & 后端声部映射泄漏**：[src/audio.rs](../../src/audio.rs) 以 `pan.abs() > 1e-4` 决定是否包裹 `StereoPanSource`，正前/正后方起播的 3D 声源后续调用 `set_voice_pan` 全部失效；`Audio::retire_finished` 只清理自身 `self.voices` 却从不移除各后端内部 `voices` `BTreeMap`，已播完 `Sink` 持续泄漏直至 `stop_all()`。
+  2. **P1 · 无线程安全模拟投递通道、吞错与 DSP/空间能力缺口**：`enqueue_event(&mut self)` 仅限主线程独占调用（零生产调用方）；`Audio::update` 静默丢弃所有播放错误；`refresh_voice_mix` 每帧无条件分配 `Vec`；缺动态发声体位置更新（`set_voice_position`）、循环/音高/参数平滑（拉链噪声）与优先级声部抢占。
+  3. **P2 · 仅支持同步全量 WAV 内存解码**：[src/audio/clip.rs](../../src/audio/clip.rs) 硬上限 8M 样本，不支持 OGG/Opus/FLAC、磁盘流播或 ECS `AudioSource` 组件。
+- **改进方向**：`AudioBackend::play_voice` 显式接收 `spatial: bool` 并新增 `retire_finished()` 清理后端映射；暴露 `Send + Sync` 的 `AudioCommandQueue` 模拟资源；补齐位置跟踪、参数斜坡、优先级抢占与流式解码（如 `symphonia`）。
+
+---
+
+## 9. L2 核心渲染管线：`render` 全子模块
+
+### 跨子模块架构性问题
+1. **P0 · 渲染模块半插拔分裂**：[src/render/pipeline/modules.rs](../../src/render/pipeline/modules.rs) 定义了 12 类 `RenderModuleKind`，但 `PipelineModules` 仅承载 6 类（`material`/`post_override`/`tone_map`/`particles`/`shadows`/`effects`）；其余 6 类（`GeometryAlgorithm`、`AccelAlgorithm`、`DirectLightAlgorithm`、`GlobalIlluminationAlgorithm`、`DenoiserAlgorithm`、`EnvironmentAlgorithm`）或无生产调用，或硬编码于枚举与巨型 `Restir` 生产者中。
+2. **P0 · 4 套重叠的每帧资源传递通道 & 黑板 7/9 槽位空转**：资源句柄分散在 `FrameGraph` 具体字段、`FrameProducts`、`SceneLayers`/`DisplayLayers` 与 `FrameBlackboard`；标准黑板 9 个槽位中仅 `DepthSlot` 与 `HdrColorSlot` 有生产读取（仅 `particles.rs`），其余 7 槽零生产读取。
+3. **P1 · 着色器引入与预热漂移**：约 10 处绕过 `spirv!` 宏直接 `include_bytes!`；`outline_edges.comp`、`ray_preview.*`、`ray_inspect.comp`、`Gi12ScreenProbeGi` 内联/光追着色器及 `taa_debug.comp`/`motion_view.comp` 缺失预热。
+
+### 分模块审查清单
+- **`render::scene`**（[src/render/scene.rs](../../src/render/scene.rs)、[leaf_edits.rs](../../src/render/scene/leaf_edits.rs)、[view.rs](../../src/render/scene/view.rs)）：
+  - **P0**：`RenderScene::rebased` 漏移 `self.lights` 点光源位置及空间衍生数据（如 `ExtractedParticles::emitters[].world_origin`），且全量深拷贝所有实例页（$O(N)$）。
+  - **P1**：`leaf_edits.rs` 拒绝一切簇网格、蒙皮与带父级子树的增量编辑，非尾部增删全量重建 `BTreeMap` + `GeometryRoutes` + `InstancePages`（$O(N \log N)$）；`incremental.rs` 遇未注册原始组件或描边/透明切换即回退全量重建；`Snapshot` 为 20 字段上帝结构，`Camera` 写死 50° 垂直视场并将近远裁剪面绑死轨道距。
+  - **P2**：`SnapshotRegistry::with_extensions` 硬编码 11 个子系统键；`RenderInstance::from_entity` 反向读取 `lighting::shadows::receiver_only`；`RenderScene::instances()` 将分页存储拍平克隆为 `Vec`。
+- **`render::geometry`（含 `skin`/`skinned_lod`/`draw_list`）**（[src/render/geometry.rs](../../src/render/geometry.rs)）：
+  - **P0**：`outline_masks` 每帧在 CPU 为每个 `edge_ink()` 实例重建 `BTreeMap` 邻接表并上传 `"Outline neighbor triangles"`（未缓存），且 `outline_edges.comp` 未预热。
+  - **P1**：`OrdinaryDrawList` 每包硬限 256 表面 / 32,768 组并运行 3 个 pass（含单工作组 `[1; 3]` 前缀和），`< 16` 表面退化逐件绘制；`SkinnedLods::simplify` 在渲染线程 `OnceLock` 内同步执行简化；每个蒙皮实例在 3 处重复二分查找 `surface_history`。
+  - **P2**：`geometry.rs` 达 1,181 行；`GeometryAlgorithm` 在生产路径未接线。
+- **`render::geometry::clusters`**（[src/render/geometry/clusters/gpu.rs](../../src/render/geometry/clusters/gpu.rs)、[mega.rs](../../src/render/geometry/clusters/gpu/mega.rs)）：
+  - **P0**：风动与蒙皮 CLAS 缓存每帧写入连续风时与 `frameToken`，导致 Citadel **89.3% 缓存失效（13.46 ms）**；缓存超 32,768 槽溢出后在 [shaders/lighting/shadows/mega_clusters.slang](../../shaders/lighting/shadows/mega_clusters.slang) 退化为 131,072 次原子线性扫描；独立入口 `ClusterLod::build` 绕过 `geometry::draw_surfaces` 从而跳过 `reserve_skinned_batches`。
+  - **P1**：按常驻原型最坏上界跨实例求和预分配工作缓冲；BVH 逐层发射独立 `ComputeIndirect` 产生多层屏障；每 mip 独立 Hi-Z pass 每帧运行两遍（~22–24 次派发）。
+  - **P2**：`shadow_cut_admit.comp` 单工作组 `[1,1,1]` 串行；`caster_directions` 限最多 2 个方向光且存在点光源即禁用剔除；`clusters/gpu.rs`（1,292 行）同时持 3 把互斥锁并隐式依赖 `g.accel.ray_shadow_hints`。
+- **`render::visibility`**（[src/render/visibility.rs](../../src/render/visibility.rs)）：
+  - **P1**：混排簇几何与普通表面时，`ordinary_slots.comp`/`surface_tail.comp` 与 `cluster_tables.comp` 因全缓冲 `RW` 串行（可用 `buffer_ranges` 并行）。
+  - **P2**：Rust/Slang 位打包 ABI 缺编译期校验；`tables.rs` 逐表面按字节比对覆写。
+- **`render::material`**（[src/render/material/shading.rs](../../src/render/material/shading.rs)、[streamed.rs](../../src/render/material/streamed.rs)）：
+  - **P0**：`shading.rs` 每个材质 bin 都对输出声明 `ComputeReadWrite` 迫使全部分箱串行，且对当前场景零使用的注册 bin 照样间接派发并回读 `Op::Counters`；[shaders/materials/classify.slang](../../shaders/materials/classify.slang) 逐像素全局 `InterlockedAdd` 在 bin 0 计数器产生百万线程原子争用（应做工作组/子组局部归约）。
+  - **P1**：`LightingInput::ShadowMask` 未接入 `LightingInput::MIXED`；`streamed.rs` 每帧在 CPU 重建上传整张虚拟纹理页表，且按 `PathBuf` 索引 `unit_bases`（共享 `.pages` 文件时冲突）。
+  - **P2**：`Atlas` 耦合 `MaterialTable` 与 `gi::HitTable` 两把互斥锁，首次适配空洞无压缩。
+- **`render::lighting`**（[src/render/lighting/restir.rs](../../src/render/lighting/restir.rs)、[shadows/regional.rs](../../src/render/lighting/shadows/regional.rs)、[diffuse_gi.rs](../../src/render/lighting/diffuse_gi.rs)）：
+  - **P0**：VSM（`ShadowAlgorithm::apply`）仍在 `material::shade` **之后**运行并直接乘暗已着色 HDR `layers.color`，错误压暗 GI/IBL/自发光与点光源，`ShadowMaskSlot` 与 `Signal::ShadowMask` 空转；巨型 `Restir` 生产者捆绑了 `Surfaces` + `RestirDirect` + `Denoise` + `GI-1.2`，`denoise::resolve` 在 `PassthroughDenoiser` 中仍硬嵌 `restir_commit`，且 `restir.rs` 直接解析 `"lab.vegetation"` JSON。
+  - **P1**：`ShadowCasters::from_world` 加载期固化静态太阳方向，`project_map` 每帧在 CPU 重分桶全部实例，`vsm_allocate.comp` 单工作组 `[1,1,1]` 串行，`SkinnedJobs::raster` 无条件分配 4 MiB（`524_288` 槽）；`Gi12ScreenProbeGi::prewarm_shaders` 漏掉内联/光追着色器；`BakedIblEnvironment` 仅编译期嵌入单张 HDR 且与 `Ibl` 重复实现 `Producer`。
+  - **P2**：封闭 `Signal` 枚举（每变体仅限单生产者）；`LightStack` 内嵌独立 `PipelineModules::default()` 并原地篡改 `MaterialPrograms`；任意刚体移动触发单线程 CPU 软件 BVH 全重建；`Registration.camera` 混入演示相机。
+- **`render::accel`**（[src/render/accel.rs](../../src/render/accel.rs)）：
+  - **P0**：逐子网格动态 `Mesh BLAS` 爆炸——Citadel 160 NPC × 6 子网格 = ~960 个独立 BLAS 资源/构建/TLAS 实例，贡献 ~1,920 条 RDG 屏障与构图/RHI 准备热点（应按角色或共享蒙皮池合批为合并 BLAS）。
+  - **P1**：同时启用 `shadow_proxy` 与 GI 时执行两次完整 `Op::BuildTlas`（应改用单 TLAS + 8 位 `cullMask`）；16B→12B 索引重排维护全局指针表 `RESIDENT_RAY_INDICES` 并逐动态网格派发 `ray_indices.comp`。
+  - **P2**：`AccelAlgorithm` 未接入 `PipelineModules` 且在 `RaySceneRequest` 中泄漏 `rigid_bvh`；`accel::inspect` 绕过接口且着色器未预热。
+- **`render::post`**（[src/render/post.rs](../../src/render/post.rs)、[ngx.rs](../../src/render/post/ngx.rs)、[taa.rs](../../src/render/post/taa.rs)）：
+  - **P1**：`post_override` 被 `inputs.motion.zip(s.temporal)` 门控（`Mode::Off` 时静默跳过）；`Sequence::assign_post` 硬编码 DLSS `2/3` 缩放与 Halton 周期 `18`/`8` 而非询问 `PostProcessAlgorithm`；`TaaPostAlgorithm` 额外运行全屏 `taa_store.comp` 拷贝而非 ping-pong 历史纹理；`DlssPostAlgorithm` 仍因 `tone_map.comp` 读缓冲而非图像保留 1 次全屏 `Op::ReadPixels`（16 Bpp）；`AcesToneMapAlgorithm` 忽略 `Snapshot`（无曝光/泛光/调色）。
+  - **P2**：`post.rs` 达 1,355 行（含 658 行内联测试）；`post::prewarm` 与 `TaaPostAlgorithm::prewarm_shaders` 漂移。
+- **`render::particles`**（[src/render/particles.rs](../../src/render/particles.rs)）：
+  - **P0**：`history_hasher` 哈希全局容量与全部 `em.id`，任意增删单个发射器即**全局清零全部粒子**；按 `(world_epoch, ViewId)` 独立模拟导致多视图粒子分叉；`render_particles` 在 `Technique::build()` 内修改时钟/爆发状态（非幂等）。
+  - **P1**：[shaders/particles/particle_shade.slang](../../shaders/particles/particle_shade.slang) 透明粒子无深度排序（穿帮跳变）且超 `MAX_PER_TILE = 128` 静默截断；不接场景光/IBL/阴影/TAA 反应掩码/场景风场（硬编码 `[1.2, 0.0, 0.4, 1.0]`）；按最坏 `capacity` 派发而非间接 `aliveCount` 派发；1 像素深度差分碰撞在边缘产生尖刺。
+  - **P2**：首个 `fixed_dt > 0` 全局覆盖所有发射器 `dt`；4 个 pass 全标为 `PassPhase::Shade`。
+- **`render::pipeline`、`outline`、`lights`**：
+  - **P0**：`build_frame_with_staged_modules` 混杂 5 个临时闭包与半套 `PipelineModules`；`modules.shadows` 与 `EffectStage::Shadows` 语义重叠，`EffectStage::Particles` 静默压制 `modules.particles`；`SceneRenderer::convergence_counters` 硬编码计数名忽略当前 `ShadowAlgorithm`。
+  - **P1**：`from_world_core` 以 `"forest"` 字符串门控 `ClusterLod`；`SceneRenderer` 未透传 `residency_views`；`stream_resources::select_stream` 写死 2 个流送器假设；透明路径 `transparency::mask` 逐表面未合批绘制，`blend_resolve.slang` 忽略 `FrameLighting`、清零速度破坏 TAA 且每瓦片超 64 三角退化 $O(N)$ 全场景扫描；`lights.rs` 仅支持点光/方向光且为平坦线性表（无分簇网格或光源 BVH）。
+  - **P2**：`outline::draw` 逐实例未合批绘制且使用全局 `OnceLock` 配置；`SceneLights::update` 在循环内调用 `Arc::make_mut`。
+
+---
+
+## 10. L3 应用宿主层：`engine`、`console`、`ui`、`recording`、`record_trace`、`cli`、`main`
+
+### 10.1 `engine`
+- **现状优势**：三段线程管线（主线程 → `lab-render` → `lab-rhi`）支持任意 N 视图 `ViewId`、`NullRhiBackend` 无头模式与 `PreparedScene` 原子交接。
+- **当前设计问题**：
+  1. **P0 · `cluster_pager` 后台竞态与 `cancel()` 主线程阻塞**：[src/engine.rs](../../src/engine.rs) 将**活体** `self.cluster_pager` 传入后台预加载线程，且 `commit_prepared`（[src/engine/transition.rs](../../src/engine/transition.rs)）与 `Engine::reconfigure_world` 在 `loader.configure()` 之后才 `cluster_pager.reset()`，既可能破坏在途渲染又清空新配置页池；`MapTransition::cancel()` 在主线程同步 `worker.join()`，但 `prepare_background` 在 `load_target`/`restore`/`configure`/`prewarm` 期间不检查取消标志，退离传送门即卡死 UI 数秒；`reconfigure_world` 遗漏取消在途切换、生命周期钩子与 `self.post` 重置。
+  2. **P1 · 管线排队延迟、副视图回读排空整条 GPU 队列与隐式装配顺序**：[src/engine/pipeline.rs](../../src/engine/pipeline.rs) 准入槽在构图取走快照瞬间即释放（可堆积 3 帧延迟），`run_rhi` 依赖 `recv_timeout` 轮询退休，任意副视图 `OffscreenView` 走 `FrameTarget::Readback` 会排空全部在途 GPU 帧，且非主视图退休错误一律归咎 `ViewId::PRIMARY`；[src/engine/assembly.rs](../../src/engine/assembly.rs) 因 `eager_linear` 改变系统注册顺序进而悄然改变 `SPRING` 积分器归属，且无传送门/平面控制时不注册 `WORLD_QUERY`；`prepare_background` 含 1 ms `sleep` 轮询，`step_portals` 每步分配 `BTreeMap`。
+  3. **P2 · 30 字段上帝结构 `Engine`**：[src/engine.rs](../../src/engine.rs) 耦合视口、模拟、渲染与切换；`Engine::open` 先建 `Forward::default()` 又立刻被 `config.apply` 丢弃。
+- **改进方向**：后台切换分配独立暂存 `SharedPagePool` 并在提交时原子交换，`cancel()` 改为异步退场或贯穿取消令牌；消除 `Readback` 副视图全队列排空、携带真实 `ViewId` 并改事件/条件变量驱动退休；显式声明 `SPRING` 归属并始终为含碰撞体世界注册 `WORLD_QUERY`。
+
+### 10.2 `console`
+- **现状优势**：`CommandExtension` + `CommandOutcome::{Handled, Unhandled}` 与 `tokenize_args` 边界清晰，支持 UI 异步卸载重命令。
+- **当前设计问题**：
+  1. **P0 · 异步 `import` 覆盖活体世界**：[src/console.rs](../../src/console.rs) 的 `execute_async("import")` 克隆旧世界到后台导入，期间活体世界继续模拟，完成时 `reconfigure_world(candidate)` 直接覆盖丢弃期间所有变更。
+  2. **P1 · 485 行巨型 `match verb` 与同步/异步重复**：`CORE_HELP` 与分支手写分离；`console/audio.rs` 仍用 `trim_matches('"')` 并在 UI 线程同步解码 WAV；`PendingConsoleJob::drop` 同步 `join()` 阻塞退出且仅支持单任务。
+  3. **P2 · `CommandExtension` 缺少元数据结构/自动补全/异步能力**，`console/object.rs` 在命令内直接改写 `engine.schedule`/`movement`。
+- **改进方向**：异步 `import` 改为后台构建 `ImportedScene` 增量合并进当前活体世界；以统一 `CommandRegistry`（含用法、补全、同步/异步）取代巨型 `match`；WAV 解码迁出 UI 线程。
+
+### 10.3 `ui`
+- **现状优势**：`Studio::step_frame` 经 `window.on_next_frame` 完全移出 `Render::render()`，通过 `SceneInspector` 解耦实验依赖，内置丰富的 Pass/资源/遥测检查器。
+- **当前设计问题**：
+  1. **P0 · 无条件 Win32 绑定与焦点暂停不一致**：[src/ui/viewport.rs](../../src/ui/viewport.rs) 无 `#[cfg(target_os = "windows")]` 隔离且 [src/ui.rs](../../src/ui.rs) 持具体 `Rc<Viewport>` 而非 `Rc<dyn ViewportSurface>`（并硬编码 `"Segoe UI"`）；窗口失焦时暂停了 `tour.advance` 却继续 `engine.tick()`；检查器按钮走同步 `console.execute` 且丢弃 anyhow 链上下文。
+  2. **P1 · 28 字段 `Studio`、`passes.rs` 754 行与控制台交互简陋**：色值与徽章样式跨 6 文件复制；控制台无历史记录、光标移动、补全与滚动日志；检查器在 `Render::render` 内反复调 `scene_inspector.details()` 并每行新建 `canvas` 闭包且克隆读写列表。
+  3. **P2 · 启动 `unwrap`/`expect` panic 与基准依赖 WSI**：`Benchmark::observe` 跳过 `wsi_binary_pairs == 0` 导致无头模式挂起。
+- **改进方向**：按平台条件编译隔离 `ui/viewport/` 并切至 `Rc<dyn ViewportSurface>`；对齐失焦暂停策略、按钮切至 `execute_async`；抽离 `ui/theme.rs` 与 `ViewportPane`/`ConsoleBar`/`InspectorDrawer`，在 `step_frame` 缓存详情并合批检查器时间轴 `canvas`。
+
+### 10.4 `recording`、`record_trace`、`cli`、`main`
+- **现状优势**：`recording.rs` 采用临时文件原子持久化、有界双槽帧通道与单帧调色板 GIF；`cli.rs` 纯解析无建目录副作用且检测输出路径冲突。
+- **当前设计问题**：
+  1. **P0 · 健壮性与原子性缺陷**：[src/record_trace.rs](../../src/record_trace.rs) 的 `Trace::new` 未先 `create_dir_all(parent)`；[src/recording.rs](../../src/recording.rs) 的 `save_capture` 非原子直写且含 8 处 `.lock().unwrap()`。
+  2. **P1 · `record_trace` 与 `main` 紧耦合 `experiments::inspect`**：[src/record_trace.rs](../../src/record_trace.rs) 直接调用 `experiments::inspect::population`；[src/main.rs](../../src/main.rs) 写死 `experiments::{open, console, inspect}`、12 次预热步与 120s 超时；[src/cli.rs](../../src/cli.rs) 手写 230 行解析器并在解析函数内直接 `println!` 与引用 `presets::PRESETS`。
+  3. **P2 · 录制能力局限**：`recording.rs` 绑定外部 `ffmpeg` 且写死 `libx264`/`-an`（无音频合流与码率选项），CPU 缩放信箱填充 `alpha=0`，`LiveRecording::drop` 脱离工作线程。
+- **改进方向**：补齐 `create_dir_all`、原子截图落盘与防中毒锁处理；为 `record_trace` 与 `main` 注入通用遥测/宿主钩子；`cli::parse` 返回 `CliAction` 枚举（或引入 `clap`）；为录制暴露编码/音频配置与受控回收。
+
+---
+
+## 11. L4 场景装配与实验层：`presets` 与 `experiments`
+
+- **现状优势**：`experiments::assembly` 的组件驱动 `Registration` 模型清晰；ReSTIR、UAF 运行时与植物风动参数已成功沉淀入核心。
+- **当前设计问题**：
+  1. **P0 · `assembly` 双向环与 `composition` 热切漏重置**：[src/experiments/assembly.rs](../../src/experiments/assembly.rs) 与 `citadel`/`highlands`/`mistwood`/`windward`/`cartoon`/`effects`/`vegetation`/`motion::silver`/`restir` 双向互引，且硬编码 `"assets/citadel/"` URI 解析；[src/experiments/composition.rs](../../src/experiments/composition.rs) 切换非光照特性层时绕过 `engine.reconfigure_world`，导致提取器/驻留/`world_epoch`/`cluster_pager` 不同步。
+  2. **P1 · 仍有 6 项通用引擎能力滞留 `experiments/` 且跨场景互引**：
+     - 通用插件装配与特性层切换（`assembly.rs`、`composition.rs`）；
+     - 卡通/面部 SDF/轮廓渲染器（`cartoon/`，耦合银狼头/面材质 ID）；
+     - GPU 水面/河道平流与反射特效（`effects/`）；
+     - 植被材质着色器与 `WIND_SYSTEM` 调度注册（`vegetation.rs`）；
+     - RVO 人群避障转向与完整 UAF `DisplayPose` 求值器（`motion/silver/contact/`）；
+     - 跨场景蜘蛛网引用（`highlands -> windward/citadel`、`windward -> citadel`、`mistwood -> silver/cartoon/effects`、`inspect.rs` 硬编码场景名）。
+  3. **P2 · `presets.rs` 硬编码与超大场景文件**：[src/presets.rs](../../src/presets.rs) 仅对 `"citadel"`/`"mistwood"` 开放 `--npcs`，并与 `experiments::load_target` 重复 `.json`/glTF 分发；12 个实验文件超过 580 行（`windward.rs` 802、`highlands/kinetics.rs` 794 等）。
+- **改进方向**：在 `src/engine/assembly.rs` 提升核心 `SceneModule` / `SceneModuleRegistry` 彻底消除 `assembly <-> *` 全部双向环，修复 `composition::command` 走 `reconfigure_world`；分批扶正植被材质→`render::clusters::plant`、河流水面→`render::effects`、卡通描边→`render::stylized`、RVO 避障→`movement::crowd`、公共程序化资产→无环 `experiments::kit`；以声明式 `PresetDescriptor` 表统一 `presets.rs` 与 `load_target`。
+
+---
+
+## 12. 构建系统与着色器工程：`build.rs` 与 `shaders/`
+
+- **现状优势**：`compile_shaders_parallel`（[build.rs](../../build.rs)）基于 `slangc -depfile` + 传递 `#include` SHA-256 摘要并行增量编译并清理过期产物；167 个 `.slang` 文件按功能域整洁分目录，0 个孤立目标。
+- **当前设计问题**：
+  1. **P0 · 764 行手写着色器矩阵 & 编译期绑定 `config/citadel.json`**：[build.rs](../../build.rs) 硬编码 162 条 `ShaderTarget`（102 基础 + 56 变体 + 4 逐图元片元），增改着色器必须重编 `build.rs` 并手工同步 21 个 Rust 文件中的原始 `include_bytes!` 与推送常量偏移（ABI 错配延至运行时暴露）；`export_builtin_presets()` 编译期解析 `config/citadel.json` 生成 `builtin_presets.rs`，改一行运行时场景 JSON 即迫使全仓重编（含 `slangc -v` 与重读全部 167 份着色器）。
+  2. **P1 · 纯 C 预处理架构、162 次进程启动与越界拷贝 DLL**：167 个 `.slang` 中 **0 处 `module`/`import`**，全靠 309 处 `#include` 与 160 处 `#if/#ifdef` 驱动变体爆炸（单 `vegetation_material.slang` 编译 12 份）；缓存绑定在 `OUT_DIR` 无法跨 `dev`/`release` 共享，且每次调用 `build.rs` 都无条件全量读盘 167 文件并运行 `slangc -v`；`build_storage()` 通过 `out.ancestors().nth(3)` 越界向 `target/<profile>` 拷贝 `dstorage*.dll`（破坏 Cargo 沙盒契约，而 `storage_bridge.cpp` 已支持显式路径动态加载）。
+  3. **P2 · 手写 SPIR-V 二进制补丁与缺乏热重载**：`inject_per_primitive_ext` 在 `build.rs` 中手写 130 行 SPIR-V 二进制改写并硬编码 `Location` 下标注入 `PerPrimitiveEXT`；硬编码 `-profile spirv_1_5 -O3`（未用 SPIR-V 1.6、无调试/验证开关）；`&'static [u8]` 阻碍开发期着色器热重载。
+- **改进方向**：将着色器清单外置为 `shaders/manifest.toml` 并由 `build.rs` 自动生成类型化 `OUT_DIR/shaders.rs`（含编译期反射校验），移除 `export_builtin_presets()` 改由运行时 `crate::config` 加载；引入跨 profile 内容寻址缓存与惰性读盘，逐步将 `common/`、`materials/surface.slang`、`resolve.slang` 迁至 Slang `module`/`import` 与接口泛型；废除越界 DLL 拷贝改为运行时 SDK 路径定位；核查新版 Slang 原生 `perprimitive` 支持以移除二进制补丁，并在开发构建支持文件系统着色器热重载。
