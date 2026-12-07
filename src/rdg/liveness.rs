@@ -6,9 +6,58 @@ impl Graph {
     pub(crate) fn compile_frame(self) -> Result<Plan> {
         self.compile_frame_with(None)
     }
-    pub(crate) fn compile_frame_with(self, compiler: Option<&mut Compiler>) -> Result<Plan> {
-        let mut plan = self.compile_with(compiler)?;
+    pub(crate) fn compile_frame_with(
+        mut self,
+        mut compiler: Option<&mut Compiler>,
+    ) -> Result<Plan> {
         let started = std::time::Instant::now();
+        if let Some((template, frame)) = compiler.as_deref_mut().and_then(|c| c.lookup_frame(&self))
+        {
+            let mut defined = self.validate_graph_header()?;
+            self.validate_template_passes(&template, &mut defined)?;
+            if frame.culled_passes != 0 {
+                let mut alive = frame.live.iter();
+                self.passes.retain_mut(|pass| {
+                    for parent in &mut pass.after {
+                        *parent = frame.remap[*parent];
+                    }
+                    *alive.next().unwrap()
+                });
+                self.subranges.remap_passes(&frame.live, &frame.remap);
+            }
+            self.index.addresses.retain(|r| {
+                let keep = !frame.unused.contains(r);
+                if !keep {
+                    self.resource_meta[r.0].addresses = None;
+                }
+                keep
+            });
+            self.index.cluster_caches.retain(|r| {
+                let keep = !frame.unused.contains(r);
+                if !keep {
+                    self.resource_meta[r.0].cluster_cache = None;
+                }
+                keep
+            });
+            let mut plan = Plan {
+                template_hit: true,
+                template_miss: None,
+                queue_limit: usize::MAX,
+                graph: self,
+                steps: frame.steps.clone(),
+                written: frame.written.clone(),
+                image_usage: frame.images.clone(),
+                pass_uses: frame.pass_uses.clone(),
+                unused: frame.unused.clone(),
+                culled_passes: frame.culled_passes,
+                compile_ms: 0.,
+            };
+            plan.compile_ms = started.elapsed().as_secs_f64() * 1000.;
+            return Ok(plan);
+        }
+
+        let mut plan = self.compile_with(compiler.as_deref_mut())?;
+        let liveness_started = std::time::Instant::now();
         let graph = &mut plan.graph;
         let mut live = vec![false; graph.passes.len()];
         for step in plan.steps.iter().rev() {
@@ -32,9 +81,10 @@ impl Graph {
             }
         }
         plan.culled_passes = live.iter().filter(|&&alive| !alive).count();
+        let mut remap = Vec::new();
         if plan.culled_passes != 0 {
             let mut next = 0;
-            let remap: Vec<_> = live
+            remap = live
                 .iter()
                 .map(|&alive| {
                     let i = next;
@@ -118,7 +168,19 @@ impl Graph {
                 .enumerate()
                 .filter_map(|(i, &v)| (!v).then_some(Resource(i))),
         );
-        plan.compile_ms += started.elapsed().as_secs_f64() * 1000.;
+        if let Some(c) = compiler {
+            c.remember_frame(schedule_cache::FrameTemplate {
+                live,
+                remap,
+                culled_passes: plan.culled_passes,
+                steps: plan.steps.clone(),
+                written: plan.written.clone(),
+                images: plan.image_usage.clone(),
+                pass_uses: plan.pass_uses.clone(),
+                unused: plan.unused.clone(),
+            });
+        }
+        plan.compile_ms += liveness_started.elapsed().as_secs_f64() * 1000.;
         Ok(plan)
     }
 }

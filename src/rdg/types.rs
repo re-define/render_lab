@@ -312,6 +312,10 @@ pub enum Access {
     ComputeRead,
     ComputeSample,
     ComputeWrite,
+    /// Compute shader writes disjoint locations across concurrent passes (e.g. material bins);
+    /// consecutive disjoint writes require no WAW barrier between them and join at the next
+    /// reader or non-disjoint writer.
+    ComputeDisjointWrite,
     /// The dispatch initializes each location before it reads it. No prior contents are consumed.
     ComputeWriteThenRead,
     ComputeReadWrite,
@@ -344,10 +348,87 @@ pub enum Access {
 }
 
 impl Access {
-    pub fn writes(self) -> bool {
+    const ALL: [Self; 34] = [
+        Self::Vertex,
+        Self::Task,
+        Self::Mesh,
+        Self::MeshFragment,
+        Self::Fragment,
+        Self::FragmentSample,
+        Self::ComputeRead,
+        Self::ComputeSample,
+        Self::ComputeWrite,
+        Self::ComputeDisjointWrite,
+        Self::ComputeWriteThenRead,
+        Self::ComputeReadWrite,
+        Self::ComputeImageWrite,
+        Self::ComputeImageReadWrite,
+        Self::SdkImageRead,
+        Self::SdkImageWrite,
+        Self::Indirect,
+        Self::ColorClear,
+        Self::ColorLoad,
+        Self::DepthClear,
+        Self::DepthLoad,
+        Self::CopySrc,
+        Self::CopyDst,
+        Self::HostRead,
+        Self::AccelerationInput,
+        Self::ClusterBuildInput,
+        Self::ClusterBuildOutput,
+        Self::AccelerationRead,
+        Self::AccelerationWrite,
+        Self::RayAcceleration,
+        Self::ComputeAcceleration,
+        Self::RayRead,
+        Self::RayWrite,
+        Self::RayReadWrite,
+    ];
+
+    const fn bit_index(self) -> u32 {
+        match self {
+            Self::Vertex => 0,
+            Self::Task => 1,
+            Self::Mesh => 2,
+            Self::MeshFragment => 3,
+            Self::Fragment => 4,
+            Self::FragmentSample => 5,
+            Self::ComputeRead => 6,
+            Self::ComputeSample => 7,
+            Self::ComputeWrite => 8,
+            Self::ComputeDisjointWrite => 9,
+            Self::ComputeWriteThenRead => 10,
+            Self::ComputeReadWrite => 11,
+            Self::ComputeImageWrite => 12,
+            Self::ComputeImageReadWrite => 13,
+            Self::SdkImageRead => 14,
+            Self::SdkImageWrite => 15,
+            Self::Indirect => 16,
+            Self::ColorClear => 17,
+            Self::ColorLoad => 18,
+            Self::DepthClear => 19,
+            Self::DepthLoad => 20,
+            Self::CopySrc => 21,
+            Self::CopyDst => 22,
+            Self::HostRead => 23,
+            Self::AccelerationInput => 24,
+            Self::ClusterBuildInput => 25,
+            Self::ClusterBuildOutput => 26,
+            Self::AccelerationRead => 27,
+            Self::AccelerationWrite => 28,
+            Self::RayAcceleration => 29,
+            Self::ComputeAcceleration => 30,
+            Self::RayRead => 31,
+            Self::RayWrite => 32,
+            Self::RayReadWrite => 33,
+        }
+    }
+
+    pub const fn writes(self) -> bool {
         matches!(
             self,
             Self::ComputeWrite
+                | Self::ComputeDisjointWrite
                 | Self::ComputeWriteThenRead
                 | Self::ComputeReadWrite
                 | Self::ComputeImageWrite
@@ -365,10 +446,15 @@ impl Access {
         )
     }
 
-    pub fn reads(self) -> bool {
+    pub const fn is_disjoint_write(self) -> bool {
+        matches!(self, Self::ComputeDisjointWrite)
+    }
+
+    pub const fn reads(self) -> bool {
         !matches!(
             self,
             Self::ComputeWrite
+                | Self::ComputeDisjointWrite
                 | Self::ComputeWriteThenRead
                 | Self::ComputeImageWrite
                 | Self::SdkImageWrite
@@ -387,6 +473,158 @@ impl Access {
 
     pub const fn is_sampled_image(self) -> bool {
         matches!(self, Self::ComputeSample | Self::FragmentSample)
+    }
+}
+
+/// Compact `Copy` bitmask of [`Access`] modes replacing heap-allocated `Vec<Access>` on barriers.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct AccessMask(u64);
+
+impl AccessMask {
+    pub const EMPTY: Self = Self(0);
+
+    pub const fn from_access(access: Access) -> Self {
+        Self(1u64 << access.bit_index())
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn contains(self, access: Access) -> bool {
+        (self.0 & (1u64 << access.bit_index())) != 0
+    }
+
+    pub fn insert(&mut self, access: Access) {
+        self.0 |= 1u64 << access.bit_index();
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub fn union_assign(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    pub fn any_write(self) -> bool {
+        self.iter().any(Access::writes)
+    }
+
+    pub fn iter(self) -> AccessMaskIter {
+        AccessMaskIter(self.0)
+    }
+}
+
+pub struct AccessMaskIter(u64);
+
+impl Iterator for AccessMaskIter {
+    type Item = Access;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.0 == 0 {
+            return None;
+        }
+        let bit = self.0.trailing_zeros();
+        self.0 &= self.0 - 1;
+        Some(Access::ALL[bit as usize])
+    }
+}
+
+impl IntoIterator for AccessMask {
+    type Item = Access;
+    type IntoIter = AccessMaskIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl FromIterator<Access> for AccessMask {
+    fn from_iter<T: IntoIterator<Item = Access>>(iter: T) -> Self {
+        let mut mask = Self::EMPTY;
+        for a in iter {
+            mask.insert(a);
+        }
+        mask
+    }
+}
+
+impl std::fmt::Debug for AccessMask {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+/// Mip and array-layer subresource range for per-subresource image barriers and transitions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ImageSubresource {
+    pub base_mip: u32,
+    pub mip_count: u32,
+    pub base_layer: u32,
+    pub layer_count: u32,
+}
+
+impl ImageSubresource {
+    /// Sentinel covering every mip level and array layer of the target image.
+    pub const ALL: Self = Self {
+        base_mip: 0,
+        mip_count: u32::MAX,
+        base_layer: 0,
+        layer_count: u32::MAX,
+    };
+
+    pub const fn mip(level: u32) -> Self {
+        Self {
+            base_mip: level,
+            mip_count: 1,
+            base_layer: 0,
+            layer_count: u32::MAX,
+        }
+    }
+
+    pub const fn layer(layer: u32) -> Self {
+        Self {
+            base_mip: 0,
+            mip_count: u32::MAX,
+            base_layer: layer,
+            layer_count: 1,
+        }
+    }
+
+    pub const fn mip_layer(mip: u32, layer: u32) -> Self {
+        Self {
+            base_mip: mip,
+            mip_count: 1,
+            base_layer: layer,
+            layer_count: 1,
+        }
+    }
+
+    /// Resolve `u32::MAX` sentinels against concrete image dimensions.
+    pub const fn resolve(self, desc: ImageDesc) -> Self {
+        let mip_count = if self.mip_count == u32::MAX {
+            desc.mip_levels.saturating_sub(self.base_mip)
+        } else {
+            self.mip_count
+        };
+        let layer_count = if self.layer_count == u32::MAX {
+            desc.array_layers.saturating_sub(self.base_layer)
+        } else {
+            self.layer_count
+        };
+        Self {
+            base_mip: self.base_mip,
+            mip_count,
+            base_layer: self.base_layer,
+            layer_count,
+        }
+    }
+}
+
+impl Default for ImageSubresource {
+    fn default() -> Self {
+        Self::ALL
     }
 }
 
@@ -670,8 +908,14 @@ impl Op {
         }
     }
 
-    pub(crate) fn uses(&self) -> Vec<(Resource, Access)> {
-        let mut out = self.program().map_or_else(Vec::new, |p| p.bindings.clone());
+    /// Zero-allocation visitor invoking `f` for every `(Resource, Access)` emitted by `Op::uses`,
+    /// in identical canonical order. Used for fast template fingerprinting and equality checks.
+    pub(crate) fn for_each_use(&self, mut f: impl FnMut(Resource, Access)) {
+        if let Some(p) = self.program() {
+            for &(r, a) in &p.bindings {
+                f(r, a);
+            }
+        }
         match *self {
             Self::Draw {
                 program: _,
@@ -681,52 +925,56 @@ impl Op {
                 count,
                 ..
             } => {
-                out.push((
+                f(
                     color,
                     if clear {
                         Access::ColorClear
                     } else {
                         Access::ColorLoad
                     },
-                ));
-                out.push((
+                );
+                f(
                     depth,
                     if clear {
                         Access::DepthClear
                     } else {
                         Access::DepthLoad
                     },
-                ));
+                );
                 if let DrawCount::MeshIndirect { args: r, .. } = count {
-                    out.push((r, Access::Indirect));
+                    f(r, Access::Indirect);
                 }
             }
-            Self::ComputeIndirect { args, .. } => out.push((args, Access::Indirect)),
+            Self::ComputeIndirect { args, .. } => f(args, Access::Indirect),
             Self::UploadAtlas {
                 image, ref spans, ..
             } => {
-                out.push((image, Access::CopyDst));
+                f(image, Access::CopyDst);
                 let sources: BTreeSet<_> = spans.iter().map(|s| s.source).collect();
-                out.extend(sources.into_iter().map(|r| (r, Access::CopySrc)));
+                for r in sources {
+                    f(r, Access::CopySrc);
+                }
             }
             Self::CopyImportedBuffers { ref copies } => {
                 for c in copies {
-                    out.push((c.src, Access::CopySrc));
-                    out.push((c.dst, Access::CopyDst));
+                    f(c.src, Access::CopySrc);
+                    f(c.dst, Access::CopyDst);
                 }
             }
             Self::ReadPixels { image, buffer } => {
-                out.extend([(image, Access::CopySrc), (buffer, Access::CopyDst)])
+                f(image, Access::CopySrc);
+                f(buffer, Access::CopyDst);
             }
             Self::WritePixels { buffer, image } => {
-                out.extend([(buffer, Access::CopySrc), (image, Access::CopyDst)])
+                f(buffer, Access::CopySrc);
+                f(image, Access::CopyDst);
             }
-            Self::Dlss(dlss) => out.extend([
-                (dlss.color, Access::SdkImageRead),
-                (dlss.depth, Access::SdkImageRead),
-                (dlss.motion, Access::SdkImageRead),
-                (dlss.output, Access::SdkImageWrite),
-            ]),
+            Self::Dlss(dlss) => {
+                f(dlss.color, Access::SdkImageRead);
+                f(dlss.depth, Access::SdkImageRead);
+                f(dlss.motion, Access::SdkImageRead);
+                f(dlss.output, Access::SdkImageWrite);
+            }
             Self::BuildClusters {
                 records,
                 count,
@@ -735,21 +983,21 @@ impl Op {
                 addresses,
                 output,
                 implicit,
-            } => out.extend([
-                (records, Access::ClusterBuildInput),
-                (count, Access::ClusterBuildInput),
-                (vertices, Access::AccelerationInput),
-                (indices, Access::AccelerationInput),
-                (
+            } => {
+                f(records, Access::ClusterBuildInput);
+                f(count, Access::ClusterBuildInput);
+                f(vertices, Access::AccelerationInput);
+                f(indices, Access::AccelerationInput);
+                f(
                     addresses,
                     if implicit {
                         Access::ClusterBuildOutput
                     } else {
                         Access::ClusterBuildInput
                     },
-                ),
-                (output, Access::AccelerationWrite),
-            ]),
+                );
+                f(output, Access::AccelerationWrite);
+            }
             Self::InstantiateClusters {
                 records,
                 count,
@@ -758,21 +1006,21 @@ impl Op {
                 addresses,
                 output,
                 implicit,
-            } => out.extend([
-                (records, Access::ClusterBuildInput),
-                (count, Access::ClusterBuildInput),
-                (vertices, Access::AccelerationInput),
-                (templates, Access::AccelerationRead),
-                (
+            } => {
+                f(records, Access::ClusterBuildInput);
+                f(count, Access::ClusterBuildInput);
+                f(vertices, Access::AccelerationInput);
+                f(templates, Access::AccelerationRead);
+                f(
                     addresses,
                     if implicit {
                         Access::ClusterBuildOutput
                     } else {
                         Access::ClusterBuildInput
                     },
-                ),
-                (output, Access::AccelerationWrite),
-            ]),
+                );
+                f(output, Access::AccelerationWrite);
+            }
             Self::MoveClusters {
                 records,
                 count,
@@ -780,20 +1028,20 @@ impl Op {
                 addresses,
                 output,
                 implicit,
-            } => out.extend([
-                (records, Access::ClusterBuildInput),
-                (count, Access::ClusterBuildInput),
-                (src, Access::AccelerationRead),
-                (
+            } => {
+                f(records, Access::ClusterBuildInput);
+                f(count, Access::ClusterBuildInput);
+                f(src, Access::AccelerationRead);
+                f(
                     addresses,
                     if implicit {
                         Access::ClusterBuildOutput
                     } else {
                         Access::ClusterBuildInput
                     },
-                ),
-                (output, Access::AccelerationWrite),
-            ]),
+                );
+                f(output, Access::AccelerationWrite);
+            }
             Self::BuildClusterBottom {
                 record,
                 count,
@@ -801,14 +1049,12 @@ impl Op {
                 clusters,
                 output,
             } => {
-                out.extend([
-                    (record, Access::ClusterBuildInput),
-                    (addresses, Access::ClusterBuildInput),
-                    (clusters, Access::AccelerationRead),
-                    (output, Access::AccelerationWrite),
-                ]);
+                f(record, Access::ClusterBuildInput);
+                f(addresses, Access::ClusterBuildInput);
+                f(clusters, Access::AccelerationRead);
+                f(output, Access::AccelerationWrite);
                 if let Some(count) = count {
-                    out.push((count, Access::ClusterBuildInput));
+                    f(count, Access::ClusterBuildInput);
                 }
             }
             Self::BuildBlas { ref builds } => {
@@ -817,44 +1063,53 @@ impl Op {
                     inputs.insert(b.vertices);
                     inputs.insert(b.indices);
                 }
-                out.extend(inputs.into_iter().map(|r| (r, Access::AccelerationInput)));
-                out.extend(builds.iter().map(|b| (b.output, Access::AccelerationWrite)));
+                for r in inputs {
+                    f(r, Access::AccelerationInput);
+                }
+                for b in builds {
+                    f(b.output, Access::AccelerationWrite);
+                }
             }
             Self::BuildTlas {
                 ref instances,
                 output,
             } => {
-                out.extend(
-                    instances
-                        .iter()
-                        .map(|i| i.blas)
-                        .collect::<BTreeSet<_>>()
-                        .into_iter()
-                        .map(|r| (r, Access::AccelerationRead)),
-                );
-                out.push((output, Access::AccelerationWrite));
+                for r in instances.iter().map(|i| i.blas).collect::<BTreeSet<_>>() {
+                    f(r, Access::AccelerationRead);
+                }
+                f(output, Access::AccelerationWrite);
             }
             Self::TraceRays {
                 tlas, ref blases, ..
             } => {
-                out.push((tlas, Access::RayAcceleration));
-                out.extend(blases.iter().map(|r| (*r, Access::RayAcceleration)));
+                f(tlas, Access::RayAcceleration);
+                for &r in blases {
+                    f(r, Access::RayAcceleration);
+                }
             }
             Self::RayQuery {
                 tlas, ref blases, ..
             } => {
-                out.push((tlas, Access::ComputeAcceleration));
-                out.extend(blases.iter().map(|r| (*r, Access::ComputeAcceleration)));
+                f(tlas, Access::ComputeAcceleration);
+                for &r in blases {
+                    f(r, Access::ComputeAcceleration);
+                }
             }
-            Self::Present(r) | Self::ExportBuffer(r) => out.push((r, Access::CopySrc)),
-            Self::HostRead(r) | Self::Counters { buffer: r, .. } => out.push((r, Access::HostRead)),
+            Self::Present(r) | Self::ExportBuffer(r) => f(r, Access::CopySrc),
+            Self::HostRead(r) | Self::Counters { buffer: r, .. } => f(r, Access::HostRead),
             _ => (),
         }
+    }
+
+    pub(crate) fn uses(&self) -> Vec<(Resource, Access)> {
+        let cap = self.program().map_or(4, |p| p.bindings.len() + 4);
+        let mut out = Vec::with_capacity(cap);
+        self.for_each_use(|r, a| out.push((r, a)));
         out
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Queue {
     Graphics,
     Compute,
@@ -919,11 +1174,12 @@ pub struct Pass {
 /// can enforce domain-specific contracts without embedding them inside `rdg`.
 pub type GraphValidator = fn(&super::Graph) -> anyhow::Result<()>;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Barrier {
     pub resource: Resource,
-    pub from: Vec<Access>,
+    pub from: AccessMask,
     pub to: Access,
+    pub subresource: ImageSubresource,
     pub discard: bool,
 }
 

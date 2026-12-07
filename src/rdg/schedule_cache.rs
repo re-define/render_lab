@@ -2,8 +2,11 @@
 use super::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    hash::{Hash, Hasher},
     mem::Discriminant,
 };
+
+const MAX_CACHE_ENTRIES: usize = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Order {
@@ -16,6 +19,7 @@ pub(crate) struct Compiler {
     pub(super) order: Order,
     enabled: bool,
     profile: bool,
+    last_entry_fp: Option<u64>,
 }
 impl Compiler {
     pub(crate) fn new(order: Order, enabled: bool) -> Self {
@@ -24,6 +28,7 @@ impl Compiler {
             order,
             enabled,
             profile: std::env::var_os("RENDER_LAB_PROFILE_GRAPH").is_some(),
+            last_entry_fp: None,
         }
     }
     pub(crate) fn for_view() -> Self {
@@ -39,17 +44,53 @@ impl Compiler {
         )
     }
 
-    pub(super) fn lookup(&mut self, graph: &Graph) -> Option<Arc<Template>> {
+    fn find_entry(&mut self, graph: &Graph) -> Option<usize> {
+        if !self.enabled || self.entries.is_empty() {
+            return None;
+        }
         let ranges = ranges::NormalizedRanges::from_graph(graph);
+        let fingerprint = graph_fingerprint(graph, &ranges);
         let index = self
             .entries
             .iter()
-            .position(|entry| entry.matches(graph, &ranges))?;
+            .position(|entry| entry.matches(graph, &ranges, fingerprint))?;
         if index != 0 {
             let entry = self.entries.remove(index)?;
             self.entries.push_front(entry);
         }
+        self.last_entry_fp = Some(fingerprint);
+        Some(0)
+    }
+
+    pub(super) fn lookup(&mut self, graph: &Graph) -> Option<Arc<Template>> {
+        self.last_entry_fp = None;
+        self.find_entry(graph)?;
         Some(self.entries.front()?.template.clone())
+    }
+
+    pub(super) fn lookup_frame(
+        &mut self,
+        graph: &Graph,
+    ) -> Option<(Arc<Template>, Arc<FrameTemplate>)> {
+        self.last_entry_fp = None;
+        self.find_entry(graph)?;
+        let front = self.entries.front()?;
+        let frame = front.frame_template.as_ref()?.clone();
+        Some((front.template.clone(), frame))
+    }
+
+    pub(super) fn remember_frame(&mut self, frame: FrameTemplate) {
+        if !self.enabled {
+            return;
+        }
+        let Some(fp) = self.last_entry_fp.take() else {
+            return;
+        };
+        if let Some(front) = self.entries.front_mut()
+            && front.fingerprint == fp
+        {
+            front.frame_template = Some(Arc::new(frame));
+        }
     }
 
     pub(super) fn describe_miss(&self, g: &Graph) -> Option<serde_json::Value> {
@@ -127,6 +168,7 @@ impl Compiler {
     }
 
     pub(super) fn remember(&mut self, plan: &Plan) {
+        self.last_entry_fp = None;
         let graph = &plan.graph;
         // Bound each shape and the number of variants retained per view.
         if !self.enabled
@@ -152,10 +194,15 @@ impl Compiler {
         {
             return;
         }
-        if self.entries.len() == 4 {
+        if self.entries.len() == MAX_CACHE_ENTRIES {
             self.entries.pop_back();
         }
+        let ranges = ranges::NormalizedRanges::from_graph(graph);
+        let fingerprint = graph_fingerprint(graph, &ranges);
+        let blas_topologies = collect_blas_topologies(graph);
+        self.last_entry_fp = Some(fingerprint);
         self.entries.push_front(Entry {
+            fingerprint,
             names: self.profile.then(|| {
                 (
                     graph.passes.iter().map(|p| p.name.clone()).collect(),
@@ -191,7 +238,7 @@ impl Compiler {
                 })
                 .collect(),
             children: graph.index.cluster_children.clone(),
-            ranges: ranges::NormalizedRanges::from_graph(graph),
+            ranges,
             histories: graph.index.histories.clone(),
             versions: graph
                 .index
@@ -199,9 +246,10 @@ impl Compiler {
                 .iter()
                 .filter_map(|&v| {
                     let c = graph.resource_meta[v.0].cluster_cache.as_ref()?;
-                    Some((v, c.output))
+                    Some((v, c.output, c.parameters))
                 })
                 .collect(),
+            blas_topologies,
             tables: graph.index.tables.clone(),
             resident: graph.index.resident_inputs.clone(),
             template: Arc::new(Template {
@@ -209,7 +257,13 @@ impl Compiler {
                 steps: plan.steps.clone(),
                 written: plan.written.clone(),
                 images: plan.image_usage.clone(),
+                program_sigs: graph
+                    .passes
+                    .iter()
+                    .map(|p| p.op.program().map(|d| (d.shader, d.push.len())))
+                    .collect(),
             }),
+            frame_template: None,
         });
     }
 }
@@ -219,15 +273,27 @@ pub(super) struct Template {
     pub steps: Vec<Step>,
     pub written: Vec<bool>,
     pub images: Vec<ImageUsage>,
+    pub program_sigs: Vec<Option<(Shader, usize)>>,
 }
 
-#[derive(PartialEq, Eq)]
+pub(super) struct FrameTemplate {
+    pub live: Vec<bool>,
+    pub remap: Vec<usize>,
+    pub culled_passes: usize,
+    pub steps: Vec<Step>,
+    pub written: Vec<bool>,
+    pub images: Vec<ImageUsage>,
+    pub pass_uses: Vec<Vec<(Resource, Access)>>,
+    pub unused: BTreeSet<Resource>,
+}
+
+#[derive(PartialEq, Eq, Hash)]
 enum ResourceShape {
     Buffer(bool),
     Color,
     Depth,
     Image(ImageDesc),
-    Acceleration(AccelerationShape),
+    Acceleration(Discriminant<AccelerationShape>),
 }
 impl From<&Storage> for ResourceShape {
     fn from(storage: &Storage) -> Self {
@@ -236,11 +302,104 @@ impl From<&Storage> for ResourceShape {
             Storage::Color => Self::Color,
             Storage::Depth => Self::Depth,
             Storage::Image(desc) => Self::Image(*desc),
-            Storage::Acceleration(shape) => Self::Acceleration(*shape),
+            Storage::Acceleration(shape) => Self::Acceleration(std::mem::discriminant(shape)),
         }
     }
 }
+
+fn collect_blas_topologies(g: &Graph) -> Vec<(usize, Resource)> {
+    let mut out = Vec::new();
+    for (idx, p) in g.passes.iter().enumerate() {
+        if let Op::BuildBlas { builds } = &p.op {
+            for b in builds {
+                out.push((idx, b.topology));
+            }
+        }
+    }
+    out
+}
+
+fn uses_match(expected: &[(Resource, Access)], op: &Op) -> bool {
+    let mut idx = 0usize;
+    let mut ok = true;
+    op.for_each_use(|r, a| {
+        if ok {
+            if expected.get(idx) == Some(&(r, a)) {
+                idx += 1;
+            } else {
+                ok = false;
+            }
+        }
+    });
+    ok && idx == expected.len()
+}
+
+struct FnvHasher(u64);
+impl FnvHasher {
+    const fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+}
+impl Hasher for FnvHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+}
+
+fn graph_fingerprint(g: &Graph, ranges: &ranges::NormalizedRanges) -> u64 {
+    let mut h = FnvHasher::new();
+    g.extent.hash(&mut h);
+    g.output_extent().hash(&mut h);
+    g.passes.len().hash(&mut h);
+    g.resources.len().hash(&mut h);
+    ranges.hash(&mut h);
+    g.index.cluster_children.hash(&mut h);
+    g.index.resident_inputs.hash(&mut h);
+    g.index.histories.hash(&mut h);
+    g.index.tables.hash(&mut h);
+    for &table in &g.index.addresses {
+        table.hash(&mut h);
+        if let Some(refs) = g.resource_meta[table.0].addresses.as_ref() {
+            refs.follow_pointees.hash(&mut h);
+            refs.entries.len().hash(&mut h);
+            for e in &refs.entries {
+                e.resource.hash(&mut h);
+            }
+        }
+    }
+    for &v in &g.index.cluster_caches {
+        if let Some(c) = g.resource_meta[v.0].cluster_cache.as_ref() {
+            (v, c.output, c.parameters).hash(&mut h);
+        }
+    }
+    for (_, s) in &g.resources {
+        ResourceShape::from(s).hash(&mut h);
+    }
+    for (idx, p) in g.passes.iter().enumerate() {
+        p.queue.hash(&mut h);
+        std::mem::discriminant(&p.op).hash(&mut h);
+        p.after.hash(&mut h);
+        p.op.for_each_use(|r, a| {
+            r.hash(&mut h);
+            a.hash(&mut h);
+        });
+        if let Op::BuildBlas { builds } = &p.op {
+            for b in builds {
+                (idx, b.topology).hash(&mut h);
+            }
+        }
+    }
+    h.finish()
+}
+
 struct Entry {
+    fingerprint: u64,
     names: Option<(Vec<String>, Vec<String>)>,
     extent: [u32; 2],
     output_extent: [u32; 2],
@@ -251,14 +410,16 @@ struct Entry {
     children: Vec<(Resource, Resource)>,
     ranges: ranges::NormalizedRanges,
     histories: Vec<Resource>,
-    versions: Vec<(Resource, Resource)>,
+    versions: Vec<(Resource, Resource, Resource)>,
+    blas_topologies: Vec<(usize, Resource)>,
     tables: Vec<Resource>,
     resident: Vec<Resource>,
     template: Arc<Template>,
+    frame_template: Option<Arc<FrameTemplate>>,
 }
 impl Entry {
-    fn matches(&self, g: &Graph, ranges: &ranges::NormalizedRanges) -> bool {
-        self.mismatch(g, ranges).is_none()
+    fn matches(&self, g: &Graph, ranges: &ranges::NormalizedRanges, fingerprint: u64) -> bool {
+        self.fingerprint == fingerprint && self.mismatch(g, ranges).is_none()
     }
     fn mismatch(&self, g: &Graph, ranges: &ranges::NormalizedRanges) -> Option<&'static str> {
         if self.extent != g.extent {
@@ -307,13 +468,30 @@ impl Entry {
         if self.tables != g.index.tables {
             return Some("tables");
         }
-        if !self.versions.iter().copied().eq(g
-            .index
-            .cluster_caches
+        if !self
+            .versions
             .iter()
-            .filter_map(|&v| Some((v, g.resource_meta[v.0].cluster_cache.as_ref()?.output))))
+            .copied()
+            .eq(g.index.cluster_caches.iter().filter_map(|&v| {
+                let c = g.resource_meta[v.0].cluster_cache.as_ref()?;
+                Some((v, c.output, c.parameters))
+            }))
         {
             return Some("cluster caches");
+        }
+        let mut blas_idx = 0usize;
+        for (idx, p) in g.passes.iter().enumerate() {
+            if let Op::BuildBlas { builds } = &p.op {
+                for b in builds {
+                    if self.blas_topologies.get(blas_idx) != Some(&(idx, b.topology)) {
+                        return Some("blas topologies");
+                    }
+                    blas_idx += 1;
+                }
+            }
+        }
+        if blas_idx != self.blas_topologies.len() {
+            return Some("blas topologies");
         }
         if !self
             .resources
@@ -337,7 +515,7 @@ impl Entry {
             .bindings
             .iter()
             .zip(&g.passes)
-            .all(|(uses, p)| *uses == p.op.uses())
+            .all(|(uses, p)| uses_match(uses, &p.op))
         {
             return Some("bindings");
         }
@@ -607,6 +785,89 @@ mod tests {
         assert!(live.template_hit);
         assert_eq!(live.culled_passes, 3);
         assert_eq!(live.graph.passes[0].name, "side effect");
+        Ok(())
+    }
+
+    #[test]
+    fn volatile_acceleration_counts_and_post_liveness_frames_hit_cache() -> Result<()> {
+        let make = |tris: u32, verts: u32| {
+            let mut g = Graph::new([4, 4]);
+            let vb = g.input("vb", vec![0; (verts as usize) * 32]);
+            let ib = g.input("ib", vec![0; (tris as usize) * 12]);
+            let topo = g.input("topo", vec![0; 4]);
+            let dead = g.input("dead", vec![0; 16]);
+            let blas = g.resource(
+                "blas",
+                Storage::Acceleration(AccelerationShape::Triangles {
+                    count: tris,
+                    vertices: verts,
+                }),
+            );
+            let tlas = g.resource(
+                "tlas",
+                Storage::Acceleration(AccelerationShape::Instances { count: 1 }),
+            );
+            let out = g.local_buffer("out", 64);
+            g.pass(
+                "dead pass",
+                Op::Compute {
+                    program: Dispatch {
+                        shader: Shader::Compute(&[]),
+                        bindings: vec![(dead, Access::ComputeWrite)],
+                        push: vec![],
+                    },
+                    groups: [1; 3],
+                },
+            );
+            g.pass(
+                "blas",
+                Op::BuildBlas {
+                    builds: vec![BlasBuild {
+                        vertices: vb,
+                        vertex_offset: 0,
+                        indices: ib,
+                        topology: topo,
+                        output: blas,
+                    }],
+                },
+            );
+            g.pass(
+                "tlas",
+                Op::BuildTlas {
+                    instances: vec![RayInstance::new(blas, [0.0; 12], 0)],
+                    output: tlas,
+                },
+            );
+            g.pass(
+                "ray",
+                Op::RayQuery {
+                    groups: [1; 3],
+                    tlas,
+                    blases: vec![blas],
+                    program: Dispatch {
+                        shader: Shader::Compute(&[]),
+                        bindings: vec![(out, Access::ComputeWrite)],
+                        push: vec![],
+                    },
+                },
+            );
+            g.pass("export", Op::ExportBuffer(out));
+            g
+        };
+        let mut compiler = Compiler::new(Order::Local, true);
+        let cold = make(4, 12).compile_frame_with(Some(&mut compiler))?;
+        assert!(!cold.template_hit);
+        assert_eq!(cold.culled_passes, 1);
+        assert!(cold.unused.contains(&Resource(3)));
+
+        // Different triangle/vertex counts in AccelerationShape still hit the cached post-liveness template!
+        let warm = make(10, 30).compile_frame_with(Some(&mut compiler))?;
+        let reference = make(10, 30).compile_frame()?;
+        assert!(warm.template_hit);
+        assert_eq!(warm.culled_passes, reference.culled_passes);
+        assert_eq!(warm.steps, reference.steps);
+        assert_eq!(warm.unused, reference.unused);
+        assert_eq!(warm.graph.passes.len(), reference.graph.passes.len());
         Ok(())
     }
 }

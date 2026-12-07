@@ -121,6 +121,7 @@ impl Descriptor {
                 access,
                 ComputeRead
                     | ComputeWrite
+                    | ComputeDisjointWrite
                     | ComputeWriteThenRead
                     | ComputeReadWrite
                     | ComputeSample
@@ -143,6 +144,7 @@ impl Descriptor {
                     | MeshFragment
                     | ComputeRead
                     | ComputeWrite
+                    | ComputeDisjointWrite
                     | ComputeWriteThenRead
                     | ComputeReadWrite
                     | RayRead

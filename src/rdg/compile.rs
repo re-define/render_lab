@@ -7,6 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 struct AccessHistory {
     // None denotes a producer from an earlier frame or a persistent allocation.
     uses: Vec<(Access, Option<Queue>)>,
+    // Prior non-disjoint accesses that any new queue entering an active
+    // ComputeDisjointWrite epoch must synchronize against.
+    disjoint_pre: AccessMask,
 }
 
 impl AccessHistory {
@@ -16,24 +19,44 @@ impl AccessHistory {
         access: Access,
         queue: Queue,
         image: bool,
+        subresource: ImageSubresource,
     ) -> Option<Barrier> {
         let current = (access, Some(queue));
+        if !image && access.is_disjoint_write() {
+            if self.uses.iter().any(|(a, _)| !a.is_disjoint_write()) {
+                self.disjoint_pre = self.uses.iter().map(|&(a, _)| a).collect();
+                self.uses.clear();
+            }
+            if !self.uses.contains(&current) {
+                self.uses.push(current);
+                return (!self.disjoint_pre.is_empty()).then_some(Barrier {
+                    resource,
+                    from: self.disjoint_pre,
+                    to: access,
+                    subresource,
+                    discard: false,
+                });
+            }
+            return None;
+        }
+        self.disjoint_pre = AccessMask::EMPTY;
         let seen = self.uses.contains(&current);
         let transition = image && self.uses.last().map(|u| u.0) != Some(access);
         let hazard = !self.uses.is_empty()
             && (access.writes() || !seen && self.uses.iter().any(|(a, _)| a.writes()));
         let barrier = (transition || hazard).then(|| {
-            let mut from = Vec::new();
+            let mut from = AccessMask::EMPTY;
             for &(prior, _) in &self.uses {
                 // A new buffer reader needs visibility of writes, independently on each queue.
-                if (image || access.writes() || prior.writes()) && !from.contains(&prior) {
-                    from.push(prior);
+                if image || access.writes() || prior.writes() {
+                    from.insert(prior);
                 }
             }
             Barrier {
                 resource,
                 from,
                 to: access,
+                subresource,
                 discard: false,
             }
         });
@@ -44,6 +67,122 @@ impl AccessHistory {
             self.uses.push(current);
         }
         barrier
+    }
+}
+
+enum TrackDeps {
+    Exclusive {
+        writer: Option<usize>,
+        readers: Vec<usize>,
+    },
+    Disjoint {
+        pre_fence: Vec<usize>,
+        writers: Vec<usize>,
+        readers: Vec<usize>,
+    },
+}
+
+impl Default for TrackDeps {
+    fn default() -> Self {
+        Self::Exclusive {
+            writer: None,
+            readers: Vec::new(),
+        }
+    }
+}
+
+impl TrackDeps {
+    fn has_writer(&self) -> bool {
+        match self {
+            Self::Exclusive { writer, .. } => writer.is_some(),
+            Self::Disjoint { writers, .. } => !writers.is_empty(),
+        }
+    }
+
+    fn record_access(&mut self, pass: usize, access: Access, deps: &mut BTreeSet<usize>) {
+        if access.is_disjoint_write() {
+            match std::mem::take(self) {
+                Self::Exclusive { writer, readers } => {
+                    let pre_fence = if !readers.is_empty() {
+                        readers
+                    } else {
+                        writer.into_iter().collect()
+                    };
+                    deps.extend(&pre_fence);
+                    *self = Self::Disjoint {
+                        pre_fence,
+                        writers: vec![pass],
+                        readers: Vec::new(),
+                    };
+                }
+                Self::Disjoint {
+                    pre_fence,
+                    mut writers,
+                    readers,
+                } => {
+                    if readers.is_empty() {
+                        deps.extend(&pre_fence);
+                        writers.push(pass);
+                        *self = Self::Disjoint {
+                            pre_fence,
+                            writers,
+                            readers,
+                        };
+                    } else {
+                        deps.extend(&readers);
+                        *self = Self::Disjoint {
+                            pre_fence: readers,
+                            writers: vec![pass],
+                            readers: Vec::new(),
+                        };
+                    }
+                }
+            }
+        } else if access.writes() {
+            match std::mem::take(self) {
+                Self::Exclusive { writer, readers } => {
+                    if !readers.is_empty() {
+                        deps.extend(readers);
+                    } else if let Some(w) = writer {
+                        deps.insert(w);
+                    }
+                }
+                Self::Disjoint {
+                    writers, readers, ..
+                } => {
+                    if !readers.is_empty() {
+                        deps.extend(readers);
+                    } else {
+                        deps.extend(writers);
+                    }
+                }
+            }
+            *self = Self::Exclusive {
+                writer: Some(pass),
+                readers: Vec::new(),
+            };
+        } else {
+            match self {
+                Self::Exclusive { writer, readers } => {
+                    if let Some(w) = *writer {
+                        deps.insert(w);
+                    }
+                    readers.push(pass);
+                }
+                Self::Disjoint {
+                    writers, readers, ..
+                } => {
+                    deps.extend(writers.iter().copied());
+                    readers.push(pass);
+                }
+            }
+        }
+    }
+
+    fn current_readers(&self) -> &[usize] {
+        match self {
+            Self::Exclusive { readers, .. } | Self::Disjoint { readers, .. } => readers,
+        }
     }
 }
 
@@ -95,35 +234,20 @@ pub(super) fn collect_image_usage(
     image_usage
 }
 
-/// Recompute per-step barriers, written flags, and image usage strictly over surviving passes
-/// after dead-pass liveness culling so culled passes leave zero phantom or dropped transitions.
-pub(super) fn rebuild_barriers_and_usage(plan: &mut Plan) {
-    let graph = &plan.graph;
-    plan.image_usage = collect_image_usage(graph, &plan.pass_uses);
-    let expanded = (!graph.subranges.split.is_empty())
-        .then(|| ranges::Expansion::build(graph, &plan.pass_uses));
-    let unpartitioned;
-    let (physical, track_uses) = match expanded.as_ref() {
-        Some(ranges) => (&ranges.physical, &ranges.uses),
-        None => {
-            unpartitioned = (0..graph.resources.len()).map(Resource).collect();
-            (&unpartitioned, &plan.pass_uses)
-        }
-    };
-    let mut reads_only = vec![true; physical.len()];
-    let mut written = vec![false; graph.resources.len()];
-    for &(r, access) in track_uses.iter().flatten() {
-        if access.writes() {
-            reads_only[r.0] = false;
-            written[physical[r.0].0] = true;
-        }
-    }
+fn init_access_history(
+    graph: &Graph,
+    physical: &[Resource],
+    reads_only: &mut [bool],
+) -> Vec<AccessHistory> {
+    // Host writes to mapped inputs are flushed before queue submission. Submission
+    // makes these writes visible to the device. GPU-persistent resources have separate provenance.
     let mut history: Vec<AccessHistory> = (0..physical.len())
         .map(|_| AccessHistory::default())
         .collect();
     for &r in &graph.index.histories {
         history[r.0].uses = vec![(Access::CopyDst, None), (Access::ComputeWrite, None)];
     }
+    // Each version table belongs to its retired frame-slot CLAS allocation.
     for &versions in &graph.index.cluster_caches {
         if let Some(cache) = graph.resource_meta[versions.0].cluster_cache.as_ref() {
             history[versions.0].uses = vec![(Access::ComputeWrite, None)];
@@ -136,48 +260,165 @@ pub(super) fn rebuild_barriers_and_usage(plan: &mut Plan) {
     for (i, source) in physical.iter().enumerate().skip(graph.resources.len()) {
         history[i].uses = history[source.0].uses.clone();
     }
+    // Imported histories may carry last frame's GPU writes even if this graph
+    // only reads them. Ordinary read-only buffers never need an intra-frame barrier.
     for (track, &resource) in physical.iter().enumerate() {
         reads_only[track] &= history[track].uses.is_empty() && graph.image_desc(resource).is_none();
     }
-    let mut layout_owner: Vec<Option<(Access, usize)>> = vec![None; physical.len()];
-    for step in &mut plan.steps {
-        let i = step.index;
-        let queue = graph.passes[i].queue;
-        let mut barriers = Vec::new();
-        for &(track, a) in &track_uses[i] {
-            if reads_only[track.0] {
-                continue;
+    history
+}
+
+fn coalesce_split_image_barriers(barriers: &mut Vec<Barrier>) {
+    let mut i = 0;
+    while i < barriers.len() {
+        let mut j = i + 1;
+        while j < barriers.len() {
+            let a = barriers[i];
+            let b = barriers[j];
+            if a.resource == b.resource
+                && a.from == b.from
+                && a.to == b.to
+                && a.discard == b.discard
+                && a.subresource.base_layer == b.subresource.base_layer
+                && a.subresource.layer_count == b.subresource.layer_count
+                && a.subresource.mip_count != u32::MAX
+                && b.subresource.mip_count != u32::MAX
+                && a.subresource.base_mip + a.subresource.mip_count == b.subresource.base_mip
+            {
+                barriers[i].subresource.mip_count += b.subresource.mip_count;
+                barriers.remove(j);
+            } else {
+                j += 1;
             }
-            let r = physical[track.0];
-            let image = graph.image_desc(r).is_some();
-            if image {
-                match layout_owner[track.0] {
-                    Some((access, owner)) if access == a && !a.writes() => {
-                        if graph.passes[owner].queue != queue && !step.parents.contains(&owner) {
-                            step.parents.push(owner);
-                        }
+        }
+        i += 1;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_step_barriers(
+    graph: &Graph,
+    pass_idx: usize,
+    track_uses: &[(Resource, Access)],
+    physical: &[Resource],
+    subresources: Option<&[ImageSubresource]>,
+    reads_only: &[bool],
+    history: &mut [AccessHistory],
+    layout_owner: &mut [Option<(Access, usize)>],
+    mut on_layout_parent: impl FnMut(usize),
+) -> Vec<Barrier> {
+    let queue = graph.passes[pass_idx].queue;
+    let mut barriers = Vec::new();
+    let mut split_image_barriers = false;
+    for &(track, a) in track_uses {
+        if reads_only[track.0] {
+            continue;
+        }
+        let r = physical[track.0];
+        let image = graph.image_desc(r).is_some();
+        if image {
+            match layout_owner[track.0] {
+                Some((access, owner)) if access == a && !a.writes() => {
+                    // The first scheduled reader performed the transition. Consumers
+                    // on another queue also need that edge even for read-only fanout.
+                    if graph.passes[owner].queue != queue {
+                        on_layout_parent(owner);
                     }
-                    _ => layout_owner[track.0] = Some((a, i)),
                 }
+                _ => layout_owner[track.0] = Some((a, pass_idx)),
             }
-            if let Some(barrier) = history[track.0].dependency(r, a, queue, image) {
-                if !image
-                    && graph.split_buffer(r)
-                    && let Some(same) = barriers
-                        .iter_mut()
-                        .find(|b: &&mut Barrier| b.resource == r && b.to == a)
+        }
+        let subresource = if image {
+            subresources.map_or(ImageSubresource::ALL, |s| s[track.0])
+        } else {
+            ImageSubresource::ALL
+        };
+        if let Some(barrier) = history[track.0].dependency(r, a, queue, image, subresource) {
+            if !image && graph.split_buffer(r) {
+                if let Some(same) = barriers
+                    .iter_mut()
+                    .find(|b: &&mut Barrier| b.resource == r && b.to == a)
                 {
-                    for prior in barrier.from {
-                        if !same.from.contains(&prior) {
-                            same.from.push(prior);
-                        }
-                    }
+                    same.from.union_assign(barrier.from);
                 } else {
                     barriers.push(barrier);
                 }
+            } else if image && graph.subranges.split.contains(&r) {
+                split_image_barriers = true;
+                if let Some(same) = barriers.iter_mut().find(|b: &&mut Barrier| {
+                    b.resource == r
+                        && b.from == barrier.from
+                        && b.to == barrier.to
+                        && b.discard == barrier.discard
+                        && b.subresource.base_mip == barrier.subresource.base_mip
+                        && b.subresource.mip_count == barrier.subresource.mip_count
+                        && b.subresource.layer_count != u32::MAX
+                        && barrier.subresource.layer_count != u32::MAX
+                        && b.subresource.base_layer + b.subresource.layer_count
+                            == barrier.subresource.base_layer
+                }) {
+                    same.subresource.layer_count += barrier.subresource.layer_count;
+                } else {
+                    barriers.push(barrier);
+                }
+            } else {
+                barriers.push(barrier);
             }
         }
-        step.barriers = barriers;
+    }
+    if split_image_barriers {
+        coalesce_split_image_barriers(&mut barriers);
+    }
+    barriers
+}
+
+/// Recompute per-step barriers, written flags, and image usage strictly over surviving passes
+/// after dead-pass liveness culling so culled passes leave zero phantom or dropped transitions.
+pub(super) fn rebuild_barriers_and_usage(plan: &mut Plan) {
+    let graph = &plan.graph;
+    plan.image_usage = collect_image_usage(graph, &plan.pass_uses);
+    let expanded = (!graph.subranges.split.is_empty())
+        .then(|| ranges::Expansion::build(graph, &plan.pass_uses));
+    let unpartitioned;
+    let (physical, subresources, track_uses) = match expanded.as_ref() {
+        Some(ranges) => (
+            &ranges.physical,
+            Some(ranges.subresources.as_slice()),
+            &ranges.uses,
+        ),
+        None => {
+            unpartitioned = (0..graph.resources.len()).map(Resource).collect();
+            (&unpartitioned, None, &plan.pass_uses)
+        }
+    };
+    let mut reads_only = vec![true; physical.len()];
+    let mut written = vec![false; graph.resources.len()];
+    for &(r, access) in track_uses.iter().flatten() {
+        if access.writes() {
+            reads_only[r.0] = false;
+            written[physical[r.0].0] = true;
+        }
+    }
+    let mut history = init_access_history(graph, physical, &mut reads_only);
+    let mut layout_owner: Vec<Option<(Access, usize)>> = vec![None; physical.len()];
+    for step in &mut plan.steps {
+        let i = step.index;
+        let parents = &mut step.parents;
+        step.barriers = collect_step_barriers(
+            graph,
+            i,
+            &track_uses[i],
+            physical,
+            subresources,
+            &reads_only,
+            &mut history,
+            &mut layout_owner,
+            |owner| {
+                if !parents.contains(&owner) {
+                    parents.push(owner);
+                }
+            },
+        );
     }
     plan.written = written;
 }
@@ -197,8 +438,7 @@ impl Graph {
         self.compile_with(None)
     }
 
-    pub(super) fn compile_with(self, mut compiler: Option<&mut Compiler>) -> Result<Plan> {
-        let started = std::time::Instant::now();
+    pub(super) fn validate_graph_header(&self) -> Result<Vec<bool>> {
         ensure!(
             self.extent
                 .iter()
@@ -246,7 +486,7 @@ impl Graph {
             );
         }
         for validator in &self.validators {
-            validator(&self)?;
+            validator(self)?;
         }
         let mut defined = self
             .resources
@@ -306,18 +546,41 @@ impl Graph {
                 _ => {}
             }
         }
-        if let Some(template) = compiler.as_deref_mut().and_then(|c| c.lookup(&self)) {
-            // Dispatch parameters, shader kinds and AS inputs belong to this frame even
-            // when its order and barriers are identical. Never skip their validation.
-            let mut tlas = BTreeMap::new();
-            for (p, uses) in self.passes.iter().zip(&template.uses) {
-                self.validate_pass(p, uses, &defined, &mut tlas)?;
-                for &(r, a) in uses {
-                    if a.writes() {
-                        defined[r.0] = true;
-                    }
+        Ok(defined)
+    }
+
+    pub(super) fn validate_template_passes(
+        &self,
+        template: &schedule_cache::Template,
+        defined: &mut [bool],
+    ) -> Result<()> {
+        // Dispatch parameters, shader kinds and AS inputs belong to this frame even
+        // when its order and barriers are identical. Skip only SPIR-V descriptor
+        // reflection when shader & push length match the validated template.
+        let mut tlas = BTreeMap::new();
+        for ((p, uses), &cached_sig) in self
+            .passes
+            .iter()
+            .zip(&template.uses)
+            .zip(&template.program_sigs)
+        {
+            let current_sig = p.op.program().map(|d| (d.shader, d.push.len()));
+            let skip_spirv = current_sig == cached_sig;
+            self.validate_pass(p, uses, defined, &mut tlas, skip_spirv)?;
+            for &(r, a) in uses {
+                if a.writes() {
+                    defined[r.0] = true;
                 }
             }
+        }
+        Ok(())
+    }
+
+    pub(super) fn compile_with(self, mut compiler: Option<&mut Compiler>) -> Result<Plan> {
+        let started = std::time::Instant::now();
+        let mut defined = self.validate_graph_header()?;
+        if let Some(template) = compiler.as_deref_mut().and_then(|c| c.lookup(&self)) {
+            self.validate_template_passes(&template, &mut defined)?;
             let mut plan = Plan {
                 template_hit: true,
                 template_miss: None,
@@ -339,16 +602,20 @@ impl Graph {
         let expanded =
             (!self.subranges.split.is_empty()).then(|| ranges::Expansion::build(&self, &pass_uses));
         let unpartitioned;
-        let (physical, track_uses) = match expanded.as_ref() {
-            Some(ranges) => (&ranges.physical, &ranges.uses),
+        let (physical, subresources, track_uses) = match expanded.as_ref() {
+            Some(ranges) => (
+                &ranges.physical,
+                Some(ranges.subresources.as_slice()),
+                &ranges.uses,
+            ),
             None => {
                 unpartitioned = (0..self.resources.len()).map(Resource).collect();
-                (&unpartitioned, &pass_uses)
+                (&unpartitioned, None, &pass_uses)
             }
         };
         let mut deps = vec![BTreeSet::new(); self.passes.len()];
-        let mut writers = vec![None; physical.len()];
-        let mut readers = vec![Vec::new(); physical.len()];
+        let mut track_deps: Vec<TrackDeps> =
+            (0..physical.len()).map(|_| TrackDeps::default()).collect();
         let mut reads_only = vec![true; physical.len()];
         for &(r, access) in track_uses.iter().flatten() {
             if access.writes() {
@@ -362,7 +629,7 @@ impl Graph {
         let mut tlas_sources = BTreeMap::new();
         let mut image_read_epoch: Vec<Option<(Access, Vec<usize>)>> = vec![None; physical.len()];
         for (i, p) in self.passes.iter().enumerate() {
-            self.validate_pass(p, &pass_uses[i], &defined, &mut tlas_sources)?;
+            self.validate_pass(p, &pass_uses[i], &defined, &mut tlas_sources, false)?;
             for &(r, a) in &track_uses[i] {
                 let physical = *physical.get(r.0).context("unknown resource")?;
                 let (name, s) = &self.resources[physical.0];
@@ -393,22 +660,14 @@ impl Graph {
                         // Every reader in this layout must follow the preceding incompatible
                         // readers. An explicit edge may reorder readers within the same layout.
                         if epoch.as_ref().is_none_or(|(usage, _)| *usage != a) {
-                            *epoch = Some((a, readers[r.0].clone()));
+                            *epoch = Some((a, track_deps[r.0].current_readers().to_vec()));
                         }
                         deps[i].extend(&epoch.as_ref().unwrap().1);
                     }
                 }
-                if (!a.writes() || readers[r.0].is_empty())
-                    && let Some(w) = writers[r.0]
-                {
-                    deps[i].insert(w);
-                }
+                track_deps[r.0].record_access(i, a, &mut deps[i]);
                 if a.writes() {
-                    deps[i].extend(readers[r.0].drain(..));
-                    writers[r.0] = Some(i);
                     defined[r.0] = true;
-                } else {
-                    readers[r.0].push(i);
                 }
             }
             for &j in &p.after {
@@ -416,33 +675,7 @@ impl Graph {
                 deps[i].insert(j);
             }
         }
-        // Host writes to mapped inputs are flushed before queue submission. Submission
-        // makes these writes visible to the device. GPU-persistent resources have separate provenance.
-        let mut history: Vec<AccessHistory> = (0..physical.len())
-            .map(|_| AccessHistory::default())
-            .collect();
-        for &r in &self.index.histories {
-            history[r.0].uses = vec![(Access::CopyDst, None), (Access::ComputeWrite, None)];
-        }
-        // Each version table belongs to its retired frame-slot CLAS allocation.
-        for &versions in &self.index.cluster_caches {
-            if let Some(cache) = self.resource_meta[versions.0].cluster_cache.as_ref() {
-                history[versions.0].uses = vec![(Access::ComputeWrite, None)];
-                history[cache.output.0].uses = vec![
-                    (Access::AccelerationWrite, None),
-                    (Access::RayAcceleration, None),
-                ];
-            }
-        }
-        for (i, source) in physical.iter().enumerate().skip(self.resources.len()) {
-            history[i].uses = history[source.0].uses.clone();
-        }
-        // Imported histories may carry last frame's GPU writes even if this graph
-        // only reads them. Ordinary read-only buffers never need an intra-frame barrier.
-        for (track, &resource) in physical.iter().enumerate() {
-            reads_only[track] &=
-                history[track].uses.is_empty() && self.image_desc(resource).is_none();
-        }
+        let mut history = init_access_history(&self, physical, &mut reads_only);
         let mut dependents = vec![Vec::new(); deps.len()];
         let mut remaining = Vec::with_capacity(deps.len());
         for (id, parents) in deps.iter().enumerate() {
@@ -479,44 +712,19 @@ impl Graph {
         {
             ready[q].remove(&key(i));
             previous_queue = Some(q);
-            let mut barriers = Vec::new();
-            for &(track, a) in &track_uses[i] {
-                if reads_only[track.0] {
-                    continue;
-                }
-                let r = physical[track.0];
-                let image = self.image_desc(r).is_some();
-                if image {
-                    match layout_owner[track.0] {
-                        Some((access, owner)) if access == a && !a.writes() => {
-                            // The first scheduled reader performed the transition. Consumers
-                            // on another queue also need that edge even for read-only fanout.
-                            if self.passes[owner].queue != self.passes[i].queue {
-                                deps[i].insert(owner);
-                            }
-                        }
-                        _ => layout_owner[track.0] = Some((a, i)),
-                    }
-                }
-                if let Some(barrier) =
-                    history[track.0].dependency(r, a, self.passes[i].queue, image)
-                {
-                    if !image
-                        && self.split_buffer(r)
-                        && let Some(same) = barriers
-                            .iter_mut()
-                            .find(|b: &&mut Barrier| b.resource == r && b.to == a)
-                    {
-                        for prior in barrier.from {
-                            if !same.from.contains(&prior) {
-                                same.from.push(prior);
-                            }
-                        }
-                    } else {
-                        barriers.push(barrier);
-                    }
-                }
-            }
+            let barriers = collect_step_barriers(
+                &self,
+                i,
+                &track_uses[i],
+                physical,
+                subresources,
+                &reads_only,
+                &mut history,
+                &mut layout_owner,
+                |owner| {
+                    deps[i].insert(owner);
+                },
+            );
             for &child in &dependents[i] {
                 remaining[child] -= 1;
                 if remaining[child] == 0 {
@@ -531,8 +739,8 @@ impl Graph {
         }
         ensure!(steps.len() == self.passes.len(), "cyclic pass dependencies");
         let mut written = vec![false; self.resources.len()];
-        for (track, writer) in writers.iter().enumerate() {
-            written[physical[track].0] |= writer.is_some();
+        for (track, state) in track_deps.iter().enumerate() {
+            written[physical[track].0] |= state.has_writer();
         }
         ensure!(
             self.index.resident_inputs.iter().all(|r| !written[r.0]),
@@ -615,10 +823,101 @@ mod tests {
         let plan = g.compile()?;
         let steps = plan.steps();
         assert!(steps[0].barriers.is_empty());
-        assert_eq!(steps[1].barriers[0].from, [Access::ComputeRead]);
-        assert_eq!(steps[2].barriers[0].from, [Access::ComputeWrite]);
+        assert_eq!(
+            steps[1].barriers[0].from,
+            AccessMask::from_access(Access::ComputeRead)
+        );
+        assert_eq!(
+            steps[2].barriers[0].from,
+            AccessMask::from_access(Access::ComputeWrite)
+        );
         assert!(steps[3].barriers.is_empty());
-        assert_eq!(steps[4].barriers[0].from, [Access::ComputeWrite]);
+        assert_eq!(
+            steps[4].barriers[0].from,
+            AccessMask::from_access(Access::ComputeWrite)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn disjoint_compute_writes_run_concurrently_without_waw_and_join_before_reader() -> Result<()> {
+        let mut g = Graph::new([16, 16]);
+        let dst = g.resource(
+            "shaded",
+            Storage::Buffer {
+                bytes: 256,
+                initial: None,
+            },
+        );
+        let init = compute(&mut g, "clear", vec![(dst, Access::ComputeWrite)]);
+        let bin_a = compute(&mut g, "bin A", vec![(dst, Access::ComputeDisjointWrite)]);
+        let bin_b = compute(&mut g, "bin B", vec![(dst, Access::ComputeDisjointWrite)]);
+        let read = compute(&mut g, "post", vec![(dst, Access::ComputeRead)]);
+        let plan = g.compile()?;
+        let step = |idx| plan.steps().iter().find(|s| s.index == idx).unwrap();
+        assert_eq!(step(bin_a).parents, vec![init]);
+        assert_eq!(step(bin_b).parents, vec![init]);
+        assert_eq!(
+            step(bin_a).barriers[0].from,
+            AccessMask::from_access(Access::ComputeWrite)
+        );
+        // bin_b runs on the same queue after bin_a's pre-fence barrier -> zero WAW barrier!
+        assert!(step(bin_b).barriers.is_empty());
+        // Downstream reader joins ALL disjoint writers and receives a write->read barrier.
+        assert_eq!(step(read).parents, vec![bin_a, bin_b]);
+        assert_eq!(
+            step(read).barriers[0].from,
+            AccessMask::from_access(Access::ComputeDisjointWrite)
+        );
+        assert_eq!(step(read).barriers[0].to, Access::ComputeRead);
+        Ok(())
+    }
+
+    #[test]
+    fn image_subresource_tracks_independent_mips_and_coalesces_full_transitions() -> Result<()> {
+        let mut g = Graph::new([16, 16]);
+        let img = g.resource(
+            "mip_chain",
+            Storage::Image(ImageDesc::new([16, 16], ImageFormat::Rgba32Float).with_mip_levels(3)),
+        );
+        let p0 = compute(&mut g, "gen mip0", vec![(img, Access::ComputeImageWrite)]);
+        g.image_subresource(p0, img, ImageSubresource::mip(0))?;
+        let p1 = compute(&mut g, "gen mip1", vec![(img, Access::ComputeImageWrite)]);
+        g.image_subresource(p1, img, ImageSubresource::mip(1))?;
+        let p2 = compute(&mut g, "gen mip2", vec![(img, Access::ComputeImageWrite)]);
+        g.image_subresource(p2, img, ImageSubresource::mip(2))?;
+        // Independent mips can run concurrently, while sampling mip 0 waits only on p0.
+        let s0 = compute(&mut g, "sample mip0", vec![(img, Access::ComputeSample)]);
+        g.image_subresource(s0, img, ImageSubresource::mip(0))?;
+        // Whole-image sample waits on all mip writers and transitions remaining mips.
+        let s_all = compute(&mut g, "sample all", vec![(img, Access::ComputeSample)]);
+        let plan = g.compile()?;
+        let step = |idx| plan.steps().iter().find(|s| s.index == idx).unwrap();
+        assert!(step(p0).parents.is_empty());
+        assert!(step(p1).parents.is_empty());
+        assert!(step(p2).parents.is_empty());
+        assert_eq!(step(s0).parents, vec![p0]);
+        assert_eq!(
+            step(s0).barriers[0].subresource,
+            ImageSubresource::mip_layer(0, 0)
+        );
+        // s_all needs p1 & p2 transitions (mip 0 is already ComputeSample); mips 1..3 coalesce into 1 barrier!
+        assert!(step(s_all).parents.contains(&p1) && step(s_all).parents.contains(&p2));
+        let mip_barriers: Vec<_> = step(s_all)
+            .barriers
+            .iter()
+            .filter(|b| b.resource == img)
+            .collect();
+        assert_eq!(mip_barriers.len(), 1);
+        assert_eq!(
+            mip_barriers[0].subresource,
+            ImageSubresource {
+                base_mip: 1,
+                mip_count: 2,
+                base_layer: 0,
+                layer_count: 1,
+            }
+        );
         Ok(())
     }
 

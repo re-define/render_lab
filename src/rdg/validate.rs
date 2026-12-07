@@ -9,6 +9,7 @@ impl Graph {
         uses: &[(Resource, Access)],
         defined: &[bool],
         tlas_sources: &mut BTreeMap<Resource, BTreeSet<Resource>>,
+        skip_spirv_bindings: bool,
     ) -> Result<()> {
         if let Some(d) = p.op.program() {
             ensure!(
@@ -56,6 +57,7 @@ impl Graph {
                         Access::ComputeRead
                             | Access::ComputeSample
                             | Access::ComputeWrite
+                            | Access::ComputeDisjointWrite
                             | Access::ComputeWriteThenRead
                             | Access::ComputeReadWrite
                             | Access::ComputeImageWrite
@@ -64,13 +66,15 @@ impl Graph {
                 }),
                 "invalid shader binding access"
             );
-            let ray_bytes = if matches!(p.op, Op::TraceRays { .. } | Op::RayQuery { .. }) {
-                8
-            } else {
-                0
-            };
-            super::spirv::validate_bindings(d, ray_bytes, self)
-                .with_context(|| format!("pass '{}'", p.name))?;
+            if !skip_spirv_bindings {
+                let ray_bytes = if matches!(p.op, Op::TraceRays { .. } | Op::RayQuery { .. }) {
+                    8
+                } else {
+                    0
+                };
+                super::spirv::validate_bindings(d, ray_bytes, self)
+                    .with_context(|| format!("pass '{}'", p.name))?;
+            }
         }
         let acceleration = |r: Resource| match self.resources.get(r.0) {
             Some((_, Storage::Acceleration(shape))) => Some(*shape),
@@ -430,7 +434,9 @@ impl Graph {
                     "graphics pipeline description disagrees with draw attachment formats"
                 );
             }
-            if let Some(output_kind) = super::spirv::fragment_color_output(program.shader)? {
+            if !skip_spirv_bindings
+                && let Some(output_kind) = super::spirv::fragment_color_output(program.shader)?
+            {
                 let expected = match color.format {
                     ImageFormat::Visibility => ScalarKind::Unsigned,
                     ImageFormat::Rgba8 | ImageFormat::Rgba32Float | ImageFormat::Rg16Float => {
@@ -592,6 +598,7 @@ mod tests {
                 &graph.expanded_uses().unwrap()[index],
                 &[true; 2],
                 &mut sources,
+                false,
             );
             assert_eq!(result.is_ok(), shader.supports_clusters());
         }

@@ -80,7 +80,9 @@ pub(super) fn scope(a: Access) -> (S, A, L) {
             A::SHADER_SAMPLED_READ,
             L::SHADER_READ_ONLY_OPTIMAL,
         ),
-        ComputeWrite => (S::COMPUTE_SHADER, A::SHADER_STORAGE_WRITE, L::UNDEFINED),
+        ComputeWrite | ComputeDisjointWrite => {
+            (S::COMPUTE_SHADER, A::SHADER_STORAGE_WRITE, L::UNDEFINED)
+        }
         ComputeImageWrite => (S::COMPUTE_SHADER, A::SHADER_STORAGE_WRITE, L::GENERAL),
         ComputeImageReadWrite => (
             S::COMPUTE_SHADER,
@@ -189,11 +191,11 @@ impl Recorder {
         }
         for b in &step.barriers {
             let (mut src, mut access, mut old) = (S::empty(), A::empty(), L::UNDEFINED);
-            for &a in &b.from {
+            for a in b.from {
                 let (s, m, l) = scope(a);
                 src |= s;
                 access |= m;
-                if !b.discard {
+                if !b.discard && l != L::UNDEFINED {
                     old = l;
                 }
             }
@@ -206,7 +208,16 @@ impl Recorder {
             }
             match &res[b.resource.0] {
                 Physical::Image(i, ..) => {
-                    let subrange = i.range;
+                    let mut subrange = i.range;
+                    if b.subresource != ImageSubresource::ALL
+                        && let Some(desc) = graph.image_desc(b.resource)
+                    {
+                        let resolved = b.subresource.resolve(desc);
+                        subrange.base_mip_level = resolved.base_mip;
+                        subrange.level_count = resolved.mip_count;
+                        subrange.base_array_layer = resolved.base_layer;
+                        subrange.layer_count = resolved.layer_count;
+                    }
                     images.push(
                         vk::ImageMemoryBarrier2::builder()
                             // Cross-queue waits target the consuming stage. Chain that wait
@@ -241,7 +252,7 @@ impl Recorder {
                     memory.dst_stage_mask |= dst;
                     // A read followed by a write only needs execution order. Make only
                     // prior writes available, including writes inherited from an alias.
-                    if b.from.iter().any(|a| a.writes()) {
+                    if b.from.any_write() {
                         memory.src_access_mask |= access
                             & (A::HOST_WRITE
                                 | A::SHADER_STORAGE_WRITE

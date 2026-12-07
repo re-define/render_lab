@@ -31,14 +31,14 @@ struct Interval {
     first: Option<(usize, Access)>,
     // One-based order in the compiled command sequence, zero means unused on that queue.
     last: [usize; 3],
-    accesses: Vec<Access>,
+    accesses: AccessMask,
 }
 
 struct ImageOccupant {
     resource: Resource,
     range: Range<u64>,
     last: [usize; 3],
-    accesses: Vec<Access>,
+    accesses: AccessMask,
 }
 
 struct WorkingArena {
@@ -169,6 +169,7 @@ impl Reuse {
                     && !matches!(
                         access,
                         Access::ComputeWrite
+                            | Access::ComputeDisjointWrite
                             | Access::ComputeWriteThenRead
                             | Access::ComputeRead
                             | Access::ComputeReadWrite
@@ -188,9 +189,7 @@ impl Reuse {
                 let interval = &mut intervals[r.0];
                 interval.first.get_or_insert((rank, access));
                 interval.last[q] = rank + 1;
-                if !interval.accesses.contains(&access) {
-                    interval.accesses.push(access);
-                }
+                interval.accesses.insert(access);
             }
         }
         let mut starts = Vec::new();
@@ -203,6 +202,7 @@ impl Reuse {
                 && let Some((
                     start,
                     access @ (Access::ComputeWrite
+                    | Access::ComputeDisjointWrite
                     | Access::ComputeWriteThenRead
                     | Access::CopyDst
                     | Access::RayWrite),
@@ -252,8 +252,9 @@ impl Reuse {
             }
             plan.steps[start].barriers.push(Barrier {
                 resource: r,
-                from: previous.accesses.clone(),
+                from: previous.accesses,
                 to: first_access,
+                subresource: ImageSubresource::ALL,
                 discard: false,
             });
             result.saved_bytes += bytes as u64;
@@ -320,13 +321,13 @@ impl Reuse {
                         resource: r,
                         range: 0..req.size,
                         last: intervals[r.0].last,
-                        accesses: intervals[r.0].accesses.clone(),
+                        accesses: intervals[r.0].accesses,
                     }],
                 });
                 continue;
             };
             let range = offset..offset + req.size;
-            let mut aliasing_from = Vec::new();
+            let mut aliasing_from = AccessMask::EMPTY;
             let arena = &mut arenas[arena_idx];
             for prior in &arena.occupants {
                 if prior.range.start < range.end && range.start < prior.range.end {
@@ -342,11 +343,7 @@ impl Reuse {
                             plan.graph.passes[step_index].after.push(parent);
                         }
                     }
-                    for &acc in &prior.accesses {
-                        if !aliasing_from.contains(&acc) {
-                            aliasing_from.push(acc);
-                        }
-                    }
+                    aliasing_from.union_assign(prior.accesses);
                 }
             }
             if !aliasing_from.is_empty() {
@@ -356,16 +353,13 @@ impl Reuse {
                     .find(|b| b.resource == r && b.to == first_access)
                 {
                     existing.discard = true;
-                    for acc in aliasing_from {
-                        if !existing.from.contains(&acc) {
-                            existing.from.push(acc);
-                        }
-                    }
+                    existing.from.union_assign(aliasing_from);
                 } else {
                     plan.steps[start].barriers.push(Barrier {
                         resource: r,
                         from: aliasing_from,
                         to: first_access,
+                        subresource: ImageSubresource::ALL,
                         discard: true,
                     });
                 }
@@ -376,7 +370,7 @@ impl Reuse {
                 resource: r,
                 range,
                 last: intervals[r.0].last,
-                accesses: intervals[r.0].accesses.clone(),
+                accesses: intervals[r.0].accesses,
             });
             result.saved_bytes += saved;
         }
@@ -571,7 +565,7 @@ mod tests {
                 assert_eq!(reuse.groups[&Resource(0)], reuse.groups[&Resource(1)]);
                 assert!(
                     plan.steps[1].barriers.iter().any(
-                        |b| b.resource == Resource(1) && b.from.contains(&Access::ComputeWrite)
+                        |b| b.resource == Resource(1) && b.from.contains(Access::ComputeWrite)
                     )
                 );
             }
@@ -656,8 +650,8 @@ mod tests {
                 .find(|b| b.resource == target)
                 .expect("aliasing discard barrier");
             assert!(b.discard);
-            assert!(b.from.contains(&Access::ComputeSample));
-            assert!(b.from.contains(&Access::CopyDst));
+            assert!(b.from.contains(Access::ComputeSample));
+            assert!(b.from.contains(Access::CopyDst));
         }
         Ok(())
     }
