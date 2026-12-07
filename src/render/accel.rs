@@ -5,6 +5,7 @@ use crate::render::*;
 use anyhow::Context;
 pub mod interface;
 mod scene;
+mod templates;
 pub use interface::{
     AccelAlgorithm, HardwareRayPipelineAccel, InlineRayQueryAccel, RaySceneRequest,
     SoftwareBvhAccel, accel_algorithm,
@@ -262,11 +263,150 @@ pub(crate) fn native_scene(
     cluster: Option<Resource>,
     hits: RayHits,
 ) -> Result<(Resource, Vec<Resource>, u32)> {
+    native_scene_masked(g, surfaces, &[], &[], cluster, hits)
+}
+
+/// Build a single TLAS/PTLAS supporting optional per-surface 8-bit visibility masks and extra
+/// occlusion-only proxy instances placed after the visual + cluster-shadow range so visual
+/// `InstanceIndex()` and `rayRegularCount()` remain unchanged.
+pub(crate) fn native_scene_masked(
+    g: &mut FrameGraph,
+    surfaces: &[Surface],
+    masks: &[u8],
+    extra_occluders: &[Surface],
+    cluster: Option<Resource>,
+    hits: RayHits,
+) -> Result<(Resource, Vec<Resource>, u32)> {
     let mut meshes = std::collections::BTreeSet::new();
     let mut instances = Vec::new();
     let mut pending_builds = Vec::new();
     let mut first = 0u32;
-    for source in surfaces {
+    let dynamic_clusters = if g.accel.ray_caps.clusters && cluster.is_some() {
+        templates::build_dynamic_cluster_batch(g, surfaces)?
+    } else {
+        None
+    };
+    if let Some(batch) = &dynamic_clusters {
+        meshes.insert(batch.cblas);
+    }
+    for (surf_idx, source) in surfaces.iter().enumerate() {
+        let surface = source.geometry;
+        let (blas, blas_index) = if let Some(batch) = &dynamic_clusters
+            && let Some(bottom_idx) = batch.surface_to_bottom[surf_idx]
+        {
+            (batch.cblas, bottom_idx)
+        } else {
+            let key = (
+                surface.vertices,
+                surface.vertex_offset,
+                surface.faces,
+                source.topology,
+                surface.count,
+            );
+            let blas = if let Some(&blas) = g.accel.ray_meshes.get(&key) {
+                blas
+            } else {
+                let Storage::Buffer { bytes, .. } = g.resources[surface.vertices.0].1 else {
+                    anyhow::bail!("ray surface needs vertex buffer")
+                };
+                let idx_key = (surface.faces, surface.count);
+                let indices = if let Some(&cached) = g.accel.ray_indices.get(&idx_key) {
+                    cached
+                } else {
+                    let resident_faces = g
+                        .is_resident_input(surface.faces)
+                        .then(|| match &g.resources[surface.faces.0].1 {
+                            Storage::Buffer {
+                                initial: Some(raw), ..
+                            } => packed_resident_indices(raw, surface.count),
+                            _ => None,
+                        })
+                        .flatten();
+                    let indices = if let Some(packed_bytes) = resident_faces {
+                        g.resident_input("Packed native ray indices", packed_bytes)
+                    } else {
+                        let indices =
+                            buffer(g, "Packed native ray indices", surface.count as usize * 12);
+                        dispatch(
+                            g,
+                            "Pack native ray indices",
+                            include_bytes!(concat!(env!("OUT_DIR"), "/ray_indices.comp.spv")),
+                            vec![
+                                (surface.faces, Access::ComputeRead),
+                                (indices, Access::ComputeWrite),
+                            ],
+                            surface.count.to_ne_bytes().to_vec(),
+                            surface.count,
+                        );
+                        indices
+                    };
+                    g.accel.ray_indices.insert(idx_key, indices);
+                    indices
+                };
+                let vertex_count = if surface.vertex_count != 0 {
+                    surface.vertex_count
+                } else {
+                    u32::try_from(bytes / 32)?.saturating_sub(surface.vertex_offset)
+                };
+                let blas = g.resource(
+                    "Mesh BLAS",
+                    Storage::Acceleration(AccelerationShape::Triangles {
+                        count: surface.count,
+                        vertices: vertex_count,
+                    }),
+                );
+                if let Some(owner) = source.owner {
+                    g.set_scratch_owner(blas, owner);
+                }
+                pending_builds.push(crate::rdg::BlasBuild {
+                    vertices: surface.vertices,
+                    vertex_offset: u64::from(surface.vertex_offset) * 32,
+                    indices,
+                    topology: source.topology,
+                    output: blas,
+                });
+                g.accel.ray_meshes.insert(key, blas);
+                blas
+            };
+            meshes.insert(blas);
+            (blas, 0u32)
+        };
+        let transform = surface.model.transpose().to_cols_array()[..12].try_into()?;
+        let first_triangle = match hits {
+            RayHits::InstanceGeometry => 0,
+            RayHits::IndexedTriangles => {
+                ensure!(
+                    first <= 0x00ff_ffff,
+                    "ray hit table exceeds 24-bit instance custom index"
+                );
+                let base = first;
+                first = first
+                    .checked_add(surface.count)
+                    .context("ray hit table overflow")?;
+                base
+            }
+        };
+        let mut inst = RayInstance::new(blas, transform, first_triangle);
+        inst.blas_index = blas_index;
+        inst.mask = masks.get(surf_idx).copied().unwrap_or(0xff);
+        if source.dynamic {
+            inst.partition = RayInstance::GLOBAL_PARTITION;
+        }
+        instances.push(inst);
+    }
+    let mut blases: Vec<_> = meshes.iter().copied().collect();
+    if let Some(blas) = cluster {
+        let mut inst = RayInstance::new(
+            blas,
+            Mat4::IDENTITY.transpose().to_cols_array()[..12].try_into()?,
+            0,
+        );
+        inst.mask = 0x03;
+        inst.partition = RayInstance::GLOBAL_PARTITION;
+        instances.push(inst);
+        blases.push(blas);
+    }
+    for source in extra_occluders {
         let surface = source.geometry;
         let key = (
             surface.vertices,
@@ -340,27 +480,16 @@ pub(crate) fn native_scene(
             g.accel.ray_meshes.insert(key, blas);
             blas
         };
-        meshes.insert(blas);
+        if meshes.insert(blas) {
+            blases.push(blas);
+        }
         let transform = surface.model.transpose().to_cols_array()[..12].try_into()?;
-        let first_triangle = match hits {
-            RayHits::InstanceGeometry => 0,
-            RayHits::IndexedTriangles => {
-                ensure!(
-                    first <= 0x00ff_ffff,
-                    "ray hit table exceeds 24-bit instance custom index"
-                );
-                let base = first;
-                first = first
-                    .checked_add(surface.count)
-                    .context("ray hit table overflow")?;
-                base
-            }
-        };
-        instances.push(RayInstance {
-            blas,
-            transform,
-            first_triangle,
-        });
+        let mut inst = RayInstance::new(blas, transform, 0);
+        inst.mask = 0x02;
+        if source.dynamic {
+            inst.partition = RayInstance::GLOBAL_PARTITION;
+        }
+        instances.push(inst);
     }
     if !pending_builds.is_empty() {
         g.pass(
@@ -370,22 +499,46 @@ pub(crate) fn native_scene(
             },
         );
     }
-    let mut blases: Vec<_> = meshes.into_iter().collect();
-    if let Some(blas) = cluster {
-        instances.push(RayInstance {
-            blas,
-            transform: Mat4::IDENTITY.transpose().to_cols_array()[..12].try_into()?,
-            first_triangle: 0,
-        });
-        blases.push(blas);
-    }
     ensure!(!instances.is_empty(), "native rays require geometry");
-    let tlas = g.resource(
-        "Scene TLAS",
-        Storage::Acceleration(AccelerationShape::Instances {
-            count: instances.len().try_into()?,
-        }),
-    );
+    let inst_count = u32::try_from(instances.len())?;
+    let static_count = instances
+        .iter()
+        .filter(|i| i.partition != RayInstance::GLOBAL_PARTITION)
+        .count() as u32;
+    let global_count = inst_count - static_count;
+    // PTLAS pays an extra partition-indirection level per ray and shines when a scene has
+    // thousands of static instances partitioned spatially (with a smaller dynamic global set).
+    let use_ptlas =
+        g.accel.ray_caps.partitioned_tlas && static_count >= 2048 && static_count > global_count;
+    let tlas_shape = if use_ptlas {
+        const GRID: u32 = 8;
+        const PARTITIONS: u32 = GRID * GRID;
+        let mut counts = [0u32; PARTITIONS as usize];
+        for inst in &mut instances {
+            if inst.partition != RayInstance::GLOBAL_PARTITION {
+                let cx = ((inst.transform[3] / 64.0).floor() as i32).rem_euclid(GRID as i32) as u32;
+                let cz =
+                    ((inst.transform[11] / 64.0).floor() as i32).rem_euclid(GRID as i32) as u32;
+                let part = cx * GRID + cz;
+                inst.partition = part;
+                counts[part as usize] += 1;
+            }
+        }
+        let max_part = counts.into_iter().max().unwrap_or(1);
+        let cap = inst_count.next_power_of_two().max(64);
+        let static_cap = max_part.next_power_of_two().max(32).min(cap);
+        let global_needed = global_count.saturating_add(cap - inst_count);
+        let global_cap = global_needed.next_power_of_two().max(32).min(cap);
+        AccelerationShape::PartitionedInstances {
+            count: cap,
+            partitions: PARTITIONS,
+            max_per_partition: static_cap,
+            max_global: global_cap,
+        }
+    } else {
+        AccelerationShape::Instances { count: inst_count }
+    };
+    let tlas = g.resource("Scene TLAS", Storage::Acceleration(tlas_shape));
     g.pass(
         "Build scene TLAS",
         Op::BuildTlas {
@@ -497,6 +650,7 @@ pub(crate) struct AccelerationFrame {
     ray_indices: std::collections::BTreeMap<(Resource, u32), Resource>,
     /// Visual and occlusion TLAS may reference the same BLAS within a frame.
     ray_meshes: std::collections::BTreeMap<(Resource, u32, Resource, Resource, u32), Resource>,
+    pub(crate) ray_caps: crate::rhi::RayCapabilities,
     pub(crate) request_ray_proxies: bool,
     pub(crate) ray_shadow_hints: Option<RayShadowHints>,
     pub(crate) cluster_shadow: Option<ClusterShadow>,

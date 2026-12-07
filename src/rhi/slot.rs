@@ -107,6 +107,9 @@ fn storage_kind(graph: &Graph, resource: Resource, storage: &Storage) -> Storage
             AccelerationShape::Instances { .. } => 1,
             AccelerationShape::TriangleClusters { .. } => 2,
             AccelerationShape::ClusterBottom { .. } => 3,
+            AccelerationShape::TriangleClusterTemplates { .. } => 4,
+            AccelerationShape::InstantiatedClusters { .. } => 5,
+            AccelerationShape::PartitionedInstances { .. } => 6,
         }),
     }
 }
@@ -220,6 +223,7 @@ fn compute_identities(graph: &Graph) -> Vec<ResourceIdentity> {
                 indices,
                 addresses,
                 output,
+                ..
             } => {
                 const OP_CLUSTERS: u64 = 0xC105_5006;
                 record(&mut roles, *records, false, OP_CLUSTERS, 0);
@@ -229,8 +233,41 @@ fn compute_identities(graph: &Graph) -> Vec<ResourceIdentity> {
                 record(&mut roles, *addresses, false, OP_CLUSTERS, 4);
                 record(&mut roles, *output, true, OP_CLUSTERS, 5);
             }
+            Op::InstantiateClusters {
+                records,
+                count,
+                vertices,
+                templates,
+                addresses,
+                output,
+                ..
+            } => {
+                const OP_INST_CLUSTERS: u64 = 0xC105_5010;
+                record(&mut roles, *records, false, OP_INST_CLUSTERS, 0);
+                record(&mut roles, *count, false, OP_INST_CLUSTERS, 1);
+                record(&mut roles, *vertices, false, OP_INST_CLUSTERS, 2);
+                record(&mut roles, *templates, false, OP_INST_CLUSTERS, 3);
+                record(&mut roles, *addresses, false, OP_INST_CLUSTERS, 4);
+                record(&mut roles, *output, true, OP_INST_CLUSTERS, 5);
+            }
+            Op::MoveClusters {
+                records,
+                count,
+                src,
+                addresses,
+                output,
+                ..
+            } => {
+                const OP_MOVE_CLUSTERS: u64 = 0xC105_5011;
+                record(&mut roles, *records, false, OP_MOVE_CLUSTERS, 0);
+                record(&mut roles, *count, false, OP_MOVE_CLUSTERS, 1);
+                record(&mut roles, *src, false, OP_MOVE_CLUSTERS, 2);
+                record(&mut roles, *addresses, false, OP_MOVE_CLUSTERS, 3);
+                record(&mut roles, *output, true, OP_MOVE_CLUSTERS, 4);
+            }
             Op::BuildClusterBottom {
                 record: rec,
+                count,
                 addresses,
                 clusters,
                 output,
@@ -240,6 +277,9 @@ fn compute_identities(graph: &Graph) -> Vec<ResourceIdentity> {
                 record(&mut roles, *addresses, false, OP_CLUSTER_BOTTOM, 1);
                 record(&mut roles, *clusters, false, OP_CLUSTER_BOTTOM, 2);
                 record(&mut roles, *output, true, OP_CLUSTER_BOTTOM, 3);
+                if let Some(c) = count {
+                    record(&mut roles, *c, false, OP_CLUSTER_BOTTOM, 4);
+                }
             }
             Op::BuildBlas { builds } => {
                 const OP_BLAS: u64 = 0xB1A5_5008;

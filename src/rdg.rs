@@ -510,6 +510,8 @@ impl Graph {
             Op::Draw { .. } => PassPhase::Raster,
             Op::Compute { .. } | Op::ComputeIndirect { .. } => PassPhase::Compute,
             Op::BuildClusters { .. }
+            | Op::InstantiateClusters { .. }
+            | Op::MoveClusters { .. }
             | Op::BuildClusterBottom { .. }
             | Op::BuildBlas { .. }
             | Op::BuildTlas { .. }
@@ -530,25 +532,32 @@ impl Graph {
 
     pub fn pass_in(&mut self, phase: PassPhase, name: &str, op: Op) -> usize {
         let i = self.passes.len();
-        if let Op::BuildClusterBottom {
-            output, clusters, ..
-        } = op
+        let cluster_dep = match op {
+            Op::BuildClusterBottom {
+                output, clusters, ..
+            } => Some((output, clusters)),
+            Op::InstantiateClusters {
+                output, templates, ..
+            } => Some((output, templates)),
+            _ => None,
+        };
+        if let Some((output, child)) = cluster_dep
             && let Some(meta) = self.resource_meta.get_mut(output.0)
         {
-            meta.cluster_child = Some(clusters);
+            meta.cluster_child = Some(child);
             if let Some(existing) = self
                 .index
                 .cluster_children
                 .iter_mut()
                 .find(|(k, _)| *k == output)
             {
-                existing.1 = clusters;
+                existing.1 = child;
             } else {
                 let pos = self
                     .index
                     .cluster_children
                     .partition_point(|(k, _)| *k < output);
-                self.index.cluster_children.insert(pos, (output, clusters));
+                self.index.cluster_children.insert(pos, (output, child));
             }
         }
         let queue = match &op {
@@ -559,6 +568,8 @@ impl Graph {
             | Op::ComputeIndirect { .. }
             | Op::Counters { .. }
             | Op::BuildClusters { .. }
+            | Op::InstantiateClusters { .. }
+            | Op::MoveClusters { .. }
             | Op::BuildClusterBottom { .. }
             | Op::BuildBlas { .. }
             | Op::BuildTlas { .. }

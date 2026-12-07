@@ -84,6 +84,7 @@ impl Drop for Gpu {
 
 pub(super) struct RayProperties {
     pub clusters: Option<vk::PhysicalDeviceClusterAccelerationStructurePropertiesNV>,
+    pub partitioned: Option<vk::PhysicalDevicePartitionedAccelerationStructurePropertiesNV>,
     pub pipeline: vk::PhysicalDeviceRayTracingPipelinePropertiesKHR,
     pub acceleration: vk::PhysicalDeviceAccelerationStructurePropertiesKHR,
 }
@@ -257,6 +258,12 @@ impl Gpu {
                 if has_as && supported(pipeline_ext) && supported(cluster_ext) {
                     query = query.push_next(&mut cluster_feature);
                 }
+                let mut partitioned_feature =
+                    vk::PhysicalDevicePartitionedAccelerationStructureFeaturesNV::default();
+                let partitioned_ext = vk::NV_PARTITIONED_ACCELERATION_STRUCTURE_EXTENSION.name;
+                if has_as && supported(partitioned_ext) {
+                    query = query.push_next(&mut partitioned_feature);
+                }
                 if has_as {
                     query = query.push_next(&mut acceleration);
                     if supported(pipeline_ext) {
@@ -276,6 +283,9 @@ impl Gpu {
                     clusters: has_as
                         && ray.ray_tracing_pipeline != 0
                         && cluster_feature.cluster_acceleration_structure != 0,
+                    partitioned_tlas: has_as
+                        && (ray.ray_tracing_pipeline != 0 || inline.ray_query != 0)
+                        && partitioned_feature.partitioned_acceleration_structure != 0,
                 };
                 if [
                     h.descriptor_heap,
@@ -456,8 +466,22 @@ impl Gpu {
                     } else {
                         None
                     };
+                    let partitioned = if ray_caps.partitioned_tlas {
+                        exts.push(partitioned_ext.as_ptr());
+                        let mut limits =
+                            vk::PhysicalDevicePartitionedAccelerationStructurePropertiesNV::default(
+                            );
+                        ins.get_physical_device_properties2(
+                            pd,
+                            &mut vk::PhysicalDeviceProperties2::builder().push_next(&mut limits),
+                        );
+                        Some(limits)
+                    } else {
+                        None
+                    };
                     let mut properties = RayProperties {
                         clusters,
+                        partitioned,
                         pipeline: Default::default(),
                         acceleration: Default::default(),
                     };
@@ -518,6 +542,10 @@ impl Gpu {
                 cluster_feature.next = std::ptr::null_mut();
                 if ray_caps.clusters {
                     create = create.push_next(&mut cluster_feature);
+                }
+                partitioned_feature.next = std::ptr::null_mut();
+                if ray_caps.partitioned_tlas {
+                    create = create.push_next(&mut partitioned_feature);
                 }
                 let dev = ins.create_device(pd, &create, None)?;
                 let memory = ins.get_physical_device_memory_properties(pd);

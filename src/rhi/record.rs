@@ -112,6 +112,11 @@ pub(super) fn scope(a: Access) -> (S, A, L) {
             A::INDIRECT_COMMAND_READ | A::SHADER_READ | A::ACCELERATION_STRUCTURE_READ_KHR,
             L::UNDEFINED,
         ),
+        ClusterBuildOutput => (
+            S::ACCELERATION_STRUCTURE_BUILD_KHR,
+            A::ACCELERATION_STRUCTURE_WRITE_KHR | A::SHADER_STORAGE_WRITE,
+            L::UNDEFINED,
+        ),
         AccelerationInput => (
             S::ACCELERATION_STRUCTURE_BUILD_KHR,
             A::SHADER_READ,
@@ -228,6 +233,7 @@ impl Recorder {
                 | Physical::Range(_)
                 | Physical::StaticBlas { .. }
                 | Physical::Acceleration(_)
+                | Physical::PartitionedTlas(_)
                 | Physical::Clusters(_)
                     if !src.is_empty() =>
                 {
@@ -385,10 +391,12 @@ impl Recorder {
             .collect::<Vec<_>>();
         data.extend(&p.push);
         if let Op::TraceRays { tlas, .. } | Op::RayQuery { tlas, .. } = pass.op {
-            let Physical::Acceleration(tlas) = &cx.res[tlas.0] else {
-                unreachable!()
+            let addr = match &cx.res[tlas.0] {
+                Physical::Acceleration(tlas) => tlas.address,
+                Physical::PartitionedTlas(ptlas) => ptlas.address,
+                _ => unreachable!(),
             };
-            data.extend(tlas.address.to_ne_bytes());
+            data.extend(addr.to_ne_bytes());
         }
         if !data.is_empty() {
             d.cmd_push_data_ext(
@@ -567,35 +575,98 @@ impl Recorder {
                 output,
                 ..
             }
-            | Op::BuildClusterBottom {
-                record: records,
+            | Op::InstantiateClusters {
+                records,
+                count,
                 addresses,
                 output,
-                clusters: count,
+                ..
             } => {
                 let Physical::Clusters(allocation) = &res[output.0] else {
                     unreachable!()
                 };
-                let key = pipes
+                if let Some((_, key)) = pipes
                     .iter()
                     .find(|((shader, _, _), _)| shader.supports_clusters())
-                    .context("missing cluster-capable RT pipeline")?
-                    .1;
-                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::RAY_TRACING_KHR, key.1);
-                let triangle_build = matches!(op, Op::BuildClusters { .. });
+                {
+                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::RAY_TRACING_KHR, key.1);
+                }
+                let Storage::Acceleration(active_shape) = plan.graph.resources[output.0].1 else {
+                    unreachable!()
+                };
+                let scratch_addr = as_scratch_addrs.get(&output.0).copied().unwrap_or(0);
                 allocation.record(
                     &gpu,
                     cmd,
-                    res[records.0].address(),
-                    if triangle_build {
-                        res[count.0].address()
-                    } else {
-                        0
+                    clusters::RecordArgs {
+                        active_shape,
+                        inputs: res[records.0].address(),
+                        count: res[count.0].address(),
+                        addresses: res[addresses.0].address(),
+                        scratch_address: scratch_addr,
                     },
-                    if triangle_build {
-                        res[addresses.0].address()
-                    } else {
-                        0
+                );
+            }
+            Op::MoveClusters {
+                records,
+                count,
+                addresses,
+                output,
+                ..
+            } => {
+                let Physical::Clusters(allocation) = &res[output.0] else {
+                    unreachable!()
+                };
+                if let Some((_, key)) = pipes
+                    .iter()
+                    .find(|((shader, _, _), _)| shader.supports_clusters())
+                {
+                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::RAY_TRACING_KHR, key.1);
+                }
+                let Storage::Acceleration(active_shape) = plan.graph.resources[output.0].1 else {
+                    unreachable!()
+                };
+                let scratch_addr = as_scratch_addrs.get(&output.0).copied().unwrap_or(0);
+                allocation.record_move(
+                    &gpu,
+                    cmd,
+                    clusters::RecordArgs {
+                        active_shape,
+                        inputs: res[records.0].address(),
+                        count: res[count.0].address(),
+                        addresses: res[addresses.0].address(),
+                        scratch_address: scratch_addr,
+                    },
+                );
+            }
+            Op::BuildClusterBottom {
+                record: records,
+                count,
+                output,
+                ..
+            } => {
+                let Physical::Clusters(allocation) = &res[output.0] else {
+                    unreachable!()
+                };
+                if let Some((_, key)) = pipes
+                    .iter()
+                    .find(|((shader, _, _), _)| shader.supports_clusters())
+                {
+                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::RAY_TRACING_KHR, key.1);
+                }
+                let Storage::Acceleration(active_shape) = plan.graph.resources[output.0].1 else {
+                    unreachable!()
+                };
+                let scratch_addr = as_scratch_addrs.get(&output.0).copied().unwrap_or(0);
+                allocation.record(
+                    &gpu,
+                    cmd,
+                    clusters::RecordArgs {
+                        active_shape,
+                        inputs: res[records.0].address(),
+                        count: count.map_or(0, |c| res[c.0].address()),
+                        addresses: 0,
+                        scratch_address: scratch_addr,
                     },
                 );
             }
@@ -629,21 +700,26 @@ impl Recorder {
                 }
             }
             Op::BuildTlas { output, .. } => {
-                let Physical::Acceleration(acceleration) = &res[output.0] else {
-                    unreachable!()
-                };
-                if acceleration.needs_build {
-                    let scratch_addr = as_scratch_addrs.get(&output.0).copied().unwrap_or(0);
-                    ray::Acceleration::record(
-                        &self.gpu,
-                        cmd,
-                        &[(
-                            acceleration.as_ref(),
-                            acceleration.instance_address(),
-                            0,
-                            scratch_addr,
-                        )],
-                    );
+                let scratch_addr = as_scratch_addrs.get(&output.0).copied().unwrap_or(0);
+                match &res[output.0] {
+                    Physical::Acceleration(acceleration) => {
+                        if acceleration.needs_build {
+                            ray::Acceleration::record(
+                                &self.gpu,
+                                cmd,
+                                &[(
+                                    acceleration.as_ref(),
+                                    acceleration.instance_address(),
+                                    0,
+                                    scratch_addr,
+                                )],
+                            );
+                        }
+                    }
+                    Physical::PartitionedTlas(ptlas) => {
+                        ptlas.record(&self.gpu, cmd, scratch_addr);
+                    }
+                    _ => unreachable!(),
                 }
             }
             Op::TraceRays {

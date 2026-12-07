@@ -477,6 +477,7 @@ mod tests {
             },
             acceleration: Default::default(),
             clusters: None,
+            partitioned: None,
         };
         let plain = Shader::RayTracing(&[], &[], &[]);
         let cluster = Shader::ClusterRays(&[], &[], &[], &[]);

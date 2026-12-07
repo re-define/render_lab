@@ -135,14 +135,19 @@ pub(super) fn receivers(
         .iter()
         .any(|surface| surface.shadow_proxy.is_some());
     let accel = accel_algorithm(backend);
-    let scene = accel.build_ray_scene(
-        g,
-        &RaySceneRequest {
-            hit_attributes: !separate && cfg.indirect(),
-            occlusion_only: separate,
-            rigid_bvh: packed(rigid.occlusion),
-        },
-    )?;
+    let combined_hardware = separate && cfg.indirect() && backend != Traversal::Software;
+    let scene = if combined_hardware {
+        RayScene::build_combined_masked(g, backend, packed(rigid.occlusion))?
+    } else {
+        accel.build_ray_scene(
+            g,
+            &RaySceneRequest {
+                hit_attributes: !separate && cfg.indirect(),
+                occlusion_only: separate,
+                rigid_bvh: packed(rigid.occlusion),
+            },
+        )?
+    };
     let config = Uniform {
         reprojection: [jitter[0], jitter[1], 1.2, 0.],
         options: [
@@ -301,7 +306,7 @@ pub(super) fn receivers(
         authored.then_some(s.scene.lights.signature),
     )
         .hash(&mut gi_key);
-    let material_hits = (cfg.indirect() && separate)
+    let material_hits = (cfg.indirect() && separate && !combined_hardware)
         .then(|| {
             accel.build_material_hits(
                 g,

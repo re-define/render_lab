@@ -17,6 +17,7 @@ mod pipeline;
 mod pipeline_cache;
 mod prepare;
 mod present;
+mod ptlas;
 mod purposes;
 mod queues;
 mod ray;
@@ -74,6 +75,7 @@ enum Physical {
     Range(Arc<stream_pool::BufferRange>),
     Image(Image, ImageDesc),
     Acceleration(Box<ray::Acceleration>),
+    PartitionedTlas(Box<ptlas::PartitionedTlas>),
     StaticBlas {
         blas: Arc<ray::StaticBlas>,
         scratch: Option<Buffer>,
@@ -129,6 +131,7 @@ pub struct RayCapabilities {
     pub pipeline: bool,
     pub inline: bool,
     pub clusters: bool,
+    pub partitioned_tlas: bool,
 }
 
 struct HistoryEntry {
@@ -693,12 +696,16 @@ impl Backend {
                                 ..
                             }
                     ) || matches!(resource, Physical::Acceleration(acceleration) if acceleration.needs_build && !acceleration.update)
+                        || matches!(resource, Physical::PartitionedTlas(ptlas) if ptlas.needs_build && !ptlas.is_update())
                 })
                 .count(),
             acceleration_updates: slot
                 .resources
                 .iter()
-                .filter(|r| matches!(r, Physical::Acceleration(a) if a.needs_build && a.update))
+                .filter(|r| {
+                    matches!(r, Physical::Acceleration(a) if a.needs_build && a.update)
+                        || matches!(r, Physical::PartitionedTlas(p) if p.needs_build && p.is_update())
+                })
                 .count(),
             ..Default::default()
         };

@@ -712,6 +712,17 @@ fn main() {
             "lighting/accel/ray_indices.slang",
             "compute",
         ),
+        variant(
+            "skinned_templates.comp",
+            "lighting/accel/skinned_clusters.slang",
+            "compute",
+            &["-DBUILD_TEMPLATES"],
+        ),
+        target(
+            "skinned_instantiate.comp",
+            "lighting/accel/skinned_clusters.slang",
+            "compute",
+        ),
         target(
             "ray_inspect.comp",
             "lighting/accel/ray_inspect.slang",

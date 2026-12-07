@@ -230,6 +230,11 @@ pub(super) fn publish(
             count,
             vertices,
             triangles,
+            options: crate::rdg::ClusterBuildOptions {
+                position_truncate_bits: 8,
+                implicit: false,
+                fast_build: false,
+            },
         }),
     );
     let versions = accel::buffer(g, "CLAS cache versions", count as usize * 32);
@@ -349,16 +354,18 @@ pub(super) fn publish(
             indices: faces,
             addresses: destinations,
             output: clusters,
+            implicit: false,
         },
     );
     let blas = g.resource(
         "Forest cluster BLAS",
-        Storage::Acceleration(AccelerationShape::ClusterBottom { count }),
+        Storage::Acceleration(AccelerationShape::cluster_bottom(count, false)),
     );
     g.pass(
         "Build forest cluster BLAS",
         Op::BuildClusterBottom {
             record: bottom_record,
+            count: None,
             addresses,
             clusters,
             output: blas,

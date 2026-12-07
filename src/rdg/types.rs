@@ -40,6 +40,17 @@ pub enum Storage {
     Acceleration(AccelerationShape),
 }
 
+/// Hardware build options for `VK_NV_cluster_acceleration_structure` allocations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ClusterBuildOptions {
+    /// Mantissa bits truncated from vertex positions (0 = full f32 precision).
+    pub position_truncate_bits: u8,
+    /// Use driver-managed `IMPLICIT_DESTINATIONS` instead of fixed-stride `EXPLICIT_DESTINATIONS`.
+    pub implicit: bool,
+    /// Prefer `PREFER_FAST_BUILD` (dynamic per-frame rebuilds) over `PREFER_FAST_TRACE`.
+    pub fast_build: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AccelerationShape {
     Triangles {
@@ -49,23 +60,105 @@ pub enum AccelerationShape {
     Instances {
         count: u32,
     },
+    PartitionedInstances {
+        count: u32,
+        partitions: u32,
+        max_per_partition: u32,
+        max_global: u32,
+    },
     TriangleClusters {
         count: u32,
         vertices: u32,
         triangles: u32,
+        options: ClusterBuildOptions,
+    },
+    TriangleClusterTemplates {
+        count: u32,
+        vertices: u32,
+        triangles: u32,
+        position_truncate_bits: u8,
+        implicit: bool,
+    },
+    InstantiatedClusters {
+        count: u32,
+        vertices: u32,
+        triangles: u32,
+        options: ClusterBuildOptions,
     },
     ClusterBottom {
         count: u32,
+        bottom_count: u32,
+        max_per_bottom: u32,
+        fast_build: bool,
     },
 }
 
 impl AccelerationShape {
+    pub const fn triangle_clusters(count: u32, vertices: u32, triangles: u32) -> Self {
+        Self::TriangleClusters {
+            count,
+            vertices,
+            triangles,
+            options: ClusterBuildOptions {
+                position_truncate_bits: 0,
+                implicit: false,
+                fast_build: false,
+            },
+        }
+    }
+
+    pub const fn cluster_bottom(count: u32, fast_build: bool) -> Self {
+        Self::ClusterBottom {
+            count,
+            bottom_count: 1,
+            max_per_bottom: count,
+            fast_build,
+        }
+    }
+
+    pub const fn multi_cluster_bottom(
+        total_clusters: u32,
+        bottom_count: u32,
+        max_per_bottom: u32,
+        fast_build: bool,
+    ) -> Self {
+        Self::ClusterBottom {
+            count: total_clusters,
+            bottom_count,
+            max_per_bottom,
+            fast_build,
+        }
+    }
+
+    pub const fn is_cluster(self) -> bool {
+        matches!(
+            self,
+            Self::TriangleClusters { .. }
+                | Self::TriangleClusterTemplates { .. }
+                | Self::InstantiatedClusters { .. }
+                | Self::ClusterBottom { .. }
+        )
+    }
+
+    pub const fn is_implicit(self) -> bool {
+        match self {
+            Self::TriangleClusters { options, .. } | Self::InstantiatedClusters { options, .. } => {
+                options.implicit
+            }
+            Self::TriangleClusterTemplates { implicit, .. } => implicit,
+            _ => false,
+        }
+    }
+
     pub(crate) fn count(self) -> u32 {
         match self {
             Self::TriangleClusters { count, .. }
-            | Self::ClusterBottom { count }
+            | Self::TriangleClusterTemplates { count, .. }
+            | Self::InstantiatedClusters { count, .. }
+            | Self::ClusterBottom { count, .. }
             | Self::Triangles { count, .. }
-            | Self::Instances { count } => count,
+            | Self::Instances { count }
+            | Self::PartitionedInstances { count, .. } => count,
         }
     }
 }
@@ -73,8 +166,29 @@ impl AccelerationShape {
 #[derive(Clone, Copy, Debug)]
 pub struct RayInstance {
     pub blas: Resource,
+    /// Index within a multi-bottom `ClusterBottom` allocation (0 for single BLAS/CBLAS).
+    pub blas_index: u32,
     pub transform: [f32; 12],
     pub first_triangle: u32,
+    /// 8-bit visibility mask for `TraceRay`/`RayQuery` instance culling.
+    pub mask: u8,
+    /// Partition index for `VK_NV_partitioned_acceleration_structure` (`u32::MAX` = global dynamic partition).
+    pub partition: u32,
+}
+
+impl RayInstance {
+    pub const GLOBAL_PARTITION: u32 = u32::MAX;
+
+    pub const fn new(blas: Resource, transform: [f32; 12], first_triangle: u32) -> Self {
+        Self {
+            blas,
+            blas_index: 0,
+            transform,
+            first_triangle,
+            mask: 0xff,
+            partition: 0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -218,6 +332,8 @@ pub enum Access {
     HostRead,
     AccelerationInput,
     ClusterBuildInput,
+    /// Destination address table written by an implicit/move cluster acceleration build.
+    ClusterBuildOutput,
     AccelerationRead,
     AccelerationWrite,
     RayAcceleration,
@@ -242,6 +358,7 @@ impl Access {
                 | Self::DepthClear
                 | Self::DepthLoad
                 | Self::CopyDst
+                | Self::ClusterBuildOutput
                 | Self::AccelerationWrite
                 | Self::RayWrite
                 | Self::RayReadWrite
@@ -258,6 +375,7 @@ impl Access {
                 | Self::ColorClear
                 | Self::DepthClear
                 | Self::CopyDst
+                | Self::ClusterBuildOutput
                 | Self::AccelerationWrite
                 | Self::RayWrite
         )
@@ -444,9 +562,28 @@ pub enum Op {
         indices: Resource,
         addresses: Resource,
         output: Resource,
+        implicit: bool,
+    },
+    InstantiateClusters {
+        records: Resource,
+        count: Resource,
+        vertices: Resource,
+        templates: Resource,
+        addresses: Resource,
+        output: Resource,
+        implicit: bool,
+    },
+    MoveClusters {
+        records: Resource,
+        count: Resource,
+        src: Resource,
+        addresses: Resource,
+        output: Resource,
+        implicit: bool,
     },
     BuildClusterBottom {
         record: Resource,
+        count: Option<Resource>,
         addresses: Resource,
         clusters: Resource,
         output: Resource,
@@ -508,6 +645,8 @@ impl Op {
             Self::WritePixels { .. } => "WritePixels",
             Self::Dlss(_) => "DLSS",
             Self::BuildClusters { .. } => "BuildCLAS",
+            Self::InstantiateClusters { .. } => "InstCLAS",
+            Self::MoveClusters { .. } => "MoveCLAS",
             Self::BuildClusterBottom { .. } => "BuildCBLAS",
             Self::BuildBlas { .. } => "BuildBLAS",
             Self::BuildTlas { .. } => "BuildTLAS",
@@ -595,25 +734,83 @@ impl Op {
                 indices,
                 addresses,
                 output,
+                implicit,
             } => out.extend([
                 (records, Access::ClusterBuildInput),
                 (count, Access::ClusterBuildInput),
                 (vertices, Access::AccelerationInput),
                 (indices, Access::AccelerationInput),
-                (addresses, Access::ClusterBuildInput),
+                (
+                    addresses,
+                    if implicit {
+                        Access::ClusterBuildOutput
+                    } else {
+                        Access::ClusterBuildInput
+                    },
+                ),
+                (output, Access::AccelerationWrite),
+            ]),
+            Self::InstantiateClusters {
+                records,
+                count,
+                vertices,
+                templates,
+                addresses,
+                output,
+                implicit,
+            } => out.extend([
+                (records, Access::ClusterBuildInput),
+                (count, Access::ClusterBuildInput),
+                (vertices, Access::AccelerationInput),
+                (templates, Access::AccelerationRead),
+                (
+                    addresses,
+                    if implicit {
+                        Access::ClusterBuildOutput
+                    } else {
+                        Access::ClusterBuildInput
+                    },
+                ),
+                (output, Access::AccelerationWrite),
+            ]),
+            Self::MoveClusters {
+                records,
+                count,
+                src,
+                addresses,
+                output,
+                implicit,
+            } => out.extend([
+                (records, Access::ClusterBuildInput),
+                (count, Access::ClusterBuildInput),
+                (src, Access::AccelerationRead),
+                (
+                    addresses,
+                    if implicit {
+                        Access::ClusterBuildOutput
+                    } else {
+                        Access::ClusterBuildInput
+                    },
+                ),
                 (output, Access::AccelerationWrite),
             ]),
             Self::BuildClusterBottom {
                 record,
+                count,
                 addresses,
                 clusters,
                 output,
-            } => out.extend([
-                (record, Access::ClusterBuildInput),
-                (addresses, Access::ClusterBuildInput),
-                (clusters, Access::AccelerationRead),
-                (output, Access::AccelerationWrite),
-            ]),
+            } => {
+                out.extend([
+                    (record, Access::ClusterBuildInput),
+                    (addresses, Access::ClusterBuildInput),
+                    (clusters, Access::AccelerationRead),
+                    (output, Access::AccelerationWrite),
+                ]);
+                if let Some(count) = count {
+                    out.push((count, Access::ClusterBuildInput));
+                }
+            }
             Self::BuildBlas { ref builds } => {
                 let mut inputs = BTreeSet::new();
                 for b in builds {

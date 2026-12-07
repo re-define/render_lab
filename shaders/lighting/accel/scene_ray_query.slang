@@ -28,7 +28,7 @@ inline bool rayOccluded(float3 origin, float3 direction, float limit) {
     ray.TMin = 0.0001;
     ray.Direction = direction;
     ray.TMax = limit;
-    q.TraceRayInline(loadSceneTlas(packU64(rayScene.tlas)), RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 255u, ray);
+    q.TraceRayInline(loadSceneTlas(packU64(rayScene.tlas)), RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 2u, ray);
     while (q.Proceed()) {}
     return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
 }
@@ -42,7 +42,7 @@ inline bool rayClosest(float3 origin, float3 direction, float limit, out SceneRa
     ray.TMin = 0.0001;
     ray.Direction = direction;
     ray.TMax = limit;
-    q.TraceRayInline(loadSceneTlas(packU64(rayScene.tlas)), RAY_FLAG_NONE, 255u, ray);
+    q.TraceRayInline(loadSceneTlas(packU64(rayScene.tlas)), RAY_FLAG_NONE, 1u, ray);
     while (q.Proceed()) {}
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT) {
         hit = (SceneRayHit)0;
@@ -89,7 +89,7 @@ inline bool rayClosest(float3 origin, float3 direction, float limit, out SceneRa
     ray.TMin = 0.0001;
     ray.Direction = direction;
     ray.TMax = limit;
-    TraceRay(loadSceneTlas(packU64(rayScene.tlas)), RAY_FLAG_NONE, 255u, 0u, 0u, 0u, ray, rayResult);
+    TraceRay(loadSceneTlas(packU64(rayScene.tlas)), RAY_FLAG_NONE, 1u, 0u, 0u, 0u, ray, rayResult);
     if (rayResult.material == 0xffffffffu) {
         hit = (SceneRayHit)0;
         return false;
@@ -109,7 +109,7 @@ inline bool rayOccluded(float3 origin, float3 direction, float limit) {
     TraceRay(
         loadSceneTlas(packU64(rayScene.tlas)),
         RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER,
-        255u, 0u, 0u, 0u, ray, rayResult
+        2u, 0u, 0u, 0u, ray, rayResult
     );
     return rayResult.material == 0u;
 }
@@ -124,7 +124,7 @@ inline bool rayOccluded(float3 origin, float3 direction, float limit) {
     TraceRay(
         loadSceneTlas(packU64(rayScene.tlas)),
         RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER,
-        255u, 0u, 0u, 0u, ray, shadowStatus
+        2u, 0u, 0u, 0u, ray, shadowStatus
     );
     return shadowStatus == 0u;
 }

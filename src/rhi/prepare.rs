@@ -227,12 +227,41 @@ fn resource_requirements<'a>(
                     requirements[r.0].ray_input = true;
                 }
             }
+            Op::InstantiateClusters {
+                records,
+                count,
+                vertices,
+                addresses,
+                ..
+            } => {
+                needs_acceleration = true;
+                for r in [records, count, vertices, addresses] {
+                    requirements[r.0].ray_input = true;
+                }
+            }
+            Op::MoveClusters {
+                records,
+                count,
+                addresses,
+                ..
+            } => {
+                needs_acceleration = true;
+                for r in [records, count, addresses] {
+                    requirements[r.0].ray_input = true;
+                }
+            }
             Op::BuildClusterBottom {
-                record, addresses, ..
+                record,
+                count,
+                addresses,
+                ..
             } => {
                 needs_acceleration = true;
                 for r in [record, addresses] {
                     requirements[r.0].ray_input = true;
+                }
+                if let Some(c) = count {
+                    requirements[c.0].ray_input = true;
                 }
             }
             Op::HostRead(r) | Op::Counters { buffer: r, .. } => requirements[r.0].host_read = true,
@@ -386,7 +415,78 @@ impl PhysicalRequest<'_> {
                     && b.prefer_host_cached == self.host_cached()
                     && b.usage == self.usage
             }
-            (Physical::Clusters(c), Storage::Acceleration(shape)) => c.shape == *shape,
+            (Physical::Clusters(c), Storage::Acceleration(shape)) => {
+                let fits =
+                    |alloc: u32, req: u32| alloc >= req && alloc <= req.saturating_mul(2).max(64);
+                match (c.shape, *shape) {
+                    (
+                        AccelerationShape::TriangleClusterTemplates {
+                            count: ac,
+                            vertices: av,
+                            triangles: at,
+                            position_truncate_bits: ap,
+                            implicit: true,
+                        },
+                        AccelerationShape::TriangleClusterTemplates {
+                            count: rc,
+                            vertices: rv,
+                            triangles: rt,
+                            position_truncate_bits: rp,
+                            implicit: true,
+                        },
+                    ) => ap == rp && fits(ac, rc) && fits(av, rv) && fits(at, rt),
+                    (
+                        AccelerationShape::InstantiatedClusters {
+                            count: ac,
+                            vertices: av,
+                            triangles: at,
+                            options: ao,
+                        },
+                        AccelerationShape::InstantiatedClusters {
+                            count: rc,
+                            vertices: rv,
+                            triangles: rt,
+                            options: ro,
+                        },
+                    ) if ao.implicit && ao == ro => fits(ac, rc) && fits(av, rv) && fits(at, rt),
+                    (
+                        AccelerationShape::ClusterBottom {
+                            count: ac,
+                            bottom_count: ab,
+                            max_per_bottom: am,
+                            fast_build: af,
+                        },
+                        AccelerationShape::ClusterBottom {
+                            count: rc,
+                            bottom_count: rb,
+                            max_per_bottom: rm,
+                            fast_build: rf,
+                        },
+                    ) if rb > 1 => af == rf && am == rm && fits(ac, rc) && fits(ab, rb),
+                    _ => c.shape == *shape,
+                }
+            }
+            (Physical::PartitionedTlas(p), Storage::Acceleration(shape)) => {
+                let fits =
+                    |alloc: u32, req: u32| alloc >= req && alloc <= req.saturating_mul(2).max(64);
+                match (p.shape, *shape) {
+                    (
+                        AccelerationShape::PartitionedInstances {
+                            count: ac,
+                            partitions: ap,
+                            max_per_partition: amp,
+                            max_global: ag,
+                        },
+                        AccelerationShape::PartitionedInstances {
+                            count: rc,
+                            partitions: rp,
+                            max_per_partition: rmp,
+                            max_global: rg,
+                        },
+                    ) => ap == rp && fits(ac, rc) && fits(amp, rmp) && fits(ag, rg),
+                    _ => p.shape == *shape,
+                }
+            }
             (Physical::Acceleration(a), Storage::Acceleration(shape)) => a.shape == *shape,
             (Physical::Image(image, desc), storage) => {
                 let arena_ok = match (&image.arena, self.alias) {
@@ -440,10 +540,12 @@ impl PhysicalRequest<'_> {
                 };
                 Physical::Image(img, desc)
             }
-            Storage::Acceleration(
-                shape @ (AccelerationShape::TriangleClusters { .. }
-                | AccelerationShape::ClusterBottom { .. }),
-            ) => Physical::Clusters(Box::new(clusters::Allocation::new(g, *shape, tag)?)),
+            Storage::Acceleration(shape) if shape.is_cluster() => {
+                Physical::Clusters(Box::new(clusters::Allocation::new(g, *shape, tag)?))
+            }
+            Storage::Acceleration(shape @ AccelerationShape::PartitionedInstances { .. }) => {
+                Physical::PartitionedTlas(Box::new(ptlas::PartitionedTlas::new(g, *shape, tag)?))
+            }
             Storage::Acceleration(shape) => {
                 Physical::Acceleration(Box::new(ray::Acceleration::new(g, *shape, tag)?))
             }
@@ -1051,38 +1153,88 @@ impl Backend {
                         }
                     }
                 }
+                Op::BuildClusters { output, .. }
+                | Op::InstantiateClusters { output, .. }
+                | Op::MoveClusters { output, .. }
+                | Op::BuildClusterBottom { output, .. } => {
+                    if let Physical::Clusters(alloc) = &slot.resources[output.0] {
+                        let align = alloc.scratch_alignment.max(1);
+                        max_align = max_align.max(align);
+                        let off = blas_scratch_cursor.next_multiple_of(align);
+                        blas_offsets.push((output.0, off));
+                        blas_scratch_cursor = off + alloc.scratch_size;
+                    }
+                }
                 Op::BuildTlas {
                     ref instances,
                     output,
                 } => {
-                    let mut rebuild = false;
-                    let mut records = Vec::with_capacity(instances.len());
-                    for instance in instances {
-                        let (address, changed) = match &slot.resources[instance.blas.0] {
-                            Physical::Acceleration(blas) => (blas.address, blas.needs_build),
-                            Physical::StaticBlas { blas, scratch } => {
-                                (blas.acceleration.address, scratch.is_some())
-                            }
-                            Physical::Clusters(blas) => (blas.address, true),
-                            _ => unreachable!(),
+                    let is_ptlas = matches!(slot.resources[output.0], Physical::PartitionedTlas(_));
+                    if is_ptlas {
+                        let mut ptlas_instances = Vec::with_capacity(instances.len());
+                        let mut changed_flags = Vec::with_capacity(instances.len());
+                        for instance in instances {
+                            let (address, changed) = match &slot.resources[instance.blas.0] {
+                                Physical::Acceleration(blas) => (blas.address, blas.needs_build),
+                                Physical::StaticBlas { blas, scratch } => {
+                                    (blas.acceleration.address, scratch.is_some())
+                                }
+                                Physical::Clusters(blas) => {
+                                    (blas.bottom_address(instance.blas_index), true)
+                                }
+                                _ => unreachable!(),
+                            };
+                            ptlas_instances.push(ptlas::PTLASInstance {
+                                transform: instance.transform,
+                                instance_id: instance.first_triangle,
+                                mask: instance.mask,
+                                partition: instance.partition,
+                                blas_address: address,
+                            });
+                            changed_flags.push(changed);
+                        }
+                        let Physical::PartitionedTlas(ptlas) = &mut slot.resources[output.0] else {
+                            unreachable!()
                         };
-                        let mut record = [0u32; 16];
-                        record[..12].copy_from_slice(&instance.transform.map(f32::to_bits));
-                        record[12] = 0xff00_0000 | instance.first_triangle;
-                        record[14] = address as u32;
-                        record[15] = (address >> 32) as u32;
-                        records.push(record);
-                        rebuild |= changed;
-                    }
-                    let Physical::Acceleration(tlas) = &mut slot.resources[output.0] else {
-                        unreachable!()
-                    };
-                    tlas.prepare_tlas(records, rebuild)?;
-                    if tlas.needs_build {
-                        let align = tlas.scratch_alignment.max(1);
-                        max_align = max_align.max(align);
-                        tlas_scratch_peak = tlas_scratch_peak.max(tlas.scratch_size);
-                        tlas_targets.push(output.0);
+                        ptlas.prepare(ptlas_instances, &changed_flags)?;
+                        if ptlas.needs_build {
+                            let align = ptlas.scratch_alignment.max(1);
+                            max_align = max_align.max(align);
+                            tlas_scratch_peak = tlas_scratch_peak.max(ptlas.scratch_size);
+                            tlas_targets.push(output.0);
+                        }
+                    } else {
+                        let mut rebuild = false;
+                        let mut records = Vec::with_capacity(instances.len());
+                        for instance in instances {
+                            let (address, changed) = match &slot.resources[instance.blas.0] {
+                                Physical::Acceleration(blas) => (blas.address, blas.needs_build),
+                                Physical::StaticBlas { blas, scratch } => {
+                                    (blas.acceleration.address, scratch.is_some())
+                                }
+                                Physical::Clusters(blas) => {
+                                    (blas.bottom_address(instance.blas_index), true)
+                                }
+                                _ => unreachable!(),
+                            };
+                            let mut record = [0u32; 16];
+                            record[..12].copy_from_slice(&instance.transform.map(f32::to_bits));
+                            record[12] = (u32::from(instance.mask) << 24) | instance.first_triangle;
+                            record[14] = address as u32;
+                            record[15] = (address >> 32) as u32;
+                            records.push(record);
+                            rebuild |= changed;
+                        }
+                        let Physical::Acceleration(tlas) = &mut slot.resources[output.0] else {
+                            unreachable!()
+                        };
+                        tlas.prepare_tlas(records, rebuild)?;
+                        if tlas.needs_build {
+                            let align = tlas.scratch_alignment.max(1);
+                            max_align = max_align.max(align);
+                            tlas_scratch_peak = tlas_scratch_peak.max(tlas.scratch_size);
+                            tlas_targets.push(output.0);
+                        }
                     }
                 }
                 _ => (),

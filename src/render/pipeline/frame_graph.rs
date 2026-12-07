@@ -59,6 +59,7 @@ impl FrameGraph {
     /// Create a scene graph and prepare the geometry deformations carried by its snapshot.
     pub fn for_scene(s: &super::Snapshot) -> Result<Self> {
         let mut g = Self::new(s.extent);
+        g.accel.ray_caps = s.ray_caps;
         for prepare in s.scene.components.deformers.values() {
             prepare(&mut g, s)?;
         }

@@ -163,27 +163,101 @@ impl Graph {
                 addresses,
                 count,
                 output,
+                implicit,
             } => {
-                let Some(AccelerationShape::TriangleClusters {
+                let (n, nv, nt, rec_bytes, shape_implicit, is_template) = match acceleration(output)
+                {
+                    Some(AccelerationShape::TriangleClusters {
+                        count: n,
+                        vertices: nv,
+                        triangles: nt,
+                        options,
+                    }) => (n, nv, nt, 64u64, options.implicit, false),
+                    Some(AccelerationShape::TriangleClusterTemplates {
+                        count: n,
+                        vertices: nv,
+                        triangles: nt,
+                        implicit: imp,
+                        ..
+                    }) => (n, nv, nt, 72u64, imp, true),
+                    _ => anyhow::bail!("expected triangle CLAS or template storage"),
+                };
+                let min_v_bytes = if is_template { 4 } else { 12 * u64::from(nv) };
+                let min_i_bytes = if is_template {
+                    3 * u64::from(nt)
+                } else {
+                    4 * u64::from(nt)
+                };
+                ensure!(
+                    implicit == shape_implicit
+                        && n > 0
+                        && nv > 0
+                        && nt > 0
+                        && fits(records, rec_bytes * u64::from(n))
+                        && fits(count, 4)
+                        && fits(addresses, 8 * u64::from(n))
+                        && fits(vertices, min_v_bytes)
+                        && fits(indices, min_i_bytes)
+                        && !defined[output.0],
+                    "invalid CLAS build buffers"
+                );
+            }
+            Op::InstantiateClusters {
+                records,
+                count,
+                vertices,
+                templates,
+                addresses,
+                output,
+                implicit,
+            } => {
+                let Some(AccelerationShape::InstantiatedClusters {
                     count: n,
                     vertices: nv,
                     triangles: nt,
+                    options,
                 }) = acceleration(output)
                 else {
-                    anyhow::bail!("expected triangle CLAS storage")
+                    anyhow::bail!("expected instantiated CLAS storage")
                 };
-
                 ensure!(
-                    n > 0
+                    implicit == options.implicit
+                        && matches!(
+                            acceleration(templates),
+                            Some(AccelerationShape::TriangleClusterTemplates { .. })
+                        )
+                        && n > 0
                         && nv > 0
                         && nt > 0
-                        && fits(records, 64 * u64::from(n))
+                        && fits(records, 32 * u64::from(n))
                         && fits(count, 4)
                         && fits(addresses, 8 * u64::from(n))
                         && fits(vertices, 12 * u64::from(nv))
-                        && fits(indices, 4 * u64::from(nt))
                         && !defined[output.0],
-                    "invalid CLAS build buffers"
+                    "invalid CLAS instantiate buffers"
+                );
+            }
+            Op::MoveClusters {
+                records,
+                count,
+                src,
+                addresses,
+                output,
+                implicit,
+            } => {
+                let Some(shape) = acceleration(output) else {
+                    anyhow::bail!("expected cluster acceleration destination")
+                };
+                ensure!(
+                    shape.is_cluster()
+                        && implicit == shape.is_implicit()
+                        && acceleration(src).is_some_and(AccelerationShape::is_cluster)
+                        && shape.count() > 0
+                        && fits(records, 8 * u64::from(shape.count()))
+                        && fits(count, 4)
+                        && fits(addresses, 8 * u64::from(shape.count()))
+                        && !defined[output.0],
+                    "invalid CLAS move buffers"
                 );
             }
             Op::BuildClusterBottom {
@@ -191,13 +265,30 @@ impl Graph {
                 output,
                 addresses,
                 record,
+                count: bottom_count_buf,
             } => {
-                let Some(AccelerationShape::ClusterBottom { count }) = acceleration(output) else {
+                let Some(AccelerationShape::ClusterBottom {
+                    count,
+                    bottom_count,
+                    max_per_bottom,
+                    ..
+                }) = acceleration(output)
+                else {
                     anyhow::bail!("expected cluster BLAS")
                 };
+                let clusters_ok = match acceleration(clusters) {
+                    Some(
+                        AccelerationShape::TriangleClusters { count: n, .. }
+                        | AccelerationShape::InstantiatedClusters { count: n, .. },
+                    ) => n >= count,
+                    _ => false,
+                };
                 ensure!(
-                    matches!(acceleration(clusters),Some(AccelerationShape::TriangleClusters{count:n,..}) if n==count)
-                        && fits(record, 16)
+                    clusters_ok
+                        && bottom_count > 0
+                        && max_per_bottom > 0
+                        && fits(record, 16 * u64::from(bottom_count))
+                        && bottom_count_buf.is_none_or(|c| fits(c, 4))
                         && fits(addresses, 8 * u64::from(count))
                         && !defined[output.0],
                     "invalid cluster BLAS input"
@@ -233,22 +324,28 @@ impl Graph {
                 ref instances,
                 output,
             } => {
+                let expected = u32::try_from(instances.len())?;
+                let shape_ok = match acceleration(output) {
+                    Some(AccelerationShape::Instances { count }) => count == expected,
+                    Some(AccelerationShape::PartitionedInstances { count, .. }) => {
+                        count >= expected
+                    }
+                    _ => false,
+                };
                 ensure!(
-                    acceleration(output)
-                        == Some(AccelerationShape::Instances {
-                            count: instances.len().try_into()?
-                        })
-                        && !instances.is_empty(),
+                    shape_ok && !instances.is_empty(),
                     "invalid TLAS instance count"
                 );
                 ensure!(
-                    instances.iter().all(|i| matches!(
-                        acceleration(i.blas),
-                        Some(
-                            AccelerationShape::Triangles { .. }
-                                | AccelerationShape::ClusterBottom { .. }
-                        )
-                    ) && i.first_triangle <= 0xffffff),
+                    instances.iter().all(|i| match acceleration(i.blas) {
+                        Some(AccelerationShape::Triangles { .. }) => {
+                            i.blas_index == 0 && i.first_triangle <= 0xffffff
+                        }
+                        Some(AccelerationShape::ClusterBottom { bottom_count, .. }) => {
+                            i.blas_index < bottom_count && i.first_triangle <= 0xffffff
+                        }
+                        _ => false,
+                    }),
                     "invalid ray instance"
                 );
                 ensure!(
@@ -466,7 +563,7 @@ mod tests {
         let mut graph = Graph::new([1, 1]);
         let bottom = graph.resource(
             "cluster BLAS",
-            Storage::Acceleration(AccelerationShape::ClusterBottom { count: 1 }),
+            Storage::Acceleration(AccelerationShape::cluster_bottom(1, false)),
         );
         let tlas = graph.resource(
             "TLAS",

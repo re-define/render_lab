@@ -203,7 +203,10 @@ fn analytical_pass_ms(graph: &Graph, pass: &Pass) -> f64 {
             0.02 + g * weight
         }
         Op::ComputeIndirect { .. } => 0.08,
-        Op::BuildClusters { .. } | Op::BuildClusterBottom { .. } => 0.45,
+        Op::BuildClusters { .. }
+        | Op::InstantiateClusters { .. }
+        | Op::MoveClusters { .. }
+        | Op::BuildClusterBottom { .. } => 0.45,
         Op::BuildBlas { builds } => 0.15 + (builds.len() as f64) * 0.004,
         Op::BuildTlas { instances, .. } => 0.05 + (instances.len() as f64) * 0.002,
         Op::RayQuery { groups, .. } => {

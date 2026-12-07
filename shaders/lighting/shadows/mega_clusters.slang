@@ -84,9 +84,20 @@ inline uint2 addressFor(uint id) {
     return uint2(uint(addr), uint(addr >> 32ull));
 }
 
-inline void record(uint slot, uint id, uint triangles, uint vertices, uint face, uint vertex) {
+// Bit 31 of VkClusterAccelerationStructureGeometryIndexAndGeometryFlagsNV:
+// geometry_flags occupies bits [29..32], and VK_CLUSTER_ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT_NV = 4.
+static const uint CLUSTER_GEOM_OPAQUE = 0x80000000u;
+// Truncate bottom 8 mantissa bits of f32 vertex positions (bits [18..24]) to compress CLAS storage.
+static const uint CLUSTER_POS_TRUNCATE = 8u << 18u;
+
+inline void record(uint slot, uint id, uint triangles, uint vertices, uint face, uint vertex, bool opaque) {
     // VkClusterAccelerationStructureBuildTriangleClusterInfoNV, 64 bytes.
-    words[4u * slot] = uint4(id, 0u, triangles | (vertices << 9u) | 0x11000000u, 0u);
+    words[4u * slot] = uint4(
+        id,
+        0u,
+        triangles | (vertices << 9u) | CLUSTER_POS_TRUNCATE | 0x11000000u,
+        opaque ? CLUSTER_GEOM_OPAQUE : 0u
+    );
     words[4u * slot + 1u] = uint4(1u | (12u << 16u), 0u, advance(ptr[1], 4u * face));
     words[4u * slot + 2u] = uint4(advance(ptr[0], 12u * vertex), 0u, 0u);
     words[4u * slot + 3u] = uint4(0u, 0u, 0u, 0u);
@@ -109,7 +120,7 @@ void main(
     points[1] = 0.0;
     points[2] = 0.0;
     faces[0] = 0u;
-    record(0u, 0u, 1u, 1u, 0u, 0u);
+    record(0u, 0u, 1u, 1u, 0u, 0u, false);
     selected[0] = addressFor(0u);
     metadata[0] = uint4(0xffff0000u, 0u, 0u, 0u);
     counters[0] = activeCount + 1u;
@@ -149,7 +160,6 @@ void main(
         ownerKey = 0x80000000u | (mix32(h0 ^ h1 ^ h2) & 0x7fffffffu);
     }
     uint uniqueTag = max(1u, mix32(ownerKey ^ mix32(job.y + 1u) ^ (range.w * 0x9e3779b9u)));
-    uint pageKey = job.y | (((obj.tex.w & WIND_DEFORM) != 0u) ? 0x80000000u : 0u);
     CacheData cache = cacheBuf[0];
     uint id = 0u;
     bool cacheSlotHit = false;
@@ -166,7 +176,7 @@ void main(
                 InterlockedAdd(stamps[cand].epochW, 0u, ew);
                 if (ew == ownerKey) {
                     InterlockedAdd(stamps[cand].epochY, 0u, ey);
-                    if ((ey & 0x7fffffffu) == job.y) {
+                    if ((ey & 0x3fffffffu) == job.y) {
                         uint prev;
                         InterlockedAdd(stamps[cand].epochZ, 0u, prev);
                         if (prev != cache.frameToken) {
@@ -219,11 +229,10 @@ void main(
                 id = OVERFLOW_BASE + over;
                 InterlockedExchange(stamps[id].epochZ, cache.frameToken, dummy);
             } else {
-                // Admission bounds all referenced pages, including cold builds. Partition
-                // the fallback scan by thread index so concurrent misses spread across L2.
+                // Bounded quadratic/strided fallback probe to avoid 131K-iteration atomic stalls.
                 uint start = (uniqueTag + i * 257u) & POOL_MASK;
-                for (uint j = 0u; j <= POOL_MASK; ++j) {
-                    uint cand = 1u + ((start + j) & POOL_MASK);
+                for (uint j = 0u; j < 32u; ++j) {
+                    uint cand = 1u + ((start + j * 131u) & POOL_MASK);
                     uint prev;
                     InterlockedAdd(stamps[cand].epochZ, 0u, prev);
                     if (prev != cache.frameToken) {
@@ -245,21 +254,33 @@ void main(
     }
     View view = cameraBuf[0];
     uint2 transition = forceCoverage ? uint2(0xffff0000u, obj.routing.y) : clusterFade(asset, obj, cluster, view);
+    bool opaqueCluster = (transition.x == 0xffff0000u);
     metadata[id] = uint4(transition, job.y, obj.mr.w);
     selected[i + 1u] = addressFor(id);
     InterlockedAdd(counters[1], span.y, dummy);
     InterlockedAdd(counters[2], span.w, dummy);
     if (outsideFrustum(mul(view.vp, obj.model), cluster.sphere)) InterlockedAdd(counters[3], 1u, dummy);
-    if (transition.x != 0xffff0000u) InterlockedAdd(counters[4], 1u, dummy);
+    if (!opaqueCluster) InterlockedAdd(counters[4], 1u, dummy);
     if (voxel) InterlockedAdd(counters[5], 1u, dummy);
     float wind = 0.0;
     uint windPhase = 0u;
     if ((obj.tex.w & WIND_DEFORM) != 0u) {
-        wind = plantWindWeight(obj, assetTree(asset)[0].geometry, view);
-        if (wind > 0.0) {
-            windPhase = asuint(view.settings.z);
+        float3 worldCenter = mul(obj.model, float4(cluster.sphere.xyz, 1.0)).xyz;
+        float camDist = length(worldCenter - view.eyeFocal.xyz);
+        float rawWind = plantWindWeight(obj, assetTree(asset)[0].geometry, view);
+        if (rawWind >= 0.08 && camDist < 75.0) {
+            // Distance-tiered + instance-staggered refresh avoids rebuilding every cluster each frame.
+            float hz = (camDist < 32.0) ? 10.0 : 4.0;
+            float phaseOffset = float(mix32(ownerKey) & 1023u) * (1.0 / 1024.0);
+            wind = floor(rawWind * 16.0 + 0.5) * (1.0 / 16.0);
+            windPhase = 1u + uint(floor(max(0.0, view.settings.z * hz + phaseOffset)));
+        } else {
+            obj.tex.w &= ~WIND_DEFORM;
         }
     }
+    uint pageKey = (job.y & 0x3fffffffu)
+        | (opaqueCluster ? 0x40000000u : 0u)
+        | (((obj.tex.w & WIND_DEFORM) != 0u) ? 0x80000000u : 0u);
     uint4 version = uint4(transform, asuint(wind), (obj.tex.w & SKELETAL_POSE) != 0u ? cache.frameToken : windPhase);
     uint4 oldGeometry = stamps[id].geometry;
     uint oldPageKey;
@@ -270,7 +291,7 @@ void main(
         InterlockedAdd(stamps[id].epochX, 0u, ex);
         if (ex == cache.generation) {
             InterlockedAdd(stamps[id].epochW, 0u, ew);
-            valid = (ew == ownerKey) && ((oldPageKey & 0x7fffffffu) == job.y);
+            valid = (ew == ownerKey) && ((oldPageKey & 0x3fffffffu) == job.y);
         }
     }
     if (valid && all(version == oldGeometry) && oldPageKey == pageKey) {
@@ -292,7 +313,7 @@ void main(
     InterlockedExchange(stamps[id].epochX, cache.generation, dummy);
     uint dstRecord;
     InterlockedAdd(changes[0], 1u, dstRecord);
-    record(dstRecord, id, span.w, span.y, f, v);
+    record(dstRecord, id, span.w, span.y, f, v, opaqueCluster);
     for (uint j = 0u; j < span.y; ++j) {
         float3 pWorld = (obj.tex.w & WEIGHTED_VERTICES) != 0u
             ? clusterWeightedPosition(asset, obj, cluster, j).xyz

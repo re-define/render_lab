@@ -1147,11 +1147,13 @@ impl Technique for ClusterLod {
                     let front = Forward::default();
                     let slots = &s.scene.routes.ordinary;
                     g.geometry.instance_visits += slots.len();
-                    let mut draws = crate::render::OrdinaryDrawList::default();
-                    for surface in front.prepare_surfaces(
+                    let mut prepared = front.prepare_surfaces(
                         s,
                         slots.iter().map(|&i| &s.scene.instances[i]).collect(),
-                    )? {
+                    )?;
+                    crate::render::geometry::reserve_skinned_batches(g, s, &mut prepared)?;
+                    let mut draws = crate::render::OrdinaryDrawList::default();
+                    for surface in prepared {
                         let material = t.materials.material(s, surface.instance, Mat4::IDENTITY)?;
                         surface.draw(g, t, s, material, &mut draws)?;
                     }

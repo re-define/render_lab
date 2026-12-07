@@ -48,7 +48,11 @@ impl RenderAlgorithm for HardwareRayPipelineAccel {
         }
     }
     fn prewarm_shaders(&self, shaders: &mut Vec<Shader>) {
-        shaders.push(Shader::Compute(spirv!("ray_indices.comp")));
+        shaders.extend([
+            Shader::Compute(spirv!("ray_indices.comp")),
+            Shader::Compute(spirv!("skinned_templates.comp")),
+            Shader::Compute(spirv!("skinned_instantiate.comp")),
+        ]);
     }
 }
 
@@ -83,7 +87,11 @@ impl RenderAlgorithm for InlineRayQueryAccel {
         }
     }
     fn prewarm_shaders(&self, shaders: &mut Vec<Shader>) {
-        shaders.push(Shader::Compute(spirv!("ray_indices.comp")));
+        shaders.extend([
+            Shader::Compute(spirv!("ray_indices.comp")),
+            Shader::Compute(spirv!("skinned_templates.comp")),
+            Shader::Compute(spirv!("skinned_instantiate.comp")),
+        ]);
     }
 }
 

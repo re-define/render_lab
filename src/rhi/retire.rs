@@ -190,7 +190,9 @@ impl Backend {
                     }
                     Some(Physical::Image(img, _)) if img.arena.is_some() => "Transient",
                     Some(Physical::Image(..)) => "Image",
-                    Some(Physical::Acceleration(_)) | Some(Physical::Clusters(_)) => "Accel",
+                    Some(Physical::Acceleration(_))
+                    | Some(Physical::PartitionedTlas(_))
+                    | Some(Physical::Clusters(_)) => "Accel",
                     _ => "Frame",
                 }
             };
@@ -238,6 +240,9 @@ impl Backend {
                         Some(Physical::Acceleration(a)) => {
                             a.allocations().map(|info| info.allocated_bytes).sum()
                         }
+                        Some(Physical::PartitionedTlas(a)) => {
+                            a.allocations().map(|info| info.allocated_bytes).sum()
+                        }
                         Some(Physical::Clusters(a)) => {
                             a.allocations().map(|info| info.allocated_bytes).sum()
                         }
@@ -255,12 +260,37 @@ impl Backend {
                         AccelerationShape::Instances { count } => {
                             ("TLAS", backing, format!("{count} inst"), bytes)
                         }
+                        AccelerationShape::PartitionedInstances {
+                            count, partitions, ..
+                        } => (
+                            "PTLAS",
+                            backing,
+                            format!("{count} inst/{partitions}p"),
+                            bytes,
+                        ),
                         AccelerationShape::TriangleClusters { count, .. } => {
                             ("CLAS", backing, format!("{count} cls"), bytes)
                         }
-                        AccelerationShape::ClusterBottom { count } => {
-                            ("CBLAS", backing, format!("{count} cls"), bytes)
+                        AccelerationShape::TriangleClusterTemplates { count, .. } => {
+                            ("CLASTpl", backing, format!("{count} tpl"), bytes)
                         }
+                        AccelerationShape::InstantiatedClusters { count, .. } => {
+                            ("InstCLAS", backing, format!("{count} cls"), bytes)
+                        }
+                        AccelerationShape::ClusterBottom {
+                            count,
+                            bottom_count,
+                            ..
+                        } => (
+                            "CBLAS",
+                            backing,
+                            if bottom_count > 1 {
+                                format!("{bottom_count}×CBLAS ({count} cls)")
+                            } else {
+                                format!("{count} cls")
+                            },
+                            bytes,
+                        ),
                     }
                 }
             }
@@ -466,6 +496,7 @@ impl Backend {
                     }
                 }
                 Physical::Clusters(a) => a.allocations().for_each(&mut account),
+                Physical::PartitionedTlas(a) => a.allocations().for_each(&mut account),
                 Physical::StaticBlas { blas, scratch } => {
                     if shared.insert(blas.acceleration.address) {
                         blas.acceleration.allocations().for_each(&mut account);

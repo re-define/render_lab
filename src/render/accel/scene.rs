@@ -54,6 +54,81 @@ impl RayScene {
         }
     }
 
+    /// Build a single shared hardware TLAS/PTLAS that uses 8-bit `cullMask` (`0x01` = visual,
+    /// `0x02` = occlusion proxy, `0x03` = shared) so scenes with shadow proxies + GI never emit
+    /// duplicate `Op::BuildTlas` passes.
+    pub(crate) fn build_combined_masked(
+        g: &mut FrameGraph,
+        traversal: Traversal,
+        rigid: Option<[Arc<[u8]>; 2]>,
+    ) -> Result<Self> {
+        if traversal == Traversal::Software {
+            return Self::occluders(g, traversal, rigid);
+        }
+        let cluster = g.accel.cluster_shadow;
+        let mut visual_surfaces = Vec::new();
+        let mut visual_masks = Vec::new();
+        let mut extra_proxies = Vec::new();
+        for (i, s) in g.ray_surfaces().iter().enumerate() {
+            if s.geometry.count == 0
+                || cluster.is_some_and(|c| (c.proxy_start..c.proxy_end).contains(&i))
+            {
+                continue;
+            }
+            if s.shadow_proxy.is_some() {
+                visual_surfaces.push(*s);
+                visual_masks.push(0x01);
+                extra_proxies.push(s.occluder());
+            } else {
+                visual_surfaces.push(*s);
+                visual_masks.push(0x03);
+            }
+        }
+        if !visual_surfaces.is_empty() || cluster.is_some() {
+            let (tlas, blases, _) = native_scene_masked(
+                g,
+                &visual_surfaces,
+                &visual_masks,
+                &extra_proxies,
+                cluster.map(|c| c.blas),
+                RayHits::InstanceGeometry,
+            )?;
+            let pointers = visual_surfaces
+                .iter()
+                .flat_map(|s| {
+                    [
+                        s.geometry.vertex_address(),
+                        s.geometry.faces.into(),
+                        s.surface_attributes.unwrap_or(s.geometry.faces).into(),
+                    ]
+                })
+                .collect();
+            let mut slots = vec![u32::try_from(visual_surfaces.len())?];
+            slots.extend(visual_surfaces.iter().flat_map(|s| {
+                [
+                    s.material_slot,
+                    u32::from(s.surface_attributes.is_some()),
+                    u32::from_le_bytes([s.tint[0], s.tint[1], s.tint[2], 255]),
+                ]
+            }));
+            let hit_streams = Some([
+                g.address_slice_table(pointers),
+                g.input(
+                    "GI ray instance material slots",
+                    bytemuck::cast_slice(&slots).to_vec(),
+                ),
+            ]);
+            return Ok(Self::Hardware(NativeScene {
+                inline_queries: traversal == Traversal::Inline,
+                tlas,
+                blases,
+                cluster,
+                hit_streams,
+            }));
+        }
+        Self::build_geometry(g, traversal, true, rigid, false)
+    }
+
     pub(crate) fn occluders(
         g: &mut FrameGraph,
         traversal: Traversal,

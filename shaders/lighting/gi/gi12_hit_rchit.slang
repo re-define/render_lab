@@ -29,6 +29,10 @@ void main(inout SceneRayHit result, in BuiltInTriangleIntersectionAttributes att
         result.material = cut.w;
         return;
     }
+    uint clusterId = GetClusterID();
+    if (clusterId != 0xffffffffu) {
+        primitive += clusterId;
+    }
 #endif
     float3x4 w2o = WorldToObject3x4();
     float3x4 o2w = ObjectToWorld3x4();
