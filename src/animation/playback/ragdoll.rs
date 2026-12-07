@@ -8,17 +8,13 @@ use crate::physics::{
 use glam::{Mat4, Quat, Vec3};
 use std::sync::RwLock;
 
-pub(crate) const OWNER: &str = "animation.ragdoll_owner";
+pub(crate) const OWNER: &str = crate::scene::keys::RAGDOLL_OWNER;
 pub(crate) const SIMULATION: &str = "animation.ragdoll_simulation";
 pub const CLOCK: &str = "animation.ragdoll";
 
 /// Decoupled root-motion handoff adapter registered by `crate::movement` so `animation`
 /// never imports `movement` directly.
-#[derive(Clone, Copy)]
-pub struct RagdollRootAdapter {
-    pub read_velocity: fn(&World, Id) -> Result<Option<Vec3>>,
-    pub handoff: fn(&mut World, Id, Mat4, Vec3) -> Result<()>,
-}
+pub type RagdollRootAdapter = crate::scene::hooks::RootMotionAdapter;
 
 static ROOT_ADAPTER: RwLock<Option<RagdollRootAdapter>> = RwLock::new(None);
 
@@ -28,7 +24,7 @@ pub fn register_root_adapter(adapter: RagdollRootAdapter) {
 }
 
 fn current_adapter() -> Option<RagdollRootAdapter> {
-    *ROOT_ADAPTER.read().unwrap()
+    (*ROOT_ADAPTER.read().unwrap()).or_else(crate::scene::hooks::root_motion_adapter)
 }
 
 pub(super) fn restore(w: &mut World) -> Result<()> {
@@ -284,6 +280,123 @@ pub fn recover(w: &mut World, player: Id, fade_seconds: f32) -> Result<Vec3> {
     Ok(v)
 }
 
+/// Start a standalone ragdoll directly on `profile.actor` without requiring an animation `PLAYER`
+/// or `BINDING` entity (e.g. for UAF pose-graph actors or procedural skeletons).
+pub fn begin_standalone(w: &mut World, profile: Profile, velocity: Vec3) -> Result<()> {
+    ensure!(
+        velocity.is_finite() && !profile.joints.is_empty(),
+        "invalid ragdoll velocity or empty skeleton"
+    );
+    let actor = profile.actor;
+    ensure!(
+        !w.entities.has_component(actor, SIMULATION) && !w.entities.has_component(actor, OWNER),
+        "ragdoll already active"
+    );
+    let body_velocity = current_adapter()
+        .map(|a| (a.read_velocity)(w, actor))
+        .transpose()?
+        .flatten();
+    let v = velocity + body_velocity.unwrap_or(Vec3::ZERO);
+    let root = TransformTRS::from_mat4(
+        w.entities
+            .get(&actor)
+            .context("missing ragdoll root")?
+            .local,
+    );
+    let mut indices = BTreeMap::new();
+    let mut points: Vec<Particle> = Vec::new();
+    let mut frames = Vec::new();
+    for (i, j) in profile.joints.iter().enumerate() {
+        ensure!(
+            j.mass.is_finite()
+                && j.mass > 0.
+                && j.radius.is_finite()
+                && j.radius > 0.
+                && !indices.contains_key(&j.entity)
+                && j.entity != actor,
+            "invalid or duplicate ragdoll joint {}",
+            j.entity
+        );
+        let e = w.entities.get(&j.entity).context("missing ragdoll joint")?;
+        let p = e.parent.context("ragdoll joint lacks a parent")?;
+        let parent = if i == 0 {
+            ensure!(p == actor, "pelvis must be a child of the ragdoll root");
+            None
+        } else {
+            Some(
+                *indices
+                    .get(&p)
+                    .context("ragdoll parents must precede their children")?,
+            )
+        };
+        let frame = parent.map_or(root.to_mat4(), |p: usize| frames[p]) * e.local;
+        let initial = TransformTRS::from_mat4(frame);
+        ensure!(
+            frame.is_finite()
+                && frame.determinant().abs() > f32::EPSILON
+                && initial.rotation.is_finite(),
+            "invalid ragdoll joint frame"
+        );
+        let length = parent.map_or(0., |p| initial.translation.distance(points[p].position));
+        ensure!(
+            parent.is_none() || length > f32::EPSILON,
+            "zero-length ragdoll joint"
+        );
+        indices.insert(j.entity, i);
+        points.push(Particle {
+            parent,
+            length,
+            position: initial.translation,
+            velocity: v,
+            initial,
+        });
+        frames.push(frame);
+    }
+    for &collider in &profile.colliders {
+        w.typed_component::<BoxCollider>(collider, COLLIDER)?
+            .context("missing ragdoll box collider")?
+            .validate()?;
+        model(w, collider)?;
+    }
+    let pelvis_offset = points[0].position - root.translation;
+    w.set_typed_component(
+        actor,
+        SIMULATION,
+        Simulation {
+            profile,
+            points,
+            root,
+            pelvis_offset,
+        },
+    );
+    w.set_typed_component(actor, OWNER, actor);
+    Ok(())
+}
+
+/// End a standalone ragdoll on `actor`, returning pelvis velocity and handing control back to any
+/// registered movement root adapter.
+pub fn recover_standalone(w: &mut World, actor: Id) -> Result<Vec3> {
+    let sim = w
+        .typed_component::<Simulation>(actor, SIMULATION)?
+        .context("ragdoll is inactive")?;
+    let v = sim
+        .points
+        .first()
+        .context("missing ragdoll pelvis")?
+        .velocity;
+    let local = w
+        .entities
+        .get(&actor)
+        .context("missing ragdoll root")?
+        .local;
+    if let Some(adapter) = current_adapter() {
+        (adapter.handoff)(w, actor, local, v)?;
+    }
+    w.remove_typed_component(actor, OWNER);
+    w.remove_typed_component(actor, SIMULATION);
+    Ok(v)
+}
+
 pub(super) fn targets(
     bindings: &TransformBindings<'_>,
     player: Id,
@@ -367,17 +480,17 @@ pub(super) fn advance(cx: &mut SystemContext<'_>, player: Id, dt: f32) -> Result
             boxes.push(surface);
         }
     }
-    if boxes.is_empty() {
-        let world_query = cx
-            .resource::<CollisionWorld>(WORLD_QUERY)?
-            .or(cx.resource::<CollisionWorld>(CHARACTER_COLLISION)?);
-        if let Some(backend) = world_query {
-            let parent_world = parent_inverse.inverse();
-            let world_pelvis = parent_world.transform_point3(sim.points[0].position);
-            for world_box in backend.nearby_solid_boxes(world_pelvis, 6.0) {
-                if let Some(surface) = ContactBox::new(parent_inverse * world_box) {
-                    boxes.push(surface);
-                }
+    let parent_world = parent_inverse.inverse();
+    let world_query = cx
+        .resource::<CollisionWorld>(WORLD_QUERY)?
+        .or(cx.resource::<CollisionWorld>(CHARACTER_COLLISION)?);
+    if boxes.is_empty()
+        && let Some(backend) = world_query
+    {
+        let world_pelvis = parent_world.transform_point3(sim.points[0].position);
+        for world_box in backend.nearby_solid_boxes(world_pelvis, 6.0) {
+            if let Some(surface) = ContactBox::new(parent_inverse * world_box) {
+                boxes.push(surface);
             }
         }
     }
@@ -408,6 +521,14 @@ pub(super) fn advance(cx: &mut SystemContext<'_>, player: Id, dt: f32) -> Result
             for (p, joint) in sim.points.iter_mut().zip(&sim.profile.joints) {
                 for &surface in &boxes {
                     surface.push(&mut p.position, joint.radius);
+                }
+                if sim.profile.colliders.is_empty()
+                    && let Some(backend) = world_query
+                {
+                    // Also resolve heightfield terrain and solid capsules via `PhysicsBackend`.
+                    let mut wp = parent_world.transform_point3(p.position);
+                    backend.depenetrate_sphere(&mut wp, joint.radius, u32::MAX);
+                    p.position = parent_inverse.transform_point3(wp);
                 }
             }
         }
@@ -479,14 +600,14 @@ impl SimulationSystem for RagdollSystem {
 
     fn transform_targets(&self, bindings: &TransformBindings<'_>) -> Result<TransformTargets> {
         let mut out = TransformTargets::default();
-        for &player in bindings.component_owners(PLAYER)? {
-            targets(bindings, player, &mut out)?;
+        for &owner in bindings.component_owners(SIMULATION)? {
+            targets(bindings, owner, &mut out)?;
         }
         Ok(out)
     }
 
     fn run(&self, cx: &mut SystemContext<'_>, dt: f32) -> Result<()> {
-        cx.for_each_parallel(cx.component_owners(PLAYER)?, |&id, cx| {
+        cx.for_each_parallel(cx.component_owners(SIMULATION)?, |&id, cx| {
             let _ = advance(cx, id, dt)?;
             Ok(())
         })

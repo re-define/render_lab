@@ -1,0 +1,896 @@
+# Declarative Slang -> SPIR-V shader build manifest.
+# Parsed by build.rs; generates <OUT_DIR>/<out>.spv and typed constants in <OUT_DIR>/shaders.rs.
+
+[[shader]]
+out = "atlas_sample_probe.comp"
+source = "tests/atlas_sample_probe.slang"
+stage = "compute"
+
+[[shader]]
+out = "retained_buffer_probe.comp"
+source = "tests/retained_buffer_probe.slang"
+stage = "compute"
+
+[[shader]]
+out = "retained_buffer_append.comp"
+source = "tests/retained_buffer_probe.slang"
+stage = "compute"
+defines = ["-DAPPEND_PROBE"]
+
+[[shader]]
+out = "storage_image_write.comp"
+source = "tests/storage_image_probe.slang"
+stage = "compute"
+
+[[shader]]
+out = "storage_image_accum.comp"
+source = "tests/storage_image_probe.slang"
+stage = "compute"
+defines = ["-DACCUMULATE"]
+
+[[shader]]
+out = "tone_map.comp"
+source = "post/tone_map.slang"
+stage = "compute"
+
+[[shader]]
+out = "tone_map_image.comp"
+source = "post/tone_map.slang"
+stage = "compute"
+defines = ["-DINPUT_IMAGE"]
+
+[[shader]]
+out = "taa.comp"
+source = "post/taa.slang"
+stage = "compute"
+
+[[shader]]
+out = "taa_debug.comp"
+source = "post/taa.slang"
+stage = "compute"
+defines = ["-DVISUALIZE"]
+
+[[shader]]
+out = "dlss_input.comp"
+source = "post/dlss.slang"
+stage = "compute"
+
+[[shader]]
+out = "motion_view.comp"
+source = "post/motion_view.slang"
+stage = "compute"
+
+[[shader]]
+out = "motion_trajectory.comp"
+source = "post/motion_trajectory.slang"
+stage = "compute"
+
+[[shader]]
+out = "water_integrate.comp"
+source = "effects/water_integrate.slang"
+stage = "compute"
+
+[[shader]]
+out = "water_surface.comp"
+source = "effects/water_surface.slang"
+stage = "compute"
+
+[[shader]]
+out = "river_surface.comp"
+source = "effects/river_surface.slang"
+stage = "compute"
+
+[[shader]]
+out = "river_previous.comp"
+source = "effects/river_surface.slang"
+stage = "compute"
+defines = ["-DPREVIOUS"]
+
+[[shader]]
+out = "river_reflections.comp"
+source = "effects/river_reflections.slang"
+stage = "compute"
+
+[[shader]]
+out = "particle_simulate.comp"
+source = "particles/particle_simulate.slang"
+stage = "compute"
+
+[[shader]]
+out = "particle_emit.comp"
+source = "particles/particle_emit.slang"
+stage = "compute"
+
+[[shader]]
+out = "particle_bin.comp"
+source = "particles/particle_bin.slang"
+stage = "compute"
+
+[[shader]]
+out = "particle_shade.comp"
+source = "particles/particle_shade.slang"
+stage = "compute"
+
+[[shader]]
+out = "plain.mesh"
+source = "geometry/plain_mesh.slang"
+stage = "mesh"
+
+[[shader]]
+out = "alpha_mask.mesh"
+source = "geometry/plain_mesh.slang"
+stage = "mesh"
+defines = ["-DALPHA_MASK"]
+
+[[shader]]
+out = "district.mesh"
+source = "geometry/plain_mesh.slang"
+stage = "mesh"
+defines = ["-DDISTRICT_HLOD"]
+
+[[shader]]
+out = "district_partial.mesh"
+source = "geometry/plain_mesh.slang"
+stage = "mesh"
+defines = ["-DDISTRICT_HLOD", "-DPARTIAL_COVERAGE"]
+
+[[shader]]
+out = "alpha_mask.frag"
+source = "geometry/alpha_mask_frag.slang"
+stage = "fragment"
+per_primitive_locations = [0]
+
+[[shader]]
+out = "visibility.frag"
+source = "geometry/visibility_frag.slang"
+stage = "fragment"
+per_primitive_locations = [0]
+
+[[shader]]
+out = "visibility_plant.frag"
+source = "geometry/visibility_frag.slang"
+stage = "fragment"
+defines = ["-DPLANTS"]
+per_primitive_locations = [0, 1]
+
+[[shader]]
+out = "ordinary_cull.comp"
+source = "geometry/ordinary_cull.slang"
+stage = "compute"
+
+[[shader]]
+out = "ordinary_work.comp"
+source = "geometry/ordinary_work.slang"
+stage = "compute"
+
+[[shader]]
+out = "ordinary.mesh"
+source = "geometry/ordinary_mesh.slang"
+stage = "mesh"
+
+[[shader]]
+out = "ordinary_slots.comp"
+source = "geometry/ordinary_slots.slang"
+stage = "compute"
+
+[[shader]]
+out = "ordinary_placed.comp"
+source = "geometry/ordinary_slots.slang"
+stage = "compute"
+defines = ["-DPLACED"]
+
+[[shader]]
+out = "skin.comp"
+source = "geometry/skin.slang"
+stage = "compute"
+
+[[shader]]
+out = "skin_previous.comp"
+source = "geometry/skin.slang"
+stage = "compute"
+defines = ["-DPOSITION_ONLY"]
+
+[[shader]]
+out = "outline_edges.comp"
+source = "geometry/outline_edges.slang"
+stage = "compute"
+
+[[shader]]
+out = "outline_hull.mesh"
+source = "geometry/outline_hull_mesh.slang"
+stage = "mesh"
+
+[[shader]]
+out = "outline_quad.mesh"
+source = "geometry/outline_quad_mesh.slang"
+stage = "mesh"
+
+[[shader]]
+out = "outline_image.comp"
+source = "geometry/outline_image.slang"
+stage = "compute"
+
+[[shader]]
+out = "plants.comp"
+source = "geometry/plants.slang"
+stage = "compute"
+
+[[shader]]
+out = "plants_previous.comp"
+source = "geometry/plants.slang"
+stage = "compute"
+defines = ["-DPREVIOUS"]
+
+[[shader]]
+out = "plant_proxy.comp"
+source = "geometry/plant_proxy.slang"
+stage = "compute"
+
+[[shader]]
+out = "skeletal_proxy.comp"
+source = "geometry/plant_proxy.slang"
+stage = "compute"
+defines = ["-DSKELETAL_PROXY"]
+
+[[shader]]
+out = "plant_proxy_indexed.comp"
+source = "geometry/plant_proxy.slang"
+stage = "compute"
+defines = ["-DINDEXED"]
+
+[[shader]]
+out = "plant_shadow_detail.comp"
+source = "geometry/plant_proxy.slang"
+stage = "compute"
+defines = ["-DINDEXED", "-DDETAIL"]
+
+[[shader]]
+out = "surface_motion.comp"
+source = "geometry/surface_motion.slang"
+stage = "compute"
+
+[[shader]]
+out = "surface_tail.comp"
+source = "geometry/surface_tail.slang"
+stage = "compute"
+
+[[shader]]
+out = "count_region_visibility.comp"
+source = "geometry/count_region_visibility.slang"
+stage = "compute"
+
+[[shader]]
+out = "instances.comp"
+source = "geometry/instances.slang"
+stage = "compute"
+
+[[shader]]
+out = "cluster_tables.comp"
+source = "geometry/cluster_tables.slang"
+stage = "compute"
+
+[[shader]]
+out = "regional_cluster_tables.comp"
+source = "geometry/cluster_tables.slang"
+stage = "compute"
+defines = ["-DREGIONAL_SLOTS"]
+
+[[shader]]
+out = "bvh.comp"
+source = "geometry/bvh.slang"
+stage = "compute"
+
+[[shader]]
+out = "bvh_last.comp"
+source = "geometry/bvh.slang"
+stage = "compute"
+defines = ["-DLAST_LEVEL"]
+
+[[shader]]
+out = "cluster_cull.comp"
+source = "geometry/cluster_cull.slang"
+stage = "compute"
+
+[[shader]]
+out = "occlusion.comp"
+source = "geometry/occlusion.slang"
+stage = "compute"
+
+[[shader]]
+out = "occlusion_post.comp"
+source = "geometry/occlusion.slang"
+stage = "compute"
+defines = ["-DPOST"]
+
+[[shader]]
+out = "occlusion_bricks.comp"
+source = "geometry/occlusion.slang"
+stage = "compute"
+defines = ["-DBRICKS"]
+
+[[shader]]
+out = "occlusion_bricks_post.comp"
+source = "geometry/occlusion.slang"
+stage = "compute"
+defines = ["-DBRICKS", "-DPOST"]
+
+[[shader]]
+out = "hiz.comp"
+source = "geometry/hiz.slang"
+stage = "compute"
+
+[[shader]]
+out = "hiz_depth.comp"
+source = "geometry/hiz.slang"
+stage = "compute"
+defines = ["-DSOURCE_DEPTH"]
+
+[[shader]]
+out = "hiz_winners.comp"
+source = "geometry/hiz.slang"
+stage = "compute"
+defines = ["-DSOURCE_WINNERS"]
+
+[[shader]]
+out = "cluster.mesh"
+source = "geometry/cluster_mesh.slang"
+stage = "mesh"
+
+[[shader]]
+out = "cluster_plant.mesh"
+source = "geometry/cluster_mesh.slang"
+stage = "mesh"
+defines = ["-DPLANTS"]
+
+[[shader]]
+out = "brick.mesh"
+source = "geometry/brick_mesh.slang"
+stage = "mesh"
+
+[[shader]]
+out = "brick.frag"
+source = "geometry/brick_frag.slang"
+stage = "fragment"
+per_primitive_locations = [0, 1, 2, 3, 4, 5, 6, 7, 8]
+
+[[shader]]
+out = "brick_seed.comp"
+source = "geometry/brick_seed.slang"
+stage = "compute"
+
+[[shader]]
+out = "brick_seed_merge.comp"
+source = "geometry/brick_seed.slang"
+stage = "compute"
+defines = ["-DMERGE"]
+
+[[shader]]
+out = "brick_raster.comp"
+source = "geometry/brick_raster.slang"
+stage = "compute"
+
+[[shader]]
+out = "brick_raster_measure.comp"
+source = "geometry/brick_raster.slang"
+stage = "compute"
+defines = ["-DMEASURE"]
+
+[[shader]]
+out = "brick_bin_prefix.comp"
+source = "geometry/brick_bin_prefix.slang"
+stage = "compute"
+
+[[shader]]
+out = "brick_bin_scatter.comp"
+source = "geometry/brick_bin_scatter.slang"
+stage = "compute"
+
+[[shader]]
+out = "brick_resolve.comp"
+source = "geometry/brick_resolve.slang"
+stage = "compute"
+
+[[shader]]
+out = "brick_resolve_direct.comp"
+source = "geometry/brick_resolve.slang"
+stage = "compute"
+defines = ["-DDIRECT_IMAGE"]
+
+[[shader]]
+out = "brick_resolve_job.comp"
+source = "geometry/brick_resolve_job.slang"
+stage = "compute"
+
+[[shader]]
+out = "brick_resolve_job_direct.comp"
+source = "geometry/brick_resolve_job.slang"
+stage = "compute"
+defines = ["-DDIRECT_IMAGE"]
+
+[[shader]]
+out = "brick_compare.comp"
+source = "geometry/brick_compare.slang"
+stage = "compute"
+
+[[shader]]
+out = "brick_clas.comp"
+source = "geometry/brick_clas.slang"
+stage = "compute"
+
+[[shader]]
+out = "shadow_cut_roots.comp"
+source = "geometry/brick_clas.slang"
+stage = "compute"
+defines = ["-DROOT_CUT"]
+
+[[shader]]
+out = "classify.comp"
+source = "materials/classify.slang"
+stage = "compute"
+
+[[shader]]
+out = "scatter.comp"
+source = "materials/classify.slang"
+stage = "compute"
+defines = ["-DSCATTER"]
+
+[[shader]]
+out = "allocate.comp"
+source = "materials/allocate.slang"
+stage = "compute"
+
+[[shader]]
+out = "material_feedback.comp"
+source = "materials/material_feedback.slang"
+stage = "compute"
+
+[[shader]]
+out = "pbr.comp"
+source = "materials/pbr.slang"
+stage = "compute"
+
+[[shader]]
+out = "pbr_scene.comp"
+source = "materials/pbr.slang"
+stage = "compute"
+defines = ["-DSCENE_LIGHTING"]
+
+[[shader]]
+out = "toon.comp"
+source = "materials/toon.slang"
+stage = "compute"
+
+[[shader]]
+out = "toon_scene.comp"
+source = "materials/toon.slang"
+stage = "compute"
+defines = ["-DSCENE_LIGHTING"]
+
+[[shader]]
+out = "mixed_material.comp"
+source = "materials/mixed_material.slang"
+stage = "compute"
+
+[[shader]]
+out = "mixed_toon.comp"
+source = "materials/mixed_material.slang"
+stage = "compute"
+defines = ["-DCEL"]
+
+[[shader]]
+out = "character.comp"
+source = "materials/character.slang"
+stage = "compute"
+
+[[shader]]
+out = "character_gi.comp"
+source = "materials/character.slang"
+stage = "compute"
+defines = ["-DMATERIAL_INDIRECT"]
+
+[[shader]]
+out = "water_material.comp"
+source = "materials/effect_material.slang"
+stage = "compute"
+defines = ["-DWATER"]
+
+[[shader]]
+out = "stone_material.comp"
+source = "materials/effect_material.slang"
+stage = "compute"
+defines = ["-DSTONE"]
+
+[[shader]]
+out = "river_material.comp"
+source = "materials/river_material.slang"
+stage = "compute"
+
+[[shader]]
+out = "vegetation_material.comp"
+source = "materials/vegetation_material.slang"
+stage = "compute"
+
+[[shader]]
+out = "vegetation_scene.comp"
+source = "materials/vegetation_material.slang"
+stage = "compute"
+defines = ["-DSCENE_LIGHTING"]
+
+[[shader]]
+out = "vegetation_bark.comp"
+source = "materials/vegetation_material.slang"
+stage = "compute"
+defines = ["-DBARK"]
+
+[[shader]]
+out = "vegetation_bark_scene.comp"
+source = "materials/vegetation_material.slang"
+stage = "compute"
+defines = ["-DBARK", "-DSCENE_LIGHTING"]
+
+[[shader]]
+out = "vegetation_ground.comp"
+source = "materials/vegetation_material.slang"
+stage = "compute"
+defines = ["-DGROUND"]
+
+[[shader]]
+out = "vegetation_ground_scene.comp"
+source = "materials/vegetation_material.slang"
+stage = "compute"
+defines = ["-DGROUND", "-DSCENE_LIGHTING"]
+
+[[shader]]
+out = "river_ground.comp"
+source = "materials/vegetation_material.slang"
+stage = "compute"
+defines = ["-DRIVER_GROUND", "-DGROUND"]
+
+[[shader]]
+out = "river_ground_scene.comp"
+source = "materials/vegetation_material.slang"
+stage = "compute"
+defines = ["-DRIVER_GROUND", "-DGROUND", "-DSCENE_LIGHTING"]
+
+[[shader]]
+out = "gi_woodland_soil.comp"
+source = "materials/vegetation_material.slang"
+stage = "compute"
+defines = ["-DGI_STUDY", "-DGROUND", "-DKARST_SOIL"]
+
+[[shader]]
+out = "gi_limestone.comp"
+source = "materials/vegetation_material.slang"
+stage = "compute"
+defines = ["-DGI_STUDY", "-DGROUND", "-DLIMESTONE"]
+
+[[shader]]
+out = "gi_foliage.comp"
+source = "materials/vegetation_material.slang"
+stage = "compute"
+defines = ["-DGI_STUDY"]
+
+[[shader]]
+out = "gi_bark.comp"
+source = "materials/vegetation_material.slang"
+stage = "compute"
+defines = ["-DGI_STUDY", "-DBARK"]
+
+[[shader]]
+out = "blend_bins.comp"
+source = "materials/blend_bins.slang"
+stage = "compute"
+
+[[shader]]
+out = "blend_resolve.comp"
+source = "materials/blend_resolve.slang"
+stage = "compute"
+
+[[shader]]
+out = "blend_resolve_motion.comp"
+source = "materials/blend_resolve.slang"
+stage = "compute"
+defines = ["-DMOTION_OUTPUT"]
+
+[[shader]]
+out = "ibl_sky.comp"
+source = "lighting/ibl/ibl_sky.slang"
+stage = "compute"
+
+[[shader]]
+out = "vegetation_sky.comp"
+source = "lighting/ibl/vegetation_sky.slang"
+stage = "compute"
+
+[[shader]]
+out = "vsm_mark.comp"
+source = "lighting/shadows/vsm_mark.slang"
+stage = "compute"
+
+[[shader]]
+out = "vsm_actor_mark.comp"
+source = "lighting/shadows/vsm_mark.slang"
+stage = "compute"
+defines = ["-DACTOR_DEPTH"]
+
+[[shader]]
+out = "vsm_allocate.comp"
+source = "lighting/shadows/vsm_allocate.slang"
+stage = "compute"
+
+[[shader]]
+out = "vsm_clear.comp"
+source = "lighting/shadows/vsm_clear.slang"
+stage = "compute"
+
+[[shader]]
+out = "vsm_probe.comp"
+source = "lighting/shadows/vsm_probe.slang"
+stage = "compute"
+
+[[shader]]
+out = "vsm_raster.comp"
+source = "lighting/shadows/vsm_raster.slang"
+stage = "compute"
+
+[[shader]]
+out = "vsm_skin_bounds.comp"
+source = "lighting/shadows/vsm_skin_bounds.slang"
+stage = "compute"
+
+[[shader]]
+out = "vsm_skin_jobs.comp"
+source = "lighting/shadows/vsm_skin_jobs.slang"
+stage = "compute"
+
+[[shader]]
+out = "vsm_raster_skinned.comp"
+source = "lighting/shadows/vsm_raster_skinned.slang"
+stage = "compute"
+
+[[shader]]
+out = "skinned_vsm_resolve.comp"
+source = "lighting/shadows/skinned_vsm_resolve.slang"
+stage = "compute"
+
+[[shader]]
+out = "skinned_vsm_mask.comp"
+source = "lighting/shadows/skinned_vsm_resolve.slang"
+stage = "compute"
+defines = ["-DMASK_OUTPUT"]
+
+[[shader]]
+out = "regional_vsm_resolve.comp"
+source = "lighting/shadows/regional_vsm_resolve.slang"
+stage = "compute"
+
+[[shader]]
+out = "regional_vsm_mask.comp"
+source = "lighting/shadows/regional_vsm_resolve.slang"
+stage = "compute"
+defines = ["-DMASK_OUTPUT"]
+
+[[shader]]
+out = "shadow_cut_cost.comp"
+source = "lighting/shadows/shadow_cut_cost.slang"
+stage = "compute"
+
+[[shader]]
+out = "shadow_cut_priority.comp"
+source = "lighting/shadows/shadow_cut_priority.slang"
+stage = "compute"
+
+[[shader]]
+out = "shadow_cut_admit.comp"
+source = "lighting/shadows/shadow_cut_admit.slang"
+stage = "compute"
+
+[[shader]]
+out = "mega_clusters.comp"
+source = "lighting/shadows/mega_clusters.slang"
+stage = "compute"
+
+[[shader]]
+out = "mega_finalize.comp"
+source = "lighting/shadows/mega_clusters.slang"
+stage = "compute"
+defines = ["-DFINALIZE"]
+
+[[shader]]
+out = "mega_shadow.rgen"
+source = "lighting/shadows/mega_shadow_rgen.slang"
+stage = "raygeneration"
+
+[[shader]]
+out = "proxy_shadow.rgen"
+source = "lighting/shadows/mega_shadow_rgen.slang"
+stage = "raygeneration"
+defines = ["-DPROXY_SHADOWS"]
+
+[[shader]]
+out = "inline_shadow.comp"
+source = "lighting/shadows/mega_shadow_rgen.slang"
+stage = "compute"
+defines = ["-DPROXY_SHADOWS", "-DSCENE_RAY_INLINE"]
+
+[[shader]]
+out = "mega_shadow.rahit"
+source = "lighting/shadows/mega_shadow_rahit.slang"
+stage = "anyhit"
+
+[[shader]]
+out = "mega_gi.rahit"
+source = "lighting/shadows/mega_shadow_rahit.slang"
+stage = "anyhit"
+defines = ["-DGI_SHADOW"]
+
+[[shader]]
+out = "mega_shadow.rmiss"
+source = "lighting/shadows/mega_shadow_rmiss.slang"
+stage = "miss"
+
+[[shader]]
+out = "opaque_shadow.rchit"
+source = "lighting/shadows/opaque_shadow_rchit.slang"
+stage = "closesthit"
+
+[[shader]]
+out = "ray_gather.comp"
+source = "lighting/accel/ray_gather.slang"
+stage = "compute"
+
+[[shader]]
+out = "ray_indices.comp"
+source = "lighting/accel/ray_indices.slang"
+stage = "compute"
+
+[[shader]]
+out = "skinned_templates.comp"
+source = "lighting/accel/skinned_clusters.slang"
+stage = "compute"
+defines = ["-DBUILD_TEMPLATES"]
+
+[[shader]]
+out = "skinned_instantiate.comp"
+source = "lighting/accel/skinned_clusters.slang"
+stage = "compute"
+
+[[shader]]
+out = "ray_inspect.comp"
+source = "lighting/accel/ray_inspect.slang"
+stage = "compute"
+
+[[shader]]
+out = "ray_refit.comp"
+source = "lighting/accel/ray_refit.slang"
+stage = "compute"
+
+[[shader]]
+out = "ray_preview.rgen"
+source = "lighting/accel/ray_preview_rgen.slang"
+stage = "raygeneration"
+
+[[shader]]
+out = "ray_preview.rmiss"
+source = "lighting/accel/ray_preview_rmiss.slang"
+stage = "miss"
+
+[[shader]]
+out = "ray_preview.rchit"
+source = "lighting/accel/ray_preview_rchit.slang"
+stage = "closesthit"
+
+[[shader]]
+out = "restir_surface.comp"
+source = "lighting/restir/restir_surface.slang"
+stage = "compute"
+
+[[shader]]
+out = "restir_reproject.comp"
+source = "lighting/restir/restir_reproject.slang"
+stage = "compute"
+
+[[shader]]
+out = "restir_reproject_stats.comp"
+source = "lighting/restir/restir_reproject.slang"
+stage = "compute"
+defines = ["-DREPROJECTION_STATS"]
+
+[[shader]]
+out = "restir_initial.comp"
+source = "lighting/restir/restir_initial.slang"
+stage = "compute"
+
+[[shader]]
+out = "restir_spatial.comp"
+source = "lighting/restir/restir_spatial.slang"
+stage = "compute"
+
+[[shader]]
+out = "restir_light.comp"
+source = "lighting/restir/restir_light.slang"
+stage = "compute"
+
+[[shader]]
+out = "restir_temporal_filter.comp"
+source = "lighting/restir/restir_temporal_filter.slang"
+stage = "compute"
+
+[[shader]]
+out = "restir_atrous.comp"
+source = "lighting/restir/restir_atrous.slang"
+stage = "compute"
+
+[[shader]]
+out = "restir_commit.comp"
+source = "lighting/restir/restir_commit.slang"
+stage = "compute"
+
+[[shader]]
+out = "gi12_trace.comp"
+source = "lighting/gi/gi12_trace.slang"
+stage = "compute"
+
+[[shader]]
+out = "gi12_inline.comp"
+source = "lighting/gi/gi12_trace.slang"
+stage = "compute"
+defines = ["-DPROXY_SHADOWS", "-DSCENE_RAY_INLINE"]
+
+[[shader]]
+out = "gi12_cache.comp"
+source = "lighting/gi/gi12_cache.slang"
+stage = "compute"
+
+[[shader]]
+out = "gi12_clear.comp"
+source = "lighting/gi/gi12_cache.slang"
+stage = "compute"
+defines = ["-DCLEAR_BATCH"]
+
+[[shader]]
+out = "gi12_probe.comp"
+source = "lighting/gi/gi12_probe.slang"
+stage = "compute"
+
+[[shader]]
+out = "gi12_uncached.comp"
+source = "lighting/gi/gi12_uncached.slang"
+stage = "compute"
+
+[[shader]]
+out = "gi12_resolve.comp"
+source = "lighting/gi/gi12_resolve.slang"
+stage = "compute"
+
+[[shader]]
+out = "gi12_store.comp"
+source = "lighting/gi/gi12_store.slang"
+stage = "compute"
+
+[[shader]]
+out = "gi12_mega.rgen"
+source = "lighting/gi/gi12_mega_rgen.slang"
+stage = "raygeneration"
+
+[[shader]]
+out = "gi12_proxy.rgen"
+source = "lighting/gi/gi12_mega_rgen.slang"
+stage = "raygeneration"
+defines = ["-DPROXY_SHADOWS"]
+
+[[shader]]
+out = "gi12_hit.rchit"
+source = "lighting/gi/gi12_hit_rchit.slang"
+stage = "closesthit"
+
+[[shader]]
+out = "gi12_cluster.rchit"
+source = "lighting/gi/gi12_hit_rchit.slang"
+stage = "closesthit"
+defines = ["-DGI_CLUSTER_HIT"]
+
+[[shader]]
+out = "gi12_hit.rmiss"
+source = "lighting/gi/gi12_hit_rmiss.slang"
+stage = "miss"

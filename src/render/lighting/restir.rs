@@ -302,31 +302,56 @@ impl Restir {
         }
     }
 
+    /// Composable RDG stage publishing visibility-resolved receiver surfaces & ray acceleration.
+    pub fn surfaces_stage<'a>(
+        &'a self,
+        s: &'a Snapshot,
+        surfaces: &[PosedSurface<'_>],
+        cfg: Settings,
+    ) -> Result<AddLight<'a>> {
+        let backend = cfg.selected_rays(s.ray_caps, s.scene.setting(VEGETATION_SETTING))?;
+        let rigid = (backend == Traversal::Software)
+            .then(|| self.shadow.get(&s.scene, surfaces, cfg.indirect()))
+            .transpose()?
+            .unwrap_or_default();
+        Ok(AddLight::new(
+            "Lighting surfaces",
+            &[],
+            Signal::Surfaces,
+            move |g, inputs, _| {
+                Ok(Contribution::Surfaces(Box::new(graph::receivers(
+                    g, s, self, cfg, backend, inputs, rigid,
+                )?)))
+            },
+        ))
+    }
+
+    /// Composable direct-lighting sampling stage (ReSTIR / RIS / Uniform / Reference).
+    pub fn direct_stage<'a>(cfg: Settings) -> AddLight<'a> {
+        RestirDirectAlgorithm::new(cfg).stage_owned()
+    }
+
+    /// Composable direct-illumination denoiser stage (SVGF / spatial A-Trous / passthrough).
+    pub fn denoise_stage<'a>(cfg: Settings) -> AddLight<'a> {
+        denoise::stage(cfg.denoise)
+    }
+
+    /// Composable indirect diffuse GI stage (GI-1.2 screen probes / disabled).
+    pub fn diffuse_gi_stage<'a>(s: &'a Snapshot, cfg: Settings) -> AddLight<'a> {
+        diffuse_gi::stage(s, cfg.gi)
+    }
+
     pub fn prepare_with<'a>(
         &'a self,
         s: &'a Snapshot,
         surfaces: &[PosedSurface<'_>],
         cfg: Settings,
     ) -> Result<Vec<AddLight<'a>>> {
-        let backend = cfg.selected_rays(s.ray_caps, s.scene.setting(VEGETATION_SETTING))?;
-        let rigid = (backend == Traversal::Software)
-            .then(|| self.shadow.get(&s.scene, surfaces, cfg.indirect()))
-            .transpose()?
-            .unwrap_or_default();
         Ok(vec![
-            AddLight::new(
-                "Lighting surfaces",
-                &[],
-                Signal::Surfaces,
-                move |g, inputs, _| {
-                    Ok(Contribution::Surfaces(Box::new(graph::receivers(
-                        g, s, self, cfg, backend, inputs, rigid,
-                    )?)))
-                },
-            ),
-            RestirDirectAlgorithm::new(cfg).stage_owned(),
-            denoise::stage(cfg.denoise),
-            diffuse_gi::stage(s, cfg.gi),
+            self.surfaces_stage(s, surfaces, cfg)?,
+            Self::direct_stage(cfg),
+            Self::denoise_stage(cfg),
+            Self::diffuse_gi_stage(s, cfg),
         ])
     }
 }

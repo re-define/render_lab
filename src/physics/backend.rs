@@ -18,6 +18,31 @@ pub trait PhysicsBackend: Send + Sync {
     fn overlap_capsule(&self, shape: Capsule, sole: Vec3, filter: QueryFilter) -> Vec<Hit>;
     fn parent_world(&self, actor: Id) -> Mat4;
     fn nearby_solid_boxes(&self, center: Vec3, radius: f32) -> Vec<Mat4>;
+    /// Push a world-space sphere out of nearby solid boxes, capsules, and terrain heightfields.
+    fn depenetrate_sphere(&self, center: &mut Vec3, radius: f32, layers: u32) {
+        let mut c = *center;
+        let sphere = Capsule {
+            radius,
+            height: 2.0 * radius,
+            mask: layers,
+        };
+        let hits = self.overlap_capsule(
+            sphere,
+            c - Vec3::Y * radius,
+            QueryFilter {
+                layers,
+                exclude: None,
+                sensors: false,
+                solids: true,
+            },
+        );
+        for hit in hits {
+            if hit.depth > 0.0 {
+                c += hit.normal * hit.depth;
+            }
+        }
+        *center = c;
+    }
 }
 
 impl PhysicsBackend for CollisionWorld {

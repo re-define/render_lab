@@ -179,29 +179,22 @@ impl CollisionWorld {
             }
         });
         if filter.solids {
-            for c in self.capsules.iter() {
+            self.capsule_index.query(area, |i| {
+                let c = self.capsules[i];
                 if !c.active || filter.exclude == Some(c.id) || c.capsule.mask & filter.layers == 0
                 {
-                    continue;
+                    return;
                 }
-                let r = Vec3::new(c.capsule.radius, 0., c.capsule.radius);
-                let cb = Bounds {
-                    lo: c.sole - r,
-                    hi: c.sole + r + Vec3::Y * c.capsule.height,
-                };
-                if cb.hi.cmpge(area.lo).all()
-                    && area.hi.cmpge(cb.lo).all()
-                    && let Some(h) = hit(
-                        c.id,
-                        Geometry::Capsule {
-                            sole: c.sole,
-                            shape: c.capsule,
-                        },
-                    )
-                {
+                if let Some(h) = hit(
+                    c.id,
+                    Geometry::Capsule {
+                        sole: c.sole,
+                        shape: c.capsule,
+                    },
+                ) {
                     hits.push(h);
                 }
-            }
+            });
             self.visit_terrain(
                 Mat4::IDENTITY,
                 area,

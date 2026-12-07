@@ -107,7 +107,7 @@ impl ContactBox {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LimbIsland {
     position: [Vec3; 3],
     velocity: [Vec3; 3],

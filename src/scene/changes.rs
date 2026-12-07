@@ -152,7 +152,7 @@ impl Edits<'_> {
 }
 
 /// Stable local-joint order for a pose producer. Validate the binding once at rig setup.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct PoseLayout(Arc<[Id]>);
 impl PoseLayout {
     pub fn new(ids: impl IntoIterator<Item = Id>) -> Result<Self> {

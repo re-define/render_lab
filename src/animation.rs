@@ -27,11 +27,11 @@ pub use graph::{
 };
 pub use ik::{FootAnchor, FootPlacement, FootPlacementConfig, FootSample};
 pub use inertialize::{InertialOffset, InertialState, rotation_difference};
-pub use physical::PhysicalLimbs;
+pub use physical::{ChainSpec, PhysicalChains, PhysicalLimbs};
 pub use pose::TransformTRS;
 pub use rig::{
-    ChannelBasis, FingerOverride, HumanoidRig, PalmMarker, PoseScratch, RigMap, RigPose,
-    children_map,
+    ChannelBasis, FingerOverride, HumanoidRig, HumanoidSemantics, PalmMarker, PoseScratch, RigMap,
+    RigPose, SkeletonRig, children_map,
 };
 pub use runtime::{
     EvalScratch, POSE_GRAPH_ASSET, PoseGraphCache, UAF_POSE_GRAPH_ACTOR, UafPoseGraphActor,

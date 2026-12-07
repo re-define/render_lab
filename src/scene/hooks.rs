@@ -94,6 +94,24 @@ pub fn register_default_prefab_references(hook: PrefabReferenceHook) {
     }
 }
 
+/// Decoupled root-motion handoff adapter registered by `movement` and consumed by `animation`
+/// ragdoll entry/recovery so `movement` never depends on `animation`.
+#[derive(Clone, Copy)]
+pub struct RootMotionAdapter {
+    pub read_velocity: fn(&World, Id) -> Result<Option<Vec3>>,
+    pub handoff: fn(&mut World, Id, glam::Mat4, Vec3) -> Result<()>,
+}
+
+static ROOT_MOTION_ADAPTER: RwLock<Option<RootMotionAdapter>> = RwLock::new(None);
+
+pub fn register_root_motion_adapter(adapter: RootMotionAdapter) {
+    *ROOT_MOTION_ADAPTER.write().unwrap() = Some(adapter);
+}
+
+pub fn root_motion_adapter() -> Option<RootMotionAdapter> {
+    *ROOT_MOTION_ADAPTER.read().unwrap()
+}
+
 pub(super) fn run_default_validators(world: &World) -> Result<()> {
     let hooks = DEFAULT_VALIDATORS.read().unwrap().clone();
     for hook in hooks {

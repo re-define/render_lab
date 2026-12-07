@@ -9,17 +9,21 @@ use crate::{
         blend_rotation_layers,
         runtime::pose_graph::{EvalScratch, POSE_GRAPH_ASSET, validate_operators},
     },
-    scene::{Id, PoseLayout, World},
+    scene::{Id, PoseLayout, Track, TrackValues, World},
     sim::{
         Schedule,
-        SimulationData::{Component, LocalTransformsById, Resource as SimResource},
-        SimulationSystem, SystemAccess, SystemContext, SystemOrder, TransformTargets,
+        SimulationData::{ClipTracks, Component, LocalTransformsById, Resource as SimResource},
+        SimulationSystem, SystemAccess, SystemContext, SystemOrder, TransformBindings,
+        TransformTargets,
     },
 };
 use anyhow::{Context, Result, ensure};
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
 
 /// Component key attaching a standalone UAF [`PoseGraph`] actor to any core engine world.
 pub const UAF_POSE_GRAPH_ACTOR: &str = "engine.animation.uaf_actor";
@@ -177,6 +181,15 @@ pub struct UafPoseGraphActor {
     pub parents: Vec<Option<usize>>,
     /// Rest local transforms per joint.
     pub rest_pose: Vec<TransformTRS>,
+    /// Optional named glTF animation clip entities sampled by clip layers in `graph`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub clips: BTreeMap<String, Id>,
+    /// Simulation LOD tier for this actor (`Full`, `Medium`, `Coarse`).
+    #[serde(default)]
+    pub sim_lod: SimLod,
+    /// Persistent C1 inertialization state carried across ticks and LOD/pose transitions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inertial: Option<InertialState>,
     #[serde(default)]
     pub seconds: f64,
     #[serde(default)]
@@ -188,10 +201,97 @@ pub struct UafPoseGraphActor {
 }
 
 struct CompiledActor {
-    actor: Id,
+    graph_id: Id,
+    clip_names: Vec<String>,
+    clip_ids: Vec<Id>,
+    clip_ranges: Vec<(std::ops::Range<usize>, String)>,
+    channels: Vec<String>,
     program: Arc<PoseProgram>,
+    blend_joints: Vec<Box<[usize]>>,
     rig: HumanoidRig,
     layout: PoseLayout,
+}
+
+fn sample_track_rotation(track: &Track, seconds: f32) -> Option<Quat> {
+    let TrackValues::Rotation(values) = &track.values else {
+        return None;
+    };
+    if track.times.is_empty() || values.is_empty() {
+        return None;
+    }
+    let last = track.times.len().min(values.len()) - 1;
+    let duration = track.times[last];
+    let t = if duration > 1e-6 {
+        seconds.rem_euclid(duration)
+    } else {
+        0.0
+    };
+    if t <= track.times[0] || last == 0 {
+        return Some(Quat::from_array(values[0]).normalize());
+    }
+    let hi = track.times[..=last]
+        .partition_point(|&k| k < t)
+        .clamp(1, last);
+    let lo = hi - 1;
+    let span = (track.times[hi] - track.times[lo]).max(1e-6);
+    let alpha = ((t - track.times[lo]) / span).clamp(0.0, 1.0);
+    let a = Quat::from_array(values[lo]).normalize();
+    let b = Quat::from_array(values[hi]).normalize();
+    Some(a.slerp(if a.dot(b) < 0.0 { -b } else { b }, alpha))
+}
+
+fn compile_actor(
+    state: &UafPoseGraphActor,
+    graph: &PoseGraph,
+    clip_lengths: &[usize],
+    clip_names: Vec<String>,
+    clip_ids: Vec<Id>,
+) -> Result<CompiledActor> {
+    ensure!(
+        state.joints.len() == state.parents.len()
+            && state.joints.len() == state.rest_pose.len()
+            && !state.joints.is_empty(),
+        "UAF pose graph actor joints/parents/rest_pose length mismatch"
+    );
+    let channels: Vec<String> = (0..state.joints.len())
+        .map(|i| format!("joint_{i}"))
+        .collect();
+    let mut cursor = 0usize;
+    let mut clip_ranges = Vec::with_capacity(clip_names.len());
+    for (name, &len) in clip_names.iter().zip(clip_lengths) {
+        let count = len.max(1);
+        clip_ranges.push((cursor..cursor + count, name.clone()));
+        cursor += count;
+    }
+    let program = Arc::new(graph.compile(&channels, &clip_ranges)?);
+    let rig = HumanoidRig::simple_hierarchy(state.joints.clone(), state.parents.clone())?;
+    let all_joints: Box<[usize]> = (0..state.joints.len()).collect();
+    let blend_slots = program
+        .ops
+        .iter()
+        .filter(|op| matches!(op, crate::animation::Operation::Blend(_)))
+        .count();
+    let blend_joints = vec![all_joints; blend_slots];
+    let layout = rig.published_joints.clone();
+    Ok(CompiledActor {
+        graph_id: state.graph,
+        clip_names,
+        clip_ids,
+        clip_ranges,
+        channels,
+        program,
+        blend_joints,
+        rig,
+        layout,
+    })
+}
+
+fn track_frame_count(tracks: &[Track]) -> usize {
+    tracks
+        .iter()
+        .filter_map(|t| t.times.last().copied())
+        .reduce(f32::max)
+        .map_or(1, |secs| ((secs * 30.0).round() as usize).max(1))
 }
 
 struct NoopHooks;
@@ -204,7 +304,7 @@ impl UafProceduralHooks for NoopHooks {
 }
 
 struct UafPoseGraphSystem {
-    actors: Vec<CompiledActor>,
+    compiled: Mutex<BTreeMap<Id, Arc<CompiledActor>>>,
 }
 
 impl SimulationSystem for UafPoseGraphSystem {
@@ -219,7 +319,9 @@ impl SimulationSystem for UafPoseGraphSystem {
         SystemAccess {
             name: "Core UAF pose graph",
             reads: &[
+                ClipTracks,
                 Component(UAF_POSE_GRAPH_ACTOR),
+                Component(POSE_GRAPH_ASSET),
                 SimResource(PROCEDURAL_REGISTRY),
                 LocalTransformsById,
             ],
@@ -227,18 +329,70 @@ impl SimulationSystem for UafPoseGraphSystem {
         }
     }
 
-    fn bound_transforms(&self) -> Option<TransformTargets> {
+    fn transform_targets(&self, bindings: &TransformBindings<'_>) -> Result<TransformTargets> {
         let mut targets = TransformTargets::default();
-        for actor in &self.actors {
-            targets.reads.push(actor.actor);
-            targets.reads.extend_from_slice(&actor.rig.ids);
-            targets.writes.extend_from_slice(actor.layout.joints());
+        for &actor in bindings.component_owners(UAF_POSE_GRAPH_ACTOR)? {
+            let Some(state) =
+                bindings.component::<UafPoseGraphActor>(actor, UAF_POSE_GRAPH_ACTOR)?
+            else {
+                continue;
+            };
+            targets.reads.push(actor);
+            targets.reads.extend_from_slice(&state.joints);
+            targets.writes.extend_from_slice(&state.joints);
         }
-        Some(targets)
+        Ok(targets)
     }
 
     fn run(&self, cx: &mut SystemContext<'_>, dt: f32) -> Result<()> {
+        let owners = cx.component_owners(UAF_POSE_GRAPH_ACTOR)?;
+        if owners.is_empty() {
+            return Ok(());
+        }
         let operators = cx.resource::<ProceduralRegistry>(PROCEDURAL_REGISTRY)?;
+        // Ensure all live/newly-streamed UAF actors have a cached compiled program.
+        let mut entries: Vec<(Id, Arc<CompiledActor>)> = Vec::with_capacity(owners.len());
+        {
+            let mut cache = self.compiled.lock().expect("UAF compiled actor cache");
+            for &actor_id in owners {
+                let Some(state) =
+                    cx.component::<UafPoseGraphActor>(actor_id, UAF_POSE_GRAPH_ACTOR)?
+                else {
+                    continue;
+                };
+                let clip_names: Vec<String> = state.clips.keys().cloned().collect();
+                let clip_ids: Vec<Id> = state.clips.values().copied().collect();
+                let reuse = cache.get(&actor_id).is_some_and(|c| {
+                    c.graph_id == state.graph
+                        && c.rig.ids == state.joints
+                        && c.rig.parents == state.parents
+                        && c.clip_names == clip_names
+                        && c.clip_ids == clip_ids
+                });
+                let compiled = if reuse {
+                    cache[&actor_id].clone()
+                } else {
+                    let graph = cx
+                        .component::<PoseGraph>(state.graph, POSE_GRAPH_ASSET)?
+                        .with_context(|| format!("missing pose graph asset {}", state.graph))?;
+                    let clip_lengths: Vec<usize> = clip_ids
+                        .iter()
+                        .map(|&cid| cx.clip_tracks(cid).map(track_frame_count))
+                        .collect::<Result<Vec<_>>>()?;
+                    let built = Arc::new(compile_actor(
+                        &state,
+                        &graph,
+                        &clip_lengths,
+                        clip_names,
+                        clip_ids,
+                    )?);
+                    cache.insert(actor_id, built.clone());
+                    built
+                };
+                entries.push((actor_id, compiled));
+            }
+        }
+
         let empty_rig = RigMap {
             pelvis: 0,
             right_leg: [0; 4],
@@ -254,18 +408,19 @@ impl SimulationSystem for UafPoseGraphSystem {
             },
             basis: Vec::new(),
         };
-        let mut scratch = EvalScratch::default();
-        for entry in &self.actors {
+
+        // Evaluate all UAF pose-graph actors in parallel.
+        let results = cx.filter_map_parallel(&entries, |(actor_id, entry), cx| {
             let mut state = cx
-                .component::<UafPoseGraphActor>(entry.actor, UAF_POSE_GRAPH_ACTOR)?
+                .component::<UafPoseGraphActor>(*actor_id, UAF_POSE_GRAPH_ACTOR)?
                 .context("missing UAF pose graph actor state")?
                 .into_owned();
             state.seconds += f64::from(dt);
             let mover = MoverDataInterface {
-                sim_lod: SimLod::Full,
+                sim_lod: state.sim_lod,
                 ..Default::default()
             };
-            scratch.sync.clear();
+            let mut scratch = EvalScratch::default();
             entry.program.update(
                 &mut scratch.plan,
                 &mut state.phases,
@@ -277,18 +432,22 @@ impl SimulationSystem for UafPoseGraphSystem {
                     mover: &mover,
                     sync_groups: &scratch.sync,
                     injections: &state.injections,
-                    channels: &[],
-                    clips: &[],
+                    channels: &entry.channels,
+                    clips: &entry.clip_ranges,
                 },
             )?;
+            let clip_tracks: Vec<&[Track]> = entry
+                .clip_ids
+                .iter()
+                .map(|&cid| cx.clip_tracks(cid))
+                .collect::<Result<Vec<_>>>()?;
             let mut pose = RigPose::from_trs(&entry.rig, &mut scratch.pose, |i, _, _| {
                 Ok(state.rest_pose[i])
             })?;
-            let mut lod_transition = None;
             let mut hooks = NoopHooks;
-            execute_evaluation_plan(
+            let outcome = execute_evaluation_plan(
                 &entry.program,
-                &[],
+                &entry.blend_joints,
                 &scratch.plan.tasks,
                 &mut pose,
                 &empty_rig,
@@ -296,56 +455,103 @@ impl SimulationSystem for UafPoseGraphSystem {
                 &mover,
                 &state.parameters,
                 operators,
-                &mut lod_transition,
+                &mut state.inertial,
                 &mut scratch.clips,
                 dt,
-                |_, _| Quat::IDENTITY,
+                |frame_idx, channel_idx| {
+                    let Some(clip_idx) = entry
+                        .clip_ranges
+                        .iter()
+                        .position(|(range, _)| range.contains(&frame_idx))
+                    else {
+                        return Quat::IDENTITY;
+                    };
+                    let tracks = clip_tracks[clip_idx];
+                    let local_frame = frame_idx - entry.clip_ranges[clip_idx].0.start;
+                    let t_secs = local_frame as f32 / 30.0;
+                    let target_joint = entry
+                        .rig
+                        .ids
+                        .get(channel_idx)
+                        .copied()
+                        .unwrap_or(entry.rig.ids[entry.rig.hip]);
+                    tracks
+                        .iter()
+                        .find(|tr| tr.target == target_joint)
+                        .and_then(|tr| sample_track_rotation(tr, t_secs))
+                        .unwrap_or(Quat::IDENTITY)
+                },
                 &mut hooks,
             )?;
-            cx.publish_pose(entry.actor, entry.layout.clone(), pose.publish_matrices())?;
-            cx.set_bound_state(entry.actor, UAF_POSE_GRAPH_ACTOR, state)?;
+            apply_lod_transition(
+                &mut state.inertial,
+                None,
+                None,
+                0,
+                dt,
+                outcome.applied_inertialize,
+                &mut pose,
+                entry.rig.hip,
+            );
+            Ok(Some((
+                *actor_id,
+                entry.layout.clone(),
+                pose.publish_matrices(),
+                state,
+            )))
+        })?;
+
+        for (actor_id, layout, matrices, state) in results {
+            cx.publish_pose(actor_id, layout, matrices)?;
+            cx.set_bound_state(actor_id, UAF_POSE_GRAPH_ACTOR, state)?;
         }
         Ok(())
     }
 }
 
-/// Register the core [`UafPoseGraphSystem`] when any entity carries [`UAF_POSE_GRAPH_ACTOR`].
+/// Register the core [`UafPoseGraphSystem`] when any entity (or streamable template) can carry
+/// [`UAF_POSE_GRAPH_ACTOR`].
 pub fn register_pose_graph_actors(world: &World, schedule: &mut Schedule) -> Result<()> {
-    let owners = world.entities.component_owners(UAF_POSE_GRAPH_ACTOR);
-    if owners.is_empty() {
+    if !world.can_spawn_component(UAF_POSE_GRAPH_ACTOR) {
         return Ok(());
     }
-    let mut actors = Vec::with_capacity(owners.len());
+    let owners = world.entities.component_owners(UAF_POSE_GRAPH_ACTOR);
+    let mut compiled = BTreeMap::new();
     for &actor_id in owners {
         let state = world
             .typed_component::<UafPoseGraphActor>(actor_id, UAF_POSE_GRAPH_ACTOR)?
             .with_context(|| format!("missing UAF pose graph actor {actor_id}"))?;
-        ensure!(
-            state.joints.len() == state.parents.len()
-                && state.joints.len() == state.rest_pose.len()
-                && !state.joints.is_empty(),
-            "UAF pose graph actor {actor_id} joints/parents/rest_pose length mismatch"
-        );
         let graph = world
             .typed_component::<PoseGraph>(state.graph, POSE_GRAPH_ASSET)?
             .with_context(|| format!("missing pose graph asset {}", state.graph))?;
-        let program = Arc::new(graph.compile(&[], &[])?);
-        validate_operators(world, &program)?;
-        let rig = HumanoidRig::simple_hierarchy(state.joints.clone(), state.parents.clone())?;
-        let layout = rig.published_joints.clone();
-        actors.push(CompiledActor {
-            actor: actor_id,
-            program,
-            rig,
-            layout,
-        });
+        let clip_names: Vec<String> = state.clips.keys().cloned().collect();
+        let clip_ids: Vec<Id> = state.clips.values().copied().collect();
+        let clip_lengths: Vec<usize> = clip_ids
+            .iter()
+            .map(|&cid| {
+                world
+                    .resolve_animation(cid)
+                    .map_or(1, |tracks| track_frame_count(tracks))
+            })
+            .collect();
+        let built = Arc::new(compile_actor(
+            &state,
+            &graph,
+            &clip_lengths,
+            clip_names,
+            clip_ids,
+        )?);
+        validate_operators(world, &built.program)?;
+        compiled.insert(actor_id, built);
     }
     schedule.add_fixed_system(
         crate::sim::FixedDomain::from_movement_config(
             "uaf-pose-graph",
             crate::config::simulation::movement(),
         ),
-        Arc::new(UafPoseGraphSystem { actors }),
+        Arc::new(UafPoseGraphSystem {
+            compiled: Mutex::new(compiled),
+        }),
     )?;
     Ok(())
 }
@@ -417,6 +623,9 @@ mod tests {
                     Quat::IDENTITY,
                     Vec3::ONE,
                 )],
+                clips: BTreeMap::new(),
+                sim_lod: SimLod::Full,
+                inertial: None,
                 seconds: 0.0,
                 phases: LayerPhases::default(),
                 parameters,

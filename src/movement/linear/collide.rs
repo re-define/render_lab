@@ -180,3 +180,123 @@ pub(super) fn collide_linear_body(
     particle.position = sole_end - proxy.sole_offset;
     (support_id, spring_impulse)
 }
+
+/// Resolve OBB-vs-static-world-box contacts for dynamic oriented `BoxCollider` + `AngularBody`
+/// entities via `physics::rigid::box_contact_manifold`, imparting multi-point normal/friction
+/// impulses and realistic angular tumbling torque off static walls, ledges, and floors.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_obb_world_contacts(
+    actor: Id,
+    box_col: BoxCollider,
+    scale: Vec3,
+    rotation: Quat,
+    restitution: f32,
+    particle: &mut Particle,
+    angular: &mut crate::physics::AngularBody,
+    env: &LinearCollisionEnv<'_>,
+) -> (Option<Id>, bool) {
+    let body_local = Mat4::from_scale_rotation_translation(scale, rotation, particle.position);
+    let body_obb = box_col.box_transform(body_local);
+    let area = Bounds::for_box(body_obb);
+    let pad = Vec3::splat(0.05);
+    let shape = Capsule {
+        radius: 0.05,
+        height: 0.1,
+        mask: box_col.layers,
+    };
+    let candidates = env.query.near(
+        actor,
+        shape,
+        Bounds {
+            lo: area.lo - pad,
+            hi: area.hi + pad,
+        },
+    );
+    let cfg = crate::config::simulation::movement();
+    let inv_mass = if particle.mass > 0.0 {
+        1.0 / particle.mass
+    } else {
+        0.0
+    };
+    let mut support = None;
+    let mut spin_dirty = false;
+    for cand in candidates {
+        if cand.triangle.is_some()
+            || !cand.surface.physical()
+            || env.mobile_boxes.contains(&cand.id)
+        {
+            continue;
+        }
+        let current_obb = box_col.box_transform(Mat4::from_scale_rotation_translation(
+            scale,
+            rotation,
+            particle.position,
+        ));
+        let Some(manifold) =
+            crate::physics::rigid::box_contact_manifold(current_obb, cand.transform)
+        else {
+            continue;
+        };
+        // `manifold.normal` points from `current_obb` (A) toward static `cand.transform` (B),
+        // so pushing A out moves along `-normal`.
+        let n = -manifold.normal;
+        let max_depth = manifold
+            .slice()
+            .iter()
+            .map(|p| p.depth)
+            .fold(0.0f32, f32::max);
+        if max_depth > 1e-5 {
+            particle.position += n * max_depth;
+        }
+        if n.y >= cfg.walkable_normal_y {
+            support = Some(cand.id);
+        }
+        let friction = if n.y >= cfg.walkable_normal_y {
+            cfg.linear_support_friction
+        } else {
+            cfg.linear_wall_friction
+        };
+        let inv_inertia =
+            |imp: Vec3, q: Quat, inertia: Vec3| -> Vec3 { q * ((q.conjugate() * imp) / inertia) };
+        let weight = 1.0 / (manifold.count as f32);
+        for cp in manifold.slice() {
+            let r = cp.point - particle.position;
+            let omega = inv_inertia(angular.momentum, rotation, angular.inertia);
+            let vel = particle.velocity() + omega.cross(r);
+            let vn = vel.dot(n);
+            if vn >= 0.0 {
+                continue;
+            }
+            let eff = inv_mass
+                + inv_inertia(r.cross(n), rotation, angular.inertia)
+                    .cross(r)
+                    .dot(n);
+            if eff <= 1e-10 {
+                continue;
+            }
+            let e = if -vn > 0.35 { restitution } else { 0.0 };
+            let jn = (-(1.0 + e) * vn * weight / eff).max(0.0);
+            let j_vec = n * jn;
+            particle.momentum += j_vec;
+            angular.momentum += r.cross(j_vec);
+            spin_dirty = true;
+
+            let omega2 = inv_inertia(angular.momentum, rotation, angular.inertia);
+            let vel2 = particle.velocity() + omega2.cross(r);
+            let vt = vel2 - n * vel2.dot(n);
+            if let Some(t) = vt.try_normalize() {
+                let t_eff = inv_mass
+                    + inv_inertia(r.cross(t), rotation, angular.inertia)
+                        .cross(r)
+                        .dot(t);
+                if t_eff > 1e-10 {
+                    let jt = (-vt.dot(t) * weight / t_eff).clamp(-jn * friction, jn * friction);
+                    let jt_vec = t * jt;
+                    particle.momentum += jt_vec;
+                    angular.momentum += r.cross(jt_vec);
+                }
+            }
+        }
+    }
+    (support, spin_dirty)
+}

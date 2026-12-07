@@ -21,6 +21,69 @@ pub fn default_drives(drives: &[LimbDrive; 3]) -> bool {
     *drives == [LimbDrive::default(); 3]
 }
 
+/// Specification for a single 3-joint physical limb chain (arm, leg, tail segment, tentacle).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct ChainSpec {
+    pub joints: [usize; 3],
+    #[serde(default)]
+    pub drive: LimbDrive,
+}
+
+/// Arbitrary-chain physical animation layer for non-humanoid or multi-limb rigs.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PhysicalChains {
+    pub weight: f32,
+    pub chains: Vec<ChainSpec>,
+    #[serde(default)]
+    pub islands: Vec<LimbIsland>,
+}
+
+impl PhysicalChains {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            (0.0..=1.0).contains(&self.weight),
+            "invalid physical chain weight"
+        );
+        for spec in &self.chains {
+            spec.drive.validate()?;
+        }
+        Ok(())
+    }
+
+    pub fn reset(&mut self) {
+        self.islands.clear();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply(
+        &mut self,
+        pose: &mut RigPose<'_>,
+        torso: Option<TorsoCapsule>,
+        gravity: Vec3,
+        faces: &[SupportFace],
+        solid_boxes: &[Mat4],
+        dt: f32,
+    ) -> Result<()> {
+        if self.weight <= 0.0 || self.chains.is_empty() {
+            return Ok(());
+        }
+        let chains: Vec<[usize; 3]> = self.chains.iter().map(|c| c.joints).collect();
+        let drives: Vec<LimbDrive> = self.chains.iter().map(|c| c.drive).collect();
+        PhysicalLimbs::apply_chains(
+            &chains,
+            &drives,
+            &mut self.islands,
+            self.weight,
+            torso,
+            pose,
+            gravity,
+            faces,
+            solid_boxes,
+            dt,
+        )
+    }
+}
+
 /// Partial physical animation across one arm and two legs. Fixed sockets follow the upstream
 /// animation pose so this layer never competes with the Mover for root ownership.
 #[derive(Clone, Serialize, Deserialize)]

@@ -1,7 +1,7 @@
 //! Convert player input to parent-space planar velocity for a selected ordinary body.
 //! On simulated bodies, input sets `target_velocity` and `Integrate` applies bounded
 //! horizontal traction so external physical impulses are preserved rather than overwritten.
-use crate::movement::{AnalogMove, MoveContext, MovementDriver};
+use crate::movement::{MoveContext, MovementDriver, MovementInput};
 use crate::scene::{Id, World};
 use anyhow::{Context, Result, ensure};
 use glam::Vec2;
@@ -49,18 +49,22 @@ pub const DRIVER: MovementDriver = MovementDriver {
     apply: drive,
 };
 
-fn drive(world: &mut World, id: Id, input: AnalogMove, context: MoveContext) -> Result<()> {
+fn drive(world: &mut World, id: Id, input: MovementInput, context: MoveContext) -> Result<()> {
     let mut controller = *world
         .typed_component::<LinearControl>(id, CONTROL)?
         .context("missing linear controller")?;
     let mut body = world
         .linear_body(id)?
         .context("linear control requires a body")?;
-    let (planar, _) = context.space.resolve_in_parent(world, id, input)?;
-    let velocity = planar * controller.speed;
+    let (planar, _) = context.space.resolve_in_parent(world, id, input.planar)?;
+    let speed = controller.speed * if input.sprint { 1.5 } else { 1.0 };
+    let velocity = planar * speed;
     body.target_velocity.x = velocity.x;
     body.target_velocity.z = velocity.y;
-    controller.engaged = velocity != Vec2::ZERO;
+    if body.acceleration == glam::Vec3::ZERO {
+        body.target_velocity.y = input.vertical * speed;
+    }
+    controller.engaged = velocity != Vec2::ZERO || input.vertical.abs() > 1e-6;
     world.set_linear_body(id, body)?;
     world.set_typed_component(id, CONTROL, controller);
     Ok(())
@@ -70,7 +74,7 @@ impl World {
     pub fn disable_linear_control(&mut self, id: Id) -> Result<()> {
         if let Some(control) = self.typed_component::<LinearControl>(id, CONTROL)? {
             if control.engaged {
-                drive(self, id, AnalogMove::default(), MoveContext::default())?;
+                drive(self, id, MovementInput::default(), MoveContext::default())?;
             }
             self.remove_typed_component(id, CONTROL);
             if self.control_selection() == Some(Some(id)) {

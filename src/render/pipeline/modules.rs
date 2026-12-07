@@ -12,7 +12,12 @@ use crate::{
     rdg::{Resource, Shader},
     render::{
         FrameGraph, SceneLayers, Snapshot,
-        lighting::shadows::ShadowAlgorithm,
+        accel::interface::AccelAlgorithm,
+        geometry::interface::GeometryAlgorithm,
+        lighting::{
+            denoise::DenoiserAlgorithm, diffuse_gi::GlobalIlluminationAlgorithm,
+            direct::DirectLightAlgorithm, ibl::EnvironmentAlgorithm, shadows::ShadowAlgorithm,
+        },
         material::interface::{MaterialAlgorithm, VisibilityBinMaterialShading},
         post::{AcesToneMapAlgorithm, PostProcessAlgorithm, ToneMapAlgorithm},
         visibility::ResolveInputs,
@@ -164,11 +169,11 @@ impl BlackboardSlot for SurfaceViewSlot {
 }
 
 /// Ordered execution stage for scene-space RDG effects.
+/// Shadows and particles have dedicated first-class [`ShadowAlgorithm`] and [`ParticleAlgorithm`]
+/// pipeline module slots and are no longer duplicated in `EffectStage`.
 #[derive(Clone, Copy, Debug, PartialOrd, Ord, PartialEq, Eq, Hash)]
 pub enum EffectStage {
-    Shadows,
     Reflections,
-    Particles,
     Atmosphere,
 }
 
@@ -218,7 +223,13 @@ impl ParticleAlgorithm for NullParticleAlgorithm {
 /// particle algorithm) without modifying the frame orchestration logic.
 #[derive(Clone)]
 pub struct PipelineModules {
+    pub geometry: Option<Arc<dyn GeometryAlgorithm>>,
+    pub accel: Option<Arc<dyn AccelAlgorithm>>,
     pub material: Arc<dyn MaterialAlgorithm>,
+    pub environment: Option<Arc<dyn EnvironmentAlgorithm>>,
+    pub direct_lighting: Option<Arc<dyn DirectLightAlgorithm>>,
+    pub global_illumination: Option<Arc<dyn GlobalIlluminationAlgorithm>>,
+    pub denoiser: Option<Arc<dyn DenoiserAlgorithm>>,
     pub post_override: Option<Arc<dyn PostProcessAlgorithm>>,
     pub tone_map: Arc<dyn ToneMapAlgorithm>,
     pub particles: Arc<dyn ParticleAlgorithm>,
@@ -229,7 +240,13 @@ pub struct PipelineModules {
 impl Default for PipelineModules {
     fn default() -> Self {
         Self {
+            geometry: None,
+            accel: None,
             material: Arc::new(VisibilityBinMaterialShading),
+            environment: None,
+            direct_lighting: None,
+            global_illumination: None,
+            denoiser: None,
             post_override: None,
             tone_map: Arc::new(AcesToneMapAlgorithm),
             particles: crate::render::particles::default_algorithm(),
@@ -240,8 +257,38 @@ impl Default for PipelineModules {
 }
 
 impl PipelineModules {
+    pub fn with_geometry(mut self, geometry: Arc<dyn GeometryAlgorithm>) -> Self {
+        self.geometry = Some(geometry);
+        self
+    }
+
+    pub fn with_accel(mut self, accel: Arc<dyn AccelAlgorithm>) -> Self {
+        self.accel = Some(accel);
+        self
+    }
+
     pub fn with_material(mut self, material: Arc<dyn MaterialAlgorithm>) -> Self {
         self.material = material;
+        self
+    }
+
+    pub fn with_environment(mut self, environment: Arc<dyn EnvironmentAlgorithm>) -> Self {
+        self.environment = Some(environment);
+        self
+    }
+
+    pub fn with_direct_lighting(mut self, direct: Arc<dyn DirectLightAlgorithm>) -> Self {
+        self.direct_lighting = Some(direct);
+        self
+    }
+
+    pub fn with_global_illumination(mut self, gi: Arc<dyn GlobalIlluminationAlgorithm>) -> Self {
+        self.global_illumination = Some(gi);
+        self
+    }
+
+    pub fn with_denoiser(mut self, denoiser: Arc<dyn DenoiserAlgorithm>) -> Self {
+        self.denoiser = Some(denoiser);
         self
     }
 
@@ -273,7 +320,25 @@ impl PipelineModules {
     }
 
     pub fn prewarm_shaders(&self, shaders: &mut Vec<Shader>) {
+        if let Some(geometry) = &self.geometry {
+            geometry.prewarm_shaders(shaders);
+        }
+        if let Some(accel) = &self.accel {
+            accel.prewarm_shaders(shaders);
+        }
         self.material.prewarm_shaders(shaders);
+        if let Some(env) = &self.environment {
+            env.prewarm_shaders(shaders);
+        }
+        if let Some(direct) = &self.direct_lighting {
+            direct.prewarm_shaders(shaders);
+        }
+        if let Some(gi) = &self.global_illumination {
+            gi.prewarm_shaders(shaders);
+        }
+        if let Some(denoiser) = &self.denoiser {
+            denoiser.prewarm_shaders(shaders);
+        }
         if let Some(post) = &self.post_override {
             post.prewarm_shaders(shaders);
         }
@@ -289,11 +354,28 @@ impl PipelineModules {
 
     /// Return metadata for all configured algorithms in this pipeline bundle.
     pub fn catalog(&self) -> Vec<AlgorithmMeta> {
-        let mut items = vec![
-            self.material.meta(),
-            self.tone_map.meta(),
-            self.particles.meta(),
-        ];
+        let mut items = Vec::new();
+        if let Some(geometry) = &self.geometry {
+            items.push(geometry.meta());
+        }
+        if let Some(accel) = &self.accel {
+            items.push(accel.meta());
+        }
+        items.push(self.material.meta());
+        if let Some(env) = &self.environment {
+            items.push(env.meta());
+        }
+        if let Some(direct) = &self.direct_lighting {
+            items.push(direct.meta());
+        }
+        if let Some(gi) = &self.global_illumination {
+            items.push(gi.meta());
+        }
+        if let Some(denoiser) = &self.denoiser {
+            items.push(denoiser.meta());
+        }
+        items.push(self.tone_map.meta());
+        items.push(self.particles.meta());
         if let Some(post) = &self.post_override {
             items.push(post.meta());
         }

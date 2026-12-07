@@ -32,9 +32,11 @@ use settings::{Settings, View};
 use std::collections::BTreeSet;
 
 pub const SETTING: &str = "lab.citadel";
-/// Historical built-in preset. Use `default_npcs` for the active deployment.
+/// Historical built-in preset constants (matching embedded `config/citadel.json`;
+/// use `default_npcs` for the active runtime deployment override).
 mod builtin_presets {
-    include!(concat!(env!("OUT_DIR"), "/builtin_presets.rs"));
+    pub const CITADEL_NPCS: usize = 160;
+    pub const CITADEL_SECONDS: f32 = 30.0;
 }
 pub use builtin_presets::CITADEL_NPCS as DEFAULT_NPCS;
 pub const MAX_NPCS: usize = 320;

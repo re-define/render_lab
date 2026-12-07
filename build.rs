@@ -5,864 +5,36 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        Mutex,
+        Mutex, RwLock,
         atomic::{AtomicUsize, Ordering},
     },
 };
 
-struct ShaderTarget<'a> {
-    out: &'a str,
-    source: &'a str,
-    stage: &'a str,
-    defines: &'a [&'a str],
-    per_primitive_locations: &'a [u32],
-}
-
-const fn target<'a>(out: &'a str, source: &'a str, stage: &'a str) -> ShaderTarget<'a> {
-    ShaderTarget {
-        out,
-        source,
-        stage,
-        defines: &[],
-        per_primitive_locations: &[],
-    }
-}
-
-const fn variant<'a>(
-    out: &'a str,
-    source: &'a str,
-    stage: &'a str,
-    defines: &'a [&'a str],
-) -> ShaderTarget<'a> {
-    ShaderTarget {
-        out,
-        source,
-        stage,
-        defines,
-        per_primitive_locations: &[],
-    }
-}
-
-const fn frag_per_prim<'a>(
-    out: &'a str,
-    source: &'a str,
-    defines: &'a [&'a str],
-    per_primitive_locations: &'a [u32],
-) -> ShaderTarget<'a> {
-    ShaderTarget {
-        out,
-        source,
-        stage: "fragment",
-        defines,
-        per_primitive_locations,
-    }
+struct ShaderTarget {
+    out: String,
+    source: String,
+    stage: String,
+    defines: Vec<String>,
+    per_primitive_locations: Vec<u32>,
 }
 
 fn main() {
-    export_builtin_presets();
     build_storage();
     build_ngx();
-    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
         println!("cargo:rerun-if-changed=windows.manifest");
         println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:windows.manifest");
     }
     println!("cargo:rerun-if-env-changed=SLANGC");
-    let mut shader_sources = HashMap::new();
-    collect_shader_files(Path::new("shaders"), &mut shader_sources);
+    println!("cargo:rerun-if-env-changed=RENDER_LAB_SPV_CACHE");
+    println!("cargo:rerun-if-changed=shaders/manifest.toml");
 
-    let targets: &[ShaderTarget<'_>] = &[
-        // Tests
-        target(
-            "atlas_sample_probe.comp",
-            "tests/atlas_sample_probe.slang",
-            "compute",
-        ),
-        target(
-            "retained_buffer_probe.comp",
-            "tests/retained_buffer_probe.slang",
-            "compute",
-        ),
-        variant(
-            "retained_buffer_append.comp",
-            "tests/retained_buffer_probe.slang",
-            "compute",
-            &["-DAPPEND_PROBE"],
-        ),
-        target(
-            "storage_image_write.comp",
-            "tests/storage_image_probe.slang",
-            "compute",
-        ),
-        variant(
-            "storage_image_accum.comp",
-            "tests/storage_image_probe.slang",
-            "compute",
-            &["-DACCUMULATE"],
-        ),
-        // Post-processing
-        target("tone_map.comp", "post/tone_map.slang", "compute"),
-        variant(
-            "tone_map_image.comp",
-            "post/tone_map.slang",
-            "compute",
-            &["-DINPUT_IMAGE"],
-        ),
-        target("taa.comp", "post/taa.slang", "compute"),
-        variant(
-            "taa_debug.comp",
-            "post/taa.slang",
-            "compute",
-            &["-DVISUALIZE"],
-        ),
-        target("dlss_input.comp", "post/dlss.slang", "compute"),
-        target("motion_view.comp", "post/motion_view.slang", "compute"),
-        target(
-            "motion_trajectory.comp",
-            "post/motion_trajectory.slang",
-            "compute",
-        ),
-        // Effects
-        target(
-            "water_integrate.comp",
-            "effects/water_integrate.slang",
-            "compute",
-        ),
-        target(
-            "water_surface.comp",
-            "effects/water_surface.slang",
-            "compute",
-        ),
-        target(
-            "river_surface.comp",
-            "effects/river_surface.slang",
-            "compute",
-        ),
-        variant(
-            "river_previous.comp",
-            "effects/river_surface.slang",
-            "compute",
-            &["-DPREVIOUS"],
-        ),
-        target(
-            "river_reflections.comp",
-            "effects/river_reflections.slang",
-            "compute",
-        ),
-        // GPU Compute Particles
-        target(
-            "particle_simulate.comp",
-            "particles/particle_simulate.slang",
-            "compute",
-        ),
-        target(
-            "particle_emit.comp",
-            "particles/particle_emit.slang",
-            "compute",
-        ),
-        target(
-            "particle_bin.comp",
-            "particles/particle_bin.slang",
-            "compute",
-        ),
-        target(
-            "particle_shade.comp",
-            "particles/particle_shade.slang",
-            "compute",
-        ),
-        // Geometry: Plain, Ordinary, Skin, Outlines, Plants & Visibility
-        target("plain.mesh", "geometry/plain_mesh.slang", "mesh"),
-        variant(
-            "alpha_mask.mesh",
-            "geometry/plain_mesh.slang",
-            "mesh",
-            &["-DALPHA_MASK"],
-        ),
-        variant(
-            "district.mesh",
-            "geometry/plain_mesh.slang",
-            "mesh",
-            &["-DDISTRICT_HLOD"],
-        ),
-        variant(
-            "district_partial.mesh",
-            "geometry/plain_mesh.slang",
-            "mesh",
-            &["-DDISTRICT_HLOD", "-DPARTIAL_COVERAGE"],
-        ),
-        frag_per_prim(
-            "alpha_mask.frag",
-            "geometry/alpha_mask_frag.slang",
-            &[],
-            &[0],
-        ),
-        frag_per_prim(
-            "visibility.frag",
-            "geometry/visibility_frag.slang",
-            &[],
-            &[0],
-        ),
-        frag_per_prim(
-            "visibility_plant.frag",
-            "geometry/visibility_frag.slang",
-            &["-DPLANTS"],
-            &[0, 1],
-        ),
-        target(
-            "ordinary_cull.comp",
-            "geometry/ordinary_cull.slang",
-            "compute",
-        ),
-        target(
-            "ordinary_work.comp",
-            "geometry/ordinary_work.slang",
-            "compute",
-        ),
-        target("ordinary.mesh", "geometry/ordinary_mesh.slang", "mesh"),
-        target(
-            "ordinary_slots.comp",
-            "geometry/ordinary_slots.slang",
-            "compute",
-        ),
-        variant(
-            "ordinary_placed.comp",
-            "geometry/ordinary_slots.slang",
-            "compute",
-            &["-DPLACED"],
-        ),
-        target("skin.comp", "geometry/skin.slang", "compute"),
-        variant(
-            "skin_previous.comp",
-            "geometry/skin.slang",
-            "compute",
-            &["-DPOSITION_ONLY"],
-        ),
-        target(
-            "outline_edges.comp",
-            "geometry/outline_edges.slang",
-            "compute",
-        ),
-        target(
-            "outline_hull.mesh",
-            "geometry/outline_hull_mesh.slang",
-            "mesh",
-        ),
-        target(
-            "outline_quad.mesh",
-            "geometry/outline_quad_mesh.slang",
-            "mesh",
-        ),
-        target(
-            "outline_image.comp",
-            "geometry/outline_image.slang",
-            "compute",
-        ),
-        target("plants.comp", "geometry/plants.slang", "compute"),
-        variant(
-            "plants_previous.comp",
-            "geometry/plants.slang",
-            "compute",
-            &["-DPREVIOUS"],
-        ),
-        target("plant_proxy.comp", "geometry/plant_proxy.slang", "compute"),
-        variant(
-            "skeletal_proxy.comp",
-            "geometry/plant_proxy.slang",
-            "compute",
-            &["-DSKELETAL_PROXY"],
-        ),
-        variant(
-            "plant_proxy_indexed.comp",
-            "geometry/plant_proxy.slang",
-            "compute",
-            &["-DINDEXED"],
-        ),
-        variant(
-            "plant_shadow_detail.comp",
-            "geometry/plant_proxy.slang",
-            "compute",
-            &["-DINDEXED", "-DDETAIL"],
-        ),
-        target(
-            "surface_motion.comp",
-            "geometry/surface_motion.slang",
-            "compute",
-        ),
-        target(
-            "surface_tail.comp",
-            "geometry/surface_tail.slang",
-            "compute",
-        ),
-        target(
-            "count_region_visibility.comp",
-            "geometry/count_region_visibility.slang",
-            "compute",
-        ),
-        // Geometry: Cluster LOD
-        target("instances.comp", "geometry/instances.slang", "compute"),
-        target(
-            "cluster_tables.comp",
-            "geometry/cluster_tables.slang",
-            "compute",
-        ),
-        variant(
-            "regional_cluster_tables.comp",
-            "geometry/cluster_tables.slang",
-            "compute",
-            &["-DREGIONAL_SLOTS"],
-        ),
-        target("bvh.comp", "geometry/bvh.slang", "compute"),
-        variant(
-            "bvh_last.comp",
-            "geometry/bvh.slang",
-            "compute",
-            &["-DLAST_LEVEL"],
-        ),
-        target(
-            "cluster_cull.comp",
-            "geometry/cluster_cull.slang",
-            "compute",
-        ),
-        target("occlusion.comp", "geometry/occlusion.slang", "compute"),
-        variant(
-            "occlusion_post.comp",
-            "geometry/occlusion.slang",
-            "compute",
-            &["-DPOST"],
-        ),
-        variant(
-            "occlusion_bricks.comp",
-            "geometry/occlusion.slang",
-            "compute",
-            &["-DBRICKS"],
-        ),
-        variant(
-            "occlusion_bricks_post.comp",
-            "geometry/occlusion.slang",
-            "compute",
-            &["-DBRICKS", "-DPOST"],
-        ),
-        target("hiz.comp", "geometry/hiz.slang", "compute"),
-        variant(
-            "hiz_depth.comp",
-            "geometry/hiz.slang",
-            "compute",
-            &["-DSOURCE_DEPTH"],
-        ),
-        variant(
-            "hiz_winners.comp",
-            "geometry/hiz.slang",
-            "compute",
-            &["-DSOURCE_WINNERS"],
-        ),
-        target("cluster.mesh", "geometry/cluster_mesh.slang", "mesh"),
-        variant(
-            "cluster_plant.mesh",
-            "geometry/cluster_mesh.slang",
-            "mesh",
-            &["-DPLANTS"],
-        ),
-        // Geometry: Voxel Bricks
-        target("brick.mesh", "geometry/brick_mesh.slang", "mesh"),
-        frag_per_prim(
-            "brick.frag",
-            "geometry/brick_frag.slang",
-            &[],
-            &[0, 1, 2, 3, 4, 5, 6, 7, 8],
-        ),
-        target("brick_seed.comp", "geometry/brick_seed.slang", "compute"),
-        variant(
-            "brick_seed_merge.comp",
-            "geometry/brick_seed.slang",
-            "compute",
-            &["-DMERGE"],
-        ),
-        target(
-            "brick_raster.comp",
-            "geometry/brick_raster.slang",
-            "compute",
-        ),
-        variant(
-            "brick_raster_measure.comp",
-            "geometry/brick_raster.slang",
-            "compute",
-            &["-DMEASURE"],
-        ),
-        target(
-            "brick_bin_prefix.comp",
-            "geometry/brick_bin_prefix.slang",
-            "compute",
-        ),
-        target(
-            "brick_bin_scatter.comp",
-            "geometry/brick_bin_scatter.slang",
-            "compute",
-        ),
-        target(
-            "brick_resolve.comp",
-            "geometry/brick_resolve.slang",
-            "compute",
-        ),
-        variant(
-            "brick_resolve_direct.comp",
-            "geometry/brick_resolve.slang",
-            "compute",
-            &["-DDIRECT_IMAGE"],
-        ),
-        target(
-            "brick_resolve_job.comp",
-            "geometry/brick_resolve_job.slang",
-            "compute",
-        ),
-        variant(
-            "brick_resolve_job_direct.comp",
-            "geometry/brick_resolve_job.slang",
-            "compute",
-            &["-DDIRECT_IMAGE"],
-        ),
-        target(
-            "brick_compare.comp",
-            "geometry/brick_compare.slang",
-            "compute",
-        ),
-        target("brick_clas.comp", "geometry/brick_clas.slang", "compute"),
-        variant(
-            "shadow_cut_roots.comp",
-            "geometry/brick_clas.slang",
-            "compute",
-            &["-DROOT_CUT"],
-        ),
-        // Materials & Visibility Classification
-        target("classify.comp", "materials/classify.slang", "compute"),
-        variant(
-            "scatter.comp",
-            "materials/classify.slang",
-            "compute",
-            &["-DSCATTER"],
-        ),
-        target("allocate.comp", "materials/allocate.slang", "compute"),
-        target(
-            "material_feedback.comp",
-            "materials/material_feedback.slang",
-            "compute",
-        ),
-        target("pbr.comp", "materials/pbr.slang", "compute"),
-        variant(
-            "pbr_scene.comp",
-            "materials/pbr.slang",
-            "compute",
-            &["-DSCENE_LIGHTING"],
-        ),
-        target("toon.comp", "materials/toon.slang", "compute"),
-        variant(
-            "toon_scene.comp",
-            "materials/toon.slang",
-            "compute",
-            &["-DSCENE_LIGHTING"],
-        ),
-        target(
-            "mixed_material.comp",
-            "materials/mixed_material.slang",
-            "compute",
-        ),
-        variant(
-            "mixed_toon.comp",
-            "materials/mixed_material.slang",
-            "compute",
-            &["-DCEL"],
-        ),
-        target("character.comp", "materials/character.slang", "compute"),
-        variant(
-            "character_gi.comp",
-            "materials/character.slang",
-            "compute",
-            &["-DMATERIAL_INDIRECT"],
-        ),
-        variant(
-            "water_material.comp",
-            "materials/effect_material.slang",
-            "compute",
-            &["-DWATER"],
-        ),
-        variant(
-            "stone_material.comp",
-            "materials/effect_material.slang",
-            "compute",
-            &["-DSTONE"],
-        ),
-        target(
-            "river_material.comp",
-            "materials/river_material.slang",
-            "compute",
-        ),
-        target(
-            "vegetation_material.comp",
-            "materials/vegetation_material.slang",
-            "compute",
-        ),
-        variant(
-            "vegetation_scene.comp",
-            "materials/vegetation_material.slang",
-            "compute",
-            &["-DSCENE_LIGHTING"],
-        ),
-        variant(
-            "vegetation_bark.comp",
-            "materials/vegetation_material.slang",
-            "compute",
-            &["-DBARK"],
-        ),
-        variant(
-            "vegetation_bark_scene.comp",
-            "materials/vegetation_material.slang",
-            "compute",
-            &["-DBARK", "-DSCENE_LIGHTING"],
-        ),
-        variant(
-            "vegetation_ground.comp",
-            "materials/vegetation_material.slang",
-            "compute",
-            &["-DGROUND"],
-        ),
-        variant(
-            "vegetation_ground_scene.comp",
-            "materials/vegetation_material.slang",
-            "compute",
-            &["-DGROUND", "-DSCENE_LIGHTING"],
-        ),
-        variant(
-            "river_ground.comp",
-            "materials/vegetation_material.slang",
-            "compute",
-            &["-DRIVER_GROUND", "-DGROUND"],
-        ),
-        variant(
-            "river_ground_scene.comp",
-            "materials/vegetation_material.slang",
-            "compute",
-            &["-DRIVER_GROUND", "-DGROUND", "-DSCENE_LIGHTING"],
-        ),
-        variant(
-            "gi_woodland_soil.comp",
-            "materials/vegetation_material.slang",
-            "compute",
-            &["-DGI_STUDY", "-DGROUND", "-DKARST_SOIL"],
-        ),
-        variant(
-            "gi_limestone.comp",
-            "materials/vegetation_material.slang",
-            "compute",
-            &["-DGI_STUDY", "-DGROUND", "-DLIMESTONE"],
-        ),
-        variant(
-            "gi_foliage.comp",
-            "materials/vegetation_material.slang",
-            "compute",
-            &["-DGI_STUDY"],
-        ),
-        variant(
-            "gi_bark.comp",
-            "materials/vegetation_material.slang",
-            "compute",
-            &["-DGI_STUDY", "-DBARK"],
-        ),
-        target("blend_bins.comp", "materials/blend_bins.slang", "compute"),
-        target(
-            "blend_resolve.comp",
-            "materials/blend_resolve.slang",
-            "compute",
-        ),
-        variant(
-            "blend_resolve_motion.comp",
-            "materials/blend_resolve.slang",
-            "compute",
-            &["-DMOTION_OUTPUT"],
-        ),
-        // Lighting: IBL
-        target("ibl_sky.comp", "lighting/ibl/ibl_sky.slang", "compute"),
-        target(
-            "vegetation_sky.comp",
-            "lighting/ibl/vegetation_sky.slang",
-            "compute",
-        ),
-        // Lighting: Shadows (VSM, Shadow Cut & MegaGeometry RT)
-        target(
-            "vsm_mark.comp",
-            "lighting/shadows/vsm_mark.slang",
-            "compute",
-        ),
-        variant(
-            "vsm_actor_mark.comp",
-            "lighting/shadows/vsm_mark.slang",
-            "compute",
-            &["-DACTOR_DEPTH"],
-        ),
-        target(
-            "vsm_allocate.comp",
-            "lighting/shadows/vsm_allocate.slang",
-            "compute",
-        ),
-        target(
-            "vsm_clear.comp",
-            "lighting/shadows/vsm_clear.slang",
-            "compute",
-        ),
-        target(
-            "vsm_probe.comp",
-            "lighting/shadows/vsm_probe.slang",
-            "compute",
-        ),
-        target(
-            "vsm_raster.comp",
-            "lighting/shadows/vsm_raster.slang",
-            "compute",
-        ),
-        target(
-            "vsm_skin_bounds.comp",
-            "lighting/shadows/vsm_skin_bounds.slang",
-            "compute",
-        ),
-        target(
-            "vsm_skin_jobs.comp",
-            "lighting/shadows/vsm_skin_jobs.slang",
-            "compute",
-        ),
-        target(
-            "vsm_raster_skinned.comp",
-            "lighting/shadows/vsm_raster_skinned.slang",
-            "compute",
-        ),
-        target(
-            "skinned_vsm_resolve.comp",
-            "lighting/shadows/skinned_vsm_resolve.slang",
-            "compute",
-        ),
-        variant(
-            "skinned_vsm_mask.comp",
-            "lighting/shadows/skinned_vsm_resolve.slang",
-            "compute",
-            &["-DMASK_OUTPUT"],
-        ),
-        target(
-            "regional_vsm_resolve.comp",
-            "lighting/shadows/regional_vsm_resolve.slang",
-            "compute",
-        ),
-        variant(
-            "regional_vsm_mask.comp",
-            "lighting/shadows/regional_vsm_resolve.slang",
-            "compute",
-            &["-DMASK_OUTPUT"],
-        ),
-        target(
-            "shadow_cut_cost.comp",
-            "lighting/shadows/shadow_cut_cost.slang",
-            "compute",
-        ),
-        target(
-            "shadow_cut_priority.comp",
-            "lighting/shadows/shadow_cut_priority.slang",
-            "compute",
-        ),
-        target(
-            "shadow_cut_admit.comp",
-            "lighting/shadows/shadow_cut_admit.slang",
-            "compute",
-        ),
-        target(
-            "mega_clusters.comp",
-            "lighting/shadows/mega_clusters.slang",
-            "compute",
-        ),
-        variant(
-            "mega_finalize.comp",
-            "lighting/shadows/mega_clusters.slang",
-            "compute",
-            &["-DFINALIZE"],
-        ),
-        target(
-            "mega_shadow.rgen",
-            "lighting/shadows/mega_shadow_rgen.slang",
-            "raygeneration",
-        ),
-        variant(
-            "proxy_shadow.rgen",
-            "lighting/shadows/mega_shadow_rgen.slang",
-            "raygeneration",
-            &["-DPROXY_SHADOWS"],
-        ),
-        variant(
-            "inline_shadow.comp",
-            "lighting/shadows/mega_shadow_rgen.slang",
-            "compute",
-            &["-DPROXY_SHADOWS", "-DSCENE_RAY_INLINE"],
-        ),
-        target(
-            "mega_shadow.rahit",
-            "lighting/shadows/mega_shadow_rahit.slang",
-            "anyhit",
-        ),
-        variant(
-            "mega_gi.rahit",
-            "lighting/shadows/mega_shadow_rahit.slang",
-            "anyhit",
-            &["-DGI_SHADOW"],
-        ),
-        target(
-            "mega_shadow.rmiss",
-            "lighting/shadows/mega_shadow_rmiss.slang",
-            "miss",
-        ),
-        target(
-            "opaque_shadow.rchit",
-            "lighting/shadows/opaque_shadow_rchit.slang",
-            "closesthit",
-        ),
-        // Lighting: Ray Acceleration & Preview
-        target(
-            "ray_gather.comp",
-            "lighting/accel/ray_gather.slang",
-            "compute",
-        ),
-        target(
-            "ray_indices.comp",
-            "lighting/accel/ray_indices.slang",
-            "compute",
-        ),
-        variant(
-            "skinned_templates.comp",
-            "lighting/accel/skinned_clusters.slang",
-            "compute",
-            &["-DBUILD_TEMPLATES"],
-        ),
-        target(
-            "skinned_instantiate.comp",
-            "lighting/accel/skinned_clusters.slang",
-            "compute",
-        ),
-        target(
-            "ray_inspect.comp",
-            "lighting/accel/ray_inspect.slang",
-            "compute",
-        ),
-        target(
-            "ray_refit.comp",
-            "lighting/accel/ray_refit.slang",
-            "compute",
-        ),
-        target(
-            "ray_preview.rgen",
-            "lighting/accel/ray_preview_rgen.slang",
-            "raygeneration",
-        ),
-        target(
-            "ray_preview.rmiss",
-            "lighting/accel/ray_preview_rmiss.slang",
-            "miss",
-        ),
-        target(
-            "ray_preview.rchit",
-            "lighting/accel/ray_preview_rchit.slang",
-            "closesthit",
-        ),
-        // Lighting: ReSTIR DI & SVGF
-        target(
-            "restir_surface.comp",
-            "lighting/restir/restir_surface.slang",
-            "compute",
-        ),
-        target(
-            "restir_reproject.comp",
-            "lighting/restir/restir_reproject.slang",
-            "compute",
-        ),
-        variant(
-            "restir_reproject_stats.comp",
-            "lighting/restir/restir_reproject.slang",
-            "compute",
-            &["-DREPROJECTION_STATS"],
-        ),
-        target(
-            "restir_initial.comp",
-            "lighting/restir/restir_initial.slang",
-            "compute",
-        ),
-        target(
-            "restir_spatial.comp",
-            "lighting/restir/restir_spatial.slang",
-            "compute",
-        ),
-        target(
-            "restir_light.comp",
-            "lighting/restir/restir_light.slang",
-            "compute",
-        ),
-        target(
-            "restir_temporal_filter.comp",
-            "lighting/restir/restir_temporal_filter.slang",
-            "compute",
-        ),
-        target(
-            "restir_atrous.comp",
-            "lighting/restir/restir_atrous.slang",
-            "compute",
-        ),
-        target(
-            "restir_commit.comp",
-            "lighting/restir/restir_commit.slang",
-            "compute",
-        ),
-        // Lighting: GI-1.2 Screen Probes & World Radiance Cache
-        target("gi12_trace.comp", "lighting/gi/gi12_trace.slang", "compute"),
-        variant(
-            "gi12_inline.comp",
-            "lighting/gi/gi12_trace.slang",
-            "compute",
-            &["-DPROXY_SHADOWS", "-DSCENE_RAY_INLINE"],
-        ),
-        target("gi12_cache.comp", "lighting/gi/gi12_cache.slang", "compute"),
-        variant(
-            "gi12_clear.comp",
-            "lighting/gi/gi12_cache.slang",
-            "compute",
-            &["-DCLEAR_BATCH"],
-        ),
-        target("gi12_probe.comp", "lighting/gi/gi12_probe.slang", "compute"),
-        target(
-            "gi12_uncached.comp",
-            "lighting/gi/gi12_uncached.slang",
-            "compute",
-        ),
-        target(
-            "gi12_resolve.comp",
-            "lighting/gi/gi12_resolve.slang",
-            "compute",
-        ),
-        target("gi12_store.comp", "lighting/gi/gi12_store.slang", "compute"),
-        target(
-            "gi12_mega.rgen",
-            "lighting/gi/gi12_mega_rgen.slang",
-            "raygeneration",
-        ),
-        variant(
-            "gi12_proxy.rgen",
-            "lighting/gi/gi12_mega_rgen.slang",
-            "raygeneration",
-            &["-DPROXY_SHADOWS"],
-        ),
-        target(
-            "gi12_hit.rchit",
-            "lighting/gi/gi12_hit_rchit.slang",
-            "closesthit",
-        ),
-        variant(
-            "gi12_cluster.rchit",
-            "lighting/gi/gi12_hit_rchit.slang",
-            "closesthit",
-            &["-DGI_CLUSTER_HIT"],
-        ),
-        target("gi12_hit.rmiss", "lighting/gi/gi12_hit_rmiss.slang", "miss"),
-    ];
+    register_shader_watches(Path::new("shaders"));
+
+    let manifest_raw = fs::read_to_string("shaders/manifest.toml")
+        .expect("read shaders/manifest.toml shader build manifest");
+    let targets = parse_shader_manifest(&manifest_raw);
 
     let compiler = env::var_os("SLANGC").unwrap_or_else(|| "slangc".into());
     let compiler_id = Command::new(&compiler)
@@ -875,14 +47,17 @@ fn main() {
         })
         .expect("install Vulkan SDK slangc or set SLANGC");
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let shared_cache = shared_spv_cache_dir();
+
     let jobs: Vec<ShaderJob<'_>> = targets
         .iter()
         .map(|t| ShaderJob {
             out_name: format!("{}.spv", t.out),
-            source: t.source,
-            stage: t.stage,
-            defines: t.defines,
-            per_primitive_locations: t.per_primitive_locations,
+            out_stem: t.out.as_str(),
+            source: t.source.as_str(),
+            stage: t.stage.as_str(),
+            defines: t.defines.as_slice(),
+            per_primitive_locations: t.per_primitive_locations.as_slice(),
         })
         .collect();
 
@@ -901,34 +76,205 @@ fn main() {
         }
     }
 
-    compile_shaders_parallel(&compiler, &compiler_id, &out_dir, &shader_sources, &jobs);
-}
-
-// Preserve the public compile-time preset constants without keeping another copy of their values.
-fn export_builtin_presets() {
-    fn module(name: &str) -> serde_json::Value {
-        let path = Path::new("config").join(name);
-        println!("cargo:rerun-if-changed={}", path.display());
-        let bytes = fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-        serde_json::from_slice(&bytes).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()))
-    }
-    let city = module("citadel.json");
-    let constants = format!(
-        "pub const CITADEL_NPCS: usize = {city_npcs};\n\
-         pub const CITADEL_SECONDS: f32 = {seconds}f32;\n",
-        city_npcs = city["default_npcs"].as_u64().expect("citadel.default_npcs"),
-        seconds = city["tour_seconds"].as_f64().expect("citadel.tour_seconds"),
+    let file_cache = LazyFileCache::default();
+    compile_shaders_parallel(
+        &compiler,
+        &compiler_id,
+        &out_dir,
+        shared_cache.as_deref(),
+        &file_cache,
+        &jobs,
     );
-    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    fs::write(out.join("builtin_presets.rs"), constants).expect("write built-in preset constants");
+    write_shader_constants(&out_dir, &jobs);
 }
 
 struct ShaderJob<'a> {
     out_name: String,
+    out_stem: &'a str,
     source: &'a str,
     stage: &'a str,
-    defines: &'a [&'a str],
+    defines: &'a [String],
     per_primitive_locations: &'a [u32],
+}
+
+/// Zero-dependency parser for `shaders/manifest.toml` (`[[shader]]` entries).
+fn parse_shader_manifest(raw: &str) -> Vec<ShaderTarget> {
+    let mut targets = Vec::new();
+    let mut current: Option<ShaderTarget> = None;
+    let flush = |slot: &mut Option<ShaderTarget>, out: &mut Vec<ShaderTarget>, line_no: usize| {
+        if let Some(t) = slot.take() {
+            assert!(
+                !t.out.is_empty() && !t.source.is_empty() && !t.stage.is_empty(),
+                "shaders/manifest.toml: incomplete [[shader]] block before line {line_no}"
+            );
+            out.push(t);
+        }
+    };
+    for (idx, raw_line) in raw.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line == "[[shader]]" {
+            flush(&mut current, &mut targets, line_no);
+            current = Some(ShaderTarget {
+                out: String::new(),
+                source: String::new(),
+                stage: String::new(),
+                defines: Vec::new(),
+                per_primitive_locations: Vec::new(),
+            });
+            continue;
+        }
+        let target = current.as_mut().unwrap_or_else(|| {
+            panic!("shaders/manifest.toml:{line_no}: key-value outside [[shader]]")
+        });
+        let (key, val) = line.split_once('=').unwrap_or_else(|| {
+            panic!("shaders/manifest.toml:{line_no}: expected key = value, got '{line}'")
+        });
+        let key = key.trim();
+        let val = val.trim();
+        match key {
+            "out" => target.out = parse_toml_string(val, line_no),
+            "source" => target.source = parse_toml_string(val, line_no),
+            "stage" => target.stage = parse_toml_string(val, line_no),
+            "defines" => target.defines = parse_toml_string_array(val, line_no),
+            "per_primitive_locations" => {
+                target.per_primitive_locations = parse_toml_u32_array(val, line_no);
+            }
+            other => panic!("shaders/manifest.toml:{line_no}: unknown key '{other}'"),
+        }
+    }
+    flush(&mut current, &mut targets, raw.lines().count() + 1);
+    assert!(
+        !targets.is_empty(),
+        "shaders/manifest.toml contains no [[shader]] targets"
+    );
+    targets
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (i, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if ch == '#' && !in_quotes {
+            return &line[..i];
+        }
+    }
+    line
+}
+
+fn parse_toml_string(val: &str, line_no: usize) -> String {
+    let inner = val
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or_else(|| {
+            panic!("shaders/manifest.toml:{line_no}: expected quoted string, got '{val}'")
+        });
+    inner.replace("\\\"", "\"").replace("\\\\", "\\")
+}
+
+fn parse_toml_string_array(val: &str, line_no: usize) -> Vec<String> {
+    let inner = val
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or_else(|| panic!("shaders/manifest.toml:{line_no}: expected array, got '{val}'"))
+        .trim();
+    if inner.is_empty() {
+        return Vec::new();
+    }
+    inner
+        .split(',')
+        .map(|part| parse_toml_string(part.trim(), line_no))
+        .collect()
+}
+
+fn parse_toml_u32_array(val: &str, line_no: usize) -> Vec<u32> {
+    let inner = val
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or_else(|| {
+            panic!("shaders/manifest.toml:{line_no}: expected u32 array, got '{val}'")
+        })
+        .trim();
+    if inner.is_empty() {
+        return Vec::new();
+    }
+    inner
+        .split(',')
+        .map(|part| {
+            part.trim().parse::<u32>().unwrap_or_else(|e| {
+                panic!("shaders/manifest.toml:{line_no}: invalid u32 '{part}': {e}")
+            })
+        })
+        .collect()
+}
+
+/// Emit typed `OUT_DIR/shaders.rs` constants for all manifest entries (only rewriting on change).
+fn write_shader_constants(out_dir: &Path, jobs: &[ShaderJob<'_>]) {
+    let mut code = String::from("// Auto-generated from shaders/manifest.toml by build.rs.\n");
+    for job in jobs {
+        let ident: String = job
+            .out_stem
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_uppercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        code.push_str(&format!(
+            "#[allow(dead_code)]\npub const {ident}: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{}\"));\n",
+            job.out_name
+        ));
+    }
+    let path = out_dir.join("shaders.rs");
+    if fs::read_to_string(&path).ok().as_deref() != Some(code.as_str()) {
+        fs::write(&path, code).expect("write generated OUT_DIR/shaders.rs");
+    }
+}
+
+/// Cross-profile shared content-addressed SPIR-V cache directory (never writes into `target/`).
+fn shared_spv_cache_dir() -> Option<PathBuf> {
+    let dir = env::var_os("RENDER_LAB_SPV_CACHE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| env::temp_dir().join("render-lab-spv-cache-v3"));
+    fs::create_dir_all(&dir).ok()?;
+    Some(dir)
+}
+
+/// Lazy thread-safe `.slang` file reader: only loads source files referenced by active targets.
+#[derive(Default)]
+struct LazyFileCache {
+    files: RwLock<HashMap<String, Option<Vec<u8>>>>,
+}
+
+impl LazyFileCache {
+    fn read(&self, normalized: &str) -> Option<Vec<u8>> {
+        if let Some(entry) = self.files.read().unwrap().get(normalized) {
+            return entry.clone();
+        }
+        let bytes = fs::read(normalized).ok();
+        self.files
+            .write()
+            .unwrap()
+            .insert(normalized.to_owned(), bytes.clone());
+        bytes
+    }
 }
 
 fn normalize_shader_path(path: &Path) -> String {
@@ -947,7 +293,8 @@ fn normalize_shader_path(path: &Path) -> String {
     text.to_owned()
 }
 
-fn collect_shader_files(dir: &Path, files: &mut HashMap<String, Vec<u8>>) {
+/// Emit `cargo:rerun-if-changed` without eagerly reading every `.slang` file from disk.
+fn register_shader_watches(dir: &Path) {
     println!("cargo:rerun-if-changed={}", dir.display());
     let mut entries: Vec<_> = fs::read_dir(dir)
         .expect("read shader directory")
@@ -956,12 +303,9 @@ fn collect_shader_files(dir: &Path, files: &mut HashMap<String, Vec<u8>>) {
     entries.sort();
     for path in entries {
         if path.is_dir() {
-            collect_shader_files(&path, files);
+            register_shader_watches(&path);
         } else {
             println!("cargo:rerun-if-changed={}", path.display());
-            let key = normalize_shader_path(&path);
-            let bytes = fs::read(&path).expect("read shader source file");
-            files.insert(key, bytes);
         }
     }
 }
@@ -970,7 +314,7 @@ fn digest_shader_job(
     compiler_id: &[u8],
     job: &ShaderJob<'_>,
     deps: &[String],
-    files: &HashMap<String, Vec<u8>>,
+    files: &LazyFileCache,
 ) -> Option<String> {
     let mut hasher = Sha256::new();
     hasher.update(b"render-lab-slang-spv-v3\0");
@@ -990,14 +334,9 @@ fn digest_shader_job(
     for dep in deps {
         hasher.update((dep.len() as u64).to_le_bytes());
         hasher.update(dep.as_bytes());
-        if let Some(bytes) = files.get(dep) {
-            hasher.update((bytes.len() as u64).to_le_bytes());
-            hasher.update(bytes);
-        } else {
-            let bytes = fs::read(dep).ok()?;
-            hasher.update((bytes.len() as u64).to_le_bytes());
-            hasher.update(&bytes);
-        }
+        let bytes = files.read(dep)?;
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
     }
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(64);
@@ -1058,32 +397,51 @@ fn parse_depfile(raw: &str) -> Vec<String> {
     deps
 }
 
+fn parse_meta(meta_path: &Path) -> Option<(String, Vec<String>)> {
+    let meta_text = fs::read_to_string(meta_path).ok()?;
+    let mut lines = meta_text.lines();
+    let saved_hash = lines.next()?.to_owned();
+    let deps: Vec<String> = lines.filter(|l| !l.is_empty()).map(str::to_owned).collect();
+    (!deps.is_empty()).then_some((saved_hash, deps))
+}
+
 fn shader_cache_valid(
     out_dir: &Path,
+    shared_cache: Option<&Path>,
     compiler_id: &[u8],
     job: &ShaderJob<'_>,
-    files: &HashMap<String, Vec<u8>>,
+    files: &LazyFileCache,
 ) -> bool {
     let spv_path = out_dir.join(&job.out_name);
-    let Ok(meta_stat) = fs::metadata(&spv_path) else {
-        return false;
-    };
-    if meta_stat.len() < 20 || meta_stat.len() % 4 != 0 {
-        return false;
-    }
     let meta_path = out_dir.join(format!("{}.meta", job.out_name));
-    let Ok(meta_text) = fs::read_to_string(meta_path) else {
-        return false;
-    };
-    let mut lines = meta_text.lines();
-    let Some(saved_hash) = lines.next() else {
-        return false;
-    };
-    let deps: Vec<String> = lines.filter(|l| !l.is_empty()).map(str::to_owned).collect();
-    if deps.is_empty() {
-        return false;
+    if let Ok(meta_stat) = fs::metadata(&spv_path)
+        && meta_stat.len() >= 20
+        && meta_stat.len().is_multiple_of(4)
+        && let Some((saved_hash, deps)) = parse_meta(&meta_path)
+        && digest_shader_job(compiler_id, job, &deps, files).as_deref() == Some(saved_hash.as_str())
+    {
+        return true;
     }
-    digest_shader_job(compiler_id, job, &deps, files).as_deref() == Some(saved_hash)
+
+    // Try cross-profile content-addressed shared cache before invoking `slangc`.
+    if let Some(cache_dir) = shared_cache {
+        let shared_meta = cache_dir.join(format!("{}.meta", job.out_name));
+        if let Some((saved_hash, deps)) = parse_meta(&shared_meta)
+            && digest_shader_job(compiler_id, job, &deps, files).as_deref()
+                == Some(saved_hash.as_str())
+        {
+            let shared_spv = cache_dir.join(format!("{saved_hash}.spv"));
+            if let Ok(stat) = fs::metadata(&shared_spv)
+                && stat.len() >= 20
+                && stat.len().is_multiple_of(4)
+                && fs::copy(&shared_spv, &spv_path).is_ok()
+                && fs::copy(&shared_meta, &meta_path).is_ok()
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Inject `OpCapability MeshShadingEXT`, `OpExtension "SPV_EXT_mesh_shader"`, and
@@ -1226,7 +584,8 @@ fn compile_shaders_parallel(
     compiler: &std::ffi::OsStr,
     compiler_id: &[u8],
     out_dir: &Path,
-    files: &HashMap<String, Vec<u8>>,
+    shared_cache: Option<&Path>,
+    files: &LazyFileCache,
     jobs: &[ShaderJob<'_>],
 ) {
     let workers = std::thread::available_parallelism()
@@ -1247,7 +606,7 @@ fn compile_shaders_parallel(
                         break;
                     }
                     let job = &jobs[idx];
-                    if shader_cache_valid(out_dir, compiler_id, job, files) {
+                    if shader_cache_valid(out_dir, shared_cache, compiler_id, job, files) {
                         continue;
                     }
                     let spv_path = out_dir.join(&job.out_name);
@@ -1320,12 +679,26 @@ fn compile_shaders_parallel(
                                 continue;
                             }
                             if let Some(hash) = digest_shader_job(compiler_id, job, &deps, files) {
-                                let mut meta = hash;
+                                let mut meta = hash.clone();
                                 for d in &deps {
                                     meta.push('\n');
                                     meta.push_str(d);
                                 }
-                                let _ = fs::write(&meta_path, meta);
+                                let _ = fs::write(&meta_path, &meta);
+                                if let Some(cache_dir) = shared_cache {
+                                    let shared_spv = cache_dir.join(format!("{hash}.spv"));
+                                    if !shared_spv.exists() {
+                                        let tmp_shared =
+                                            cache_dir.join(format!("{hash}.{}.tmp", job.out_name));
+                                        if fs::copy(&spv_path, &tmp_shared).is_ok() {
+                                            let _ = fs::rename(&tmp_shared, &shared_spv);
+                                        }
+                                    }
+                                    let _ = fs::write(
+                                        cache_dir.join(format!("{}.meta", job.out_name)),
+                                        &meta,
+                                    );
+                                }
                             }
                         }
                         Ok(out) => {
@@ -1405,26 +778,18 @@ fn build_storage() {
         env::var("TARGET").is_ok_and(|s| s == "x86_64-pc-windows-msvc"),
         "DirectStorage bridge requires x64 MSVC"
     );
-    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let profile = out.ancestors().nth(3).unwrap();
-    for dir in [
-        profile.to_owned(),
-        profile.join("deps"),
-        profile.join("examples"),
-    ] {
-        std::fs::create_dir_all(&dir).expect("create DirectStorage runtime directory");
-        for name in ["dstorage.dll", "dstoragecore.dll"] {
-            let source = root.join("bin/x64").join(name);
-            println!("cargo:rerun-if-changed={}", source.display());
-            // Windows locks a loaded DLL. Concurrent runs can safely share an identical SDK.
-            let destination = dir.join(name);
-            let bytes = std::fs::read(source).expect("read DirectStorage runtime");
-            if std::fs::read(&destination).ok().as_deref() != Some(bytes.as_slice()) {
-                std::fs::write(destination, bytes)
-                    .expect("stage DirectStorage runtime beside executable");
-            }
-        }
+    let bin_dir = root.join("bin/x64");
+    for name in ["dstorage.dll", "dstoragecore.dll"] {
+        let source = bin_dir.join(name);
+        println!("cargo:rerun-if-changed={}", source.display());
     }
+    // Keep all build-script writes strictly inside OUT_DIR (never mutate parent target dirs).
+    // Expose the runtime DLL directory via link search + env for runtime dynamic loading.
+    println!("cargo:rustc-link-search=native={}", bin_dir.display());
+    println!(
+        "cargo:rustc-env=RENDER_LAB_DSTORAGE_BIN={}",
+        bin_dir.display()
+    );
     let vk = PathBuf::from(env::var_os("VULKAN_SDK").expect("Vulkan SDK required"));
     cc::Build::new()
         .cpp(true)

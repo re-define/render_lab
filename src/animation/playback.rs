@@ -583,6 +583,8 @@ pub(crate) fn register(w: &World, schedule: &mut Schedule) -> Result<()> {
         reads.sort_unstable();
         reads.dedup();
         schedule.add_frame_system(PLAYER, Arc::new(Players { reads }))?;
+    }
+    if w.can_spawn_component(PLAYER) || w.can_spawn_component(ragdoll::SIMULATION) {
         ragdoll::register_system(schedule)?;
     }
     morph::register(w, schedule)

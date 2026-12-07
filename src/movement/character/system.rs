@@ -54,7 +54,7 @@ impl CharacterPhysics {
 const DEFAULT_READS: &[SimulationData] = &[
     Component(crate::movement::linear::LINEAR_BODY),
     Component(crate::physics::ANGULAR_BODY),
-    Component(crate::animation::playback::ragdoll::OWNER),
+    Component(crate::scene::keys::RAGDOLL_OWNER),
     Component(MOTION_POLICY),
     Component(CHARACTER_BODY),
     Component(PROPOSED),
@@ -187,10 +187,7 @@ impl SimulationSystem for CharacterMover {
         let mut solved = cx.filter_map_parallel(actors, |&actor, cx| {
             if !cx.region_contact_ready(actor)
                 || cx
-                    .component::<crate::scene::Id>(
-                        actor,
-                        crate::animation::playback::ragdoll::OWNER,
-                    )?
+                    .component::<crate::scene::Id>(actor, crate::scene::keys::RAGDOLL_OWNER)?
                     .is_some()
             {
                 return Ok(None);
@@ -274,6 +271,39 @@ fn separate_crowd(solved: &mut [Solved], query: &CollisionWorld) -> Vec<Mat4> {
         let inward = r.body.particle.momentum.dot(n);
         if inward < 0. {
             r.body.particle.momentum -= n * inward;
+        }
+        // Post-separation wall clamping: ensure horizontal crowd pushout never drives a
+        // character inside a non-walkable solid wall collider.
+        let world_pos = frame.transform_point3(r.body.particle.position);
+        let hits = query.overlap_capsule(
+            r.body.capsule,
+            world_pos,
+            crate::physics::QueryFilter {
+                layers: r.body.capsule.mask,
+                exclude: Some(r.actor),
+                sensors: false,
+                solids: true,
+            },
+        );
+        let mut wall_push = Vec3::ZERO;
+        for hit in hits {
+            if hit.depth > 1e-4 && hit.normal.y.abs() < r.body.settings.walkable_normal_y {
+                let horiz = Vec3::new(hit.normal.x, 0., hit.normal.z).normalize_or_zero();
+                wall_push += horiz * hit.depth;
+            }
+        }
+        if wall_push.length_squared() > 1e-10 {
+            let local_push = if *frame == Mat4::IDENTITY {
+                wall_push
+            } else {
+                frame.inverse().transform_vector3(wall_push)
+            };
+            r.body.particle.position += local_push;
+            let wn = local_push.normalize_or_zero();
+            let into_wall = r.body.particle.momentum.dot(wn);
+            if into_wall < 0. {
+                r.body.particle.momentum -= wn * into_wall;
+            }
         }
     }
     frames

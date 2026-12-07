@@ -10,6 +10,7 @@ pub const SPRING: &str = "lab.physics.spring_plate";
 
 pub const LINEAR_BODY: &str = "engine.motion.linear_body";
 pub const CHARACTER_BODY: &str = "engine.character.body";
+pub const RAGDOLL_OWNER: &str = "animation.ragdoll_owner";
 
 pub const RECEIVER_ONLY: &str = "engine.vsm.receiver_only";
 

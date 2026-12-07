@@ -243,7 +243,7 @@ impl SimulationSystem for Integrate {
                 };
                 apply_control_traction(id, &body, &mut particle, cx, dt)?;
                 particle.advance(body.acceleration, dt);
-                let (rotation, dirty_ang) = step_angular(id, local, cx, dt)?;
+                let (rotation, mut dirty_ang) = step_angular(id, local, cx, dt)?;
                 if let Some(proxy) = body_proxy(id, cx, local, rotation)? {
                     let (sup, imp) = collide_linear_body(
                         id,
@@ -255,6 +255,33 @@ impl SimulationSystem for Integrate {
                     );
                     support = sup;
                     spring_impulse = imp;
+                }
+                if let Some(box_col) = cx.component::<crate::physics::BoxCollider>(id, COLLIDER)?
+                    && let Some(ang_ref) = dirty_ang.or_else(|| {
+                        cx.component::<AngularBody>(id, ANGULAR_BODY)
+                            .ok()
+                            .flatten()
+                            .map(|a| *a)
+                    })
+                {
+                    let mut ang = ang_ref;
+                    let (scale, orig_rot, _) = local.to_scale_rotation_translation();
+                    let (obb_sup, spin_changed) = super::collide::resolve_obb_world_contacts(
+                        id,
+                        *box_col,
+                        scale,
+                        rotation.unwrap_or(orig_rot),
+                        body.restitution,
+                        &mut particle,
+                        &mut ang,
+                        &env,
+                    );
+                    if support.is_none() {
+                        support = obb_sup;
+                    }
+                    if spin_changed {
+                        dirty_ang = Some(ang);
+                    }
                 }
                 ensure!(
                     particle.position.is_finite() && particle.momentum.is_finite(),

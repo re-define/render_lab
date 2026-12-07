@@ -147,8 +147,123 @@ fn feature(edges: &[Vec3; 3], n: Vec3) -> Vec3 {
         .sum()
 }
 
-/// SAT OBB-OBB narrow-phase returning a face-clipped contact manifold (up to 4 corners for
-/// face-face contacts, preserving symmetric zero torque on centred impacts).
+/// Clip a 3D convex polygon against half-space `dot(plane_normal, p - plane_origin) <= plane_dist`.
+fn clip_polygon_against_plane(
+    poly: &[Vec3],
+    plane_origin: Vec3,
+    plane_normal: Vec3,
+    plane_dist: f32,
+    out: &mut Vec<Vec3>,
+) {
+    out.clear();
+    let n = poly.len();
+    if n == 0 {
+        return;
+    }
+    let mut prev = poly[n - 1];
+    let mut prev_d = (prev - plane_origin).dot(plane_normal) - plane_dist;
+    for &curr in poly {
+        let curr_d = (curr - plane_origin).dot(plane_normal) - plane_dist;
+        let prev_in = prev_d <= 1e-5;
+        let curr_in = curr_d <= 1e-5;
+        if prev_in != curr_in {
+            let denom = prev_d - curr_d;
+            if denom.abs() > 1e-9 {
+                let t = (prev_d / denom).clamp(0.0, 1.0);
+                out.push(prev.lerp(curr, t));
+            }
+        }
+        if curr_in {
+            out.push(curr);
+        }
+        prev = curr;
+        prev_d = curr_d;
+    }
+}
+
+/// Reduce >4 clipped face vertices to 4 maximally-spread contact points (deepest + max area quad).
+fn reduce_manifold_points(pts: &[(Vec3, f32)], normal: Vec3) -> ([ContactPoint; 4], usize) {
+    let dummy = ContactPoint {
+        normal,
+        depth: 0.0,
+        point: Vec3::ZERO,
+    };
+    let mut out = [dummy; 4];
+    if pts.len() <= 4 {
+        for (slot, &(point, depth)) in out.iter_mut().zip(pts.iter()) {
+            *slot = ContactPoint {
+                normal,
+                depth,
+                point,
+            };
+        }
+        return (out, pts.len());
+    }
+    // 1. Deepest point.
+    let i0 = pts
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.1.total_cmp(&b.1))
+        .map_or(0, |(i, _)| i);
+    // 2. Farthest from i0.
+    let i1 = pts
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| {
+            a.0.distance_squared(pts[i0].0)
+                .total_cmp(&b.0.distance_squared(pts[i0].0))
+        })
+        .map_or(0, |(i, _)| i);
+    // 3. Largest signed triangle area with (i0, i1).
+    let edge01 = pts[i1].0 - pts[i0].0;
+    let mut i2 = i0;
+    let mut best_area2 = -1.0f32;
+    let mut best_sign = 1.0f32;
+    for (i, &(p, _)) in pts.iter().enumerate() {
+        let area = edge01.cross(p - pts[i0].0).dot(normal);
+        if area.abs() > best_area2 {
+            best_area2 = area.abs();
+            best_sign = if area >= 0.0 { 1.0 } else { -1.0 };
+            i2 = i;
+        }
+    }
+    // 4. Largest area on opposite side (or farthest from the triangle) to maximize quad footprint.
+    let mut i3 = i0;
+    let mut best_area3 = -1.0f32;
+    let e0 = pts[i1].0 - pts[i0].0;
+    let e1 = pts[i2].0 - pts[i1].0;
+    let e2 = pts[i0].0 - pts[i2].0;
+    for (i, &(p, _)) in pts.iter().enumerate() {
+        if i == i0 || i == i1 || i == i2 {
+            continue;
+        }
+        let s0 = -best_sign * e0.cross(p - pts[i0].0).dot(normal);
+        let s1 = -best_sign * e1.cross(p - pts[i1].0).dot(normal);
+        let s2 = -best_sign * e2.cross(p - pts[i2].0).dot(normal);
+        let score = s0.max(s1).max(s2);
+        if score > best_area3 {
+            best_area3 = score;
+            i3 = i;
+        }
+    }
+    let chosen = [i0, i1, i2, i3];
+    let mut count = 0usize;
+    for idx in chosen {
+        if (0..count).any(|k| out[k].point.distance_squared(pts[idx].0) < 1e-6) {
+            continue;
+        }
+        out[count] = ContactPoint {
+            normal,
+            depth: pts[idx].1,
+            point: pts[idx].0,
+        };
+        count += 1;
+    }
+    (out, count)
+}
+
+/// SAT OBB-OBB narrow-phase returning a Sutherland–Hodgman clipped contact manifold (up to 4
+/// points for arbitrary rotated face-face and face-edge contacts).
 pub fn box_contact_manifold(a: Mat4, b: Mat4) -> Option<ContactManifold> {
     let edges = |m: Mat4| [m.x_axis, m.y_axis, m.z_axis].map(|v| v.truncate() * 0.5);
     let ea = edges(a);
@@ -182,61 +297,91 @@ pub fn box_contact_manifold(a: Mat4, b: Mat4) -> Option<ContactManifold> {
         }
     }
     let (normal, depth) = best;
-    // Check if the separating axis is parallel to a face of both boxes (face-face contact):
-    // build up to 4 symmetric contact corners clipped to the overlapping face rectangle.
-    let face_axis = |e: &[Vec3; 3], n: Vec3| -> Option<(usize, Vec3, Vec3, Vec3)> {
+    // Select reference face (highest alignment with separating axis) and most anti-parallel
+    // incident face on the other OBB, then clip incident quad via Sutherland–Hodgman.
+    let best_face = |e: &[Vec3; 3], dir: Vec3| -> (usize, f32, f32) {
         let mut best_i = 0;
+        let mut best_abs = -1.0f32;
         let mut best_dot = 0.0f32;
         for (i, axis) in e.iter().enumerate() {
             let Some(u) = axis.try_normalize() else {
                 continue;
             };
-            let dot = u.dot(n).abs();
-            if dot > best_dot {
+            let dot = u.dot(dir);
+            if dot.abs() > best_abs {
+                best_abs = dot.abs();
                 best_dot = dot;
                 best_i = i;
             }
         }
-        (best_dot > 0.995).then(|| {
-            let u = e[(best_i + 1) % 3];
-            let v = e[(best_i + 2) % 3];
-            (best_i, e[best_i], u, v)
-        })
+        (best_i, best_abs, if best_dot >= 0.0 { 1.0 } else { -1.0 })
     };
-    if let (Some((_, fa, ua, va)), Some((_, fb, ub, vb))) =
-        (face_axis(&ea, normal), face_axis(&eb, -normal))
-    {
-        let center_a = ca + fa * fa.dot(normal).signum();
-        let center_b = cb + fb * fb.dot(-normal).signum();
-        let mid_n = (center_a + center_b) * 0.5;
-        let (u_dir, v_dir) = (ua.normalize_or_zero(), va.normalize_or_zero());
-        let half_ua = ua.length();
-        let half_va = va.length();
-        let half_ub = ub.dot(u_dir).abs() + vb.dot(u_dir).abs();
-        let half_vb = ub.dot(v_dir).abs() + vb.dot(v_dir).abs();
-        let rel_u = (cb - ca).dot(u_dir);
-        let rel_v = (cb - ca).dot(v_dir);
-        let min_u = (-half_ua).max(rel_u - half_ub);
-        let max_u = half_ua.min(rel_u + half_ub);
-        let min_v = (-half_va).max(rel_v - half_vb);
-        let max_v = half_va.min(rel_v + half_vb);
-        if max_u - min_u > 1e-3 && max_v - min_v > 1e-3 {
-            let base = mid_n - u_dir * (mid_n - ca).dot(u_dir) - v_dir * (mid_n - ca).dot(v_dir);
-            let corners = [
-                base + u_dir * min_u + v_dir * min_v,
-                base + u_dir * max_u + v_dir * min_v,
-                base + u_dir * max_u + v_dir * max_v,
-                base + u_dir * min_u + v_dir * max_v,
+    let (ia, dot_a, sign_a) = best_face(&ea, normal);
+    let (ib, dot_b, sign_b) = best_face(&eb, -normal);
+    if dot_a.max(dot_b) > 0.7 {
+        let ref_is_a = dot_a >= dot_b;
+        let (ref_c, ref_e, ref_i, ref_sign, inc_c, inc_e, inc_i, inc_sign) = if ref_is_a {
+            (ca, &ea, ia, sign_a, cb, &eb, ib, sign_b)
+        } else {
+            (cb, &eb, ib, sign_b, ca, &ea, ia, sign_a)
+        };
+        let ref_axis = ref_e[ref_i] * ref_sign;
+        let ref_n = ref_axis.normalize_or_zero();
+        let ref_u = ref_e[(ref_i + 1) % 3];
+        let ref_v = ref_e[(ref_i + 2) % 3];
+        let u_len = ref_u.length();
+        let v_len = ref_v.length();
+        if ref_n.length_squared() > 0.5 && u_len > 1e-6 && v_len > 1e-6 {
+            let u_dir = ref_u / u_len;
+            let v_dir = ref_v / v_len;
+            let ref_center = ref_c + ref_axis;
+            let inc_center = inc_c + inc_e[inc_i] * inc_sign;
+            let inc_u = inc_e[(inc_i + 1) % 3];
+            let inc_v = inc_e[(inc_i + 2) % 3];
+            let mut poly = vec![
+                inc_center - inc_u - inc_v,
+                inc_center + inc_u - inc_v,
+                inc_center + inc_u + inc_v,
+                inc_center - inc_u + inc_v,
             ];
-            return Some(ContactManifold {
-                normal,
-                points: corners.map(|point| ContactPoint {
-                    normal,
-                    depth,
-                    point,
-                }),
-                count: 4,
-            });
+            let mut scratch = Vec::with_capacity(8);
+            for (side_n, limit) in [
+                (u_dir, u_len),
+                (-u_dir, u_len),
+                (v_dir, v_len),
+                (-v_dir, v_len),
+            ] {
+                clip_polygon_against_plane(&poly, ref_center, side_n, limit, &mut scratch);
+                std::mem::swap(&mut poly, &mut scratch);
+                if poly.is_empty() {
+                    break;
+                }
+            }
+            let mut contacts: Vec<(Vec3, f32)> = Vec::with_capacity(poly.len());
+            for p in poly {
+                let pen = (ref_center - p).dot(ref_n);
+                if pen >= -1e-4 {
+                    let pt_depth = pen.max(0.0);
+                    // Project halfway into the overlap so both bodies share symmetric lever arms.
+                    let contact_pt = p + ref_n * (0.5 * pt_depth);
+                    if !contacts
+                        .iter()
+                        .any(|(q, _)| q.distance_squared(contact_pt) < 1e-6)
+                    {
+                        contacts.push((contact_pt, pt_depth.max(depth.min(1e-4))));
+                    }
+                }
+            }
+            if !contacts.is_empty() {
+                let (points, count) = reduce_manifold_points(&contacts, normal);
+                if count > 0 {
+                    return Some(ContactManifold {
+                        normal,
+                        points,
+                        count,
+                    });
+                }
+            }
         }
     }
     let p = (ca + feature(&ea, normal) + cb + feature(&eb, -normal)) * 0.5;
@@ -291,6 +436,7 @@ struct PairConstraint {
     b: usize,
     manifold: ContactManifold,
     accumulated_jn: [f32; 4],
+    accumulated_jt: [Vec3; 4],
 }
 
 /// Deterministic sweep-and-prune broad-phase + multi-point manifold + iterative sequential-impulse
@@ -325,6 +471,7 @@ pub fn solve_rigid_pairs(bodies: &mut [RigidSolverBody], friction: f32, walkable
                     b: j,
                     manifold,
                     accumulated_jn: [0.0; 4],
+                    accumulated_jt: [Vec3::ZERO; 4],
                 });
             }
         }
@@ -395,13 +542,22 @@ pub fn solve_rigid_pairs(bodies: &mut [RigidSolverBody], friction: f32, walkable
                 }
                 if next > 0.0 {
                     let relative = b.velocity_at(rb) - a.velocity_at(ra);
-                    if let Some(t) = (relative - n * relative.dot(n)).try_normalize() {
+                    let tangent_vel = relative - n * relative.dot(n);
+                    if let Some(t) = tangent_vel.try_normalize() {
                         let t_denom = a.effective_mass(ra, t) + b.effective_mass(rb, t);
                         if t_denom > 1e-10 {
-                            let jt = (relative.dot(t) * weight / t_denom)
-                                .clamp(-next * friction, next * friction);
-                            a.apply_impulse(ra, t * jt);
-                            b.apply_impulse(rb, -t * jt);
+                            let delta_jt = t * (tangent_vel.dot(t) * weight / t_denom);
+                            let prev_jt = c.accumulated_jt[idx];
+                            // Clamp total accumulated tangential impulse within the Coulomb friction cone.
+                            let max_jt = next * friction;
+                            let candidate = prev_jt + delta_jt;
+                            let next_jt = candidate.clamp_length_max(max_jt);
+                            let applied_jt = next_jt - prev_jt;
+                            c.accumulated_jt[idx] = next_jt;
+                            if applied_jt.length_squared() > 0.0 {
+                                a.apply_impulse(ra, applied_jt);
+                                b.apply_impulse(rb, -applied_jt);
+                            }
                         }
                     }
                 }
@@ -425,6 +581,22 @@ mod tests {
         let m = box_contact_manifold(a, b).expect("overlapping stacked boxes");
         assert_eq!(m.count, 4);
         assert!(m.normal.y > 0.99);
+
+        // 45-degree yaw-rotated upper box clips its corners to the lower box footprint.
+        let rotated = Mat4::from_rotation_translation(
+            Quat::from_rotation_y(std::f32::consts::FRAC_PI_4),
+            Vec3::new(0., 0.9, 0.),
+        );
+        let rm = box_contact_manifold(a, rotated).expect("rotated stacked boxes");
+        assert_eq!(rm.count, 4);
+        assert!(rm.normal.y > 0.99);
+        for cp in rm.slice() {
+            assert!(
+                cp.point.x.abs() <= 0.501 && cp.point.z.abs() <= 0.501,
+                "clipped point {:?} escaped reference face",
+                cp.point
+            );
+        }
     }
 
     #[test]

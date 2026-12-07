@@ -74,12 +74,10 @@ pub fn register_scene_hooks() {
             linear::transfer_velocity_on_policy_change,
         );
         crate::scene::hooks::register_default_prefab_references(remap_prefab_references);
-        crate::animation::playback::ragdoll::register_root_adapter(
-            crate::animation::playback::ragdoll::RagdollRootAdapter {
-                read_velocity: ragdoll_read_velocity,
-                handoff: ragdoll_handoff,
-            },
-        );
+        crate::scene::hooks::register_root_motion_adapter(crate::scene::hooks::RootMotionAdapter {
+            read_velocity: ragdoll_read_velocity,
+            handoff: ragdoll_handoff,
+        });
     });
 }
 
@@ -241,7 +239,7 @@ pub struct MovementDriver {
     pub component: &'static str,
     pub camera_follows: fn(&World, Id) -> bool,
     pub active: fn(&World, Id) -> Result<bool>,
-    pub apply: fn(&mut World, Id, AnalogMove, MoveContext) -> Result<()>,
+    pub apply: fn(&mut World, Id, MovementInput, MoveContext) -> Result<()>,
 }
 
 #[derive(Default)]
@@ -358,7 +356,7 @@ impl MovementControls {
     pub fn apply(&self, world: &mut World, id: Id, keys: MoveIntent) -> Result<()> {
         self.apply_analog(world, id, keys.into())
     }
-    /// Route a structured [`MovementInput`] (planar + jump/sprint/actions) to entity `id`.
+    /// Route a structured [`MovementInput`] (planar + vertical + jump/sprint/actions) to entity `id`.
     pub fn apply_input(
         &self,
         world: &mut World,
@@ -366,7 +364,13 @@ impl MovementControls {
         input: MovementInput,
         context: MoveContext,
     ) -> Result<()> {
-        self.apply_analog_with_context(world, id, input.planar, context)?;
+        ensure!(
+            (-1.0..=1.0).contains(&input.planar.side)
+                && (-1.0..=1.0).contains(&input.planar.forward)
+                && (-1.0..=1.0).contains(&input.vertical),
+            "movement axes must be finite and in -1..=1"
+        );
+        (self.driver(world, id)?.apply)(world, id, input, context)?;
         if input.jump
             && let Some(mut body) = world.character_body(id)?
             && body.support.is_some()
@@ -429,7 +433,7 @@ impl MovementControls {
             (-1.0..=1.0).contains(&intent.side) && (-1.0..=1.0).contains(&intent.forward),
             "movement axes must be finite and in -1..=1"
         );
-        (self.driver(world, id)?.apply)(world, id, intent, context)
+        (self.driver(world, id)?.apply)(world, id, MovementInput::from(intent), context)
     }
 }
 

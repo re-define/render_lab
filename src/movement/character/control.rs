@@ -1,7 +1,7 @@
 //! Camera-relative planar input for characters with no animation-specific root producer.
 use super::{CHARACTER_BODY, CharacterPhysics, PROPOSED, ProposedMotion, RESOLVED, ResolvedMotion};
 use crate::{
-    movement::{MovementDriver, RootMotionRequest},
+    movement::{FacingMode, MovementDriver, RootMotionRequest},
     scene::{Id, World},
     sim::{
         FixedDomain, Schedule,
@@ -11,7 +11,7 @@ use crate::{
     },
 };
 use anyhow::{Context, Result, ensure};
-use glam::{Mat4, Vec2, Vec3};
+use glam::{Mat4, Quat, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -28,6 +28,8 @@ pub const CONTROL: &str = "engine.character.planar_control";
 pub struct PlanarControl {
     speed: f32,
     velocity: Vec2,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    facing: Option<Quat>,
 }
 impl World {
     pub fn enable_character_control(&mut self, actor: Id, speed: f32) -> Result<()> {
@@ -45,6 +47,7 @@ impl World {
             PlanarControl {
                 speed,
                 velocity: Vec2::ZERO,
+                facing: None,
             },
         );
         Ok(())
@@ -64,8 +67,16 @@ pub const DRIVER: MovementDriver = MovementDriver {
         let mut c = *world
             .typed_component::<PlanarControl>(actor, CONTROL)?
             .context("missing planar controller")?;
-        let (axis, _) = context.space.resolve_in_parent(world, actor, input)?;
-        c.velocity = axis * c.speed;
+        let (axis, cam_fwd) = context
+            .space
+            .resolve_in_parent(world, actor, input.planar)?;
+        let speed_scale = if input.sprint { 1.5 } else { 1.0 };
+        c.velocity = axis * (c.speed * speed_scale);
+        let heading = match context.facing {
+            FacingMode::OrientToMovement => axis.try_normalize(),
+            FacingMode::Strafe => cam_fwd,
+        };
+        c.facing = heading.map(|dir| Quat::from_rotation_y(dir.x.atan2(dir.y)));
         world.set_typed_component(actor, CONTROL, c);
         Ok(())
     },
@@ -115,7 +126,16 @@ impl SimulationSystem for Drive {
             let local = cx.local(id)?.context("missing character root")?;
             let target = if let Some(c) = cx.component::<PlanarControl>(id, CONTROL)? {
                 let v = c.velocity;
-                Mat4::from_translation(Vec3::new(v.x, 0., v.y) * dt) * local
+                if let Some(facing) = c.facing {
+                    let (scale, _, position) = local.to_scale_rotation_translation();
+                    Mat4::from_scale_rotation_translation(
+                        scale,
+                        facing,
+                        position + Vec3::new(v.x, 0., v.y) * dt,
+                    )
+                } else {
+                    Mat4::from_translation(Vec3::new(v.x, 0., v.y) * dt) * local
+                }
             } else {
                 let ai = cx
                     .component::<PlanarIntent>(id, PLANAR_INTENT)?

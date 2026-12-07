@@ -136,6 +136,60 @@ pub fn children_map(entities: &Entities) -> BTreeMap<Id, Vec<Id>> {
     out
 }
 
+/// General non-humanoid skeleton hierarchy in topological parent-before-child order.
+/// Separates generic FK/skinning hierarchy data from optional [`HumanoidSemantics`].
+#[derive(Clone, Debug)]
+pub struct SkeletonRig {
+    pub ids: Vec<Id>,
+    pub parents: Vec<Option<usize>>,
+    pub descendants: Vec<Vec<usize>>,
+    pub published_joints: PoseLayout,
+    pub has_non_uniform_scale: bool,
+}
+
+impl SkeletonRig {
+    pub fn from_hierarchy(ids: Vec<Id>, parents: Vec<Option<usize>>) -> Result<Self> {
+        ensure!(
+            !ids.is_empty() && ids.len() == parents.len(),
+            "skeleton rig requires matching non-empty ids and parents"
+        );
+        for (i, parent) in parents.iter().enumerate() {
+            if let Some(p) = *parent {
+                ensure!(p < i, "skeleton parents must precede children");
+            }
+        }
+        let mut descendants = vec![Vec::new(); ids.len()];
+        for i in (0..ids.len()).rev() {
+            descendants[i].push(i);
+            if let Some(p) = parents[i] {
+                let child = descendants[i].clone();
+                descendants[p].extend(child);
+            }
+        }
+        let published_joints = PoseLayout::new(ids.clone())?;
+        Ok(Self {
+            ids,
+            parents,
+            descendants,
+            published_joints,
+            has_non_uniform_scale: false,
+        })
+    }
+}
+
+/// Optional humanoid landmark indices layered over a general [`SkeletonRig`].
+#[derive(Clone, Copy, Debug)]
+pub struct HumanoidSemantics {
+    pub hip: usize,
+    pub legs: [[usize; 4]; 2],
+    pub arm: [usize; 3],
+    pub secondary_arm: Option<[usize; 3]>,
+    pub finger: usize,
+    pub fingertip: Vec3,
+    pub palm_offset: Vec3,
+    pub palm_frame: Mat3,
+}
+
 /// General humanoid rig bound to an ECS hierarchy in topological parent-before-child order.
 pub struct HumanoidRig {
     pub ids: Vec<Id>,
@@ -155,6 +209,31 @@ pub struct HumanoidRig {
     pub palm_offset: Vec3,
     pub palm_frame: Mat3,
     has_non_uniform_scale: bool,
+}
+
+impl HumanoidRig {
+    pub fn skeleton(&self) -> SkeletonRig {
+        SkeletonRig {
+            ids: self.ids.clone(),
+            parents: self.parents.clone(),
+            descendants: self.descendants.clone(),
+            published_joints: self.published_joints.clone(),
+            has_non_uniform_scale: self.has_non_uniform_scale,
+        }
+    }
+
+    pub fn semantics(&self) -> HumanoidSemantics {
+        HumanoidSemantics {
+            hip: self.hip,
+            legs: self.legs,
+            arm: self.arm,
+            secondary_arm: self.secondary_arm,
+            finger: self.finger,
+            fingertip: self.fingertip,
+            palm_offset: self.palm_offset,
+            palm_frame: self.palm_frame,
+        }
+    }
 }
 
 impl HumanoidRig {

@@ -236,6 +236,7 @@ pub struct CollisionWorld {
     swept: bool,
     pub restore_history: bool,
     hierarchy: Arc<BoxIndex>,
+    capsule_index: Arc<BoxIndex>,
     terrain_active: Vec<bool>,
     terrain_index: Arc<BoxIndex>,
 }
@@ -569,6 +570,8 @@ impl CollisionWorld {
             .collect();
         let mut tree = (*self.hierarchy).clone();
         tree.translate(-shift);
+        let mut capsule_index = (*self.capsule_index).clone();
+        capsule_index.translate(-shift);
         let mut terrain_index = (*self.terrain_index).clone();
         terrain_index.translate(-shift);
         let rest_bounds: Vec<Bounds> = self
@@ -600,6 +603,7 @@ impl CollisionWorld {
             swept: self.swept,
             restore_history: self.restore_history,
             hierarchy: Arc::new(tree),
+            capsule_index: Arc::new(capsule_index),
             terrain_active: self.terrain_active.clone(),
             terrain_index: Arc::new(terrain_index),
         }
@@ -617,6 +621,7 @@ impl crate::scene::SpatialResource for CollisionWorld {
 #[derive(Default)]
 struct SharedIndexes {
     boxes: IndexCache,
+    capsules: IndexCache,
     terrain: IndexCache,
 }
 type CachedIndexEntry = (Arc<Vec<Bounds>>, std::sync::Weak<BoxIndex>);
@@ -813,19 +818,43 @@ fn publish_snapshot(
         Some(q) => indexes.boxes.resolve(bounds.clone(), Some(&q.hierarchy)),
     };
     let mut capsules = Vec::with_capacity(binding.capsules.len());
+    let mut capsule_bounds = Vec::with_capacity(binding.capsules.len());
     for c in &binding.capsules {
         let active = cx
             .motion_policy(c.id, MotionPolicy::FIXED_COLLIDER)?
             .physics
             != PhysicsParticipation::Off;
         let center = transforms[c.node].w_axis.truncate();
+        let sole = center - Vec3::Y * (0.5 * c.capsule.height);
+        let r = Vec3::new(c.capsule.radius, 0., c.capsule.radius);
+        capsule_bounds.push(Bounds {
+            lo: sole - r,
+            hi: sole + r + Vec3::Y * c.capsule.height,
+        });
         capsules.push(LiveCapsule {
             id: c.id,
-            sole: center - Vec3::Y * (0.5 * c.capsule.height),
+            sole,
             capsule: c.capsule,
             active,
         });
     }
+    let same_capsule_slots = last.or_else(|| {
+        snapshot.filter(|q| {
+            q.binding
+                .capsules
+                .iter()
+                .map(|s| s.id)
+                .eq(binding.capsules.iter().map(|s| s.id))
+        })
+    });
+    let capsule_bounds = Arc::new(capsule_bounds);
+    let capsule_index = match same_capsule_slots {
+        None => indexes.capsules.resolve(capsule_bounds, None),
+        Some(q) if !moved && !q.swept => q.capsule_index.clone(),
+        Some(q) => indexes
+            .capsules
+            .resolve(capsule_bounds, Some(&q.capsule_index)),
+    };
     cx.set_spatial_resource(
         resource_key,
         CollisionWorld {
@@ -841,6 +870,7 @@ fn publish_snapshot(
             swept: moved,
             restore_history,
             hierarchy,
+            capsule_index,
             terrain_active,
             terrain_index,
         },

@@ -327,18 +327,11 @@ pub(crate) fn build_frame_with_staged_modules(
         has_backdrop: false,
     };
     // Canonical ordered scene stages:
-    // 1. Shadows -> 2. Sky backdrop -> 3. Reflections -> 4. Particles -> 5. Atmosphere -> 6. Transparency
+    // 1. Post-shade shadows -> 2. Sky backdrop -> 3. Reflections -> 4. Scene hooks -> 5. Particles -> 6. Atmosphere -> 7. Transparency
     for (idx, shadow) in modules.shadows.iter().enumerate() {
         if !pre_shaded_shadows.contains(&idx) {
             shadow.apply(&mut g, s, scene_layers)?;
         }
-    }
-    for effect in modules
-        .effects
-        .iter()
-        .filter(|e| e.stage() == EffectStage::Shadows)
-    {
-        effect.execute(&mut g, s, scene_layers)?;
     }
     if let Some(draw_backdrop) = backdrop {
         scene_layers.has_backdrop = draw_backdrop(&mut g, scene_layers);
@@ -353,22 +346,9 @@ pub(crate) fn build_frame_with_staged_modules(
         effect.execute(&mut g, s, scene_layers)?;
     }
     scene(&mut g, scene_layers)?;
-    let has_particle_effect = modules
-        .effects
-        .iter()
-        .any(|e| e.stage() == EffectStage::Particles);
-    for effect in modules
-        .effects
-        .iter()
-        .filter(|e| e.stage() == EffectStage::Particles)
-    {
-        effect.execute(&mut g, s, scene_layers)?;
-    }
-    if !has_particle_effect {
-        modules
-            .particles
-            .render_particles(&mut g, s, scene_layers)?;
-    }
+    modules
+        .particles
+        .render_particles(&mut g, s, scene_layers)?;
     for effect in modules
         .effects
         .iter()
@@ -376,7 +356,14 @@ pub(crate) fn build_frame_with_staged_modules(
     {
         effect.execute(&mut g, s, scene_layers)?;
     }
-    transparency::composite(&mut g, s, inputs, color, atlas, &blended)?;
+    let resolved_inputs = g
+        .blackboard
+        .get::<VisibilitySlot>()
+        .copied()
+        .unwrap_or(inputs);
+    let hdr_color = g.blackboard.get::<HdrColorSlot>().copied().unwrap_or(color);
+    let depth_buf = g.blackboard.get::<DepthSlot>().copied().unwrap_or(depth);
+    transparency::composite(&mut g, s, resolved_inputs, hdr_color, atlas, &blended)?;
     let reconstructed = if let Some(post_algo) = &modules.post_override {
         anyhow::ensure!(
             s.extent == s.output_extent() || post_algo.supports_upscaling(),
@@ -385,10 +372,16 @@ pub(crate) fn build_frame_with_staged_modules(
             s.extent,
             s.output_extent()
         );
-        if let Some((motion, frame)) = inputs.motion.zip(s.temporal.as_ref()) {
+        if let Some((motion, frame)) = g
+            .blackboard
+            .get::<MotionSlot>()
+            .copied()
+            .or(resolved_inputs.motion)
+            .zip(s.temporal.as_ref())
+        {
             let post_inputs = post::Inputs {
-                color,
-                depth,
+                color: hdr_color,
+                depth: depth_buf,
                 motion,
             };
             post_algo.resolve(&mut g, frame, post_inputs)?

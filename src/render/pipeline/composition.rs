@@ -266,7 +266,12 @@ impl Technique for SceneRenderer {
             "Sun shadow uncovered interior pixels",
             "Sun shadow deferred pages",
         ];
-        match (self.cluster.is_some(), !self.modules.shadows.is_empty()) {
+        let has_vsm_shadow = self
+            .modules
+            .shadows
+            .iter()
+            .any(|s| s.meta().id.starts_with("shadow.vsm"));
+        match (self.cluster.is_some(), has_vsm_shadow) {
             (true, true) => CLUSTER_AND_SHADOW,
             (true, false) => &[
                 "Virtual cluster deferred units",
@@ -276,8 +281,24 @@ impl Technique for SceneRenderer {
             (false, false) => &[],
         }
     }
+    fn residency_views(&self, camera: crate::render::Camera, sources: &mut Vec<glam::Vec3>) {
+        sources.push(camera.eye());
+        if self.cluster.is_some()
+            || self
+                .modules
+                .shadows
+                .iter()
+                .any(|s| s.caster_coverage().is_some())
+        {
+            let target = camera.target;
+            if target.distance_squared(camera.eye()) > 1.0 {
+                sources.push(target);
+            }
+        }
+    }
     fn prewarm_shaders(&self, shaders: &mut Vec<crate::rdg::Shader>) {
         shaders.extend_from_slice(&self.shaders);
+        self.modules.prewarm_shaders(shaders);
     }
     fn color_revision(&self, scene: &crate::render::RenderScene) -> u64 {
         (self.hooks.color_revision)(scene)

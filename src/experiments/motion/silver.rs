@@ -38,9 +38,7 @@ use crate::{
         FixedDomain, SimulationData, SimulationSystem, SystemAccess, SystemContext, SystemOrder,
         TransformBindings, TransformTargets,
     },
-    movement::{
-        AnalogMove, FacingMode, InputSpace, MoveContext, MovementDriver, RootMotionRequest,
-    },
+    movement::{FacingMode, InputSpace, MoveContext, MovementDriver, RootMotionRequest},
     scene::*,
 };
 use anyhow::{Context, Result, ensure};
@@ -81,9 +79,10 @@ pub(super) struct WorldDrive {
 fn apply_player_move(
     world: &mut World,
     id: Id,
-    intent: AnalogMove,
+    input: crate::movement::MovementInput,
     context: MoveContext,
 ) -> Result<()> {
+    let intent = input.planar;
     if context.space == InputSpace::ParentLocal && context.facing == FacingMode::OrientToMovement {
         return set_analog_goal(world, id, intent.side, intent.forward);
     }
