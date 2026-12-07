@@ -387,7 +387,6 @@ inline void packIndicesInto(Asset asset, Cluster cluster, bool voxel, uint triCo
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void main(
-    uint3 dispatchThreadID : SV_DispatchThreadID,
     uint3 groupID : SV_GroupID,
     uint3 groupThreadID : SV_GroupThreadID
 ) {
@@ -402,7 +401,6 @@ void main(
     bool active = i < min(head.x, p.maxClusters);
 
     uint2 job = uint2(0u, 0u);
-    bool forceCoverage = false;
     Instance obj;
     Asset asset;
     Cluster cluster;
@@ -418,7 +416,7 @@ void main(
 
     if (active) {
         job = jobsBuf[2u + i];
-        forceCoverage = (job.y & 0x80000000u) != 0u;
+        bool forceCoverage = (job.y & 0x80000000u) != 0u;
         job.y &= 0x7fffffffu;
         obj = instances[job.x];
         asset = assets[obj.routing.z];

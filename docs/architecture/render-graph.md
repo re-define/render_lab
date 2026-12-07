@@ -12,9 +12,9 @@
 
 ## 准备和执行
 
-RHI 通过 `RhiBackend` Trait（含无 Vulkan 依赖的 `NullRhiBackend`，支撑 `Engine::open_headless`）与类型化 `WindowHandle` 执行帧计划，为图资源准备内存、描述符堆和管线。`PipelineLibrary` 按 `(Shader, binding_count, Option<GraphicsPipelineDesc>)` 键控，支持 `VertexFragment`、`TaskMesh`、自定义混合/剔除/多格式附件；录制阶段将连续兼容 `Op::Draw` 合批进单个 `vkCmdBeginRendering`/`EndRendering`；`QueueFamilies` 显式发现独立 Async Compute 与 Transfer 队列族；动态 BLAS/TLAS 复用每帧槽单个池化 `as_scratch` 缓冲。跨帧持久资源按 `ViewId` 隔离并在 `HISTORY_GRACE_FRAMES` 宽限期内与 `Timelines.histories` 同步保留。[后端接口](../../src/rhi/backend.rs) · [准备](../../src/rhi/prepare.rs) · [瞬态分配](../../src/rhi/transient.rs) · [管线](../../src/rhi/pipeline.rs)
+RHI 通过 `RhiBackend` Trait（含无 Vulkan 依赖的 `NullRhiBackend`，支撑 `Engine::open_headless`）与类型化 `WindowHandle` 执行帧计划，为图资源准备内存、描述符堆和管线。`PipelineLibrary` 按 `(Shader, binding_count, Option<GraphicsPipelineDesc>)` 键控，支持 `VertexFragment`、`TaskMesh`、自定义混合/剔除/多格式附件；录制阶段将连续兼容 `Op::Draw` 合批进单个 `vkCmdBeginRendering`/`EndRendering`；`QueueFamilies` 显式发现独立 Async Compute 与 Transfer 队列族；动态 BLAS/TLAS/簇 AS 复用每帧槽池化 `as_scratch` 缓冲（≥ 16 MiB 时按 16 MiB 步进对齐扩容，避免大尺寸 2× 翻倍超配）。跨帧持久资源按 `ViewId` 隔离并在 `HISTORY_GRACE_FRAMES` 宽限期内与 `Timelines.histories` 同步保留。[后端接口](../../src/rhi/backend.rs) · [准备](../../src/rhi/prepare.rs) · [瞬态分配](../../src/rhi/transient.rs) · [管线](../../src/rhi/pipeline.rs)
 
-帧槽布局变化时，相同前缀保留资源和描述符缓存，后缀按零分配类型化结构键 `SlotKey`（`Explicit`、`History`、`Scratch`、`ClusterCache` 或由存储类型与静态着色器/操作角色哈希生成的 `Structural`）重新匹配；`FrameSlot` 仅为着色器实际绑定的资源分配紧凑的 `descriptor_slots` / `storage_slots`（传输专用缓冲零描述符开销）。设备堆扩容时建立新的缓存。[帧槽](../../src/rhi/slot.rs) · [描述符堆](../../src/rhi/heap.rs)
+帧槽布局变化时，相同前缀保留资源和描述符缓存，后缀按零分配类型化结构键 `SlotKey`（`Explicit`、`History`、`Scratch`、`ClusterCache`（按输出 `StorageKind` 哈希隔离显式三角 CLAS 与显式 `TriangleClusterTemplates` 模板缓存）或由存储类型与静态着色器/操作角色哈希生成的 `Structural`）重新匹配；`FrameSlot` 仅为着色器实际绑定的资源分配紧凑的 `descriptor_slots` / `storage_slots`（传输专用缓冲零描述符开销）。设备堆扩容时建立新的缓存。[帧槽](../../src/rhi/slot.rs) · [描述符堆](../../src/rhi/heap.rs)
 
 设备只写且满足容量门槛的临时缓冲从跨帧槽堆分配子区间。RDG 的向量时钟决定帧内哪些资源可共享区间，帧间的最后一个引用随提交退役后归还。最优平铺图像按内存类型进入独立堆，图像绑定同时满足内存要求和别名区间对齐。同一帧槽再次使用同一描述与绑定时复用图像及视图。[区间分配](../../src/rhi/transient_heap.rs) · [生命周期规划](../../src/rhi/transient.rs)
 
@@ -33,7 +33,7 @@ RHI 通过 `RhiBackend` Trait（含无 Vulkan 依赖的 `NullRhiBackend`，支�
 
 网格着色器写入整数可见性附件和 Reverse-Z 深度。材质解析生成线性 RGBA32F 场景色，透明片元在线性空间合成，时域处理后由显示通道执行一次 ACES 曲线与 sRGB 编码。选择高亮等显示叠加使用最终显示色。自定义材质的场景色输出需要匹配浮点四分量 ABI。[几何管线](../../src/render/pipeline.rs) · [透明合成](../../shaders/materials/blend_resolve.slang) · [显示转换](../../shaders/post/tone_map.slang)
 
-从提交 `68912c8` 至今，构建目标持续收敛，并已全面迁移为纯 Slang（`slangc`，统一存放在 `shaders/` 分类目录，共 167 个 `.slang` 源文件产出 162 个 SPIR-V 目标，全部通过 `spirv-val --target-env vulkan1.2` 与纯 Rust 反射校验）。各子系统算法通过 `FrameBlackboard` 与 `PipelineModules` 统一接入 RDG。单帧内同一流送器的 64 KiB 页拷贝合并为单个 `Op::CopyImportedBuffers` 传输 pass，命令录制并行执行于交换链 `acquire` 之前，NGX 句柄与旧交换链按时间线延迟退役，单帧槽合并单一查询池读回。[着色器清单](../../build.rs) · [Slang 与模块化接口架构](slang-modules-particles.md) · [时域输出](../../src/render/post.rs) · [批量拷页](../../src/render/pipeline/stream_resources.rs)
+从提交 `68912c8` 至今，构建目标持续收敛，并已全面迁移为纯 Slang（`slangc`，统一存放在 `shaders/` 分类目录，共 168 个 `.slang` 源文件，经 [shaders/manifest.toml](../../shaders/manifest.toml) 声明产出 169 个 SPIR-V 目标，全部通过 `spirv-val --target-env vulkan1.2` 与纯 Rust 反射校验）。各子系统算法通过 `FrameBlackboard` 与 `PipelineModules` 统一接入 RDG。单帧内同一流送器的 64 KiB 页拷贝合并为单个 `Op::CopyImportedBuffers` 传输 pass，命令录制并行执行于交换链 `acquire` 之前，NGX 句柄与旧交换链按时间线延迟退役，单帧槽合并单一查询池读回。[着色器清单](../../build.rs) · [Slang 与模块化接口架构](slang-modules-particles.md) · [时域输出](../../src/render/post.rs) · [批量拷页](../../src/render/pipeline/stream_resources.rs)
 
 ## 观察一帧
 

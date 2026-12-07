@@ -44,12 +44,12 @@ Citadel 建场时会调用 `cartoon::disable_image_outline` 关闭角色默认�
 | GI-1.2 | `gi: multi` | 每 8×8 像素产生屏幕探针，每个探针 8 条路径。复用接收面、灯光、光线场景和历史；屏幕空间预追踪与场景遍历补全命中。世界空间哈希缓存积累首命中辐射并延迟传递二次反弹，最后将探针结果解析回像素。 |
 | Studio HDR IBL | 曝光 −0.35 EV，旋转 26 度，`sky: false` | 向请求环境项的材质提供照明；天空背景开关独立于材质的环境光。 |
 
-GI 和 DI 共享接收面数据，GI 不依赖 SVGF 输出。`restir gi direct` 禁用间接漫反射，`single`、`multi` 和 `uncached` 提供其他探针模式。Auto 尽量为间接光选择光追管线，随后按能力使用内联查询或软件遍历。在兼容的设备和后端模式上，Citadel 的 `prefer_mega_shadows` 自动选用硬件簇加速结构。[直接光图](../../src/render/lighting/restir/graph.rs) · [SVGF](../../src/render/lighting/denoise.rs) · [GI-1.2](../../src/render/lighting/diffuse_gi.rs) · [遍历策略](../../src/render/lighting/restir.rs)
+GI 和 DI 共享接收面数据，GI 不依赖 SVGF 输出。`restir gi direct` 禁用间接漫反射，`single`、`multi` 和 `uncached` 提供其他探针模式。Auto 尽量为间接光选择光追管线，随后按能力使用内联查询或软件遍历。在兼容的设备和后端模式上，Citadel 的 `prefer_mega_shadows` 自动选用原生硬件簇加速结构（可变形植物走持久化显式 `TriangleClusterTemplates` + 每帧全帧率风动 `INSTANTIATE_TRIANGLE_CLUSTER`，静态簇复用显式 CLAS 缓存池，动态蒙皮角色走模板实例化 + Multi-CBLAS + PTLAS）。[直接光图](../../src/render/lighting/restir/graph.rs) · [SVGF](../../src/render/lighting/denoise.rs) · [GI-1.2](../../src/render/lighting/diffuse_gi.rs) · [遍历策略](../../src/render/lighting/restir.rs) · [阴影簇与模板](cluster-voxels.md)
 
 ## 场景效果和最终合成
 
 - 两处瀑布按程序积分水粒子，重建水面顶点，把当前几何交给可见性与光线表面收集，历史可用时计算前一帧位置。其自定义像素着色使用固定光向、天空渐变、Fresnel 与泡沫。只有河流材质生成河面反射 pass。[流水求解](../../src/experiments/effects/water.rs) · [几何接入](../../src/experiments/effects.rs) · [实际水材质](../../shaders/materials/effect_material.slang)
-- 角色 VSM 从蒙皮投影体生成虚拟页，解析时在指定高度和覆盖范围内将可见性乘入已着色颜色。没有蒙皮实例时跳过。接下来才执行透明合成和时域后处理。[角色阴影装配](../../src/render/pipeline/composition.rs) · [虚拟阴影页](virtual-shadow-maps.md)
+- 角色 VSM 从蒙皮投影体生成虚拟页（支持动态同步活动方向光方向与按需 `SkinnedJobs` 容量），在材质着色前经 `skinned_vsm_mask.comp` 输出 `ShadowMaskSlot` 仅调制直接太阳光（无蒙皮实例时跳过；保留 `skinned_vsm_resolve.comp` 作着色后回退路径）。材质着色后再执行场景效果、透明合成和时域后处理。[角色阴影装配](../../src/render/pipeline/composition.rs) · [虚拟阴影页](virtual-shadow-maps.md)
 - `citadel`、`highlands` 和 `mistwood` 在场景组件中声明 `"engine.post_mode": "taa"`，无论通过 CLI、showcase 还是库接口 `experiments::open` / `DefaultWorldLoader` 打开都会自动启用 TAA；未声明该组件的场景沿用引擎默认后处理设置。TAA 读取当前 HDR 颜色、深度、运动向量、历史颜色和表面标签，重投影后存回历史，再进行色调映射。同一视口与分辨率下，急转可复用颜色、深度和标签的 GPU 存储。历史头记录上次写入的颜色代次。重置帧或代次不匹配时采用当前帧颜色。DLSS/DLAA 需显式选择并具备可用的 NVIDIA NGX 后端。[CLI](../../src/main.rs) · [场景装配](../../src/experiments/assembly.rs) · [TAA](../../src/render/post/taa.rs) · [后处理接口](../../src/render/post.rs)
 
 场景装配、光源、IBL、ReSTIR、植被与 VSM 的预设在 [citadel.json](../../config/citadel.json)。资产写入场景的实际参数随世界保存。可见性格式、GI 探针数据结构、图像绑定和 shader push 布局与两侧代码共同演进；修改这些约定需要同时更新 Rust 和 Slang。[GPU 探针布局](../../shaders/lighting/gi/gi12_types.slang) · [渲染图校验](../architecture/render-graph.md)

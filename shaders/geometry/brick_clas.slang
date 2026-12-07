@@ -13,13 +13,8 @@ struct Params {
 };
 [[vk::push_constant]] Params p;
 
+#ifdef ROOT_CUT
 static const uint ROOT_BIT = 0x80000000u;
-
-#ifndef ROOT_CUT
-groupshared uint sPagePrefix[64];
-groupshared uint sVoxelPrefix[64];
-groupshared uint sBaseSlot;
-#endif
 
 void emitJob(uint2 job, uint flags) {
     Cluster c = assetClusters(assets[instances[job.x].routing.z])[job.y];
@@ -35,6 +30,11 @@ void emitJob(uint2 job, uint flags) {
     }
     PUBLISH_WORK(args, 0u, slot, n, 64u);
 }
+#else
+groupshared uint sPagePrefix[64];
+groupshared uint sVoxelPrefix[64];
+groupshared uint sBaseSlot;
+#endif
 
 [shader("compute")]
 [numthreads(64, 1, 1)]

@@ -40,7 +40,7 @@
 
 `streaming.json.cluster_pixel_error` 提供普通资产生成和缺少场景设置时的误差默认值。Citadel 的硬表面阈值由 `cluster_pixel_error` 指定，植被自动模式用 `vegetation.pixels`，同时可调风强、表现模式及砖光栅路径。屏幕误差越小，通常选择越细。区域可视半径和页预算分别影响实例数与可用细节，测量时应保持相机、风相位、分辨率及预算一致。观察候选像素、早期拒绝、DDA 次数、硬件深度差、最终覆盖和 GPU 耗时，才能区分少画了细节与同等画质下的提速。[Citadel 配置](../../config/citadel.json) · [通用配置](../../config/streaming.json) · [计数器](../../src/render/geometry/clusters/gpu/bricks.rs)
 
-`mega_shadows` 请求硬件簇加速结构；`prefer_mega_shadows` 允许设备和光线模式支持时自动使用。其 CLAS 缓存、风相位更新和主视图的三角/体素选择分别影响阴影与可见性，验证时可分开记录。[后端选择](../../src/experiments/restir.rs) · [Citadel CLAS 回归](../../src/experiments/citadel.rs)
+`mega_shadows` 请求硬件簇加速结构；`prefer_mega_shadows` 允许设备和光线模式支持时自动使用。当前硬件路径对可变形原型启用持久化显式 `TriangleClusterTemplates` 模板缓存与每帧 `INSTANTIATE_TRIANGLE_CLUSTER` 实例化，以 100% 全帧率风动和全精度 f32 世界顶点（`position_truncate_bits = 0`）与光栅树叶保持同步；静态与过渡簇继续命中显式 CLAS 缓存池。[后端选择](../../src/experiments/restir.rs) · [Citadel CLAS 回归](../../src/experiments/citadel.rs)
 
 ## Citadel 的 CLAS 阴影页从哪里来
 
@@ -58,7 +58,8 @@ Citadel 默认的 ReSTIR 多次反弹 GI 允许间接光线从屏外命中几何
 
 1. **细页流送按原型共享。** 常驻粗级随原型可用。GPU 反馈所需细组及优先级，流送器把优先级传给祖先，按整个流送单元所需的 64 KiB 页计费。单元可以跨帧复制；只有全部页可用且祖先已就绪，细组才能参与替换。新建 Citadel 的默认上限是每帧派发 64 个页读取、上传 48 页、同时在途 64 页、细页池 1,024 页（64 MiB）。GPU 耗时超出目标后每帧最多上传一页。[预算配置](../../config/citadel.json) · [页池与反馈](virtual-resources.md)
 2. **光追按实例预留完整表示。** 候选 cut 的页、顶点和三角形都计入预算，几何成本按冷缓存下全部需要构建来估算。能容纳所有目标时，直接采用目标。否则先保证根覆盖；三种预算中任一容不下所有原生根时，可使用更便宜的源三角根。随后按包围球投影半径分档，同档按实例表顺序，优先升级完整目标，再将剩余空间用于原生根。即使最便宜的整套根也无法放下时，省略整实例并计数。体素页从已选定的表示展开。[GPU 成本](../../shaders/lighting/shadows/shadow_cut_cost.slang) · [优先级](../../shaders/lighting/shadows/shadow_cut_priority.slang) · [预算选择](../../shaders/lighting/shadows/shadow_cut_admit.slang)
-3. **提交和缓存分别计数。** `Requested CLAS jobs` 是目标 cut 所需页数。`Shadow admitted CLAS pages` 是实际所选页数，可与 `Reused CLAS` 和 `Submitted CLAS builds excluding sentinel` 的和比较。`Shadow coarse instances` 包括两种粗根，`Shadow source triangle fallback instances` 是其中使用源三角根的实例。`Shadow full detail instances` 表示达到当前可驻留、误差允许的目标，目标本身可能已经很粗。`Shadow root instances omitted` 只统计参与本次投影筛选却连根都未能提交的实例。改变页上限会限制当帧工作和构建暂存，持久 CLAS 槽池仍为跨帧地址复用保留容量。[构建与计数](../../src/render/geometry/clusters/gpu/mega.rs) · [缓存寻址](../../shaders/lighting/shadows/mega_clusters.slang)
+3. **预烘焙模板与实例化快路径。** 对可变形原型（含三角与体素 CLAS 页，支持虚拟流送页按需接入），GPU 在该原型簇首次被阴影选中时按槽位代次戳懒烘焙一次 3D 顶点显式 `TriangleClusterTemplates`（`CLUSTER_GEOM_OPAQUE`、`position_truncate_bits = 0`），稳态帧 `Shadow templates built = 0`。每帧约 8.6 万个全帧率风动不透明阴影簇跳过 8 路缓存探测与索引打包，直接写变形世界顶点并走 `INSTANTIATE_TRIANGLE_CLUSTER`（`fast_build = true`），以互不相交的 `clusterIdOffset = count + instSlot` 写入元数据再由 `mega_scatter.comp` 回填统一地址表，最后通过 `Op::BuildClusterBottom::extra_clusters` 与显式缓存池合并构建 CBLAS。静态与带过渡掩码的簇沿用 8 路显式缓存池。
+4. **提交、模板与实例化分别计数。** `Requested CLAS jobs` 是目标 cut 所需页数。`Shadow admitted CLAS pages` 是实际所选页数，等于 `Reused CLAS`、`Submitted CLAS builds excluding sentinel` 与 `Instantiated shadow CLAS` 之和；`Shadow templates built` 统计本帧首次烘焙的显式模板数。`Shadow coarse instances` 包括两种粗根，`Shadow source triangle fallback instances` 是其中使用源三角根的实例。`Shadow full detail instances` 表示达到当前可驻留、误差允许的目标，目标本身可能已经很粗。`Shadow root instances omitted` 只统计参与本次投影筛选却连根都未能提交的实例。改变页上限会限制当帧工作和构建暂存，持久 CLAS 槽池仍为跨帧地址复用保留容量。[构建与计数](../../src/render/geometry/clusters/gpu/mega.rs) · [缓存、模板与回填](../../shaders/lighting/shadows/mega_clusters.slang)
 
 ### 改造前的默认路线
 
@@ -87,7 +88,7 @@ RTX 5070、160 NPC、1280 × 720，使用容量复用策略、TAA、风动和多
 | 细页池 16 页，最多派发 2 个读取、上传 1 页/帧 | 32 | 21.48 / 24.97 | 61.13 | 0 |
 | 旧程序，末组 | 未采集 | 31.68 / 33.73 | 70.78 | 未采集 |
 
-四组新策略逐帧满足“实际准入页数 = 命中复用页数 + 实际提交构建页数”，没有缓存抢槽失败。默认组相对首尾旧程序的同机位 GPU 时间差，中位数分别为 −6.04 和 −5.37 ms。第 80 帧原始目标都是 455,779 页；新策略选定 98,980 页，其中 425 个实例达到目标、1,830 个实例使用原生粗根。32,768 档在该帧保住 2,250 个候选实例，1,657 个使用源三角根。第一版仅支持体素根时，同一紧预算试验曾有 1,199 个实例无处可放。[光追调度](../../src/render/geometry/clusters/gpu/mega.rs) · [源三角根](../../src/render/geometry/clusters/bvh/shadow_roots.rs)
+四组新策略逐帧满足“实际准入页数 = 命中复用页数 + 实际提交构建页数”（该历史测试早于预烘焙模板实例化，引入模板实例化后则满足“实际准入页数 = 命中复用 + 常规提交 + 模板实例化”），没有缓存抢槽失败。默认组相对首尾旧程序的同机位 GPU 时间差，中位数分别为 −6.04 和 −5.37 ms。第 80 帧原始目标都是 455,779 页；新策略选定 98,980 页，其中 425 个实例达到目标、1,830 个实例使用原生粗根。32,768 档在该帧保住 2,250 个候选实例，1,657 个使用源三角根。第一版仅支持体素根时，同一紧预算试验曾有 1,199 个实例无处可放。2026-12-08 接入显式预烘焙模板实例化与全链路工作组归约/ReBAR 优化后，同一 Citadel 160-NPC 场景在 100% 全帧率风动下的 `gpu_span_ms` 已进一步降至 **15.39 / 16.24 ms**，详见[Citadel 性能与复现](../citadel-benchmark.md)。[光追调度](../../src/render/geometry/clusters/gpu/mega.rs) · [源三角根](../../src/render/geometry/clusters/bvh/shadow_roots.rs)
 
 各配置持续接收实际 GPU 耗时反馈，流入细节可随配置和时序变化。32,768 光追页组的可用细组更多，CPU RHI 准备中位数为 21.80 ms，默认组为 13.27 ms，该轮读回墙钟更长。16 页池最多每帧上传一页；0 页池在包括预热的全部 128 帧均无细页读取或上传。预算内的可用细组数按原型计，根遗漏只涵盖进入投影筛选的实例，两者都不能衡量每像素的阴影误差。[流送决策](../../src/streaming.rs) · [配置说明](../configuration.md)
 

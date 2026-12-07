@@ -7,7 +7,7 @@
 1. **请求。** 接收面标记 pass 由主视图深度反投影得到世界位置，标记其滤波足迹需要的页。每页同时有潜在投影体的分箱信息与版本。[接收面标记](../../shaders/lighting/shadows/vsm_mark.slang)
 2. **分配。** 分配器优先覆盖粗层。没有投影体的页直接标为全亮；已有相同光空间坐标、层与投影体版本的物理页复用。其余请求受物理槽和更新预算限制，得到槽位的脏页进入间接工作列表。[页分配](../../shaders/lighting/shadows/vsm_allocate.slang)
 3. **绘制。** 清理脏页，再写入投影体深度。区域静态轮廓和逐帧 GPU 蒙皮作业共同更新同一张页目录。静态轮廓按网格版本缓存，动态顶点由蒙皮通道提供。蒙皮路径计算光空间边界和页版本，生成以 64 面为一项的工作，再将三角形并行光栅到脏页。相机视锥外的物体仍可能向屏内投影。[蒙皮投影体](../../src/render/lighting/shadows/skinned.rs) · [作业生成](../../shaders/lighting/shadows/vsm_skin_jobs.slang) · [光栅化](../../shaders/lighting/shadows/vsm_raster_skinned.slang)
-4. **采样。** 每级检查覆盖像素的四个深度样本，通过四次比较与双线性权重得出可见性。足迹缺页时尝试更粗一级，全都无覆盖时返回全亮。Citadel 仅选蒙皮实例为这张图的投影体，在世界高度 −3 至 18 米的可见接收面上，将阴影因子乘入已经着色的场景颜色。ReSTIR 的灯光遮挡另有射线查询。[跨页采样](../../shaders/lighting/shadows/vsm_sample.slang) · [角色阴影合成](../../shaders/lighting/shadows/skinned_vsm_resolve.slang)
+4. **采样。** 每级检查覆盖像素的四个深度样本，通过四次比较与双线性权重得出可见性。足迹缺页时尝试更粗一级，全都无覆盖时返回全亮。Citadel 仅选蒙皮实例为这张图的投影体，在世界高度 −3 至 18 米的可见接收面上，于材质着色前通过 `skinned_vsm_mask.comp` 输出 `ShadowMaskSlot` 仅调制直接太阳光（保留 `skinned_vsm_resolve.comp` 作着色后乘暗回退路径）。ReSTIR 的灯光遮挡另有射线查询。[跨页采样](../../shaders/lighting/shadows/vsm_sample.slang) · [角色阴影解析](../../shaders/lighting/shadows/skinned_vsm_resolve.slang)
 
 ## 覆盖、预算和布局
 

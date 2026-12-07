@@ -65,7 +65,7 @@ void main(
             continue;
         }
 #ifdef PLANTS
-        verts[i].position = mul(clip, clusterPosition(asset, obj, cluster, false, i, jointPalette));
+        verts[i].position = mul(clip, clusterPosition(asset, obj, cluster, i, jointPalette));
 #else
         uint vi = pageSlot == 0u ? iBuf[span.x + i] : (span.x + i);
         verts[i].position = mul(clip, float4(vBuf[2u * vi].xyz, 1.0));
