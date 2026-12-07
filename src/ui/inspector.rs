@@ -2,7 +2,10 @@ mod passes;
 mod resources;
 mod telemetry;
 
-use super::*;
+use super::{Studio, state, theme};
+use gpui::{prelude::*, *};
+use render_lab::rdg::Queue;
+use std::time::Instant;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum InspectorTab {
@@ -18,62 +21,19 @@ pub(super) struct InspectorState {
     pub wide: bool,
     pub queue_filter: Option<Queue>,
     pub sort_by_gpu: bool,
-    pub selected_pass: usize,
+    pub selected_pass: Option<usize>,
     pub focused_resource: Option<usize>,
     pub resource_sort_by_bytes: bool,
     pub backing_filter: Option<&'static str>,
+    pub show_all_resources: bool,
 }
 
 impl InspectorState {
     pub fn reset_for_world(&mut self) {
-        self.selected_pass = 0;
+        self.selected_pass = None;
         self.focused_resource = None;
+        self.show_all_resources = false;
     }
-}
-
-pub(super) fn format_bytes(bytes: u64) -> String {
-    if bytes >= 1024 * 1024 * 1024 {
-        format!("{:.2} GiB", bytes as f64 / (1024. * 1024. * 1024.))
-    } else if bytes >= 1024 * 1024 {
-        format!("{:.2} MiB", bytes as f64 / (1024. * 1024.))
-    } else if bytes >= 1024 {
-        format!("{:.1} KiB", bytes as f64 / 1024.)
-    } else {
-        format!("{bytes} B")
-    }
-}
-
-fn kind_colors(kind: &str) -> (u32, u32) {
-    match kind {
-        "Img" => (0x16324a, 0x7dd3fc),
-        "Vis" => (0x2a1f47, 0xc4b5fd),
-        "Depth" => (0x1a363c, 0x5eead4),
-        "Buf" => (0x1f2b3a, 0xb8cde0),
-        "BLAS" | "TLAS" | "CLAS" | "CBLAS" => (0x3c2718, 0xfdba74),
-        _ => (0x243040, 0xcbd5e1),
-    }
-}
-
-fn backing_colors(backing: &str) -> (u32, u32) {
-    match backing {
-        "Transient" => (0x2d2049, 0xd8b4fe),
-        "Stream" => (0x3c2a14, 0xfcd34d),
-        "Resident" | "Root" => (0x143529, 0x6ee7b7),
-        "Image" => (0x16324a, 0x7dd3fc),
-        "Accel" => (0x3d2224, 0xfca5a5),
-        _ => (0x1f2b3a, 0x9cb3c9),
-    }
-}
-
-fn pill(text: impl Into<SharedString>, bg_hex: u32, fg_hex: u32) -> Div {
-    div()
-        .px(px(5.))
-        .py(px(1.))
-        .rounded_sm()
-        .bg(rgb(bg_hex))
-        .text_color(rgb(fg_hex))
-        .text_xs()
-        .child(text.into())
 }
 
 fn tab_button(
@@ -89,7 +49,7 @@ fn tab_button(
         .flex_1()
         .flex()
         .justify_center()
-        .py(px(5.))
+        .py(px(6.))
         .rounded_md()
         .text_xs()
         .font_weight(if active {
@@ -97,9 +57,13 @@ fn tab_button(
         } else {
             FontWeight::MEDIUM
         })
-        .bg(rgb(if active { 0x223b52 } else { 0x131c28 }))
-        .text_color(rgb(if active { 0xe6f3ff } else { 0x8ea4ba }))
-        .hover(|s| s.bg(rgb(0x1d3043)))
+        .bg(rgb(if active { 0x203950 } else { 0x111a26 }))
+        .text_color(rgb(if active {
+            0xe6f3ff
+        } else {
+            theme::TEXT_SECONDARY
+        }))
+        .hover(|s| s.bg(rgb(0x1b2e41)))
         .child(label)
         .on_click(cx.listener(move |this, _, _, cx| {
             this.inspector.tab = tab;
@@ -107,25 +71,18 @@ fn tab_button(
         }))
 }
 
-fn filter_chip(id: &'static str, label: &'static str, active: bool, accent: u32) -> Stateful<Div> {
-    div()
-        .id(id)
-        .cursor_pointer()
-        .px_2()
-        .py(px(2.))
-        .rounded_sm()
-        .text_xs()
-        .border_1()
-        .border_color(rgb(if active { accent } else { 0x243244 }))
-        .bg(rgb(if active { 0x1d3247 } else { 0x131c28 }))
-        .text_color(rgb(if active { 0xebf5ff } else { 0x8ea4ba }))
-        .hover(|s| s.bg(rgb(0x1c2b3c)))
-        .child(label)
-}
-
 impl Studio {
     pub(super) fn inspector_drawer(&self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let width = if self.inspector.wide { 660. } else { 440. };
+        let width = if self.inspector.wide { 680. } else { 480. };
+        let d = &self.telemetry.display;
+        let frozen = self.telemetry.frozen;
+        let hit_pct = d.rdg_hit_pct;
+        let (cache_bg, cache_fg) = if hit_pct >= 60. {
+            (0x143529, 0x6ee7b7)
+        } else {
+            (0x263244, 0xb8cde0)
+        };
+
         let header = div()
             .flex()
             .items_center()
@@ -140,58 +97,110 @@ impl Studio {
                         div()
                             .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(0xe6f2fc))
-                            .child("RDG & Frame Inspector"),
+                            .text_color(rgb(theme::TEXT_PRIMARY))
+                            .child("Inspector"),
                     )
-                    .child(pill(
-                        if self.profile.rdg_template_hit {
-                            "CACHE HIT"
-                        } else {
-                            "RECOMPILED"
-                        },
-                        if self.profile.rdg_template_hit {
-                            0x143529
-                        } else {
-                            0x3b2a14
-                        },
-                        if self.profile.rdg_template_hit {
-                            0x6ee7b7
-                        } else {
-                            0xfcd34d
-                        },
-                    )),
+                    .child(theme::pill(
+                        format!("Cache {hit_pct:.0}%"),
+                        cache_bg,
+                        cache_fg,
+                    ))
+                    .when(frozen, |row| {
+                        row.child(theme::pill("FROZEN", 0x3b2a14, 0xfcd34d))
+                    }),
             )
             .child(
                 div()
-                    .id("inspector-width")
-                    .cursor_pointer()
-                    .px_2()
-                    .py(px(2.))
-                    .rounded_sm()
-                    .bg(rgb(0x1a2636))
-                    .hover(|s| s.bg(rgb(0x25364c)))
-                    .text_xs()
-                    .text_color(rgb(0x9fc2e0))
-                    .child(if self.inspector.wide {
-                        "Compact"
-                    } else {
-                        "Wide ⟷"
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .id("inspector-freeze")
+                            .cursor_pointer()
+                            .px(px(8.))
+                            .py(px(3.))
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(rgb(if frozen {
+                                theme::ACCENT_WARN
+                            } else {
+                                theme::BORDER_CARD
+                            }))
+                            .bg(rgb(if frozen { 0x3b2a14 } else { 0x162232 }))
+                            .hover(|s| s.bg(rgb(if frozen { 0x4b361a } else { 0x203147 })))
+                            .text_xs()
+                            .text_color(rgb(if frozen { 0xfcd34d } else { 0x9fc2e0 }))
+                            .child(if frozen { "▶ Live" } else { "❚❚ Freeze" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.telemetry.frozen = !this.telemetry.frozen;
+                                if !this.telemetry.frozen {
+                                    let details = this.query_scene_details();
+                                    this.telemetry
+                                        .capture_inspector_snapshot(Instant::now(), details);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .when(frozen, |row| {
+                        row.child(
+                            div()
+                                .id("inspector-capture")
+                                .cursor_pointer()
+                                .px(px(7.))
+                                .py(px(3.))
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(rgb(theme::BORDER_CARD))
+                                .bg(rgb(0x162232))
+                                .hover(|s| s.bg(rgb(0x203147)))
+                                .text_xs()
+                                .text_color(rgb(0x7dd3fc))
+                                .child("↻")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let details = this.query_scene_details();
+                                    this.telemetry
+                                        .capture_inspector_snapshot(Instant::now(), details);
+                                    cx.notify();
+                                })),
+                        )
                     })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.inspector.wide = !this.inspector.wide;
-                        cx.notify();
-                    })),
+                    .child(
+                        div()
+                            .id("inspector-width")
+                            .cursor_pointer()
+                            .px(px(8.))
+                            .py(px(3.))
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(rgb(theme::BORDER_CARD))
+                            .bg(rgb(0x162232))
+                            .hover(|s| s.bg(rgb(0x203147)))
+                            .text_xs()
+                            .text_color(rgb(0x9fc2e0))
+                            .child(if self.inspector.wide {
+                                "Compact"
+                            } else {
+                                "Wide"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.inspector.wide = !this.inspector.wide;
+                                cx.notify();
+                            })),
+                    ),
             );
 
         let tabs = div()
             .flex()
-            .gap_1()
-            .p(px(3.))
+            .gap(px(4.))
+            .p(px(4.))
             .rounded_md()
-            .bg(rgb(0x0d141e))
+            .bg(rgb(theme::BG_WELL))
+            .border_1()
+            .border_color(rgb(theme::BORDER_SUBTLE))
             .child(tab_button(
                 "tab-passes",
-                "RDG & Passes",
+                "Passes",
                 self.inspector.tab == InspectorTab::Passes,
                 InspectorTab::Passes,
                 cx,
@@ -205,7 +214,7 @@ impl Studio {
             ))
             .child(tab_button(
                 "tab-telemetry",
-                "Perf & Scene",
+                "Telemetry",
                 self.inspector.tab == InspectorTab::Telemetry,
                 InspectorTab::Telemetry,
                 cx,
@@ -220,15 +229,15 @@ impl Studio {
         div()
             .id("inspector-drawer")
             .w(px(width))
-            .min_w(px(340.))
+            .min_w(px(360.))
             .h_full()
             .border_l_1()
-            .border_color(rgb(0x223145))
-            .bg(rgb(0x101824))
-            .p_2()
+            .border_color(rgb(theme::BORDER_SUBTLE))
+            .bg(rgb(theme::BG_DRAWER))
+            .p_3()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_3()
             .child(header)
             .child(tabs)
             .child(body)

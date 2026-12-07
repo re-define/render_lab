@@ -285,6 +285,7 @@ pub struct ResourceReport {
     pub writers: Vec<usize>,
     pub readers: Vec<usize>,
 }
+#[derive(Clone)]
 pub struct PassReport {
     pub batch: Arc<QueueBatch>,
     /// GPU start and end in milliseconds from this frame's earliest scope.

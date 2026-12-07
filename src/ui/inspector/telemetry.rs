@@ -1,42 +1,37 @@
 use super::*;
-use render_lab::rhi::FrameMemory;
+use render_lab::rhi::{FrameMemory, FrameProfile};
 
 impl Studio {
     pub(super) fn telemetry_tab(&self) -> Div {
-        let p = &self.profile;
-        let gpu_ms = p
-            .gpu_span_ms
-            .unwrap_or_else(|| self.passes.iter().map(|x| x.ms).sum());
-        let stages = [
-            ("GPU Span", gpu_ms, 0x38bdf8),
-            ("Main Tick", p.main_ms, 0x4ade80),
-            ("Extract", p.extract_ms, 0x34d399),
-            ("RDG Build", p.build_ms, 0xa78bfa),
-            ("RDG Compile", p.compile_ms, 0xc084fc),
-            ("RHI Prepare", p.preparation.rhi_prepare_ms, 0xfbbf24),
-            ("Record Cmds", p.record_ms, 0xf59e0b),
-            ("WSI Acquire", p.acquire_ms, 0xfb923c),
-            ("Submit", p.submit_ms, 0xf87171),
-            ("Retire", p.retire_ms, 0x94a3b8),
-        ];
-        let max_stage = stages.iter().map(|s| s.1).fold(1.0_f64, f64::max);
+        let d = &self.telemetry.display;
+        let p = &d.profile;
+        let max_stage = d.stages.iter().copied().fold(1.0_f64, f64::max);
 
-        let mut timing_card = div()
-            .rounded_md()
-            .bg(rgb(0x152030))
-            .p_2()
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(0xdbeafe))
-                    .child("Frame Pipeline Timings"),
-            );
+        let mut timing_card = theme::section_card().child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_xs()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xdbeafe))
+                        .child("Pipeline Timings (Smoothed)"),
+                )
+                .child(
+                    div()
+                        .font_family(theme::MONO_FONT)
+                        .text_color(rgb(theme::TEXT_MUTED))
+                        .child(if self.telemetry.frozen {
+                            format!("Frame #{}", theme::format_count(d.captured_frame))
+                        } else {
+                            "2 Hz EMA".into()
+                        }),
+                ),
+        );
 
-        for (label, ms, color) in stages {
+        for ((label, color), ms) in state::STAGE_META.into_iter().zip(d.stages) {
             let frac = (ms / max_stage).clamp(0., 1.) as f32;
             let bar = canvas(
                 |_, _, _| (),
@@ -53,7 +48,7 @@ impl Studio {
             .flex_1()
             .h(px(6.))
             .rounded_sm()
-            .bg(rgb(0x0c131e));
+            .bg(rgb(theme::BG_WELL));
 
             timing_card = timing_card.child(
                 div()
@@ -61,35 +56,34 @@ impl Studio {
                     .items_center()
                     .gap_2()
                     .text_xs()
-                    .child(div().w(px(78.)).text_color(rgb(0x9ab3cc)).child(label))
+                    .child(
+                        div()
+                            .w(px(82.))
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .child(label),
+                    )
                     .child(bar)
                     .child(
                         div()
-                            .w(px(56.))
+                            .w(px(64.))
                             .flex()
                             .justify_end()
-                            .text_color(rgb(0xe2eef7))
+                            .font_family(theme::MONO_FONT)
+                            .text_color(rgb(theme::TEXT_PRIMARY))
                             .child(format!("{ms:.2} ms")),
                     ),
             );
         }
 
-        let mem_card = memory_card(&self.memory, p);
+        let mem_card = memory_card(&d.memory, p, &d.gpu);
 
-        let mut counters_card = div()
-            .rounded_md()
-            .bg(rgb(0x152030))
-            .p_2()
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(0xdbeafe))
-                    .child("Scene Details & GPU Counters"),
-            );
+        let mut counters_card = theme::section_card().child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(0xdbeafe))
+                .child("Scene Details & GPU Counters"),
+        );
 
         if let Some(status) = self.engine.transition_status() {
             counters_card =
@@ -98,31 +92,31 @@ impl Studio {
                     status.target, status.phase, status.elapsed_ms
                 )));
         }
-        if let Ok(lines) = self.scene_inspector.details(
-            &self.engine.world,
-            self.engine.movement.target(&self.engine.world),
-        ) {
-            for line in lines {
-                counters_card =
-                    counters_card.child(div().text_xs().text_color(rgb(0xb8cde0)).child(line));
-            }
+        for line in &d.scene_details {
+            counters_card = counters_card.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0xb8cde0))
+                    .child(line.clone()),
+            );
         }
-        for (name, n) in self.counters.iter() {
+        for (name, n) in d.counters.iter() {
             if *n > 0 {
                 counters_card = counters_card.child(
                     div()
                         .flex()
                         .justify_between()
                         .text_xs()
-                        .py(px(1.))
+                        .py(px(2.))
                         .border_b_1()
-                        .border_color(rgb(0x1c293b))
-                        .child(div().text_color(rgb(0x90a8c0)).child(*name))
+                        .border_color(rgb(theme::BORDER_SUBTLE))
+                        .child(div().text_color(rgb(theme::TEXT_SECONDARY)).child(*name))
                         .child(
                             div()
+                                .font_family(theme::MONO_FONT)
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(0xe8f3fc))
-                                .child(format!("{n}")),
+                                .text_color(rgb(theme::TEXT_PRIMARY))
+                                .child(theme::format_count(*n)),
                         ),
                 );
             }
@@ -136,7 +130,7 @@ impl Studio {
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
-                .gap_2()
+                .gap_3()
                 .child(timing_card)
                 .child(mem_card)
                 .child(counters_card),
@@ -144,7 +138,7 @@ impl Studio {
     }
 }
 
-fn memory_card(mem: &FrameMemory, p: &FrameProfile) -> Div {
+fn memory_card(mem: &FrameMemory, p: &FrameProfile, gpu_name: &str) -> Div {
     let managed = &mem.managed;
     let driver_used = managed.driver_heap_usage_bytes;
     let driver_budget = managed.driver_heap_budget_bytes;
@@ -160,9 +154,9 @@ fn memory_card(mem: &FrameMemory, p: &FrameProfile) -> Div {
             let w = f32::from(bounds.size.width) * frac;
             if w > 0.5 {
                 let col = if frac > 0.85 {
-                    0xf87171
+                    theme::ACCENT_DANGER
                 } else if frac > 0.65 {
-                    0xfbbf24
+                    theme::ACCENT_WARN
                 } else {
                     0x34d399
                 };
@@ -176,37 +170,38 @@ fn memory_card(mem: &FrameMemory, p: &FrameProfile) -> Div {
     .w_full()
     .h(px(6.))
     .rounded_sm()
-    .bg(rgb(0x0c131e));
+    .bg(rgb(theme::BG_WELL));
 
     let kv = |k: &'static str, v: String| {
         div()
             .flex()
             .justify_between()
+            .gap_2()
             .text_xs()
-            .child(div().text_color(rgb(0x8ea4ba)).child(k))
-            .child(div().text_color(rgb(0xe2eef7)).child(v))
+            .child(div().text_color(rgb(theme::TEXT_SECONDARY)).child(k))
+            .child(
+                div()
+                    .font_family(theme::MONO_FONT)
+                    .text_color(rgb(theme::TEXT_PRIMARY))
+                    .child(v),
+            )
     };
 
     let dl = &managed.device_local;
-    div()
-        .rounded_md()
-        .bg(rgb(0x152030))
-        .p_2()
-        .flex()
-        .flex_col()
-        .gap(px(4.))
+    theme::section_card()
         .child(
             div()
                 .flex()
                 .justify_between()
+                .items_center()
                 .text_xs()
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(0xdbeafe))
-                        .child("Memory, Streaming & Extraction"),
+                        .child("Memory & Streaming"),
                 )
-                .child(pill(
+                .child(theme::pill(
                     if p.extraction_full_rebuild {
                         "FULL REBUILD"
                     } else {
@@ -224,47 +219,56 @@ fn memory_card(mem: &FrameMemory, p: &FrameProfile) -> Div {
                     },
                 )),
         )
+        .when(!gpu_name.is_empty(), |card| {
+            card.child(
+                div()
+                    .text_xs()
+                    .truncate()
+                    .text_color(rgb(theme::TEXT_MUTED))
+                    .child(gpu_name.to_owned()),
+            )
+        })
         .child(vram_bar)
         .child(kv(
             "Driver VRAM",
             if driver_budget > 0 {
                 format!(
                     "{} / {} ({pct:.1}%)",
-                    format_bytes(driver_used),
-                    format_bytes(driver_budget)
+                    theme::format_bytes(driver_used),
+                    theme::format_bytes(driver_budget)
                 )
             } else {
-                format_bytes(mem.device_local_bytes)
+                theme::format_bytes(mem.device_local_bytes)
             },
         ))
         .child(kv(
             "VRAM Breakdown",
             format!(
                 "Tr {} · As {} · St {} · RT {}",
-                format_bytes(dl.transient),
-                format_bytes(dl.asset),
-                format_bytes(dl.stream_page + dl.stream_texture),
-                format_bytes(dl.acceleration + dl.build_scratch)
+                theme::format_bytes(dl.transient),
+                theme::format_bytes(dl.asset),
+                theme::format_bytes(dl.stream_page + dl.stream_texture),
+                theme::format_bytes(dl.acceleration + dl.build_scratch)
             ),
         ))
         .child(kv(
-            "RDG Device / Nonlocal",
+            "RDG Device / Host",
             format!(
                 "{} / {}",
-                format_bytes(mem.device_local_bytes),
-                format_bytes(mem.nonlocal_bytes)
+                theme::format_bytes(mem.device_local_bytes),
+                theme::format_bytes(mem.nonlocal_bytes)
             ),
         ))
         .child(kv(
             "Transient Alias Reuse",
-            format_bytes(p.transient_reuse_bytes),
+            theme::format_bytes(p.transient_reuse_bytes),
         ))
         .child(kv(
             "Dynamic / Skin Uploads",
             format!(
                 "{} / {}",
-                format_bytes(p.dynamic_upload_bytes),
-                format_bytes(p.skin_pose_upload_bytes)
+                theme::format_bytes(p.dynamic_upload_bytes),
+                theme::format_bytes(p.skin_pose_upload_bytes)
             ),
         ))
         .child(kv(
@@ -278,6 +282,10 @@ fn memory_card(mem: &FrameMemory, p: &FrameProfile) -> Div {
         ))
         .child(kv(
             "ECS Visited / Xform",
-            format!("{} / {}", p.extracted_entities, p.updated_transforms),
+            format!(
+                "{} / {}",
+                theme::format_count(p.extracted_entities as u64),
+                theme::format_count(p.updated_transforms as u64)
+            ),
         ))
 }
