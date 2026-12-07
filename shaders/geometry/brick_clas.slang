@@ -15,6 +15,12 @@ struct Params {
 
 static const uint ROOT_BIT = 0x80000000u;
 
+#ifndef ROOT_CUT
+groupshared uint sPagePrefix[64];
+groupshared uint sVoxelPrefix[64];
+groupshared uint sBaseSlot;
+#endif
+
 void emitJob(uint2 job, uint flags) {
     Cluster c = assetClusters(assets[instances[job.x].routing.z])[job.y];
     bool voxel = (c.meta.w & VOXEL_CLUSTER) != 0u;
@@ -44,10 +50,53 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID) {
         emitJob(uint2(index, rootIds[range.x + j]), ROOT_BIT);
     }
 #else
+    uint tid = groupThreadID.x;
     uint headX = cutBuffer[0].x;
+    uint2 job = uint2(0u, 0u);
+    uint n = 0u;
+    uint base = 0u;
+    bool voxel = false;
     if (index < headX) {
-        uint2 job = cutBuffer[2u + index];
-        if (job.x < p.count && choices[job.x] == CUT_TARGET) emitJob(job, 0u);
+        job = cutBuffer[2u + index];
+        if (job.x < p.count && choices[job.x] == CUT_TARGET) {
+            Cluster c = assetClusters(assets[instances[job.x].routing.z])[job.y];
+            voxel = (c.meta.w & VOXEL_CLUSTER) != 0u;
+            n = voxel ? c.span.y : 1u;
+            base = voxel ? c.span.z : job.y;
+        }
+    }
+    sPagePrefix[tid] = n;
+    sVoxelPrefix[tid] = voxel ? n : 0u;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll]
+    for (uint offset = 1u; offset < 64u; offset <<= 1u) {
+        uint addP = tid >= offset ? sPagePrefix[tid - offset] : 0u;
+        uint addV = tid >= offset ? sVoxelPrefix[tid - offset] : 0u;
+        GroupMemoryBarrierWithGroupSync();
+        sPagePrefix[tid] += addP;
+        sVoxelPrefix[tid] += addV;
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (tid == 63u) {
+        uint totalPages = sPagePrefix[63];
+        uint totalVoxels = sVoxelPrefix[63];
+        if (totalPages > 0u) {
+            InterlockedAdd(pageBuffer[0].x, totalPages, sBaseSlot);
+            PUBLISH_WORK(args, 0u, sBaseSlot, totalPages, 64u);
+        } else {
+            sBaseSlot = 0u;
+        }
+        if (totalVoxels > 0u) {
+            uint dummy;
+            InterlockedAdd(pageBuffer[1].y, totalVoxels, dummy);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (n > 0u) {
+        uint slot = sBaseSlot + sPagePrefix[tid] - n;
+        for (uint i = 0u; i < n; ++i) {
+            pageBuffer[2u + slot + i] = uint2(job.x, base + i);
+        }
     }
 #endif
 }

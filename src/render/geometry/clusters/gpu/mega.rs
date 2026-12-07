@@ -45,6 +45,29 @@ impl Roots {
     }
 }
 
+#[derive(Default)]
+pub(super) struct TemplateLayout {
+    pub slots: u32,
+    pub elements: [u64; 2],
+    pub sources: Vec<Arc<[u8]>>,
+}
+
+impl TemplateLayout {
+    pub(super) fn add(&mut self, asset: &bvh::Packed) -> Result<u32> {
+        let (streams, _) = asset.mega_geometry()?;
+        let base = self.slots;
+        self.slots = self
+            .slots
+            .checked_add(streams.shadow_count)
+            .context("shadow cluster template table exceeds 32 bits")?;
+        for (total, per) in self.elements.iter_mut().zip(streams.shadow_elements) {
+            *total = total.saturating_add(per);
+        }
+        append_sources(asset, &mut self.sources)?;
+        Ok(base)
+    }
+}
+
 pub(super) fn append_sources(asset: &bvh::Packed, sources: &mut Vec<Arc<[u8]>>) -> Result<()> {
     let (streams, _) = asset.mega_geometry()?;
     sources.extend([
@@ -71,10 +94,12 @@ fn budget_cut(
         "Shadow root cut ranges",
         bytemuck::cast_slice(&s.shadow_roots.ranges).to_vec(),
     );
+    g.prefer_local_buffer(roots);
     let root_ids = g.input(
         "Shadow root cut clusters",
         bytemuck::cast_slice(&s.shadow_roots.ids).to_vec(),
     );
+    g.prefer_local_buffer(root_ids);
     let costs = g.input("Shadow target cut costs", vec![0; (n as usize + 2) * 16]);
     g.prefer_local_buffer(costs);
     let masks = g.local_buffer("Shadow instance priority masks", tiles as usize * 64 * 8);
@@ -224,6 +249,20 @@ pub(super) fn publish(
             && u64::from(triangles) * 4 <= u64::from(u32::MAX),
         "cluster vertex or index stream exceeds shader address-offset range"
     );
+    let use_templates =
+        s.shadow_templates.slots > 0 && s.shadow_templates.elements[1] <= MAX_BUILD_ELEMENTS;
+    let inst_cap = page_limit.max(1);
+    let meta_count = if use_templates {
+        count
+            .checked_add(inst_cap)
+            .context("shadow metadata table exceeds 32 bits")?
+    } else {
+        count
+    };
+    let tpl_slots = s.shadow_templates.slots;
+    let tpl_verts = s.shadow_templates.elements[0].clamp(1, MAX_BUILD_ELEMENTS) as u32;
+    let tpl_tris = s.shadow_templates.elements[1].clamp(1, MAX_BUILD_ELEMENTS) as u32;
+
     let clusters = g.resource(
         "Triangle CLAS",
         Storage::Acceleration(AccelerationShape::TriangleClusters {
@@ -239,6 +278,7 @@ pub(super) fn publish(
     );
     let versions = accel::buffer(g, "CLAS cache versions", count as usize * 32);
     let parameters = g.input("CLAS cache parameters", vec![0; 32]);
+    g.prefer_local_buffer(parameters);
     g.set_cluster_cache(
         versions,
         crate::rdg::ClusterCache {
@@ -252,24 +292,26 @@ pub(super) fn publish(
         "CLAS per-prototype ranges",
         bytemuck::cast_slice(&s.shadow_ranges).to_vec(),
     );
+    g.prefer_local_buffer(ranges);
     let points = accel::buffer(g, "Posed CLAS vertices", vertices as usize * 12);
     let faces = accel::buffer(g, "Selected cluster faces", triangles as usize * 4);
     let records = accel::buffer(g, "Triangle cluster build records", count as usize * 64);
-    let coverage = accel::buffer(g, "Cluster transition intervals", count as usize * 16);
+    let coverage = accel::buffer(g, "Cluster transition intervals", meta_count as usize * 16);
     let addresses = accel::buffer(g, "Built CLAS addresses", count as usize * 8);
     let destinations = accel::buffer(g, "Changed CLAS destinations", count as usize * 8);
     let changes = g.input(
         "Changed CLAS count and geometry offsets",
-        bytemuck::cast_slice(&[1u32, 1, 1, 0]).to_vec(),
+        bytemuck::cast_slice(&[1u32, 1, 1, 0, 0, 0, 0, tpl_tris, inst_cap, tpl_slots]).to_vec(),
     );
+    g.prefer_local_buffer(changes);
     let bottom_record = accel::buffer(g, "Cluster BLAS build record", 16);
-    let pointers = g.build_addresses(vec![points, faces, addresses]);
-    let mut initial_counts = [0u32; 24];
+    let mut initial_counts = [0u32; 26];
     initial_counts[1..=2].fill(1); // The empty sentinel uses one vertex and one triangle.
     let counters = g.input(
         "Mega Geometry counters",
         bytemuck::cast_slice(&initial_counts).to_vec(),
     );
+    g.prefer_local_buffer(counters);
     let cut = budget_cut(
         g,
         s,
@@ -283,27 +325,6 @@ pub(super) fn publish(
             bytemuck::bytes_of(&Mat4::IDENTITY.to_cols_array()).to_vec(),
         )
     });
-    let mut buffers = vec![
-        (s.assets, R),
-        (s.instances, R),
-        (s.view, R),
-        (cut.items, R),
-        (palette, R),
-        (points, W),
-        (faces, W),
-        (records, W),
-        (coverage, W),
-        (counters, RW),
-        (pointers, R),
-        (ranges, R),
-        (layout, R),
-        (models, R),
-        (versions, RW),
-        (parameters, R),
-        (destinations, W),
-        (addresses, W),
-        (changes, RW),
-    ];
     let pose_push = [
         s.persistent_count,
         u32::from(pooled),
@@ -311,52 +332,267 @@ pub(super) fn publish(
         vertices,
         triangles,
     ];
-    g.pass_in(
-        PassPhase::Lighting,
-        "Pose selected shadow clusters",
-        Op::ComputeIndirect {
-            program: compute(
-                spirv!("mega_clusters.comp"),
-                &buffers,
-                bytemuck::bytes_of(&pose_push).to_vec(),
-            ),
-            args: cut.args,
-            offset: 0,
-        },
-    );
-    for b in &mut buffers[5..9] {
-        b.1 = RW;
-    }
-    // Finalization only emits the degenerate sentinel and BLAS header.
-    for resource in &mut buffers[16..18] {
-        resource.1 = RW;
-    }
-    buffers.push((bottom_record, W));
-    g.pass_in(
-        PassPhase::Lighting,
-        "Finalize cluster build records",
-        Op::Compute {
-            program: compute(
-                spirv!("mega_finalize.comp"),
-                &buffers,
-                max_clusters.to_ne_bytes().to_vec(),
-            ),
-            groups: [1, 1, 1],
-        },
-    );
 
-    g.pass(
-        "Build selected triangle CLAS",
-        Op::BuildClusters {
-            records,
-            count: changes,
-            vertices: points,
-            indices: faces,
-            addresses: destinations,
-            output: clusters,
-            implicit: false,
-        },
-    );
+    let extra_clusters = if use_templates {
+        let tpl_pool = g.resource(
+            "Shadow cluster templates",
+            Storage::Acceleration(AccelerationShape::TriangleClusterTemplates {
+                count: tpl_slots,
+                vertices: tpl_verts,
+                triangles: tpl_tris,
+                position_truncate_bits: 0,
+                implicit: false,
+            }),
+        );
+        let tpl_versions =
+            accel::buffer(g, "Shadow template cache versions", tpl_slots as usize * 4);
+        let tpl_parameters = g.input("Shadow template cache parameters", vec![0; 32]);
+        g.prefer_local_buffer(tpl_parameters);
+        g.set_cluster_cache(
+            tpl_versions,
+            crate::rdg::ClusterCache {
+                output: tpl_pool,
+                parameters: tpl_parameters,
+                sources: s.shadow_templates.sources.clone(),
+                force_rebuild,
+            },
+        );
+        let tpl_faces = accel::buffer(g, "Shadow template faces", tpl_tris as usize * 4);
+        let tpl_records =
+            accel::buffer(g, "Shadow template build records", tpl_slots as usize * 72);
+        let tpl_destinations =
+            accel::buffer(g, "Shadow template destinations", tpl_slots as usize * 8);
+        let tpl_count = accel::buffer(g, "Shadow template build count", 16);
+        let inst_records = accel::buffer(
+            g,
+            "Shadow cluster instantiate records",
+            inst_cap as usize * 32,
+        );
+        let inst_addresses = accel::buffer(
+            g,
+            "Instantiated shadow CLAS addresses",
+            inst_cap as usize * 8,
+        );
+        let inst_targets =
+            accel::buffer(g, "Instantiated shadow CLAS targets", inst_cap as usize * 4);
+        let inst_count = accel::buffer(g, "Shadow cluster instantiate count", 16);
+        let inst_scatter_args = arguments(g, "Shadow CLAS scatter arguments", 1);
+        let pointers = g.build_addresses(vec![points, faces, addresses, tpl_faces]);
+
+        let pose_bindings = vec![
+            (s.assets, R),
+            (s.instances, R),
+            (s.view, R),
+            (cut.items, R),
+            (palette, R),
+            (points, W),
+            (faces, W),
+            (records, W),
+            (coverage, W),
+            (counters, RW),
+            (pointers, R),
+            (ranges, R),
+            (layout, R),
+            (models, R),
+            (versions, RW),
+            (parameters, R),
+            (destinations, W),
+            (addresses, W),
+            (changes, RW),
+            (tpl_versions, RW),
+            (tpl_parameters, R),
+            (tpl_faces, W),
+            (tpl_records, W),
+            (tpl_destinations, W),
+            (inst_records, W),
+            (inst_targets, W),
+        ];
+        g.pass_in(
+            PassPhase::Lighting,
+            "Pose selected shadow clusters",
+            Op::ComputeIndirect {
+                program: compute(
+                    spirv!("mega_clusters_tpl.comp"),
+                    &pose_bindings,
+                    bytemuck::bytes_of(&pose_push).to_vec(),
+                ),
+                args: cut.args,
+                offset: 0,
+            },
+        );
+        let finalize_bindings = vec![
+            (cut.items, R),
+            (points, RW),
+            (faces, RW),
+            (records, RW),
+            (coverage, RW),
+            (counters, RW),
+            (pointers, R),
+            (parameters, R),
+            (destinations, RW),
+            (addresses, RW),
+            (changes, R),
+            (bottom_record, W),
+            (tpl_count, W),
+            (inst_count, W),
+            (inst_scatter_args, W),
+        ];
+        g.pass_in(
+            PassPhase::Lighting,
+            "Finalize cluster build records",
+            Op::Compute {
+                program: compute(
+                    spirv!("mega_finalize_tpl.comp"),
+                    &finalize_bindings,
+                    max_clusters.to_ne_bytes().to_vec(),
+                ),
+                groups: [1, 1, 1],
+            },
+        );
+        g.pass(
+            "Build shadow cluster templates",
+            Op::BuildClusters {
+                records: tpl_records,
+                count: tpl_count,
+                vertices: points,
+                indices: tpl_faces,
+                addresses: tpl_destinations,
+                output: tpl_pool,
+                implicit: false,
+            },
+        );
+        g.pass(
+            "Build selected triangle CLAS",
+            Op::BuildClusters {
+                records,
+                count: changes,
+                vertices: points,
+                indices: faces,
+                addresses: destinations,
+                output: clusters,
+                implicit: false,
+            },
+        );
+        let instantiated = g.resource(
+            "Instantiated shadow CLAS",
+            Storage::Acceleration(AccelerationShape::InstantiatedClusters {
+                count: inst_cap,
+                vertices,
+                triangles,
+                options: crate::rdg::ClusterBuildOptions {
+                    position_truncate_bits: 0,
+                    implicit: true,
+                    fast_build: true,
+                },
+            }),
+        );
+        g.pass(
+            "Instantiate shadow triangle CLAS",
+            Op::InstantiateClusters {
+                records: inst_records,
+                count: inst_count,
+                vertices: points,
+                templates: tpl_pool,
+                addresses: inst_addresses,
+                output: instantiated,
+                implicit: true,
+            },
+        );
+        g.pass_in(
+            PassPhase::Lighting,
+            "Scatter instantiated CLAS addresses",
+            Op::ComputeIndirect {
+                program: compute(
+                    spirv!("mega_scatter.comp"),
+                    &[
+                        (inst_addresses, R),
+                        (inst_targets, R),
+                        (inst_count, R),
+                        (addresses, RW),
+                    ],
+                    vec![],
+                ),
+                args: inst_scatter_args,
+                offset: 0,
+            },
+        );
+        Some(instantiated)
+    } else {
+        let pointers = g.build_addresses(vec![points, faces, addresses]);
+        let pose_bindings = vec![
+            (s.assets, R),
+            (s.instances, R),
+            (s.view, R),
+            (cut.items, R),
+            (palette, R),
+            (points, W),
+            (faces, W),
+            (records, W),
+            (coverage, W),
+            (counters, RW),
+            (pointers, R),
+            (ranges, R),
+            (layout, R),
+            (models, R),
+            (versions, RW),
+            (parameters, R),
+            (destinations, W),
+            (addresses, W),
+            (changes, RW),
+        ];
+        g.pass_in(
+            PassPhase::Lighting,
+            "Pose selected shadow clusters",
+            Op::ComputeIndirect {
+                program: compute(
+                    spirv!("mega_clusters.comp"),
+                    &pose_bindings,
+                    bytemuck::bytes_of(&pose_push).to_vec(),
+                ),
+                args: cut.args,
+                offset: 0,
+            },
+        );
+        let finalize_bindings = vec![
+            (cut.items, R),
+            (points, RW),
+            (faces, RW),
+            (records, RW),
+            (coverage, RW),
+            (counters, RW),
+            (pointers, R),
+            (parameters, R),
+            (destinations, RW),
+            (addresses, RW),
+            (changes, R),
+            (bottom_record, W),
+        ];
+        g.pass_in(
+            PassPhase::Lighting,
+            "Finalize cluster build records",
+            Op::Compute {
+                program: compute(
+                    spirv!("mega_finalize.comp"),
+                    &finalize_bindings,
+                    max_clusters.to_ne_bytes().to_vec(),
+                ),
+                groups: [1, 1, 1],
+            },
+        );
+        g.pass(
+            "Build selected triangle CLAS",
+            Op::BuildClusters {
+                records,
+                count: changes,
+                vertices: points,
+                indices: faces,
+                addresses: destinations,
+                output: clusters,
+                implicit: false,
+            },
+        );
+        None
+    };
     let blas = g.resource(
         "Forest cluster BLAS",
         Storage::Acceleration(AccelerationShape::cluster_bottom(count, false)),
@@ -368,6 +604,7 @@ pub(super) fn publish(
             count: None,
             addresses,
             clusters,
+            extra_clusters,
             output: blas,
         },
     );
@@ -401,6 +638,8 @@ pub(super) fn publish(
                 "Shadow full detail instances",
                 "Shadow admitted CLAS pages",
                 "Shadow source triangle fallback instances",
+                "Shadow templates built",
+                "Instantiated shadow CLAS",
             ],
         },
     );

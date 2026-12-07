@@ -70,8 +70,8 @@ pub struct ResourceMeta {
     pub scratch_owner: Option<u64>,
     /// Destination imported buffer if this resource is a transfer-only staging source.
     pub upload_target: Option<Resource>,
-    /// Associated CLAS child for a cluster BLAS resource.
-    pub cluster_child: Option<Resource>,
+    /// Associated CLAS child pool(s) for a cluster BLAS or instantiated cluster resource.
+    pub cluster_children: [Option<Resource>; 2],
     pub(crate) table: Option<Rows>,
     pub(crate) addresses: Option<AddressTable<AddressEntry>>,
     pub(crate) cluster_cache: Option<ClusterCache>,
@@ -450,10 +450,10 @@ impl Graph {
                         Ok(())
                     };
                     if let Some(meta) = self.resource_meta.get(r.0) {
-                        if access == Access::RayAcceleration
-                            && let Some(child) = meta.cluster_child
-                        {
-                            append(child, access)?;
+                        if access == Access::RayAcceleration {
+                            for child in meta.cluster_children.into_iter().flatten() {
+                                append(child, access)?;
+                            }
                         }
                         if let Some(refs) = &meta.addresses
                             && refs.follow_pointees
@@ -532,31 +532,28 @@ impl Graph {
 
     pub fn pass_in(&mut self, phase: PassPhase, name: &str, op: Op) -> usize {
         let i = self.passes.len();
-        let cluster_dep = match op {
+        let cluster_deps = match op {
             Op::BuildClusterBottom {
-                output, clusters, ..
-            } => Some((output, clusters)),
+                output,
+                clusters,
+                extra_clusters,
+                ..
+            } => Some((output, [Some(clusters), extra_clusters])),
             Op::InstantiateClusters {
                 output, templates, ..
-            } => Some((output, templates)),
+            } => Some((output, [Some(templates), None])),
             _ => None,
         };
-        if let Some((output, child)) = cluster_dep
+        if let Some((output, children)) = cluster_deps
             && let Some(meta) = self.resource_meta.get_mut(output.0)
         {
-            meta.cluster_child = Some(child);
-            if let Some(existing) = self
-                .index
-                .cluster_children
-                .iter_mut()
-                .find(|(k, _)| *k == output)
-            {
-                existing.1 = child;
-            } else {
+            meta.cluster_children = children;
+            self.index.cluster_children.retain(|(k, _)| *k != output);
+            for child in children.into_iter().flatten() {
                 let pos = self
                     .index
                     .cluster_children
-                    .partition_point(|(k, _)| *k < output);
+                    .partition_point(|&(k, c)| (k, c) < (output, child));
                 self.index.cluster_children.insert(pos, (output, child));
             }
         }

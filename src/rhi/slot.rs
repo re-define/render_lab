@@ -270,6 +270,7 @@ fn compute_identities(graph: &Graph) -> Vec<ResourceIdentity> {
                 count,
                 addresses,
                 clusters,
+                extra_clusters,
                 output,
             } => {
                 const OP_CLUSTER_BOTTOM: u64 = 0xC10B_5007;
@@ -279,6 +280,9 @@ fn compute_identities(graph: &Graph) -> Vec<ResourceIdentity> {
                 record(&mut roles, *output, true, OP_CLUSTER_BOTTOM, 3);
                 if let Some(c) = count {
                     record(&mut roles, *c, false, OP_CLUSTER_BOTTOM, 4);
+                }
+                if let Some(extra) = extra_clusters {
+                    record(&mut roles, *extra, false, OP_CLUSTER_BOTTOM, 5);
                 }
             }
             Op::BuildBlas { builds } => {
@@ -334,6 +338,7 @@ fn compute_identities(graph: &Graph) -> Vec<ResourceIdentity> {
             }
             if let Some(cache) = meta.cluster_cache.as_ref() {
                 let mut h = DefaultHasher::new();
+                storage_kind(graph, cache.output, &graph.resources[cache.output.0].1).hash(&mut h);
                 for src in &cache.sources {
                     (src.as_ptr() as usize, src.len()).hash(&mut h);
                 }

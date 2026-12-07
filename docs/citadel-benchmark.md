@@ -2,6 +2,28 @@
 
 当前版本按用途分配跨帧槽缓冲、图像和加速结构的显存。复现命令使用仓库内的 RHI 默认配置。[RHI 实现](../src/rhi/transient_heap.rs) · [流送与阴影预算](algorithms/cluster-voxels.md#预算对照)
 
+## 2026-12-08 阴影簇预烘焙模板实例化与无降频风动加速复测
+
+在同一台 AMD Ryzen 7 9700X + NVIDIA GeForce RTX 5070（Vulkan 1.4，真 3 队列）上，保持**阴影簇 100% 全帧率风动同步（零风动降频、零世界坐标 8 位截断）**，将所有可变形植物/权重原型接入持久化显式 `TriangleClusterTemplates` 模板缓存与每帧 `INSTANTIATE_TRIANGLE_CLUSTER` 实例化路径，并消除阴影裁剪/展开/计数着色器的全局原子与 PCIe 显存热点（`--profile-only --npcs 160`，实验场景零改动，对比去除风动降频后的基线 `d414a02`）：
+
+| 指标（160 NPC 默认配置，96 稳态帧 P50 / P95） | **全帧率风动基线（`d414a02`）** | **预烘焙模板 + ReBAR 原子优化后** | 变化 |
+| --- | ---: | ---: | ---: |
+| **GPU 整帧跨度 (`gpu_span_ms`)** | **27.83 / 30.34 ms** | **15.39 / 16.24 ms** | **-44.7% / -46.5%**（-12.44 ms，稳态 P95 < 16.67 ms） |
+| **GPU 回收等待 (`retire_ms`)** | 27.52 / 30.03 ms | **14.92 / 15.87 ms** | **-45.8%**（-12.60 ms） |
+| **单帧墙钟 (`wall_ms`，含回读)** | 45.30 / 48.55 ms | **35.03 / 37.78 ms** | **-22.7%**（-10.27 ms） |
+| **阴影 CLAS 构建 + 实例化合计（P50）** | `Build CLAS` 5.743 ms | `Build CLAS` 0.082 + `Instantiate shadow CLAS` 0.582 + `Templates` 0.009 + `Scatter` 0.008 = **0.681 ms** | **-88.1%**（8.4× 提速） |
+| **`Pose selected shadow clusters`** | 4.461 / 5.681 ms | **0.454 / 0.754 ms** | **-89.8%**（9.8× 提速） |
+| **`Expand selected voxel clusters`** | 2.765 / 3.100 ms | **0.008 / 0.008 ms** | **-99.7%**（345× 提速） |
+| **`GPU cluster cull`** | 2.384 / 2.824 ms | **0.048 / 0.054 ms** | **-98.0%**（50× 提速） |
+| **`Measure complete shadow cuts`** | 0.388 ms（高驻留 1.290 ms） | **0.023 / 0.027 ms** | **-94% ~ -98%** |
+| **`Build dynamic templates` / `Instantiate dynamic CLAS`** | 0.056 / 1.138 ms（P95 2.343 ms） | **0.039 / 1.018 ms（P95 1.519 ms）** | **P95 -35.2%** |
+| **`Trace Mega Geometry shadow rays` / `GI-1.2`** | 0.286 / 0.769 ms | **0.387 / 0.797 ms**（此时常驻流送单元由 66 升至 133，主视图簇数 2.7×） | `fast_build: true` 零追踪回退 |
+| **稳态模板构建 / 实例化 / 常规重建数** | 0 / 0 / **90,140**（4.83M 三角） | **0**（预热 349 个）/ **86,157** / **685**（31K 三角） | **常规重建 -99.2%** |
+
+**核心改动**：
+1. **持久化显式 `TriangleClusterTemplates` + 双池 `BuildClusterBottom`**：在 [rhi/clusters.rs](../src/rhi/clusters.rs) 为显式 `TriangleClusterTemplates` 分配 4 字节/槽位代次戳，在 [rdg/types.rs](../src/rdg/types.rs) 与 [rdg.rs](../src/rdg.rs) 扩展 `Op::BuildClusterBottom::extra_clusters` 双池依赖与 `RayAcceleration` 传播；[mega.rs](../src/render/geometry/clusters/gpu/mega.rs) 与 [mega_clusters.slang](../shaders/lighting/shadows/mega_clusters.slang) 对全部可变形原型（含三角与体素 CLAS 页，支持虚拟页动态流送）按需懒烘焙一次 3D 顶点模板（`position_truncate_bits = 0`、`CLUSTER_GEOM_OPAQUE`），稳态帧 0 模板重建；约 8.6 万风动不透明阴影簇跳过 8 路缓存探测与索引打包，直接走 `INSTANTIATE_TRIANGLE_CLUSTER`（`fast_build: true`）并以互不相交的 `clusterIdOffset = count + instSlot` 写入 `metadata`，静态与过渡簇继续走显式缓存池（`Reused CLAS ~10K`）。
+2. **体素/植物姿态与全局原子热点治理**：[mega_clusters.slang](../shaders/lighting/shadows/mega_clusters.slang) 对体素 CLAS 页按砖缓存 `obj.model * jointPalette[joint]` 并直接展开单单元 8 角点（减少 ~8–16× 矩阵乘与全局访存），对三角植物改用线性加权 `float3` 蒙皮，并对计数/分配引入工作组 `groupshared` 归约；[brick_clas.slang](../shaders/geometry/brick_clas.slang)、[cluster_cull.slang](../shaders/geometry/cluster_cull.slang) 与 [shadow_cut_cost.slang](../shaders/lighting/shadows/shadow_cut_cost.slang) 引入工作组前缀和/哈希合并，[stream_requests.slang](../shaders/common/stream_requests.slang) 在 `InterlockedMax` 前增加单调早退检查；将 [mega.rs](../src/render/geometry/clusters/gpu/mega.rs)、[gpu.rs](../src/render/geometry/clusters/gpu.rs) 与 [templates.rs](../src/render/accel/templates.rs) 中遗漏的计数器与参数缓冲迁入设备本地 ReBAR 显存（`prefer_local_buffer`），并将大尺寸 `as_scratch` 扩容步长由 2× 幂次收紧为 16 MiB 对齐。
+
 ## 2026-12-07 原生 RTX Mega Geometry 与三批引擎底层升级复测
 
 同一台 AMD Ryzen 7 9700X（4 workers）+ NVIDIA GeForce RTX 5070（Vulkan 1.4，真 3 队列族 Graphics + Async Compute + DMA Transfer）、release 构建、原生 1280 × 720、TAA、32 帧预热 + 96 稳态帧沿广场路线 `citadel::camera(0.74..0.84)` 逐帧读回采样（`--profile-only --npcs 160`，实验场景零改动，全量收益来自引擎核心改进，提交 `ba947fd` vs 基线 `dcb740f`）：

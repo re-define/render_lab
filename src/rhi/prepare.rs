@@ -1314,10 +1314,17 @@ impl Backend {
             let required = peak_scratch + max_align - 1;
             let grow = slot.as_scratch.as_ref().is_none_or(|b| b.size < required);
             if grow {
-                let cap = required
-                    .checked_next_power_of_two()
-                    .unwrap_or(required)
-                    .max(64 << 10);
+                const LARGE_STEP: u64 = 16 << 20;
+                let cap = if required >= LARGE_STEP {
+                    required
+                        .checked_next_multiple_of(LARGE_STEP)
+                        .unwrap_or(required)
+                } else {
+                    required
+                        .checked_next_power_of_two()
+                        .unwrap_or(required)
+                        .max(64 << 10)
+                };
                 slot.as_scratch = Some(Buffer::device(
                     g,
                     cap,

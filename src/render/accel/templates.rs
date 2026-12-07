@@ -346,6 +346,18 @@ pub(crate) fn build_dynamic_cluster_batch(
         "Dynamic cluster bottom count",
         bottom_count.to_ne_bytes().to_vec(),
     );
+    for buf in [
+        descs_buf,
+        indices_buf,
+        remap_buf,
+        jobs_buf,
+        bottoms_buf,
+        tpl_count_buf,
+        inst_count_buf,
+        bottom_count_buf,
+    ] {
+        g.prefer_local_buffer(buf);
+    }
 
     // Phase 1: Emit and build immutable TriangleClusterTemplates (implicit destinations).
     let tpl_ptr = g.build_addresses(vec![indices_buf]);
@@ -360,6 +372,7 @@ pub(crate) fn build_dynamic_cluster_batch(
         tpl_cap as usize * 8,
     );
     let tpl_dummy_verts = g.input("Dynamic template vertex placeholder", vec![0u8; 16]);
+    g.prefer_local_buffer(tpl_dummy_verts);
     let templates = g.resource(
         "Dynamic triangle cluster templates",
         Storage::Acceleration(AccelerationShape::TriangleClusterTemplates {
@@ -457,7 +470,7 @@ pub(crate) fn build_dynamic_cluster_batch(
             options: ClusterBuildOptions {
                 position_truncate_bits: 8,
                 implicit: true,
-                fast_build: false,
+                fast_build: true,
             },
         }),
     );
@@ -490,6 +503,7 @@ pub(crate) fn build_dynamic_cluster_batch(
             count: Some(bottom_count_buf),
             addresses: inst_addresses,
             clusters: instantiated,
+            extra_clusters: None,
             output: cblas,
         },
     );

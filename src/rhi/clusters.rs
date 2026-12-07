@@ -340,7 +340,25 @@ impl Allocation {
                 let stride =
                     u32::try_from(one.acceleration_structure_size.next_multiple_of(align))?;
                 ensure!(stride > 0, "driver returned an empty CLAS template stride");
-                (u64::from(stride) * u64::from(count), stride, None)
+                let mut versions = Buffer::new(
+                    g,
+                    u64::from(count) * 4,
+                    vk::BufferUsageFlags::STORAGE_BUFFER,
+                    true,
+                    Purpose {
+                        class: Class::Acceleration,
+                        ..tag
+                    },
+                )?;
+                versions.mapped(|p| {
+                    p.fill(0);
+                    Ok(())
+                })?;
+                (
+                    u64::from(stride) * u64::from(count),
+                    stride,
+                    Some(Arc::new(versions)),
+                )
             }
             AccelerationShape::InstantiatedClusters { count, options, .. } => {
                 let mut one = vk::AccelerationStructureBuildSizesInfoKHR::default();
@@ -782,6 +800,7 @@ mod tests {
                     count: Some(two_buf),
                     addresses: moved_addrs,
                     clusters: moved,
+                    extra_clusters: None,
                     output: cblas,
                 },
             );

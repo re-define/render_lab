@@ -691,10 +691,28 @@ source = "lighting/shadows/mega_clusters.slang"
 stage = "compute"
 
 [[shader]]
+out = "mega_clusters_tpl.comp"
+source = "lighting/shadows/mega_clusters.slang"
+stage = "compute"
+defines = ["-DSHADOW_TEMPLATES"]
+
+[[shader]]
 out = "mega_finalize.comp"
 source = "lighting/shadows/mega_clusters.slang"
 stage = "compute"
 defines = ["-DFINALIZE"]
+
+[[shader]]
+out = "mega_finalize_tpl.comp"
+source = "lighting/shadows/mega_clusters.slang"
+stage = "compute"
+defines = ["-DFINALIZE", "-DSHADOW_TEMPLATES"]
+
+[[shader]]
+out = "mega_scatter.comp"
+source = "lighting/shadows/mega_clusters.slang"
+stage = "compute"
+defines = ["-DSCATTER"]
 
 [[shader]]
 out = "mega_shadow.rgen"

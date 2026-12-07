@@ -266,6 +266,7 @@ impl Graph {
             }
             Op::BuildClusterBottom {
                 clusters,
+                extra_clusters,
                 output,
                 addresses,
                 record,
@@ -287,8 +288,18 @@ impl Graph {
                     ) => n >= count,
                     _ => false,
                 };
+                let extra_ok = extra_clusters.is_none_or(|extra| {
+                    matches!(
+                        acceleration(extra),
+                        Some(
+                            AccelerationShape::TriangleClusters { count: n, .. }
+                            | AccelerationShape::InstantiatedClusters { count: n, .. }
+                        ) if n > 0
+                    )
+                });
                 ensure!(
                     clusters_ok
+                        && extra_ok
                         && bottom_count > 0
                         && max_per_bottom > 0
                         && fits(record, 16 * u64::from(bottom_count))

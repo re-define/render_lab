@@ -11,6 +11,8 @@ inline void requestStreamUnit(uint unit, uint level, uint priority) {
     if (unit >= streamUnits || level == 0u) return;
     uint cap = min(streamUnits, 512u);
     uint score = (min(level, 255u) << 24u) | min(priority, 0xffffffu);
+    // Monotonic score table: skip global atomic L2 traffic when an equal or higher score is already visible.
+    if (streamFeedback[2u + cap + unit] >= score) return;
     uint prev;
     InterlockedMax(streamFeedback[2u + cap + unit], score, prev);
     if (prev == 0u) {

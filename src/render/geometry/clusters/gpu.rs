@@ -120,9 +120,10 @@ struct ClusterScene {
     voxel_hit_ranges: Option<Resource>,
     shadow_capacity: u32,
     shadow_elements: [u64; 2],
-    shadow_ranges: Vec<[u32; 4]>,
+    shadow_ranges: Vec<[[u32; 4]; 2]>,
     shadow_roots: mega::Roots,
     shadow_sources: Vec<Arc<[u8]>>,
+    shadow_templates: mega::TemplateLayout,
     level_widths: Vec<u32>,
     palette: Option<Resource>,
 }
@@ -185,6 +186,8 @@ impl ClusterScene {
         let mut shadow_ranges = Vec::new();
         let mut shadow_roots = mega::Roots::default();
         let mut shadow_sources = Vec::new();
+        let mut shadow_templates = mega::TemplateLayout::default();
+        let mut template_bases = BTreeMap::<MeshId, u32>::new();
         let mut shadow_first = 0u32;
         if view.mega {
             shadow_sources.push(s.scene.routes.bindings.clone());
@@ -230,6 +233,10 @@ impl ClusterScene {
             }
             if view.mega {
                 mega::append_sources(&cache[id], &mut shadow_sources)?;
+                if e.plant.is_some() || !e.mesh.weights.is_empty() {
+                    let base = shadow_templates.add(&cache[id])?;
+                    template_bases.insert(*id, base);
+                }
             }
         }
         let stage = FrameGraph::profile_start();
@@ -373,11 +380,15 @@ impl ClusterScene {
                 *total = total.saturating_add(per.saturating_mul(u64::from(n)));
             }
             if view.mega {
+                let tpl_base = template_bases.get(id).copied().unwrap_or(u32::MAX);
                 shadow_ranges.push([
-                    shadow_first,
-                    shadow_capacity,
-                    streams.shadow_count,
-                    (id.0 as u32).wrapping_mul(0x9e37_79b9) | 1,
+                    [
+                        shadow_first,
+                        shadow_capacity,
+                        streams.shadow_count,
+                        (id.0 as u32).wrapping_mul(0x9e37_79b9) | 1,
+                    ],
+                    [tpl_base, 0, 0, 0],
                 ]);
                 shadow_capacity =
                     shadow_capacity.saturating_add(streams.shadow_count.saturating_mul(n));
@@ -503,6 +514,7 @@ impl ClusterScene {
         let assets = g.address_table(addresses);
         if let Some(palette) = palette {
             let wind_stats = g.input("Vegetation wind counters", vec![0; 8]);
+            g.prefer_local_buffer(wind_stats);
             if settings.wind > 0. {
                 let groups = instance_count.div_ceil(64);
                 let animate_shadows = u32::from(g.accel.request_ray_proxies);
@@ -597,6 +609,7 @@ impl ClusterScene {
                 shadow_ranges,
                 shadow_roots,
                 shadow_sources,
+                shadow_templates,
                 level_widths,
                 view: view.uniform,
                 palette,
@@ -1138,7 +1151,10 @@ impl Technique for ClusterLod {
             Shader::Compute(spirv!("shadow_cut_roots.comp")),
             Shader::Compute(spirv!("brick_clas.comp")),
             Shader::Compute(spirv!("mega_clusters.comp")),
+            Shader::Compute(spirv!("mega_clusters_tpl.comp")),
             Shader::Compute(spirv!("mega_finalize.comp")),
+            Shader::Compute(spirv!("mega_finalize_tpl.comp")),
+            Shader::Compute(spirv!("mega_scatter.comp")),
         ]);
     }
     fn build(&self, s: &Snapshot) -> Result<FrameGraph> {

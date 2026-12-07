@@ -824,6 +824,7 @@ pub enum Op {
         count: Option<Resource>,
         addresses: Resource,
         clusters: Resource,
+        extra_clusters: Option<Resource>,
         output: Resource,
     },
     BuildBlas {
@@ -1047,11 +1048,15 @@ impl Op {
                 count,
                 addresses,
                 clusters,
+                extra_clusters,
                 output,
             } => {
                 f(record, Access::ClusterBuildInput);
                 f(addresses, Access::ClusterBuildInput);
                 f(clusters, Access::AccelerationRead);
+                if let Some(extra) = extra_clusters {
+                    f(extra, Access::AccelerationRead);
+                }
                 f(output, Access::AccelerationWrite);
                 if let Some(count) = count {
                     f(count, Access::ClusterBuildInput);
