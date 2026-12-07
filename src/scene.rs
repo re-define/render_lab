@@ -7,12 +7,15 @@ use std::{
     path::Path,
     sync::Arc,
 };
+pub mod assets;
 mod changes;
 mod entity_rows;
 pub mod hooks;
 pub mod id;
 pub mod keys;
-pub(crate) use changes::{Cursor as ChangeCursor, PublishedPose, Write as EntityWrite};
+pub(crate) use changes::{
+    Cursor as ChangeCursor, PreviousTyped, PublishedPose, Write as EntityWrite,
+};
 pub use changes::{Entities, LocalPose, PoseLayout};
 pub use entity_rows::{EntityRows, EntitySlot, SlotMeta, StorageGroup};
 pub use hooks::{
@@ -449,7 +452,7 @@ pub struct World {
     #[serde(skip)]
     binding_edits: BTreeMap<&'static str, u64>,
     #[serde(skip)]
-    pub(crate) assets: Arc<crate::assets::registry::WorldAssets>,
+    pub(crate) assets: Arc<assets::WorldAssets>,
     #[serde(skip)]
     pub(crate) substep_history: Arc<SubstepHistory>,
     #[serde(skip)]
@@ -487,19 +490,25 @@ impl World {
         self.time_seconds
     }
 
-    pub fn assets(&self) -> &crate::assets::registry::WorldAssets {
+    pub fn assets(&self) -> &assets::WorldAssets {
         &self.assets
     }
 
-    pub fn assets_mut(&mut self) -> &mut crate::assets::registry::WorldAssets {
+    pub fn assets_mut(&mut self) -> &mut assets::WorldAssets {
         Arc::make_mut(&mut self.assets)
+    }
+    /// True when regional partition handoff is waiting and `clock_name` is a paused contact clock.
+    pub fn is_clock_paused(&self, clock_name: &str) -> bool {
+        self.partition.waiting
+            && self
+                .regions
+                .as_ref()
+                .is_some_and(|i| i.contact_clocks.iter().any(|n| n == clock_name))
     }
     /// Resolve a mesh reference from either `WorldAssets` (streamed visual meshes/clusters)
     /// or a traditional mesh entity row.
     pub fn resolve_mesh(&self, id: Id) -> Option<&Arc<Mesh>> {
-        use crate::assets::registry::{
-            ASSET_CLUSTER_BASE, ASSET_MESH_BASE, ASSET_NAMESPACE_MASK, AssetHandle,
-        };
+        use assets::{ASSET_CLUSTER_BASE, ASSET_MESH_BASE, ASSET_NAMESPACE_MASK, AssetHandle};
         match id & ASSET_NAMESPACE_MASK {
             ASSET_MESH_BASE => self.assets.meshes.get_arc(AssetHandle::from_bits(id)),
             ASSET_CLUSTER_BASE => self
@@ -512,7 +521,7 @@ impl World {
     }
     /// Resolve a texture reference from either `WorldAssets::textures` or an entity row.
     pub fn resolve_texture(&self, id: Id) -> Option<&Arc<Texture>> {
-        use crate::assets::registry::{ASSET_SUBNAMESPACE_MASK, ASSET_TEXTURE_BASE, AssetHandle};
+        use assets::{ASSET_SUBNAMESPACE_MASK, ASSET_TEXTURE_BASE, AssetHandle};
         if (id & ASSET_SUBNAMESPACE_MASK) == ASSET_TEXTURE_BASE {
             self.assets.textures.get_arc(AssetHandle::from_bits(id))
         } else {
@@ -521,7 +530,7 @@ impl World {
     }
     /// Resolve a material definition from either `WorldAssets::materials` or an entity row.
     pub fn resolve_material(&self, id: Id) -> Option<&Material> {
-        use crate::assets::registry::{ASSET_MATERIAL_BASE, ASSET_SUBNAMESPACE_MASK, AssetHandle};
+        use assets::{ASSET_MATERIAL_BASE, ASSET_SUBNAMESPACE_MASK, AssetHandle};
         if (id & ASSET_SUBNAMESPACE_MASK) == ASSET_MATERIAL_BASE {
             self.assets.materials.get(AssetHandle::from_bits(id))
         } else {
@@ -530,7 +539,7 @@ impl World {
     }
     /// Whether `id` resolves to a valid material (pooled definition or entity material/instance).
     pub fn resolve_has_material(&self, id: Id) -> bool {
-        use crate::assets::registry::{ASSET_MATERIAL_BASE, ASSET_SUBNAMESPACE_MASK, AssetHandle};
+        use assets::{ASSET_MATERIAL_BASE, ASSET_SUBNAMESPACE_MASK, AssetHandle};
         if (id & ASSET_SUBNAMESPACE_MASK) == ASSET_MATERIAL_BASE {
             self.assets
                 .materials
@@ -542,7 +551,7 @@ impl World {
     }
     /// Resolve a skin definition from either `WorldAssets::skins` or an entity row.
     pub fn resolve_skin(&self, id: Id) -> Option<&Skin> {
-        use crate::assets::registry::{ASSET_SKIN_BASE, ASSET_SUBNAMESPACE_MASK, AssetHandle};
+        use assets::{ASSET_SKIN_BASE, ASSET_SUBNAMESPACE_MASK, AssetHandle};
         if (id & ASSET_SUBNAMESPACE_MASK) == ASSET_SKIN_BASE {
             self.assets.skins.get(AssetHandle::from_bits(id))
         } else {
@@ -551,7 +560,7 @@ impl World {
     }
     /// Resolve an animation clip from either `WorldAssets::animations` or an entity row.
     pub fn resolve_animation(&self, id: Id) -> Option<&Arc<Vec<Track>>> {
-        use crate::assets::registry::{ASSET_ANIMATION_BASE, ASSET_SUBNAMESPACE_MASK, AssetHandle};
+        use assets::{ASSET_ANIMATION_BASE, ASSET_SUBNAMESPACE_MASK, AssetHandle};
         if (id & ASSET_SUBNAMESPACE_MASK) == ASSET_ANIMATION_BASE {
             self.assets.animations.get_arc(AssetHandle::from_bits(id))
         } else {
@@ -574,7 +583,7 @@ impl World {
         self.entities.query_typed_pair::<A, B>(key_a, key_b)
     }
     pub(crate) fn has_cluster_or_plant_mesh(&self, id: Id) -> bool {
-        use crate::assets::registry::{ASSET_CLUSTER_BASE, ASSET_NAMESPACE_MASK};
+        use assets::{ASSET_CLUSTER_BASE, ASSET_NAMESPACE_MASK};
         if (id & ASSET_NAMESPACE_MASK) == ASSET_CLUSTER_BASE {
             return true;
         }

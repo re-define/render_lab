@@ -1,5 +1,5 @@
 use super::{Edit, SimulationData, SystemAccess, transforms::BoundTargets};
-use crate::scene::{EntityWrite, Id, LocalPose, PoseLayout, World, pool::RestorableTyped};
+use crate::scene::{Id, LocalPose, PoseLayout, PreviousTyped, World, pool::RestorableTyped};
 use anyhow::{Context, Result, ensure};
 use glam::Mat4;
 use serde::{Serialize, de::DeserializeOwned};
@@ -37,12 +37,6 @@ struct TypedBatch<T> {
     entries: Vec<(Id, T, bool)>,
 }
 
-enum PreviousTyped<T> {
-    Absent,
-    Typed(T),
-    Raw(Value),
-}
-
 struct UndoTypedBatch<T> {
     key: &'static str,
     entries: Vec<(Id, PreviousTyped<T>)>,
@@ -57,41 +51,9 @@ impl<T: Clone + Serialize + Send + Sync + 'static> UndoBatch for UndoTypedBatch<
                     world.set_setting_if_present(id, self.key, val);
                 }
                 PreviousTyped::Typed(value) => {
-                    if !world.entities.rows.contains_key(&id) {
-                        continue;
+                    if world.entities.restore_typed_value(self.key, id, value) {
+                        world.binding_changed(self.key);
                     }
-                    let mut had_raw = false;
-                    if world
-                        .entities
-                        .rows
-                        .get(&id)
-                        .is_some_and(|r| r.components.contains_key(self.key))
-                        && let Some(row) = Arc::make_mut(&mut world.entities.rows).get_mut(&id)
-                    {
-                        had_raw = row.components.remove(self.key).is_some();
-                    }
-                    if had_raw {
-                        world.entities.clear_raw_owners();
-                    }
-                    let rows = Arc::make_mut(&mut world.entities.rows);
-                    let existed = world
-                        .entities
-                        .pool
-                        .restore_value::<T>(self.key, rows, id, value);
-                    if !existed {
-                        world.entities.clear_mixed_owners();
-                        world.entities.sync_signature(id);
-                    }
-                    world.entities.mark_dirty(id);
-                    world.entities.record_write(
-                        id,
-                        if existed || had_raw {
-                            EntityWrite::TypedValue(self.key)
-                        } else {
-                            EntityWrite::TypedMembership(self.key)
-                        },
-                    );
-                    world.binding_changed(self.key);
                 }
             }
         }
@@ -156,76 +118,10 @@ impl<T: Clone + Serialize + Send + Sync + 'static> StagedBatch for TypedBatch<T>
 
         let started = capture.as_ref().map(|_| Instant::now());
         let mut batch = undo_out.take_typed_batch::<T>(self.key, len);
-        let mut binding_dirty = false;
-        let mut slow_entries: Vec<(Id, T, bool)> = Vec::new();
-        if let Some(col) = world.entities.pool.column_mut_existing::<T>(self.key) {
-            for (id, value, binding) in self.entries {
-                match col.upsert_existing_capturing(id, value) {
-                    Ok(prior) => {
-                        if binding {
-                            binding_dirty = true;
-                        }
-                        batch.entries.push((id, PreviousTyped::Typed(prior)));
-                    }
-                    Err(value) => slow_entries.push((id, value, binding)),
-                }
-            }
+        let binding_dirty =
             world
                 .entities
-                .record_typed_value_batch(self.key, batch.entries.iter().map(|&(id, _)| id));
-        } else {
-            slow_entries = self.entries;
-        }
-        for (id, value, binding) in slow_entries {
-            if !world.entities.rows.contains_key(&id) {
-                continue;
-            }
-            let mut prior_raw = None;
-            if world
-                .entities
-                .rows
-                .get(&id)
-                .is_some_and(|r| r.components.contains_key(self.key))
-                && let Some(row) = Arc::make_mut(&mut world.entities.rows).get_mut(&id)
-            {
-                prior_raw = row.components.remove(self.key);
-            }
-            if prior_raw.is_some() {
-                world.entities.clear_raw_owners();
-            }
-            let rows = Arc::make_mut(&mut world.entities.rows);
-            let prior = world
-                .entities
-                .pool
-                .upsert_capturing::<T>(self.key, rows, id, value);
-            if prior.is_none() {
-                world.entities.clear_mixed_owners();
-            }
-            let existed = prior.is_some() || prior_raw.is_some();
-            if !existed {
-                world.entities.sync_signature(id);
-            }
-            world.entities.mark_dirty(id);
-            world.entities.record_write(
-                id,
-                if existed {
-                    EntityWrite::TypedValue(self.key)
-                } else {
-                    EntityWrite::TypedMembership(self.key)
-                },
-            );
-            if binding {
-                binding_dirty = true;
-            }
-            let prev = if let Some(val) = prior {
-                PreviousTyped::Typed(val)
-            } else if let Some(raw) = prior_raw {
-                PreviousTyped::Raw(raw)
-            } else {
-                PreviousTyped::Absent
-            };
-            batch.entries.push((id, prev));
-        }
+                .apply_typed_batch_capturing(self.key, self.entries, &mut batch.entries);
         if binding_dirty {
             world.binding_changed(self.key);
         }
@@ -438,12 +334,7 @@ impl Undo {
                 prior_raw,
             } => {
                 if let Some(restorable) = prior_typed {
-                    let rows = Arc::make_mut(&mut world.entities.rows);
-                    restorable.restore(&mut world.entities.pool, rows, id);
-                    world.entities.clear_raw_owners();
-                    world
-                        .entities
-                        .record_write(id, EntityWrite::TypedValue(key));
+                    world.entities.restore_typed_erased(key, id, restorable);
                     world.binding_changed(key);
                 } else if let Some(raw) = prior_raw {
                     world.set_setting_if_present(id, key, raw);

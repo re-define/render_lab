@@ -33,6 +33,7 @@ impl EngineSettings {
     }
 }
 pub use crate::movement::{MoveIntent, MovementControls};
+pub use assembly::{SceneModule, SceneModuleRegistry, SpringOwner};
 use pipeline::Pipeline;
 pub mod transition;
 pub use crate::sim::{

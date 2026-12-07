@@ -2,11 +2,10 @@
 use anyhow::{Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
     fs::File,
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex, Weak},
+    sync::{Arc, LazyLock},
 };
 use tempfile::NamedTempFile;
 
@@ -15,23 +14,8 @@ pub mod library;
 pub(crate) mod primitives;
 pub mod registry;
 
-pub struct SharedAsset<T: ?Sized>(Mutex<Option<Weak<T>>>);
-impl<T: ?Sized> Default for SharedAsset<T> {
-    fn default() -> Self {
-        Self(Mutex::new(None))
-    }
-}
-impl<T: ?Sized> SharedAsset<T> {
-    pub fn acquire(&self, build: impl FnOnce() -> Result<Arc<T>>) -> Result<Arc<T>> {
-        let mut weak = self.0.lock().unwrap();
-        if let Some(asset) = weak.as_ref().and_then(Weak::upgrade) {
-            return Ok(asset);
-        }
-        let asset = build()?;
-        *weak = Some(Arc::downgrade(&asset));
-        Ok(asset)
-    }
-}
+pub use crate::scene::assets::SharedAsset;
+pub(crate) use crate::scene::assets::SharedAssets;
 pub(crate) fn cache_dir() -> PathBuf {
     std::env::var_os("RENDER_LAB_ASSET_CACHE")
         .map(PathBuf::from)
@@ -65,48 +49,6 @@ pub(crate) fn spawn_image_texture(
         })),
         ..Default::default()
     }))
-}
-struct AssetDirectory<K, T: ?Sized> {
-    entries: BTreeMap<K, Arc<SharedAsset<T>>>,
-    sweep_at: usize,
-}
-/// Decode each content key once while unrelated reads proceed independently.
-pub(crate) struct SharedAssets<K, T: ?Sized>(Mutex<AssetDirectory<K, T>>);
-impl<K, T: ?Sized> Default for SharedAssets<K, T> {
-    fn default() -> Self {
-        Self(Mutex::new(AssetDirectory {
-            entries: BTreeMap::new(),
-            sweep_at: 64,
-        }))
-    }
-}
-impl<K: Ord + Clone, T: ?Sized> SharedAssets<K, T> {
-    pub(crate) fn acquire(
-        &self,
-        key: &K,
-        build: impl FnOnce() -> Result<Arc<T>>,
-    ) -> Result<Arc<T>> {
-        let slot = {
-            let mut all = self.0.lock().unwrap();
-            if let Some(slot) = all.entries.get(key) {
-                slot.clone()
-            } else {
-                if all.entries.len() >= all.sweep_at {
-                    all.entries.retain(|_, slot| {
-                        Arc::strong_count(slot) > 1
-                            || slot
-                                .0
-                                .try_lock()
-                                .map_or(true, |w| w.as_ref().is_some_and(|w| w.strong_count() > 0))
-                    });
-                    // Bound stale keys without scanning every live asset on each sector arrival.
-                    all.sweep_at = all.entries.len().saturating_mul(2).max(64);
-                }
-                all.entries.entry(key.clone()).or_default().clone()
-            }
-        };
-        slot.acquire(build)
-    }
 }
 static BLOBS: LazyLock<SharedAssets<[u8; 32], [u8]>> = LazyLock::new(Default::default);
 pub fn cooked_bytes(

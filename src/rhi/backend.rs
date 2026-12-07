@@ -41,6 +41,7 @@ pub trait RhiBackend: Send {
         tasks: &rayon::ThreadPool,
         window: Option<WindowHandle>,
     ) -> Result<Option<Frame>>;
+    fn next_pending_view(&self) -> ViewId;
     fn retire_ready(&mut self) -> Option<Result<Frame>>;
     fn retire_next(&mut self) -> Option<Result<Frame>>;
     fn has_pending(&self) -> bool;
@@ -112,6 +113,10 @@ impl RhiBackend for super::Backend {
         window: Option<WindowHandle>,
     ) -> Result<Option<Frame>> {
         self.enqueue(plan, tasks, window)
+    }
+
+    fn next_pending_view(&self) -> ViewId {
+        self.next_pending_view()
     }
 
     fn retire_ready(&mut self) -> Option<Result<Frame>> {
@@ -316,6 +321,13 @@ impl RhiBackend for NullRhiBackend {
         } else {
             Ok(None)
         }
+    }
+
+    fn next_pending_view(&self) -> ViewId {
+        self.pending
+            .front()
+            .map(|f| f.profile.view_id)
+            .unwrap_or(self.active_view)
     }
 
     fn retire_ready(&mut self) -> Option<Result<Frame>> {

@@ -1,9 +1,9 @@
 //! Immutable visual sectors have their own camera interest, independent of simulation activation.
 use super::*;
-use crate::assets::registry::{
-    ASSET_CLUSTER_BASE, ASSET_MESH_BASE, AssetDigest, AssetHandle, ClusterMesh,
-};
 use crate::config::regions::Regions;
+use crate::scene::assets::{
+    ASSET_CLUSTER_BASE, ASSET_MESH_BASE, AssetDigest, AssetHandle, ClusterMesh, SharedAssets,
+};
 use crate::scene::{Instance, Mesh};
 use std::sync::OnceLock;
 const VISUAL_BASE: Id = crate::scene::id::VISUAL_BASE;
@@ -379,7 +379,7 @@ impl Loaded {
         index: &WorldIndex,
         i: usize,
         allowance: usize,
-        cache: &crate::assets::SharedAssets<VisualAsset, VisualPayload>,
+        cache: &SharedAssets<VisualAsset, VisualPayload>,
     ) -> Result<Self> {
         let mut assets = BTreeMap::new();
         let manifest_cost = if let Some(key) = index.scenery.manifests.get(i) {
@@ -532,7 +532,7 @@ impl VisualStream {
             None
         } else {
             let files = index.clone();
-            let cache = crate::assets::SharedAssets::default();
+            let cache = SharedAssets::default();
             Some(io::Loader::new(move |(i, allowance), out| {
                 let _ = out.send((i, Loaded::read(&files, i, allowance, &cache)));
             })?)

@@ -86,16 +86,12 @@ pub struct TransformBindings<'w> {
     pub(super) access: SystemAccess<'w>,
 }
 impl<'w> TransformBindings<'w> {
-    /// Internal escape hatch requiring declared `Hierarchy`, `LocalTransformsById`, or `World`
-    /// read access. Prefer the typed scoped helpers (`component_owners`, `component`, `entity_parent`).
+    /// Internal escape hatch requiring declared `Hierarchy` or `World` read access.
+    /// Prefer the typed scoped helpers (`component_owners`, `component`, `entity_parent`).
     pub(crate) fn world_with_hierarchy(&self) -> Result<&'w World> {
         anyhow::ensure!(
             self.access.reads.contains(&SimulationData::World)
-                || self.access.reads.contains(&SimulationData::Hierarchy)
-                || self
-                    .access
-                    .reads
-                    .contains(&SimulationData::LocalTransformsById),
+                || self.access.reads.contains(&SimulationData::Hierarchy),
             "{}: undeclared world hierarchy access in transform_targets",
             self.access.name
         );

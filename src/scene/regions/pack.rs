@@ -1,7 +1,7 @@
 //! RLRP v3 placement pages with optional content dependency tables and transactional
 //! package dependency leasing shared by cook, open, cancel, late-reply, and unload paths.
 use super::*;
-use crate::assets::registry::{
+use crate::scene::assets::{
     AssetDigest, AssetKind, TypedAssetHandle, TypedAssetPayload, WorldAssets,
 };
 use sha2::{Digest, Sha256};

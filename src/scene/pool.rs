@@ -795,14 +795,19 @@ mod tests {
 
     #[test]
     fn world_resolve_handles_all_pooled_asset_namespaces() -> Result<()> {
-        use crate::assets::registry::{TypedAssetPayload, WorldAssets};
+        use crate::scene::assets::{TypedAssetPayload, WorldAssets};
         let mut world = World::default();
         let joint = world.spawn(Entity::default());
 
         let mesh_h = WorldAssets::acquire_typed(
             world.assets_mut(),
             &[1; 32],
-            &TypedAssetPayload::Mesh(Arc::new(crate::assets::primitives::cube())),
+            &TypedAssetPayload::Mesh(Arc::new(crate::scene::Mesh {
+                positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+                normals: vec![[0., 0., 1.]; 3],
+                indices: vec![0, 1, 2],
+                ..Default::default()
+            })),
         )
         .0;
         let tex_h = WorldAssets::acquire_typed(

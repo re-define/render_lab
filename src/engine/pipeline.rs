@@ -287,8 +287,14 @@ fn run_rhi<B: RhiBackend>(
                 retain_views,
             }) => {
                 if matches!(target, FrameTarget::Readback) {
-                    while let Some(frame) = backend.retire_next() {
-                        if report(frame, ViewId::PRIMARY) {
+                    // Drain only already-finished frames without stalling in-flight swapchain views;
+                    // `backend.execute` acquires its own free frame slot.
+                    loop {
+                        let next_view = backend.next_pending_view();
+                        let Some(frame) = backend.retire_ready() else {
+                            break;
+                        };
+                        if report(frame, next_view) {
                             return;
                         }
                     }
@@ -311,6 +317,18 @@ fn run_rhi<B: RhiBackend>(
                     FrameTarget::GpuOnly => backend.enqueue(plan, &shared.pool, None),
                     FrameTarget::Readback => backend.execute(plan, &shared.pool).map(Some),
                 };
+                // Flush any completed frame that `execute` retired when all slots were busy.
+                if matches!(target, FrameTarget::Readback) {
+                    loop {
+                        let next_view = backend.next_pending_view();
+                        let Some(frame) = backend.retire_ready() else {
+                            break;
+                        };
+                        if report(frame, next_view) {
+                            return;
+                        }
+                    }
+                }
                 let terminal = match result {
                     Ok(Some(frame)) => report(Ok(frame), view_id),
                     Ok(None) => false,
@@ -321,8 +339,9 @@ fn run_rhi<B: RhiBackend>(
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
+                let next_view = backend.next_pending_view();
                 if let Some(frame) = backend.retire_ready()
-                    && report(frame, ViewId::PRIMARY)
+                    && report(frame, next_view)
                 {
                     return;
                 }
@@ -330,8 +349,12 @@ fn run_rhi<B: RhiBackend>(
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
-    while let Some(frame) = backend.retire_next() {
-        if report(frame, ViewId::PRIMARY) {
+    loop {
+        let next_view = backend.next_pending_view();
+        let Some(frame) = backend.retire_next() else {
+            break;
+        };
+        if report(frame, next_view) {
             return;
         }
     }

@@ -334,6 +334,7 @@ pub fn register(schedule: &mut Schedule) -> Result<()> {
             actor_component: LINEAR_BODY,
             after: &[],
             reads: &[
+                crate::sim::SimulationData::Hierarchy,
                 LocalTransformsById,
                 Component(COLLIDER),
                 Component(CAPSULE),

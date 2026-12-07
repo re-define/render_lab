@@ -6,11 +6,49 @@ use std::{
     sync::Arc,
 };
 
+#[derive(Clone, Copy)]
+pub(super) enum BatchHazard {
+    Conflict {
+        kind: &'static str,
+        data: SimulationData,
+        entity: Option<crate::scene::Id>,
+        prior: &'static str,
+        next: &'static str,
+    },
+    BindingBoundary {
+        system: &'static str,
+        input: SimulationData,
+    },
+}
+
+impl std::fmt::Display for BatchHazard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::Conflict {
+                kind,
+                data,
+                entity,
+                prior,
+                next,
+            } => {
+                if let Some(id) = entity {
+                    write!(f, "{kind} {data} entity {id}: {prior} → {next}")
+                } else {
+                    write!(f, "{kind} {data}: {prior} → {next}")
+                }
+            }
+            Self::BindingBoundary { system, input } => {
+                write!(f, "resolve {system} targets after write to {input}")
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Batch {
     pub ids: Vec<usize>,
     pub access: Vec<SystemAccessReport>,
-    pub hazards: Vec<String>,
+    pub hazards: Vec<BatchHazard>,
 }
 
 pub(super) struct Plan {
@@ -96,10 +134,10 @@ impl Plan {
                         &parents,
                         boundary,
                     ));
-                    boundary = Some(format!(
-                        "resolve {} targets after write to {input}",
-                        access.name
-                    ));
+                    boundary = Some(BatchHazard::BindingBoundary {
+                        system: access.name,
+                        input,
+                    });
                     writes.clear();
                 }
                 writes.extend(access.writes.iter().copied());
@@ -198,7 +236,7 @@ pub(super) fn binding_input(
 pub(super) struct Segment {
     nodes: Vec<(usize, Vec<usize>)>,
     scoped: Vec<usize>,
-    boundary: Option<String>,
+    boundary: Option<BatchHazard>,
     pub bindings: BTreeMap<usize, Arc<BoundTargets>>,
     pub batches: Vec<Batch>,
 }
@@ -208,7 +246,7 @@ impl Segment {
         phase: &Phase,
         ids: Vec<usize>,
         parents: &[BTreeSet<usize>],
-        boundary: Option<String>,
+        boundary: Option<BatchHazard>,
     ) -> Self {
         let active: BTreeSet<_> = ids.iter().copied().collect();
         let scoped = ids
@@ -274,17 +312,19 @@ impl Segment {
             let mut reasons = Vec::new();
             for (j, _) in &self.nodes[..rank] {
                 let prior = phase.entries[*j].access.view();
-                for ((data, entity), hazard) in prior.hazards(
+                for ((data, entity), kind) in prior.hazards(
                     access,
                     self.bindings.get(j).map(|t| &t.targets),
                     self.bindings.get(id).map(|t| &t.targets),
                 ) {
                     level = level.max(levels[*j] + 1);
-                    let entity = entity.map(|id| format!(" entity {id}")).unwrap_or_default();
-                    reasons.push(format!(
-                        "{hazard} {data}{entity}: {} → {}",
-                        prior.name, access.name
-                    ));
+                    reasons.push(BatchHazard::Conflict {
+                        kind,
+                        data,
+                        entity,
+                        prior: prior.name,
+                        next: access.name,
+                    });
                 }
             }
             levels[*id] = level;
@@ -292,8 +332,8 @@ impl Segment {
             groups[level].ids.push(*id);
             groups[level].hazards.extend(reasons);
         }
-        if let Some(boundary) = &self.boundary {
-            groups[0].hazards.push(boundary.clone());
+        if let Some(boundary) = self.boundary {
+            groups[0].hazards.push(boundary);
         }
         for g in &mut groups {
             g.ids.sort_unstable();

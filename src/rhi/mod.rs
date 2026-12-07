@@ -324,8 +324,17 @@ impl Backend {
         tasks: &rayon::ThreadPool,
         window: Option<WindowHandle>,
     ) -> Result<Frame> {
+        if self.pending.len() == self.slots.len() {
+            let completed = self.retire_submitted().expect("full frame queue")?;
+            self.completed.push_back(completed);
+        }
+        let first = (self.submitted_frames % self.slots.len() as u64) as usize;
+        let slot = (0..self.slots.len())
+            .map(|offset| (first + offset) % self.slots.len())
+            .find(|idx| self.pending.iter().all(|frame| frame.slot != *idx))
+            .unwrap();
         let result = self
-            .submit_frame(plan, tasks, window, 0)
+            .submit_frame(plan, tasks, window, slot)
             .and_then(|frame| self.finish_frame(frame));
         if result
             .as_ref()

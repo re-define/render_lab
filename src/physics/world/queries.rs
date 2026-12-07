@@ -468,7 +468,7 @@ pub fn register_queries(
     schedule: &mut crate::sim::Schedule,
     domain: crate::sim::FixedDomain,
 ) -> Result<()> {
-    use crate::sim::SimulationData::{Component, LocalTransformsById, Resource};
+    use crate::sim::SimulationData::{Component, Hierarchy, LocalTransformsById, Resource};
     register_dynamic(
         schedule,
         CollisionPublisherSpec {
@@ -477,6 +477,7 @@ pub fn register_queries(
             actor_component: COLLIDER,
             after: &[],
             reads: &[
+                Hierarchy,
                 LocalTransformsById,
                 Component(COLLIDER),
                 Component(crate::physics::CAPSULE),

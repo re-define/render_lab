@@ -3,6 +3,15 @@ use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
 impl Backend {
+    /// View owning the next frame that [`Self::retire_next`] or [`Self::retire_ready`] will return.
+    pub(crate) fn next_pending_view(&self) -> crate::rdg::ViewId {
+        self.completed
+            .front()
+            .map(|f| f.profile.view_id)
+            .or_else(|| self.pending.front().map(|f| f.profile.view_id))
+            .unwrap_or(self.active_view)
+    }
+
     pub(crate) fn retire_next(&mut self) -> Option<Result<Frame>> {
         self.completed
             .pop_front()

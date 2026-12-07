@@ -1,6 +1,7 @@
 //! Typed module defaults. Scene builders copy their resolved settings into the world.
 pub(crate) mod regions;
 pub mod simulation;
+pub(crate) mod streaming;
 use anyhow::{Context, Result, ensure};
 use serde::de::DeserializeOwned;
 use std::{fs, io::ErrorKind, path::Path};
@@ -48,6 +49,10 @@ pub(crate) fn rhi() -> Result<Rhi> {
             && (1..=4095).contains(&cfg.transient_image_heap_mib),
         "config/rhi.json: heap sizes must be 1..=4095 MiB"
     );
+    ensure!(
+        cfg.standby_submissions > 0,
+        "config/rhi.json: standby_submissions must be positive"
+    );
     Ok(cfg)
 }
 
@@ -80,6 +85,14 @@ pub(crate) fn module<T: DeserializeOwned>(name: &str, embedded: &str) -> Result<
         }
     }
     serde_json::from_str(embedded).with_context(|| format!("parse embedded config/{name}"))
+}
+
+pub(crate) fn read_from_dir<T: DeserializeOwned>(
+    dir: &Path,
+    name: &str,
+    embedded: &str,
+) -> Result<T> {
+    read(dir, name, embedded)
 }
 
 fn read<T: DeserializeOwned>(dir: &Path, name: &str, embedded: &str) -> Result<T> {

@@ -28,74 +28,8 @@ use std::{
 };
 
 pub const PAGE_BYTES: usize = 64 * 1024;
+pub use crate::config::streaming::{Budget, StreamBudgetConfig};
 pub(crate) use feedback::MAX_UNITS;
-#[derive(Clone, Copy, Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Budget {
-    pub requests: usize,
-    pub upload_pages: usize,
-    pub in_flight: usize,
-    pub pool_pages: usize,
-}
-impl Default for Budget {
-    fn default() -> Self {
-        settings::EMBEDDED.pages
-    }
-}
-impl Budget {
-    pub(crate) fn validate(self) -> Result<()> {
-        ensure!(
-            self.requests > 0 && self.upload_pages > 0 && self.pool_pages > 0,
-            "invalid stream budget"
-        );
-        self.validate_refinement()
-    }
-    pub(crate) fn validate_refinement(self) -> Result<()> {
-        ensure!(
-            self.in_flight > 0 && self.pool_pages <= 16384,
-            "invalid stream budget"
-        );
-        Ok(())
-    }
-}
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct StreamBudgetConfig {
-    pub requests: usize,
-    pub upload_pages: usize,
-    pub in_flight: usize,
-    pub pool_pages: usize,
-    #[serde(default = "default_cache_frames")]
-    pub cache_frames: u64,
-}
-
-fn default_cache_frames() -> u64 {
-    12
-}
-
-impl Default for StreamBudgetConfig {
-    fn default() -> Self {
-        settings::EMBEDDED.cluster_pages
-    }
-}
-
-impl StreamBudgetConfig {
-    pub(crate) fn validate(self) -> Result<()> {
-        // Zero physical pages keeps the pinned root cut. Either transfer budget may
-        // also be paused independently without invalidating already resident units.
-        Budget::from(self).validate_refinement()
-    }
-}
-
-impl From<StreamBudgetConfig> for Budget {
-    fn from(cfg: StreamBudgetConfig) -> Self {
-        Self {
-            requests: cfg.requests,
-            upload_pages: cfg.upload_pages,
-            in_flight: cfg.in_flight,
-            pool_pages: cfg.pool_pages,
-        }
-    }
-}
 
 type Key = (usize, usize, usize); // part, detail level, page within level
 pub(crate) enum UploadFailure {

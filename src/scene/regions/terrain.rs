@@ -3,7 +3,7 @@
 //! becomes visible to simulation.
 use super::archive::digest;
 use super::*;
-use crate::assets::registry::{AssetDigest, AssetKind, TypedAssetPayload};
+use crate::scene::assets::{AssetDigest, AssetKind, TypedAssetPayload};
 use glam::Vec2;
 pub(super) const SOURCE: &str = "engine.regions.heightfield_source";
 

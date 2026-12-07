@@ -318,6 +318,149 @@ impl Entities {
             }
         }
     }
+}
+
+/// Prior component state captured for rollback when committing a typed batch.
+pub(crate) enum PreviousTyped<T> {
+    Absent,
+    Typed(T),
+    Raw(Value),
+}
+
+impl Entities {
+    /// Commit a batch of typed component writes while capturing prior state for rollback.
+    /// Returns whether any written entry requested binding invalidation.
+    pub(crate) fn apply_typed_batch_capturing<T: Clone + Serialize + Send + Sync + 'static>(
+        &mut self,
+        key: &'static str,
+        entries: Vec<(Id, T, bool)>,
+        out: &mut Vec<(Id, PreviousTyped<T>)>,
+    ) -> bool {
+        let mut binding_dirty = false;
+        let mut slow_entries: Vec<(Id, T, bool)> = Vec::new();
+        let start = out.len();
+        if let Some(col) = self.pool.column_mut_existing::<T>(key) {
+            for (id, value, binding) in entries {
+                match col.upsert_existing_capturing(id, value) {
+                    Ok(prior) => {
+                        if binding {
+                            binding_dirty = true;
+                        }
+                        out.push((id, PreviousTyped::Typed(prior)));
+                    }
+                    Err(value) => slow_entries.push((id, value, binding)),
+                }
+            }
+            self.record_typed_value_batch(key, out[start..].iter().map(|&(id, _)| id));
+        } else {
+            slow_entries = entries;
+        }
+        for (id, value, binding) in slow_entries {
+            if !self.rows.contains_key(&id) {
+                continue;
+            }
+            let mut prior_raw = None;
+            if self
+                .rows
+                .get(&id)
+                .is_some_and(|r| r.components.contains_key(key))
+                && let Some(row) = Arc::make_mut(&mut self.rows).get_mut(&id)
+            {
+                prior_raw = row.components.remove(key);
+            }
+            if prior_raw.is_some() {
+                self.clear_raw_owners();
+            }
+            let rows = Arc::make_mut(&mut self.rows);
+            let prior = self.pool.upsert_capturing::<T>(key, rows, id, value);
+            if prior.is_none() {
+                self.clear_mixed_owners();
+            }
+            let existed = prior.is_some() || prior_raw.is_some();
+            if !existed {
+                self.sync_signature(id);
+            }
+            self.mark_dirty(id);
+            self.record_write(
+                id,
+                if existed {
+                    Write::TypedValue(key)
+                } else {
+                    Write::TypedMembership(key)
+                },
+            );
+            if binding {
+                binding_dirty = true;
+            }
+            let prev = if let Some(val) = prior {
+                PreviousTyped::Typed(val)
+            } else if let Some(raw) = prior_raw {
+                PreviousTyped::Raw(raw)
+            } else {
+                PreviousTyped::Absent
+            };
+            out.push((id, prev));
+        }
+        binding_dirty
+    }
+
+    /// Restore a previously captured typed value into an entity, maintaining raw/mixed owner caches
+    /// and entity signatures. Returns `true` when the entity still existed.
+    pub(crate) fn restore_typed_value<T: Clone + Serialize + Send + Sync + 'static>(
+        &mut self,
+        key: &'static str,
+        id: Id,
+        value: T,
+    ) -> bool {
+        if !self.rows.contains_key(&id) {
+            return false;
+        }
+        let mut had_raw = false;
+        if self
+            .rows
+            .get(&id)
+            .is_some_and(|r| r.components.contains_key(key))
+            && let Some(row) = Arc::make_mut(&mut self.rows).get_mut(&id)
+        {
+            had_raw = row.components.remove(key).is_some();
+        }
+        if had_raw {
+            self.clear_raw_owners();
+        }
+        let rows = Arc::make_mut(&mut self.rows);
+        let existed = self.pool.restore_value::<T>(key, rows, id, value);
+        if !existed {
+            self.clear_mixed_owners();
+            self.sync_signature(id);
+        }
+        self.mark_dirty(id);
+        self.record_write(
+            id,
+            if existed || had_raw {
+                Write::TypedValue(key)
+            } else {
+                Write::TypedMembership(key)
+            },
+        );
+        true
+    }
+
+    /// Restore a type-erased typed component value previously overwritten by a raw setting write.
+    pub(crate) fn restore_typed_erased(
+        &mut self,
+        key: &'static str,
+        id: Id,
+        restorable: Box<dyn super::pool::RestorableTyped>,
+    ) {
+        let rows = Arc::make_mut(&mut self.rows);
+        restorable.restore(&mut self.pool, rows, id);
+        self.clear_raw_owners();
+        self.mark_dirty(id);
+        self.record_write(id, Write::TypedValue(key));
+    }
+}
+
+impl Entities {
     /// Update already-present typed values inline and record journal/dirty marks with zero
     /// intermediate ID buffer allocation; returns `(binding_dirty, slow_entries)`.
     pub(crate) fn apply_typed_existing_in_place<T: Clone + Serialize + Send + Sync + 'static>(

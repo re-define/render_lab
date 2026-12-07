@@ -586,7 +586,44 @@ impl Schedule {
             .map_err(|e| anyhow::anyhow!("{e}"))
     }
     pub fn validate(&self) -> Result<()> {
-        self.plan().map(|_| ())
+        self.plan().map(|_| ())?;
+        self.validate_cross_clock_resource_writes()
+    }
+    fn validate_cross_clock_resource_writes(&self) -> Result<()> {
+        let mut conflicts = Vec::new();
+        for (i, left) in self.phases.iter().enumerate() {
+            let Some(left_clock) = left.clock else {
+                continue;
+            };
+            for right in self.phases.iter().skip(i + 1) {
+                let Some(right_clock) = right.clock else {
+                    continue;
+                };
+                if left_clock.name == right_clock.name {
+                    continue;
+                }
+                for a in &left.entries {
+                    for b in &right.entries {
+                        for &wa in a.access.writes.iter() {
+                            if let SimulationData::Resource(rx) = wa
+                                && b.access.writes.contains(&SimulationData::Resource(rx))
+                            {
+                                conflicts.push(format!(
+                                    "cross-clock write/write on {wa}: {}:{} <-> {}:{}",
+                                    left_clock.name, a.access.name, right_clock.name, b.access.name
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        anyhow::ensure!(
+            conflicts.is_empty(),
+            "cross-clock simulation resource write conflicts:\n{}",
+            conflicts.join("\n")
+        );
+        Ok(())
     }
     /// Resolve the schedule report against a snapshot. Execution binds again at
     /// each substep boundary so it observes edits made by preceding systems.
@@ -598,7 +635,8 @@ impl Schedule {
         let plan = self.compiled.get_mut().unwrap().as_mut().unwrap();
         plan.preview(&self.phases, world)
     }
-    /// Report any write/write conflicts on shared components or resources across distinct named clocks.
+    /// Report any write/write conflicts on shared components, resources, or whole-column domains
+    /// (`World`, `LocalTransform`, `Mesh`) across distinct named clocks.
     pub fn cross_clock_write_conflicts(&self) -> Vec<String> {
         let mut conflicts = Vec::new();
         for (i, left) in self.phases.iter().enumerate() {
@@ -616,12 +654,30 @@ impl Schedule {
                     for b in &right.entries {
                         for &wa in a.access.writes.iter() {
                             for &wb in b.access.writes.iter() {
-                                if matches!(
-                                    (wa, wb),
-                                    (SimulationData::Component(x), SimulationData::Component(y))
+                                let conflict = match (wa, wb) {
+                                    (SimulationData::World, _) | (_, SimulationData::World) => true,
+                                    (
+                                        SimulationData::LocalTransform,
+                                        SimulationData::LocalTransform
+                                        | SimulationData::LocalTransformsById,
+                                    )
+                                    | (
+                                        SimulationData::LocalTransformsById,
+                                        SimulationData::LocalTransform,
+                                    )
+                                    | (SimulationData::Mesh, SimulationData::Mesh) => true,
+                                    (
+                                        SimulationData::Component(x),
+                                        SimulationData::Component(y),
+                                    )
                                     | (SimulationData::Resource(x), SimulationData::Resource(y))
-                                        if x == y
-                                ) {
+                                        if x == y =>
+                                    {
+                                        true
+                                    }
+                                    _ => false,
+                                };
+                                if conflict {
                                     conflicts.push(format!(
                                         "cross-clock write/write on {wa}: {}:{} <-> {}:{}",
                                         left_clock.name,
@@ -751,14 +807,7 @@ impl Schedule {
         }
         let end = world.time_seconds() + f64::from(dt);
         for phase in &mut self.phases {
-            if world.partition.waiting
-                && phase.clock.is_some_and(|c| {
-                    world
-                        .regions
-                        .as_ref()
-                        .is_some_and(|i| i.contact_clocks.iter().any(|n| n == c.name))
-                })
-            {
+            if phase.clock.is_some_and(|c| world.is_clock_paused(c.name)) {
                 continue;
             }
             if let Some(f) = &mut phase.fixed {
@@ -985,7 +1034,7 @@ fn run_substep(
                     }
                 });
                 profile.capture_undo += capture;
-                profile.commit -= capture;
+                profile.commit = profile.commit.saturating_sub(capture);
             }
         }
         Ok(())
