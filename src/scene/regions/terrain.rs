@@ -148,9 +148,27 @@ fn digest_hex(digest: &AssetDigest) -> String {
 
 fn decode_dependency(directory: &Path, dep: pack::PackDependency) -> Result<TypedAssetPayload> {
     let key = digest_hex(&dep.digest);
+    if dep.kind == AssetKind::ClusterMesh {
+        let clod_path = directory.join(&key).with_extension("clod");
+        let raw = fs::read(&clod_path).with_context(|| {
+            format!("missing region cluster dependency {}", clod_path.display())
+        })?;
+        ensure!(
+            digest(&raw) == key,
+            "corrupt region cluster dependency {} (digest mismatch)",
+            clod_path.display()
+        );
+        let loaded = visual::load_cluster_file(&clod_path)?;
+        return Ok(TypedAssetPayload::ClusterMesh(Arc::new(loaded)));
+    }
     let path = directory.join(&key);
     let bytes = fs::read(&path)
         .with_context(|| format!("missing region package dependency {}", path.display()))?;
+    ensure!(
+        digest(&bytes) == key,
+        "corrupt region package dependency {} (digest mismatch)",
+        path.display()
+    );
     match dep.kind {
         AssetKind::Mesh => Ok(TypedAssetPayload::Mesh(Arc::new(serde_json::from_slice(
             &bytes,
@@ -167,11 +185,25 @@ fn decode_dependency(directory: &Path, dep: pack::PackDependency) -> Result<Type
         AssetKind::Animation => Ok(TypedAssetPayload::Animation(Arc::new(
             serde_json::from_slice(&bytes)?,
         ))),
-        AssetKind::ClusterMesh => {
-            let clod_path = path.with_extension("clod");
-            let loaded = visual::load_cluster_file(&clod_path)?;
-            Ok(TypedAssetPayload::ClusterMesh(Arc::new(loaded)))
+        AssetKind::ClusterMesh => unreachable!(),
+    }
+}
+
+fn payload_bytes(payload: &TypedAssetPayload) -> usize {
+    match payload {
+        TypedAssetPayload::Mesh(m) => {
+            m.positions.len() * 12
+                + m.normals.len() * 12
+                + m.uv.len() * 8
+                + m.indices.len() * 4
+                + m.joints.len() * 8
+                + m.weights.len() * 16
         }
+        TypedAssetPayload::Texture(t) => t.rgba.len(),
+        TypedAssetPayload::Material(_) => std::mem::size_of::<crate::scene::MaterialDefinition>(),
+        TypedAssetPayload::Skin(s) => s.joints.len() * 8 + s.inverse_bind.len() * 64,
+        TypedAssetPayload::Animation(tracks) => tracks.len() * 64,
+        TypedAssetPayload::ClusterMesh(c) => c.mesh.positions.len() * 32 + c.mesh.indices.len() * 4,
     }
 }
 
@@ -191,6 +223,7 @@ impl DecodedPage {
     pub(super) fn bytes(&self) -> usize {
         std::mem::size_of_val(&self.rows[..])
             + std::mem::size_of_val(&self.dependencies[..])
+            + self.payloads.values().map(payload_bytes).sum::<usize>()
             + self
                 .fields
                 .values()

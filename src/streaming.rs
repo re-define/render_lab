@@ -639,29 +639,15 @@ impl Streamer {
             // Pop lowest free indices first to match the original linear-scan allocation order.
             free_in_range.reverse();
             free_above.reverse();
-            while live_slots < self.budget.pool_pages {
-                let Some(slot) = free_in_range.pop().or_else(|| free_above.pop()) else {
-                    break;
-                };
-                let Ok(((io, level, page), result)) = self.results.try_recv() else {
-                    break;
-                };
+            // Unconditionally drain completed disk reads even when the GPU pool is full so
+            // cancelled, unwanted, or failed replies immediately clear `pending` and release permits/slabs.
+            while let Ok(((io, level, page), result)) = self.results.try_recv() {
                 let Some(&row) = self.io_rows.get(&io) else {
-                    if slot < limit {
-                        free_in_range.push(slot);
-                    } else {
-                        free_above.push(slot);
-                    }
                     continue;
                 };
                 let key = (row, level, page);
                 self.pending.remove(&key);
                 if !wanted.contains(&key) {
-                    if slot < limit {
-                        free_in_range.push(slot);
-                    } else {
-                        free_above.push(slot);
-                    }
                     continue;
                 }
                 let stage = match result {
@@ -670,13 +656,18 @@ impl Streamer {
                         self.retry_after
                             .insert(key, self.frame.saturating_add(self.retry_frames));
                         self.last_error = Some(e);
-                        if slot < limit {
-                            free_in_range.push(slot);
-                        } else {
-                            free_above.push(slot);
-                        }
                         continue;
                     }
+                };
+                if live_slots >= self.budget.pool_pages {
+                    // Pool is saturated; drop stage to release its host slab & permit so future
+                    // admissions can re-request once evictions free slots.
+                    drop(stage);
+                    continue;
+                }
+                let Some(slot) = free_in_range.pop().or_else(|| free_above.pop()) else {
+                    drop(stage);
+                    continue;
                 };
                 let lease = Arc::new(Lease {
                     pool: self.pool,
@@ -723,15 +714,14 @@ impl Streamer {
                 continue;
             }
             let (i, l, n) = k;
-            let level = self.parts[i].as_ref().unwrap().levels[l - 1];
+            let level = &self.parts[i].as_ref().unwrap().levels[l - 1];
             let start = n * PAGE_BYTES;
             let bytes = (level.bytes - start).min(PAGE_BYTES);
             let range = Level {
                 offset: level.offset + start as u64,
                 bytes,
-                crc32: (start == 0 && bytes == level.bytes)
-                    .then_some(level.crc32)
-                    .flatten(),
+                crc32: level.crc32_for_page(n),
+                page_crc32: Vec::new(),
             };
             jobs.push((
                 k,

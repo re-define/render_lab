@@ -87,7 +87,9 @@ impl World {
         if shift == Vec3::ZERO {
             return Ok(shift);
         }
-        if self.partition.rebase_hooks.is_empty() {
+        if self.partition.rebase_hooks.is_empty()
+            && !crate::scene::hooks::has_default_rebase_hooks()
+        {
             self.apply_rebase_in_place(origin, shift)?;
         } else {
             let mut next = self.clone();

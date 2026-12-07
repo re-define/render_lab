@@ -143,9 +143,9 @@ enum AsyncJobResult {
         path: PathBuf,
         world: Result<World>,
     },
-    ImportedWorld {
+    ImportedScene {
         path: PathBuf,
-        world: Result<(World, Camera)>,
+        scene: Result<import::ImportedScene>,
     },
     StoppedRecording {
         dropped: u64,
@@ -243,20 +243,15 @@ impl Console {
                 ensure!(tokens.len() == 1, "import PATH");
                 let path = PathBuf::from(&tokens[0]);
                 let bg_path = path.clone();
-                let mut candidate = (*engine.world).clone();
                 let (tx, rx) = mpsc::channel();
                 let worker =
                     thread::Builder::new()
                         .name("console-import".into())
                         .spawn(move || {
-                            let res = (|| -> Result<(World, Camera)> {
-                                import::import(&mut candidate, &bg_path)?;
-                                let camera = Camera::fit(&candidate)?;
-                                Ok((candidate, camera))
-                            })();
-                            let _ = tx.send(AsyncJobResult::ImportedWorld {
+                            let scene = import::ImporterRegistry::default().load(&bg_path);
+                            let _ = tx.send(AsyncJobResult::ImportedScene {
                                 path: bg_path,
-                                world: res,
+                                scene,
                             });
                         })?;
                 self.pending_job = Some(PendingConsoleJob {
@@ -306,8 +301,11 @@ impl Console {
                             Err(e) => format!("Load {} failed: {e:#}", path.display()),
                         }
                     }
-                    AsyncJobResult::ImportedWorld { path, world } => {
-                        match world.and_then(|(candidate, camera)| {
+                    AsyncJobResult::ImportedScene { path, scene } => {
+                        match scene.and_then(|imported| {
+                            let mut candidate = (*engine.world).clone();
+                            imported.merge_into(&mut candidate)?;
+                            let camera = Camera::fit(&candidate)?;
                             engine.reconfigure_world(candidate)?;
                             engine.camera = camera;
                             engine.post.reset();

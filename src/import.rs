@@ -111,27 +111,37 @@ impl ImportedScene {
     /// Merge all staged entities in-place into `target`, allocating fresh target IDs and
     /// preserving `target`'s `Entities` change journal, regions, clocks, and existing assets.
     pub fn merge_into(self, target: &mut World) -> Result<Vec<Id>> {
+        crate::animation::playback::register_scene_hooks();
         let mut ordered_ids: Vec<Id> = self.world.entities.keys().copied().collect();
         ordered_ids.sort_unstable();
         let base_id = target
             .entities
             .max_global_id()
-            .map_or(1, |k| k.checked_add(1).expect("entity IDs exhausted"));
-        let id_map: BTreeMap<Id, Id> = ordered_ids
-            .iter()
-            .enumerate()
-            .map(|(offset, &old)| {
-                let new = base_id
-                    .checked_add(offset as u64)
-                    .expect("entity IDs exhausted");
-                assert!(
-                    new < crate::scene::regions::FIRST,
-                    "persistent entity IDs exhausted"
-                );
-                (old, new)
-            })
-            .collect();
-        let remap = |id: Id| id_map.get(&id).copied().unwrap_or(id);
+            .map_or(Ok(1), |k| k.checked_add(1).context("entity IDs exhausted"))?;
+        let mut id_map = BTreeMap::new();
+        for (offset, &old) in ordered_ids.iter().enumerate() {
+            let new = base_id
+                .checked_add(offset as u64)
+                .context("entity IDs exhausted")?;
+            anyhow::ensure!(
+                new < crate::scene::regions::FIRST,
+                "persistent entity IDs exhausted"
+            );
+            id_map.insert(old, new);
+        }
+        let unmapped = std::cell::Cell::new(None);
+        let remap = |id: Id| {
+            if let Some(&mapped) = id_map.get(&id) {
+                mapped
+            } else {
+                // Reject unmapped references into the persistent entity ID namespace so dangling
+                // staged references cannot silently bind to pre-existing target entities.
+                if id < crate::scene::regions::FIRST {
+                    unmapped.set(Some(id));
+                }
+                id
+            }
+        };
 
         let mut prepared = Vec::with_capacity(ordered_ids.len());
         for old_id in ordered_ids {
@@ -140,7 +150,10 @@ impl ImportedScene {
                 .entities
                 .export_entity(old_id)?
                 .context("missing staged imported entity")?;
-            remap_imported_entity(&mut entity, &remap)?;
+            entity.remap_ids(&remap)?;
+            if let Some(bad) = unmapped.get() {
+                bail!("imported entity {old_id} references unmapped internal ID {bad}");
+            }
             prepared.push((id_map[&old_id], entity));
         }
 
@@ -151,55 +164,54 @@ impl ImportedScene {
     }
 }
 
-fn remap_imported_entity(entity: &mut Entity, map: &dyn Fn(Id) -> Id) -> Result<()> {
-    entity.parent = entity.parent.map(map);
-    entity.skin_binding = entity.skin_binding.map(map);
-    if let Some(g) = &mut entity.geometry_assets {
-        let g = Arc::make_mut(g);
-        g.source_mesh = map(g.source_mesh);
-        g.shadow_mesh = g.shadow_mesh.map(map);
-    }
-    if let Some(i) = &mut entity.material_instance {
-        i.definition = map(i.definition);
-        i.parameters.texture = i.parameters.texture.map(map);
-        i.parameters.emissive = i.parameters.emissive.map(map);
-        i.parameters.normal = i.parameters.normal.map(map);
-        if let Some(p) = &mut i.parameters.pbr_map {
-            p.remap(map);
-        }
-    }
-    if let Some(m) = &mut entity.material {
-        m.texture = m.texture.map(map);
-        m.surface.normal = m.surface.normal.map(map);
-        m.surface.emissive = m.surface.emissive.map(map);
-        if let Some(p) = &mut m.pbr_map {
-            p.remap(map);
-        }
-        m.gi_hit.remap_textures(map);
-    }
-    if let Some(s) = &mut entity.skin {
-        for j in &mut s.joints {
-            *j = map(*j);
-        }
-    }
-    if let Some(tracks) = &mut entity.animation {
-        for t in Arc::make_mut(tracks) {
-            t.target = map(t.target);
-        }
-    }
-    if let Some(i) = &mut entity.instance {
-        i.mesh = map(i.mesh);
-        i.material = i.material.map(map);
-        i.geometry_assets = i.geometry_assets.map(map);
-    }
-    crate::animation::playback::remap_entity_references(entity, map)?;
-    crate::scene::hooks::run_default_prefab_references(entity, map)
-}
-
 /// Extensible asset-format importer producing an isolated, validated [`ImportedScene`].
 pub trait AssetImporter: Send + Sync {
     fn extensions(&self) -> &[&str];
     fn load(&self, path: &Path) -> Result<ImportedScene>;
+}
+
+/// Registry dispatching asset file imports by lowercase file extension.
+pub struct ImporterRegistry {
+    importers: Vec<Box<dyn AssetImporter>>,
+}
+
+impl Default for ImporterRegistry {
+    fn default() -> Self {
+        let mut reg = Self {
+            importers: Vec::new(),
+        };
+        reg.register(Box::new(GltfImporter));
+        reg
+    }
+}
+
+impl ImporterRegistry {
+    pub fn register(&mut self, importer: Box<dyn AssetImporter>) {
+        self.importers.push(importer);
+    }
+
+    pub fn load(&self, path: &Path) -> Result<ImportedScene> {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let importer = self
+            .importers
+            .iter()
+            .find(|imp| {
+                imp.extensions()
+                    .iter()
+                    .any(|e| e.eq_ignore_ascii_case(&ext))
+            })
+            .with_context(|| {
+                format!(
+                    "unsupported asset extension '.{ext}' for {}",
+                    path.display()
+                )
+            })?;
+        importer.load(path)
+    }
 }
 
 /// Built-in glTF 2.0 / GLB scene importer.
@@ -706,6 +718,69 @@ mod tests {
             "orphan unreferenced glTF node must not be spawned"
         );
         world.validate()?;
+        Ok(())
+    }
+
+    #[test]
+    fn merge_into_remaps_animation_player_exactly_once_with_default_hooks() -> Result<()> {
+        crate::animation::playback::register_scene_hooks();
+        // Pre-populate target with entity IDs 1..=5 so staged IDs 1..=3 overlap their remap targets
+        // if remapped twice (e.g. 1 -> 6 -> ? or 1 -> 2 -> 3).
+        let mut target = World::default();
+        target.spawn(Entity {
+            name: "Existing".into(),
+            ..Default::default()
+        });
+        let mut staged = World::default();
+        let node = staged.spawn(Entity {
+            name: "RigNode".into(),
+            ..Default::default()
+        });
+        let clip = staged.spawn(Entity {
+            name: "Clip".into(),
+            animation: Some(Arc::new(vec![Track {
+                target: node,
+                times: vec![0.0, 1.0],
+                interpolation: Interpolation::Linear,
+                values: TrackValues::Translation(vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]),
+            }])),
+            ..Default::default()
+        });
+        let player_entity = Entity {
+            name: "Player".into(),
+            components: [(
+                crate::animation::playback::PLAYER.into(),
+                serde_json::json!({
+                    "clip": clip,
+                    "time": 0.0,
+                    "looping": true,
+                    "paused": false,
+                    "speed": 1.0,
+                    "events": [],
+                    "state": null,
+                    "fade": null,
+                    "entering": false
+                }),
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let player_id = staged.spawn(player_entity);
+        let imported = ImportedScene {
+            world: staged,
+            roots: vec![node, clip, player_id],
+        };
+        let roots = imported.merge_into(&mut target)?;
+        let [new_node, new_clip, new_player] = [roots[0], roots[1], roots[2]];
+        assert_eq!((new_node, new_clip, new_player), (2, 3, 4));
+        let merged_player: crate::animation::playback::Player = serde_json::from_value(
+            target.entities[&new_player].components[crate::animation::playback::PLAYER].clone(),
+        )?;
+        assert_eq!(
+            merged_player.clip, new_clip,
+            "clip reference must be remapped exactly once, not double-remapped"
+        );
+        target.validate()?;
         Ok(())
     }
 

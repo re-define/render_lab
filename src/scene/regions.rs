@@ -40,7 +40,7 @@ pub use overlays::{Changes, Override};
 use terrain::DecodedPage;
 pub use visual::{ClusterLoader, VisualAsset, VisualPart, VisualSector, register_cluster_loader};
 
-pub(crate) const FIRST: Id = 1 << 48;
+pub(crate) const FIRST: Id = crate::scene::id::REGION_PLACEMENT_FIRST;
 const PAGE_ROWS: usize = 128;
 pub const CELL: f32 = 32.;
 /// Opt-out tag for self-contained persistent rigid bodies inside walled persistent arenas

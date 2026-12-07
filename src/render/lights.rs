@@ -193,6 +193,29 @@ impl SceneLights {
             .to_array()
     }
 
+    pub(super) fn rebased(&self, shift: Vec3) -> Self {
+        if shift == Vec3::ZERO
+            || self
+                .entries
+                .iter()
+                .all(|l| l.kind == LightKind::Directional)
+        {
+            return self.clone();
+        }
+        let entries: Vec<RenderLight> = self
+            .entries
+            .iter()
+            .copied()
+            .map(|mut l| {
+                if l.kind != LightKind::Directional {
+                    l.position -= shift;
+                }
+                l
+            })
+            .collect();
+        Self::new(self.present, entries)
+    }
+
     pub(super) fn new(present: bool, entries: Vec<RenderLight>) -> Self {
         let bytes = pack_lights(&entries.iter().map(GpuLight::from).collect::<Vec<_>>());
         let signature = entries.iter().fold(0, |sum, light| sum ^ Self::hash(light));

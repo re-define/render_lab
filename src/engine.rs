@@ -290,11 +290,22 @@ impl Engine {
             pager: Some(self.cluster_pager.clone()),
         }
     }
+    /// Isolated transition context with a fresh staging `SharedPagePool` so background preloads
+    /// or candidate world reconfigurations never mutate the live world's cluster page pool.
+    pub(crate) fn staging_transition_context(&self) -> Result<TransitionContext> {
+        Ok(TransitionContext {
+            tasks: self.tasks.clone(),
+            ray_caps: self.ray_caps,
+            pipelines: self.pipelines.clone(),
+            pager: Some(crate::render::clusters::new_shared_page_pool()?),
+        })
+    }
     pub fn replace_world(&mut self, mut world: World) -> Result<()> {
         let loader = self.effective_world_loader();
         world.validate()?;
         loader.restore(&mut world)?;
-        let config = loader.configure(&world, &self.transition_context())?;
+        let ctx = self.staging_transition_context()?;
+        let config = loader.configure(&world, &ctx)?;
         let residency = crate::scene::regions::Residency::open_runtime(&mut world)?;
         self.cancel_transition();
         transition::commit_prepared(
@@ -303,6 +314,7 @@ impl Engine {
                 world,
                 residency,
                 config,
+                pager: ctx.pager,
             },
         )
     }
@@ -313,19 +325,28 @@ impl Engine {
     }
 
     /// Re-restore and reconfigure an edited candidate world, refreshing residency, extraction,
-    /// cluster page bindings, and world epoch cleanly.
+    /// cluster page bindings, lifecycle hooks, and world epoch cleanly.
     pub fn reconfigure_world(&mut self, mut candidate: World) -> Result<()> {
         let loader = self.effective_world_loader();
         candidate.clocks = self.schedule.checkpoints(&candidate);
         loader.restore(&mut candidate)?;
-        let prepared = loader.configure(&candidate, &self.transition_context())?;
+        let ctx = self.staging_transition_context()?;
+        let prepared = loader.configure(&candidate, &ctx)?;
         let residency = crate::scene::regions::Residency::open_runtime(&mut candidate)?;
+        self.cancel_transition();
+        loader.on_unload(self);
         self.extraction.reset();
-        self.cluster_pager.lock().unwrap().reset();
+        self.post.reset();
+        if let Some(pager) = ctx.pager {
+            self.cluster_pager = pager;
+        } else {
+            self.cluster_pager.lock().unwrap().reset();
+        }
         self.residency = residency;
         self.world = Arc::new(candidate);
         self.world_epoch = self.world_epoch.wrapping_add(1).max(1);
         prepared.apply(self);
+        loader.on_loaded(self);
         Ok(())
     }
     /// Save committed component state and the clock phase needed to resume at the next substep.

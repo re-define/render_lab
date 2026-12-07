@@ -148,6 +148,25 @@ pub enum AudioEvent {
     },
 }
 
+/// Thread-safe audio command queue that simulation systems can push to from worker threads.
+/// Drained onto the main-thread [`Audio`] mixer during [`Audio::update`].
+#[derive(Clone, Default)]
+pub struct AudioCommandQueue(Arc<std::sync::Mutex<VecDeque<AudioEvent>>>);
+
+impl AudioCommandQueue {
+    pub fn push(&self, event: AudioEvent) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(event);
+    }
+
+    pub fn drain_into(&self, dst: &mut VecDeque<AudioEvent>) {
+        let mut queue = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        dst.append(&mut queue);
+    }
+}
+
 /// Abstract audio output backend (hardware device, in-memory test mixer, or silent null device).
 pub trait AudioBackend {
     fn description(&self) -> String;
@@ -157,6 +176,7 @@ pub trait AudioBackend {
         clip: &AudioClip,
         gain: f32,
         pan: f32,
+        spatial: bool,
         paused: bool,
     ) -> Result<()>;
     fn set_voice_gain(&mut self, id: VoiceId, gain: f32);
@@ -165,6 +185,8 @@ pub trait AudioBackend {
     fn stop_voice(&mut self, id: VoiceId);
     fn stop_all(&mut self);
     fn is_voice_active(&self, id: VoiceId) -> bool;
+    /// Prune finished voice handles from backend storage to prevent unbounded map growth.
+    fn retire_finished(&mut self) {}
     fn poll_interrupted(&mut self) -> bool {
         false
     }
@@ -309,6 +331,7 @@ impl AudioBackend for RodioBackend {
         clip: &AudioClip,
         gain: f32,
         pan: f32,
+        spatial: bool,
         paused: bool,
     ) -> Result<()> {
         let voice = spawn_rodio_voice(
@@ -316,7 +339,7 @@ impl AudioBackend for RodioBackend {
             clip,
             gain,
             pan,
-            pan.abs() > 1e-4,
+            spatial || pan.abs() > 1e-4,
             paused,
         );
         self.voices.insert(id, voice);
@@ -358,6 +381,10 @@ impl AudioBackend for RodioBackend {
 
     fn is_voice_active(&self, id: VoiceId) -> bool {
         self.voices.get(&id).is_some_and(|v| !v.sink.empty())
+    }
+
+    fn retire_finished(&mut self) {
+        self.voices.retain(|_, v| !v.sink.empty());
     }
 
     fn poll_interrupted(&mut self) -> bool {
@@ -397,6 +424,7 @@ impl AudioBackend for MemoryAudioBackend {
         clip: &AudioClip,
         gain: f32,
         pan: f32,
+        spatial: bool,
         paused: bool,
     ) -> Result<()> {
         let voice = spawn_rodio_voice(
@@ -404,7 +432,7 @@ impl AudioBackend for MemoryAudioBackend {
             clip,
             gain,
             pan,
-            self.spatial_stereo && pan.abs() > 1e-4,
+            self.spatial_stereo && (spatial || pan.abs() > 1e-4),
             paused,
         );
         self.voices.insert(id, voice);
@@ -447,6 +475,10 @@ impl AudioBackend for MemoryAudioBackend {
     fn is_voice_active(&self, id: VoiceId) -> bool {
         self.voices.get(&id).is_some_and(|v| !v.sink.empty())
     }
+
+    fn retire_finished(&mut self) {
+        self.voices.retain(|_, v| !v.sink.empty());
+    }
 }
 
 struct NullVoice {
@@ -482,6 +514,7 @@ impl AudioBackend for NullAudioBackend {
         clip: &AudioClip,
         gain: f32,
         pan: f32,
+        _spatial: bool,
         paused: bool,
     ) -> Result<()> {
         let remaining = clip
@@ -535,6 +568,10 @@ impl AudioBackend for NullAudioBackend {
     fn is_voice_active(&self, id: VoiceId) -> bool {
         self.voices.get(&id).is_some_and(NullVoice::is_active)
     }
+
+    fn retire_finished(&mut self) {
+        self.voices.retain(|_, v| v.is_active());
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -554,6 +591,7 @@ pub struct Audio {
     bus_volumes: BTreeMap<MixBus, f32>,
     listener: AudioListener,
     events: VecDeque<AudioEvent>,
+    shared_queue: AudioCommandQueue,
     paused: bool,
     scene_cues: bool,
     last_error: Option<String>,
@@ -609,6 +647,7 @@ impl Audio {
             bus_volumes,
             listener: AudioListener::default(),
             events: VecDeque::new(),
+            shared_queue: AudioCommandQueue::default(),
             paused: false,
             scene_cues: false,
             last_error: None,
@@ -643,6 +682,11 @@ impl Audio {
         Ok(())
     }
 
+    /// Obtain a cloneable `Send + Sync` command queue for simulation worker threads.
+    pub fn command_queue(&self) -> AudioCommandQueue {
+        self.shared_queue.clone()
+    }
+
     /// Enqueue an asynchronous audio event to be processed during [`Audio::update`].
     pub fn enqueue_event(&mut self, event: AudioEvent) {
         self.events.push_back(event);
@@ -662,6 +706,9 @@ impl Audio {
     }
 
     fn refresh_voice_mix(&mut self) {
+        if self.voices.is_empty() {
+            return;
+        }
         let updates: Vec<(VoiceId, f32, f32)> = self
             .voices
             .iter()
@@ -707,7 +754,8 @@ impl Audio {
             self.stop_all();
             self.backend = None;
             self.last_error = Some("audio output interrupted, try audio play again".into());
-        } else if let Some(backend) = self.backend.as_deref() {
+        } else if let Some(backend) = self.backend.as_deref_mut() {
+            backend.retire_finished();
             self.voices.retain(|&id, _| backend.is_voice_active(id));
         }
     }
@@ -715,22 +763,24 @@ impl Audio {
     /// Retire finished voices, recover from interrupted devices, and flush queued audio events.
     pub fn update(&mut self) {
         self.retire_finished();
-        let pending: Vec<AudioEvent> = self.events.drain(..).collect();
-        for event in pending {
-            match event {
+        self.shared_queue.drain_into(&mut self.events);
+        while let Some(event) = self.events.pop_front() {
+            let outcome = match event {
                 AudioEvent::Play { clip, bus, gain } => {
-                    let _ = self.play_internal(&clip, bus, gain, None);
+                    self.play_internal(&clip, bus, gain, None).map(|_| ())
                 }
                 AudioEvent::PlaySpatial { clip, emitter } => {
-                    let _ = self.play_spatial(&clip, emitter);
+                    self.play_spatial(&clip, emitter).map(|_| ())
                 }
-                AudioEvent::Stop(id) => {
-                    let _ = self.stop(id);
+                AudioEvent::Stop(id) => self.stop(id),
+                AudioEvent::StopAll => {
+                    self.stop_all();
+                    Ok(())
                 }
-                AudioEvent::StopAll => self.stop_all(),
-                AudioEvent::SetBusVolume { bus, volume } => {
-                    let _ = self.set_bus_volume(bus, volume);
-                }
+                AudioEvent::SetBusVolume { bus, volume } => self.set_bus_volume(bus, volume),
+            };
+            if let Err(err) = outcome {
+                self.last_error = Some(format!("{err:#}"));
             }
         }
     }
@@ -781,8 +831,9 @@ impl Audio {
         state.last_gain = gain;
         state.last_pan = pan;
         let paused = self.paused;
+        let spatial = emitter.is_some();
         self.ensure_backend()
-            .play_voice(id, clip, gain, pan, paused)?;
+            .play_voice(id, clip, gain, pan, spatial, paused)?;
         self.voices.insert(id, state);
         Ok(id)
     }

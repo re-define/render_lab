@@ -79,6 +79,7 @@ pub fn register_bound(
         owners.sort_unstable();
         let shape_version = [
             w.binding_version(COLLIDER),
+            w.binding_version(crate::physics::CAPSULE),
             w.binding_version(crate::physics::HEIGHTFIELD),
         ];
         Ok((
@@ -87,6 +88,7 @@ pub fn register_bound(
                 Ok(world.entities.component_owners(actor_component) == owners
                     && [
                         world.binding_version(COLLIDER),
+                        world.binding_version(crate::physics::CAPSULE),
                         world.binding_version(crate::physics::HEIGHTFIELD),
                     ] == shape_version)
             }),
@@ -97,7 +99,7 @@ pub fn register_bound(
 struct CachedDynamic {
     hierarchy_source: Arc<()>,
     hierarchy_revision: u64,
-    collider_version: [u64; 2],
+    collider_version: [u64; 3],
     actor_owners: Vec<Id>,
     binding: Arc<CollisionBinding>,
 }
@@ -114,6 +116,7 @@ impl DynamicPublisher {
         let src = w.entities.hierarchy_source();
         let col_ver = [
             w.binding_version(COLLIDER),
+            w.binding_version(crate::physics::CAPSULE),
             w.binding_version(crate::physics::HEIGHTFIELD),
         ];
         let actors = w.entities.component_owners(self.spec.actor_component);
@@ -160,6 +163,7 @@ impl SimulationSystem for DynamicPublisher {
 
     fn transform_targets(&self, bindings: &TransformBindings<'_>) -> Result<TransformTargets> {
         let _ = bindings.component_owners(COLLIDER)?;
+        let _ = bindings.component_owners(crate::physics::CAPSULE)?;
         let _ = bindings.component_owners(crate::physics::HEIGHTFIELD)?;
         let _ = bindings.component_owners(self.spec.actor_component)?;
         let binding = self.resolve_binding(bindings.world_with_hierarchy()?)?;

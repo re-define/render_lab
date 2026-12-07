@@ -10,6 +10,7 @@ use std::{
 mod changes;
 mod entity_rows;
 pub mod hooks;
+pub mod id;
 pub mod keys;
 pub(crate) use changes::{Cursor as ChangeCursor, PublishedPose, Write as EntityWrite};
 pub use changes::{Entities, LocalPose, PoseLayout};
@@ -330,6 +331,54 @@ entity_fields! {
     #[serde(skip_serializing_if = "Option::is_none")]
     plant: Option<Arc<PlantGeometry>>,
 }
+impl Entity {
+    /// Remap all internal entity and asset ID references on this entity using `map`,
+    /// then invoke registered default prefab/reference hooks (e.g. animation playback bindings).
+    pub fn remap_ids(&mut self, map: &dyn Fn(Id) -> Id) -> Result<()> {
+        self.parent = self.parent.map(map);
+        self.skin_binding = self.skin_binding.map(map);
+        if let Some(g) = &mut self.geometry_assets {
+            let g = Arc::make_mut(g);
+            g.source_mesh = map(g.source_mesh);
+            g.shadow_mesh = g.shadow_mesh.map(map);
+        }
+        if let Some(i) = &mut self.material_instance {
+            i.definition = map(i.definition);
+            i.parameters.texture = i.parameters.texture.map(map);
+            i.parameters.emissive = i.parameters.emissive.map(map);
+            i.parameters.normal = i.parameters.normal.map(map);
+            if let Some(p) = &mut i.parameters.pbr_map {
+                p.remap(map);
+            }
+        }
+        if let Some(m) = &mut self.material {
+            m.texture = m.texture.map(map);
+            m.surface.normal = m.surface.normal.map(map);
+            m.surface.emissive = m.surface.emissive.map(map);
+            if let Some(p) = &mut m.pbr_map {
+                p.remap(map);
+            }
+            m.gi_hit.remap_textures(map);
+        }
+        if let Some(s) = &mut self.skin {
+            for j in &mut s.joints {
+                *j = map(*j);
+            }
+        }
+        if let Some(tracks) = &mut self.animation {
+            for t in Arc::make_mut(tracks) {
+                t.target = map(t.target);
+            }
+        }
+        if let Some(i) = &mut self.instance {
+            i.mesh = map(i.mesh);
+            i.material = i.material.map(map);
+            i.geometry_assets = i.geometry_assets.map(map);
+        }
+        crate::scene::hooks::run_default_prefab_references(self, map)
+    }
+}
+
 impl Instance {
     pub fn new(mesh: Id, material: Option<Id>) -> Self {
         Self {

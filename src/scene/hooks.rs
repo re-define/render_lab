@@ -115,6 +115,11 @@ pub(super) fn run_default_motion_policy_hooks(
     Ok(())
 }
 
+pub(super) fn has_default_rebase_hooks() -> bool {
+    !DEFAULT_REGION_REBASE_HOOKS.read().unwrap().is_empty()
+        || !DEFAULT_WORLD_REBASE_HOOKS.read().unwrap().is_empty()
+}
+
 pub(super) fn run_default_region_rebase(world: &mut World, id: Id, shift: Vec3) -> Result<()> {
     let hooks = DEFAULT_REGION_REBASE_HOOKS.read().unwrap().clone();
     for hook in hooks {

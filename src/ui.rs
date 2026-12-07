@@ -97,7 +97,7 @@ struct Studio {
     motion_anchor: Option<(render_lab::scene::Id, glam::Vec3)>,
     keyboard_motion: bool,
     benchmark: Option<benchmark::Benchmark>,
-    viewport: Rc<viewport::Viewport>,
+    viewport: Rc<dyn viewport::ViewportSurface>,
     counters: render_lab::rhi::FrameCounters,
     passes: Vec<PassReport>,
     resources: Vec<ResourceReport>,
@@ -350,9 +350,7 @@ impl Studio {
             }
         };
         if let Some(extent) = extent
-            && let Err(e) = self
-                .engine
-                .tick(if self.console.ui.paused { 0. } else { dt }, extent)
+            && let Err(e) = self.engine.tick(step, extent)
         {
             if automatic {
                 eprintln!("Viewport tour tick failed: {e:#}");
@@ -512,8 +510,8 @@ impl Render for Studio {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.message = this
                                 .console
-                                .execute(&mut this.engine, &this.passes, &command)
-                                .unwrap_or_else(|e| e.to_string());
+                                .execute_async(&mut this.engine, &this.passes, &command)
+                                .unwrap_or_else(|e| format!("{e:#}"));
                             cx.notify();
                         })),
                 );
@@ -630,7 +628,7 @@ impl Render for Studio {
                 ),
             );
 
-        let viewport = self.viewport.element(
+        let viewport = self.viewport.clone().element(
             self.command.is_none().then_some(&self.navigation),
             self.console.ui.show_hud,
         );
@@ -807,8 +805,7 @@ pub fn run(
                             }
                         })
                         .detach();
-                        let viewport =
-                            viewport::Viewport::new(window).expect("create Vulkan viewport");
+                        let viewport = viewport::create(window).expect("create Vulkan viewport");
                         let closing = viewport.clone();
                         window.on_window_should_close(cx, move |_, _| {
                             ViewportSurface::detach_overlay(closing.as_ref());

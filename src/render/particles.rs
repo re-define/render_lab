@@ -27,7 +27,7 @@ pub use settings::{
 use crate::{
     rdg::{Access, Dispatch, Op, PassPhase, Shader},
     render::{
-        FrameGraph, SceneLayers, Snapshot, ViewId,
+        FrameGraph, SceneLayers, Snapshot,
         pipeline::modules::{
             AlgorithmMeta, DepthSlot, HdrColorSlot, ParticleAlgorithm, ParticleStatsSlot,
             RenderAlgorithm, RenderModuleKind,
@@ -83,12 +83,25 @@ struct GpuFrameParams {
     flags: [u32; 4],
 }
 
+#[derive(Clone)]
+struct CachedStep {
+    frame_index: u64,
+    elapsed_time: f32,
+    dt: f32,
+    rebase_shift: Vec3,
+    needs_reset: bool,
+    gpu_emitters: Vec<GpuEmitterDesc>,
+    total_spawn: u32,
+}
+
 #[derive(Default)]
 struct SimulationClock {
     frame_index: u64,
     elapsed_time: f32,
     last_capacity: u32,
     last_region_origin: Option<[i64; 2]>,
+    last_world_time: Option<f64>,
+    last_step: Option<CachedStep>,
     spawn_carry: HashMap<Id, f32>,
     last_burst_rev: HashMap<Id, u64>,
     last_reset_rev: HashMap<Id, u64>,
@@ -96,12 +109,12 @@ struct SimulationClock {
 
 /// Default GPU compute particle algorithm implementing [`ParticleAlgorithm`].
 ///
-/// Simulation state is strictly partitioned per `(world_epoch, ViewId)` so
-/// primary/secondary viewports and distinct worlds never collide or corrupt
-/// ping-pong history buffers.
+/// Simulation state is shared per `world_epoch` (with power-of-two capacity bucketing so adding
+/// or removing emitters does not wipe existing live particles) and idempotent across duplicate
+/// builds or secondary views rendered at the same `world_time`.
 #[derive(Default)]
 pub struct GpuComputeParticleAlgorithm {
-    views: Mutex<HashMap<(u64, ViewId), SimulationClock>>,
+    worlds: Mutex<HashMap<u64, SimulationClock>>,
 }
 
 impl GpuComputeParticleAlgorithm {
@@ -152,155 +165,209 @@ impl ParticleAlgorithm for GpuComputeParticleAlgorithm {
             return Ok(());
         }
 
-        let capacity: u32 = extracted
+        let raw_capacity: u32 = extracted
             .emitters
             .iter()
             .map(|e| e.config.max_particles)
             .sum::<u32>()
             .clamp(MIN_PARTICLE_CAPACITY, MAX_PARTICLE_CAPACITY);
+        let capacity = raw_capacity
+            .checked_next_power_of_two()
+            .unwrap_or(MAX_PARTICLE_CAPACITY)
+            .clamp(MIN_PARTICLE_CAPACITY, MAX_PARTICLE_CAPACITY);
 
-        let view_key = (s.world_epoch, s.view_id);
-        let mut views = self.views.lock().unwrap();
+        let mut worlds = self.worlds.lock().unwrap_or_else(|e| e.into_inner());
         // Drop stale epochs when the world changes to bound memory.
-        if views.len() > 8 {
-            views.retain(|&(epoch, _), _| epoch == s.world_epoch);
+        if worlds.len() > 8 {
+            worlds.retain(|&epoch, _| epoch == s.world_epoch);
         }
-        let clock = views.entry(view_key).or_default();
-        let mut needs_reset = clock.last_capacity != capacity;
-        if needs_reset {
-            clock.last_capacity = capacity;
-            clock.spawn_carry.clear();
-        }
-
-        let dt = extracted
-            .emitters
-            .iter()
-            .map(|e| e.config.fixed_dt)
-            .find(|&v| v > 0.0 && v.is_finite())
-            .unwrap_or(s.delta_time)
-            .clamp(0.0, 0.1);
-
-        let rebase_shift = match clock.last_region_origin {
-            Some(prev) if prev != s.region_origin => {
-                crate::scene::regions::cell_offset(prev, s.region_origin)
+        let clock = worlds.entry(s.world_epoch).or_default();
+        // Secondary views at the same `world_time` render the shared world particle state
+        // read-only without advancing simulation or consuming spawn carry a second time.
+        let same_timestamp = s.world_time > 0.0 && clock.last_world_time == Some(s.world_time);
+        let simulate_this_pass = s.view_id.is_primary() || clock.last_step.is_none();
+        let step = if same_timestamp
+            && let Some(cached) = &clock.last_step
+            && clock.last_capacity == capacity
+        {
+            cached.clone()
+        } else if !simulate_this_pass
+            && let Some(cached) = &clock.last_step
+            && clock.last_capacity == capacity
+        {
+            cached.clone()
+        } else {
+            let mut needs_reset = clock.last_capacity != capacity;
+            if needs_reset {
+                clock.last_capacity = capacity;
+                clock.spawn_carry.clear();
             }
-            _ => Vec3::ZERO,
+
+            let dt = extracted
+                .emitters
+                .iter()
+                .map(|e| e.config.fixed_dt)
+                .find(|&v| v > 0.0 && v.is_finite())
+                .unwrap_or(s.delta_time)
+                .clamp(0.0, 0.1);
+
+            let rebase_shift = match clock.last_region_origin {
+                Some(prev) if prev != s.region_origin => {
+                    crate::scene::regions::cell_offset(prev, s.region_origin)
+                }
+                _ => Vec3::ZERO,
+            };
+            clock.last_region_origin = Some(s.region_origin);
+
+            let frame_index = clock.frame_index;
+            clock.frame_index = clock.frame_index.wrapping_add(1);
+            clock.elapsed_time += dt;
+            let elapsed_time = clock.elapsed_time;
+
+            // Prune removed emitter tracking entries without resetting surviving emitters.
+            clock
+                .spawn_carry
+                .retain(|id, _| extracted.emitters.iter().any(|e| e.id == *id));
+            clock
+                .last_burst_rev
+                .retain(|id, _| extracted.emitters.iter().any(|e| e.id == *id));
+            clock
+                .last_reset_rev
+                .retain(|id, _| extracted.emitters.iter().any(|e| e.id == *id));
+
+            let mut gpu_emitters = Vec::with_capacity(extracted.emitters.len());
+            let mut total_spawn: u32 = 0;
+
+            for em in &extracted.emitters {
+                let prev_reset = clock.last_reset_rev.insert(em.id, em.config.reset_revision);
+                if prev_reset.is_some_and(|r| r != em.config.reset_revision) {
+                    needs_reset = true;
+                    clock.spawn_carry.insert(em.id, 0.0);
+                }
+
+                let carry = clock.spawn_carry.entry(em.id).or_insert(0.0);
+                *carry += em.config.emit_rate * dt;
+                let rate_spawn = carry.floor() as u32;
+                *carry -= rate_spawn as f32;
+
+                let mut burst_spawn = 0u32;
+                let prev_burst = clock.last_burst_rev.get(&em.id).copied();
+                if em.config.burst > 0
+                    && (prev_burst.is_none() || prev_burst != Some(em.config.burst_revision))
+                {
+                    burst_spawn = em.config.burst;
+                    clock.last_burst_rev.insert(em.id, em.config.burst_revision);
+                }
+
+                let spawn_count = rate_spawn
+                    .saturating_add(burst_spawn)
+                    .min(capacity.saturating_sub(total_spawn));
+
+                let (shape_kind, shape_params): (u32, [f32; 3]) = match em.config.shape {
+                    EmitterShape::Point => (0, [0.0; 3]),
+                    EmitterShape::Sphere { radius } => (1, [radius.max(0.0), 0.0, 0.0]),
+                    EmitterShape::Box { half_extents } => (
+                        2,
+                        [
+                            half_extents[0].max(0.0),
+                            half_extents[1].max(0.0),
+                            half_extents[2].max(0.0),
+                        ],
+                    ),
+                    EmitterShape::Cone { radius, angle_deg } => {
+                        (3, [radius.max(0.0), angle_deg.to_radians().max(0.0), 0.0])
+                    }
+                };
+                let mut flags = 0u32;
+                if em.config.blend == ParticleBlend::Alpha {
+                    flags |= FLAG_ALPHA_BLEND;
+                }
+                if em.config.depth_collision {
+                    flags |= FLAG_DEPTH_COLLIDE;
+                }
+                let seed = ((em.id as u32) ^ ((em.id >> 32) as u32)).wrapping_mul(0x9E37_79B9);
+
+                gpu_emitters.push(GpuEmitterDesc {
+                    origin_shape: [
+                        em.world_origin.x,
+                        em.world_origin.y,
+                        em.world_origin.z,
+                        f32::from_bits(shape_kind),
+                    ],
+                    shape_params: [
+                        shape_params[0],
+                        shape_params[1],
+                        shape_params[2],
+                        em.config.spread,
+                    ],
+                    direction_speed: [
+                        em.world_direction.x,
+                        em.world_direction.y,
+                        em.world_direction.z,
+                        em.config.speed[0],
+                    ],
+                    speed_life: [
+                        em.config.speed[1],
+                        em.config.lifetime[0],
+                        em.config.lifetime[1],
+                        em.config.drag,
+                    ],
+                    gravity_turb: [
+                        em.config.gravity[0],
+                        em.config.gravity[1],
+                        em.config.gravity[2],
+                        em.config.turbulence_strength,
+                    ],
+                    turb_wind_size: [
+                        em.config.turbulence_frequency,
+                        em.config.wind_scale,
+                        em.config.size_start,
+                        em.config.size_end,
+                    ],
+                    color_start: em.config.color_start,
+                    color_end: em.config.color_end,
+                    render_params: [
+                        em.config.velocity_stretch,
+                        em.config.soft_depth_fade,
+                        em.config.bounce,
+                        f32::from_bits(flags),
+                    ],
+                    spawn_counts: [total_spawn, spawn_count, seed, 0],
+                });
+                total_spawn = total_spawn.saturating_add(spawn_count);
+            }
+
+            let step = CachedStep {
+                frame_index,
+                elapsed_time,
+                dt,
+                rebase_shift,
+                needs_reset,
+                gpu_emitters,
+                total_spawn,
+            };
+            clock.last_world_time = (s.world_time > 0.0).then_some(s.world_time);
+            clock.last_step = Some(step.clone());
+            step
         };
-        clock.last_region_origin = Some(s.region_origin);
+        drop(worlds);
 
-        let frame_index = clock.frame_index;
-        clock.frame_index = clock.frame_index.wrapping_add(1);
-        clock.elapsed_time += dt;
-        let elapsed_time = clock.elapsed_time;
+        let CachedStep {
+            frame_index,
+            elapsed_time,
+            dt,
+            rebase_shift,
+            needs_reset,
+            gpu_emitters,
+            total_spawn,
+        } = step;
+        let run_simulation = s.view_id.is_primary() || !same_timestamp;
 
-        // Build per-emitter GPU descriptors and exact spawn slices for this frame.
-        let mut gpu_emitters = Vec::with_capacity(extracted.emitters.len());
-        let mut total_spawn: u32 = 0;
+        // Key particle history strictly by (world_epoch, capacity) so adding/removing individual
+        // emitters within the capacity bucket preserves all other live particles.
         let mut history_hasher = DefaultHasher::new();
         s.world_epoch.hash(&mut history_hasher);
-        s.view_id.hash(&mut history_hasher);
         capacity.hash(&mut history_hasher);
-
-        for em in &extracted.emitters {
-            em.id.hash(&mut history_hasher);
-            let prev_reset = clock.last_reset_rev.insert(em.id, em.config.reset_revision);
-            if prev_reset.is_some_and(|r| r != em.config.reset_revision) {
-                needs_reset = true;
-                clock.spawn_carry.insert(em.id, 0.0);
-            }
-
-            let carry = clock.spawn_carry.entry(em.id).or_insert(0.0);
-            *carry += em.config.emit_rate * dt;
-            let rate_spawn = carry.floor() as u32;
-            *carry -= rate_spawn as f32;
-
-            let mut burst_spawn = 0u32;
-            let prev_burst = clock.last_burst_rev.get(&em.id).copied();
-            if em.config.burst > 0
-                && (prev_burst.is_none() || prev_burst != Some(em.config.burst_revision))
-            {
-                burst_spawn = em.config.burst;
-                clock.last_burst_rev.insert(em.id, em.config.burst_revision);
-            }
-
-            let spawn_count = rate_spawn
-                .saturating_add(burst_spawn)
-                .min(capacity.saturating_sub(total_spawn));
-
-            let (shape_kind, shape_params): (u32, [f32; 3]) = match em.config.shape {
-                EmitterShape::Point => (0, [0.0; 3]),
-                EmitterShape::Sphere { radius } => (1, [radius.max(0.0), 0.0, 0.0]),
-                EmitterShape::Box { half_extents } => (
-                    2,
-                    [
-                        half_extents[0].max(0.0),
-                        half_extents[1].max(0.0),
-                        half_extents[2].max(0.0),
-                    ],
-                ),
-                EmitterShape::Cone { radius, angle_deg } => {
-                    (3, [radius.max(0.0), angle_deg.to_radians().max(0.0), 0.0])
-                }
-            };
-            let mut flags = 0u32;
-            if em.config.blend == ParticleBlend::Alpha {
-                flags |= FLAG_ALPHA_BLEND;
-            }
-            if em.config.depth_collision {
-                flags |= FLAG_DEPTH_COLLIDE;
-            }
-            let seed = ((em.id as u32) ^ ((em.id >> 32) as u32)).wrapping_mul(0x9E37_79B9);
-
-            gpu_emitters.push(GpuEmitterDesc {
-                origin_shape: [
-                    em.world_origin.x,
-                    em.world_origin.y,
-                    em.world_origin.z,
-                    f32::from_bits(shape_kind),
-                ],
-                shape_params: [
-                    shape_params[0],
-                    shape_params[1],
-                    shape_params[2],
-                    em.config.spread,
-                ],
-                direction_speed: [
-                    em.world_direction.x,
-                    em.world_direction.y,
-                    em.world_direction.z,
-                    em.config.speed[0],
-                ],
-                speed_life: [
-                    em.config.speed[1],
-                    em.config.lifetime[0],
-                    em.config.lifetime[1],
-                    em.config.drag,
-                ],
-                gravity_turb: [
-                    em.config.gravity[0],
-                    em.config.gravity[1],
-                    em.config.gravity[2],
-                    em.config.turbulence_strength,
-                ],
-                turb_wind_size: [
-                    em.config.turbulence_frequency,
-                    em.config.wind_scale,
-                    em.config.size_start,
-                    em.config.size_end,
-                ],
-                color_start: em.config.color_start,
-                color_end: em.config.color_end,
-                render_params: [
-                    em.config.velocity_stretch,
-                    em.config.soft_depth_fade,
-                    em.config.bounce,
-                    f32::from_bits(flags),
-                ],
-                spawn_counts: [total_spawn, spawn_count, seed, 0],
-            });
-            total_spawn = total_spawn.saturating_add(spawn_count);
-        }
-        drop(views);
 
         let depth = g
             .blackboard
@@ -387,48 +454,50 @@ impl ParticleAlgorithm for GpuComputeParticleAlgorithm {
             tile_total * (MAX_PER_TILE as usize) * 4,
         );
 
-        // Pass 1: Simulate existing particles + depth collision + compact survivors.
+        // Pass 1 & 2: Simulate existing particles + emit newly spawned particles (primary view only
+        // when secondary views render the same world timestamp).
         let sim_groups = [capacity.div_ceil(64), 1, 1];
-        g.pass_in(
-            PassPhase::Shade,
-            "GPU particles: simulate",
-            Op::Compute {
-                program: Dispatch {
-                    shader: Shader::Compute(spirv!("particle_simulate.comp")),
-                    bindings: vec![
-                        (params_buf, R),
-                        (emitters_buf, R),
-                        (history_state, R),
-                        (particles_src, R),
-                        (depth, S),
-                        (particles_dst, W),
-                        (counters_buf, RW),
-                    ],
-                    push: Vec::new(),
-                },
-                groups: sim_groups,
-            },
-        );
-
-        // Pass 2: Emit newly spawned particles on GPU.
-        if total_spawn > 0 {
+        if run_simulation {
             g.pass_in(
                 PassPhase::Shade,
-                "GPU particles: emit",
+                "GPU particles: simulate",
                 Op::Compute {
                     program: Dispatch {
-                        shader: Shader::Compute(spirv!("particle_emit.comp")),
+                        shader: Shader::Compute(spirv!("particle_simulate.comp")),
                         bindings: vec![
                             (params_buf, R),
                             (emitters_buf, R),
-                            (particles_dst, RW),
+                            (history_state, R),
+                            (particles_src, R),
+                            (depth, S),
+                            (particles_dst, W),
                             (counters_buf, RW),
                         ],
                         push: Vec::new(),
                     },
-                    groups: [total_spawn.div_ceil(64), 1, 1],
+                    groups: sim_groups,
                 },
             );
+
+            if total_spawn > 0 {
+                g.pass_in(
+                    PassPhase::Shade,
+                    "GPU particles: emit",
+                    Op::Compute {
+                        program: Dispatch {
+                            shader: Shader::Compute(spirv!("particle_emit.comp")),
+                            bindings: vec![
+                                (params_buf, R),
+                                (emitters_buf, R),
+                                (particles_dst, RW),
+                                (counters_buf, RW),
+                            ],
+                            push: Vec::new(),
+                        },
+                        groups: [total_spawn.div_ceil(64), 1, 1],
+                    },
+                );
+            }
         }
 
         // Pass 3: Publish active particle count + project & bin into 16x16 screen tiles.

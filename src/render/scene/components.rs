@@ -96,6 +96,28 @@ pub(in crate::render) struct ComponentOutputs {
     derived: BTreeMap<&'static str, SnapshotValue>,
 }
 
+impl ComponentOutputs {
+    pub(super) fn rebased(&self, shift: glam::Vec3) -> Self {
+        let mut next = self.clone();
+        if shift == glam::Vec3::ZERO {
+            return next;
+        }
+        if let Some(val) = next
+            .derived
+            .get_mut(crate::render::particles::PARTICLE_EMITTER)
+            && let Some(particles) =
+                val.downcast_ref::<crate::render::particles::ExtractedParticles>()
+        {
+            let mut shifted = particles.clone();
+            for em in &mut shifted.emitters {
+                em.world_origin -= shift;
+            }
+            *val = Arc::new(shifted);
+        }
+        next
+    }
+}
+
 impl RenderScene {
     pub fn setting(&self, key: &str) -> Option<&Value> {
         self.components.settings.get(key)

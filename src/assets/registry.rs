@@ -5,18 +5,10 @@ use crate::scene::{
 };
 use std::{collections::BTreeMap, sync::Arc};
 
-/// High 8-bit ID namespaces for pooled `WorldAssets` handles (generations occupy bits 32..56).
-pub const ASSET_TEXTURE_BASE: u64 = 0x8000_0000_0000_0000;
-pub const ASSET_MATERIAL_BASE: u64 = 0x8100_0000_0000_0000;
-pub const ASSET_SKIN_BASE: u64 = 0x8200_0000_0000_0000;
-pub const ASSET_ANIMATION_BASE: u64 = 0x8300_0000_0000_0000;
-/// High 4-bit ID namespace for pooled `WorldAssets::meshes` handles.
-pub const ASSET_MESH_BASE: u64 = 0xb000_0000_0000_0000;
-/// High 4-bit ID namespace for pooled `WorldAssets::clusters` handles.
-/// Distinct from `VISUAL_BASE` (`0xa...`), `ASSET_MESH_BASE` (`0xb...`), and prefab `MEMBER_BASE` (`0xc...`/`0xd...`).
-pub const ASSET_CLUSTER_BASE: u64 = 0xe000_0000_0000_0000;
-pub const ASSET_NAMESPACE_MASK: u64 = 0xf000_0000_0000_0000;
-pub const ASSET_SUBNAMESPACE_MASK: u64 = 0xff00_0000_0000_0000;
+pub use crate::scene::id::{
+    ASSET_ANIMATION_BASE, ASSET_CLUSTER_BASE, ASSET_MATERIAL_BASE, ASSET_MESH_BASE,
+    ASSET_NAMESPACE_MASK, ASSET_SKIN_BASE, ASSET_SUBNAMESPACE_MASK, ASSET_TEXTURE_BASE,
+};
 const GENERATION_MASK: u64 = 0x00ff_ffff;
 
 pub struct AssetHandle<T> {

@@ -18,6 +18,7 @@ impl Trace {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)?;
         Ok(Self {
             file: tempfile::NamedTempFile::new_in(parent)?,
             path: path.to_owned(),

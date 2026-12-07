@@ -391,6 +391,8 @@ impl RenderScene {
         let mut next = self.clone();
         next.instances = instances;
         next.models = crate::rdg::rows::Rows::new(&model_records);
+        next.lights = Arc::new(self.lights.rebased(shift));
+        next.components = Arc::new(self.components.rebased(shift));
         Arc::new(next)
     }
 }

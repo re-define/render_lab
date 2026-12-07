@@ -7,6 +7,7 @@ use std::{collections::BTreeSet, sync::Arc};
 pub(crate) struct History(Option<Samples>);
 
 struct Samples {
+    binding: Arc<CollisionBinding>,
     boxes: Arc<Vec<Placement>>,
     nodes: Arc<Vec<Mat4>>,
     remap: Option<Remap>,
@@ -76,6 +77,7 @@ impl Remap {
 impl History {
     pub(crate) fn new(last: Option<&CollisionWorld>, binding: &Arc<CollisionBinding>) -> Self {
         Self(last.map(|q| Samples {
+            binding: q.binding.clone(),
             boxes: q.boxes.clone(),
             nodes: q.transforms.clone(),
             remap: (!Arc::ptr_eq(&q.binding, binding)).then(|| Remap::between(&q.binding, binding)),
@@ -105,13 +107,25 @@ impl History {
         let shift4 = shift.extend(0.);
         Self(self.0.as_ref().map(|samples| {
             Samples {
+                binding: samples.binding.clone(),
                 boxes: Arc::new(
                     samples
                         .boxes
                         .iter()
-                        .map(|p| {
+                        .enumerate()
+                        .map(|(i, p)| {
                             let mut p = *p;
                             p.world.w_axis -= shift4;
+                            let node = samples.binding.boxes[i].node;
+                            if samples.binding.nodes[node].1.is_none() {
+                                p.local.w_axis -= shift4;
+                                if let Some(face) = &mut p.local_face {
+                                    face.rebase(shift);
+                                }
+                                if let Some((_, pivot)) = &mut p.angular_drive {
+                                    *pivot -= shift;
+                                }
+                            }
                             p
                         })
                         .collect(),

@@ -336,6 +336,7 @@ pub fn register(schedule: &mut Schedule) -> Result<()> {
             reads: &[
                 LocalTransformsById,
                 Component(COLLIDER),
+                Component(CAPSULE),
                 Component(crate::physics::HEIGHTFIELD),
                 Component(LINEAR_BODY),
                 Component(MOTION_POLICY),

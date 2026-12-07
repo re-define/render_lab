@@ -479,6 +479,7 @@ pub fn register_queries(
             reads: &[
                 LocalTransformsById,
                 Component(COLLIDER),
+                Component(crate::physics::CAPSULE),
                 Component(HEIGHTFIELD),
                 Component(MOTION_POLICY),
                 Component(TURNTABLE),

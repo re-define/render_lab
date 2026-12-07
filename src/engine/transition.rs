@@ -344,6 +344,7 @@ pub(crate) struct PreparedScene {
     pub world: World,
     pub residency: Option<Residency>,
     pub config: ConfiguredWorld,
+    pub pager: Option<SharedPagePool>,
 }
 
 struct SharedJob {
@@ -359,6 +360,7 @@ struct SharedJob {
 pub(crate) struct MapTransition {
     job: Option<Arc<SharedJob>>,
     worker: Option<JoinHandle<()>>,
+    retired_workers: Vec<JoinHandle<()>>,
     pub(crate) commit_when_ready: bool,
     inside_portals: BTreeSet<Id>,
     /// None for an explicit console or API request.
@@ -413,18 +415,38 @@ impl PortalEntrance {
 impl Drop for MapTransition {
     fn drop(&mut self) {
         self.cancel();
+        for worker in self.retired_workers.drain(..) {
+            let _ = worker.join();
+        }
     }
 }
 
 impl MapTransition {
+    fn reap_retired_workers(&mut self) {
+        let mut remaining = Vec::new();
+        for worker in self.retired_workers.drain(..) {
+            if worker.is_finished() {
+                let _ = worker.join();
+            } else {
+                remaining.push(worker);
+            }
+        }
+        self.retired_workers = remaining;
+    }
+
     pub fn cancel(&mut self) {
         self.reset_portal_request();
         if let Some(job) = self.job.take() {
             job.cancelled.store(true, Ordering::Release);
         }
         if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+            if worker.is_finished() {
+                let _ = worker.join();
+            } else {
+                self.retired_workers.push(worker);
+            }
         }
+        self.reap_retired_workers();
         self.commit_when_ready = false;
     }
 
@@ -529,7 +551,13 @@ fn prepare_background(
     }
     world.validate()?;
     loader.restore(&mut world)?;
+    if job.cancelled.load(Ordering::Acquire) {
+        bail!("cancelled");
+    }
     let mut config = loader.configure(&world, ctx)?;
+    if job.cancelled.load(Ordering::Acquire) {
+        bail!("cancelled");
+    }
     apply_spawn_placement(&mut world, &mut config, &job.dest)?;
     let mut residency = Residency::open_runtime(&mut world)?;
     if let Some(rt) = &mut residency {
@@ -573,6 +601,7 @@ fn prepare_background(
         world,
         residency,
         config,
+        pager: ctx.pager.clone(),
     })
 }
 
@@ -666,7 +695,7 @@ fn apply_carried_traveler(
 pub fn preload(engine: &mut Engine, target: &str, dest: TransitionDestination) -> Result<()> {
     engine.transition.reset_portal_request();
     let loader = engine.effective_world_loader();
-    let ctx = engine.transition_context();
+    let ctx = engine.staging_transition_context()?;
     engine.transition.begin_preload(loader, ctx, target, dest)
 }
 
@@ -685,6 +714,7 @@ pub fn begin_switch(
 }
 
 pub(crate) fn poll_and_commit(engine: &mut Engine) -> Result<bool> {
+    engine.transition.reap_retired_workers();
     if !engine.transition.commit_when_ready {
         return Ok(false);
     }
@@ -731,7 +761,11 @@ pub(crate) fn commit_prepared(engine: &mut Engine, prepared: PreparedScene) -> R
     enable_character_sensors_if_portals(&mut world)?;
     let loader = engine.effective_world_loader();
     loader.on_unload(engine);
-    engine.cluster_pager.lock().unwrap().reset();
+    if let Some(pager) = prepared.pager {
+        engine.cluster_pager = pager;
+    } else {
+        engine.cluster_pager.lock().unwrap().reset();
+    }
     engine.residency = prepared.residency;
     engine.world = Arc::new(world);
     engine.reset_for_new_world();

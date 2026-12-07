@@ -2,8 +2,8 @@
 use super::*;
 use std::{cell::Cell, sync::Weak};
 
-const MEMBER_BASE: u64 = 0xc000_0000_0000_0000;
-const MEMBER_MASK: u64 = 0xe000_0000_0000_0000;
+const MEMBER_BASE: u64 = crate::scene::id::PREFAB_MEMBER_BASE;
+const MEMBER_MASK: u64 = crate::scene::id::PREFAB_MEMBER_MASK;
 /// Resolve local placement IDs in a game component before any member becomes active.
 pub type PrefabReferences = fn(&mut Entity, &dyn Fn(Id) -> Id) -> Result<()>;
 /// Token for an authored internal reference. Slot zero denotes the placement root.
@@ -112,47 +112,7 @@ fn resolve(entity: &mut Entity, root: Id, count: usize, hooks: &[PrefabReference
             id
         })
     };
-    entity.parent = entity.parent.map(map);
-    entity.skin_binding = entity.skin_binding.map(map);
-    if let Some(g) = &mut entity.geometry_assets {
-        let g = Arc::make_mut(g);
-        g.source_mesh = map(g.source_mesh);
-        g.shadow_mesh = g.shadow_mesh.map(map);
-    }
-    if let Some(i) = &mut entity.material_instance {
-        i.definition = map(i.definition);
-        i.parameters.texture = i.parameters.texture.map(map);
-        i.parameters.emissive = i.parameters.emissive.map(map);
-        i.parameters.normal = i.parameters.normal.map(map);
-        if let Some(p) = &mut i.parameters.pbr_map {
-            p.remap(map);
-        }
-    }
-    if let Some(m) = &mut entity.material {
-        m.texture = m.texture.map(map);
-        m.surface.normal = m.surface.normal.map(map);
-        m.surface.emissive = m.surface.emissive.map(map);
-        if let Some(p) = &mut m.pbr_map {
-            p.remap(map);
-        }
-        m.gi_hit.remap_textures(map);
-    }
-    if let Some(s) = &mut entity.skin {
-        for j in &mut s.joints {
-            *j = map(*j);
-        }
-    }
-    if let Some(tracks) = &mut entity.animation {
-        for t in Arc::make_mut(tracks) {
-            t.target = map(t.target);
-        }
-    }
-    if let Some(i) = &mut entity.instance {
-        i.mesh = map(i.mesh);
-        i.material = i.material.map(map);
-        i.geometry_assets = i.geometry_assets.map(map);
-    }
-    crate::scene::hooks::run_default_prefab_references(entity, &map)?;
+    entity.remap_ids(&map)?;
     for hook in hooks {
         hook(entity, &map)?;
     }

@@ -6,7 +6,7 @@ use crate::assets::registry::{
 use crate::config::regions::Regions;
 use crate::scene::{Instance, Mesh};
 use std::sync::OnceLock;
-const VISUAL_BASE: Id = 0xa000_0000_0000_0000;
+const VISUAL_BASE: Id = crate::scene::id::VISUAL_BASE;
 
 /// Injectable loader decoding a cooked `.clod` cluster archive into a [`ClusterMesh`].
 /// Registered by `render::clusters::archive` so `scene` never imports `render`.

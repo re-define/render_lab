@@ -60,10 +60,29 @@ pub fn save_capture(path: impl AsRef<Path>, extent: [u32; 2], mut pixels: Vec<u8
     for pixel in pixels.chunks_exact_mut(4) {
         pixel.swap(0, 2);
     }
-    if let Some(parent) = path.as_ref().parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
+    let path = path.as_ref();
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let fmt = image::ImageFormat::from_path(path)?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(".render-lab-capture-")
+        .tempfile_in(parent)?;
+    {
+        let mut writer = std::io::BufWriter::new(temp.as_file_mut());
+        image::write_buffer_with_format(
+            &mut writer,
+            &pixels,
+            extent[0],
+            extent[1],
+            image::ColorType::Rgba8,
+            fmt,
+        )?;
+        writer.flush()?;
     }
-    image::save_buffer(path, &pixels, extent[0], extent[1], image::ColorType::Rgba8)?;
+    temp.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
 
@@ -248,7 +267,11 @@ impl Encoder {
     }
     pub fn finish(mut self) -> Result<()> {
         drop(self.pipe.take());
-        let status = self.child.lock().unwrap().wait()?;
+        let status = self
+            .child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .wait()?;
         let stderr = self
             .stderr
             .take()
@@ -272,7 +295,7 @@ impl Drop for Encoder {
     fn drop(&mut self) {
         if self.temp.is_some() {
             drop(self.pipe.take());
-            let mut child = self.child.lock().unwrap();
+            let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -404,12 +427,12 @@ impl LiveRecording {
     }
     pub fn abort(mut self) {
         let child = {
-            let mut state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.aborted = true;
             state.child.upgrade()
         };
         if let Some(child) = child {
-            let _ = child.lock().unwrap().kill();
+            let _ = child.lock().unwrap_or_else(|e| e.into_inner()).kill();
         }
         if self.worker.is_some() {
             let _ = self.join();
@@ -430,7 +453,7 @@ fn encode_live(
     let first = receiver.recv().context("no frames recorded")?;
     let mut encoder = Encoder::open(path, first.extent, fps)?;
     {
-        let mut state = state.lock().unwrap();
+        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
         if state.aborted {
             return Ok(());
         }
@@ -439,7 +462,7 @@ fn encode_live(
     fill_slots(first, receiver, slots, |s| {
         encoder.write_pixels(s.extent, &s.pixels)
     })?;
-    if state.lock().unwrap().aborted {
+    if state.lock().unwrap_or_else(|e| e.into_inner()).aborted {
         return Ok(());
     }
     encoder.finish()
@@ -473,13 +496,13 @@ impl Drop for LiveRecording {
         // signal cancellation and detach cleanup if the caller did not finish() explicitly.
         if self.worker.is_some() {
             let child = {
-                let mut state = self.state.lock().unwrap();
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 state.aborted = true;
                 state.child.upgrade()
             };
             drop(self.sender.take());
             if let Some(child) = child {
-                let _ = child.lock().unwrap().kill();
+                let _ = child.lock().unwrap_or_else(|e| e.into_inner()).kill();
             }
             let _ = self.worker.take();
         }

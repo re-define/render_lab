@@ -826,36 +826,66 @@ impl<'a> SurfaceGeometry<'a> {
         model: Mat4,
         edges: &[Edge],
     ) -> Result<Resource> {
+        type OutlineRecordCache = std::collections::HashMap<(usize, usize, u64), Arc<[u8]>>;
+        static OUTLINE_RECORD_CACHE: std::sync::LazyLock<std::sync::Mutex<OutlineRecordCache>> =
+            std::sync::LazyLock::new(Default::default);
         let count: u32 = self.count().try_into()?;
-        let mut tests = BTreeMap::<u32, Vec<[u32; 4]>>::new();
-        let mut boundary = BTreeMap::<u32, u32>::new();
-        for edge in edges {
-            for &id in &edge.faces {
-                let tri = self.indices(id);
-                if let Some(corner) = tri.iter().position(|i| !edge.vertices.contains(i)) {
-                    let bit = 1u32 << corner;
-                    if let [a, b] = edge.faces.as_slice() {
-                        let [x, y, z] = self.indices(if id == *a { *b } else { *a });
-                        tests.entry(id).or_default().push([x, y, z, bit]);
-                    } else {
-                        *boundary.entry(id).or_default() |= bit;
+        let mut sel_hash = std::hash::DefaultHasher::new();
+        if let Some(sel) = &self.selected {
+            std::hash::Hash::hash(sel, &mut sel_hash);
+        }
+        let cache_key = (
+            self.mesh.indices.as_ptr() as usize,
+            edges.as_ptr() as usize,
+            std::hash::Hasher::finish(&sel_hash),
+        );
+        let cached_bytes = {
+            let cache = OUTLINE_RECORD_CACHE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cache.get(&cache_key).cloned()
+        };
+        let record_bytes = match cached_bytes {
+            Some(bytes) => bytes,
+            None => {
+                let mut tests = BTreeMap::<u32, Vec<[u32; 4]>>::new();
+                let mut boundary = BTreeMap::<u32, u32>::new();
+                for edge in edges {
+                    for &id in &edge.faces {
+                        let tri = self.indices(id);
+                        if let Some(corner) = tri.iter().position(|i| !edge.vertices.contains(i)) {
+                            let bit = 1u32 << corner;
+                            if let [a, b] = edge.faces.as_slice() {
+                                let [x, y, z] = self.indices(if id == *a { *b } else { *a });
+                                tests.entry(id).or_default().push([x, y, z, bit]);
+                            } else {
+                                *boundary.entry(id).or_default() |= bit;
+                            }
+                        }
                     }
                 }
+                let mut records = vec![[0u32; 4]; count as usize * 2];
+                for (i, id) in self.selected().enumerate() {
+                    let [a, b, c] = self.indices(id);
+                    records[2 * i] = [a, b, c, boundary.get(&id).copied().unwrap_or_default()];
+                    if let Some(neighbors) = tests.get(&id) {
+                        records[2 * i + 1] =
+                            [records.len().try_into()?, neighbors.len().try_into()?, 0, 0];
+                        records.extend_from_slice(neighbors);
+                    }
+                }
+                let bytes: Arc<[u8]> = bytemuck::cast_slice(&records).into();
+                let mut cache = OUTLINE_RECORD_CACHE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if cache.len() >= 256 {
+                    cache.clear();
+                }
+                cache.insert(cache_key, bytes.clone());
+                bytes
             }
-        }
-        let mut records = vec![[0u32; 4]; count as usize * 2];
-        for (i, id) in self.selected().enumerate() {
-            let [a, b, c] = self.indices(id);
-            records[2 * i] = [a, b, c, boundary.get(&id).copied().unwrap_or_default()];
-            if let Some(neighbors) = tests.get(&id) {
-                records[2 * i + 1] = [records.len().try_into()?, neighbors.len().try_into()?, 0, 0];
-                records.extend_from_slice(neighbors);
-            }
-        }
-        let records = g.input(
-            "Outline neighbor triangles",
-            bytemuck::cast_slice(&records).to_vec(),
-        );
+        };
+        let records = g.resident_input("Outline neighbor triangles", record_bytes);
         let mut params = model.to_cols_array().to_vec();
         params.extend(s.camera.eye().extend(1.).to_array());
         let view = g.input(
@@ -1168,6 +1198,7 @@ pub(in crate::render) fn prewarm(shaders: &mut Vec<crate::rdg::Shader>) {
     shaders.extend([
         Shader::Compute(spirv!("skin.comp")),
         Shader::Compute(spirv!("skin_previous.comp")),
+        Shader::Compute(spirv!("outline_edges.comp")),
         Shader::Compute(spirv!("ordinary_cull.comp")),
         Shader::Compute(spirv!("ordinary_work.comp")),
         Shader::Mesh(spirv!("ordinary.mesh"), spirv!("visibility.frag")),

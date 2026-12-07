@@ -25,15 +25,29 @@ fn fresh_root_owner() -> Arc<()> {
     Arc::new(())
 }
 
+/// Compile-time 256-entry IEEE 802.3 CRC32 lookup table.
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
 /// Standard IEEE 802.3 CRC32 checksum for `.pages` read integrity verification.
 pub(crate) fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
     for &b in bytes {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
-        }
+        crc = (crc >> 8) ^ CRC32_TABLE[((crc ^ u32::from(b)) & 0xff) as usize];
     }
     !crc
 }
@@ -58,12 +72,28 @@ impl PartialEq for Part {
 }
 impl Eq for Part {}
 
-#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Level {
     pub offset: u64,
     pub bytes: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub crc32: Option<u32>,
+    /// Per-64 KiB physical page CRC32 checksums for multi-page levels (`bytes > PAGE_BYTES`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub page_crc32: Vec<u32>,
+}
+
+impl Level {
+    /// Expected CRC32 checksum for physical page `page_idx` within this level, if recorded.
+    pub fn crc32_for_page(&self, page_idx: usize) -> Option<u32> {
+        if !self.page_crc32.is_empty() {
+            self.page_crc32.get(page_idx).copied()
+        } else if page_idx == 0 && self.bytes <= PAGE_BYTES {
+            self.crc32
+        } else {
+            None
+        }
+    }
 }
 impl Part {
     pub(super) fn root_offset(&self, level: usize) -> Option<usize> {
@@ -187,16 +217,22 @@ impl Package {
                         offset: 0,
                         bytes: bytes.len(),
                         crc32: None,
+                        page_crc32: Vec::new(),
                     });
                     root.extend(bytes);
                     continue;
                 }
                 inline.push(None);
-                let checksum = (bytes.len() <= PAGE_BYTES).then(|| crc32(&bytes));
+                let (checksum, page_crc32) = if bytes.len() <= PAGE_BYTES {
+                    (Some(crc32(&bytes)), Vec::new())
+                } else {
+                    (None, bytes.chunks(PAGE_BYTES).map(crc32).collect())
+                };
                 ranges.push(Level {
                     offset,
                     bytes: bytes.len(),
                     crc32: checksum,
+                    page_crc32,
                 });
                 out.write_all(&bytes)?;
                 offset += (bytes.len().div_ceil(PAGE_BYTES) * PAGE_BYTES) as u64;

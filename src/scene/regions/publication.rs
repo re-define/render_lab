@@ -132,9 +132,10 @@ impl Residency {
                 .iter()
                 .enumerate()
                 .filter_map(|(n, proxy)| {
-                    let id = proxy
-                        .key
-                        .map_or((1u64 << 63) + (first + n) as u64, |key| FIRST + key);
+                    let id = proxy.key.map_or(
+                        crate::scene::id::COARSE_PROXY_BASE + (first + n) as u64,
+                        |key| FIRST + key,
+                    );
                     omitted_coarse(id, proxy.key.is_some()).then_some(id)
                 })
                 .collect();
@@ -150,9 +151,10 @@ impl Residency {
             let mut proxies = Vec::new();
             let mut animated = Vec::new();
             for (n, proxy) in rows.iter().enumerate() {
-                let id = proxy
-                    .key
-                    .map_or((1u64 << 63) + (first + n) as u64, |key| FIRST + key);
+                let id = proxy.key.map_or(
+                    crate::scene::id::COARSE_PROXY_BASE + (first + n) as u64,
+                    |key| FIRST + key,
+                );
                 if omitted.binary_search(&id).is_ok() {
                     continue;
                 }

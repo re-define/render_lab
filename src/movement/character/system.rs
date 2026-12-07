@@ -116,6 +116,7 @@ pub fn register_collision(
             reads: &[
                 LocalTransformsById,
                 Component(crate::physics::COLLIDER),
+                Component(crate::physics::CAPSULE),
                 Component(crate::physics::HEIGHTFIELD),
                 Component(MOTION_POLICY),
                 Component(TURNTABLE),

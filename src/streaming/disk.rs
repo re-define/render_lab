@@ -36,7 +36,12 @@ const MAX_CACHED_HOST_SLABS: usize = 128;
 impl Drop for PooledPage {
     fn drop(&mut self) {
         if let Some(block) = self.block.take() {
-            let mut free = self.permit.slabs.free.lock().unwrap();
+            let mut free = self
+                .permit
+                .slabs
+                .free
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if free.len() < MAX_CACHED_HOST_SLABS {
                 free.push(block);
             }
@@ -58,7 +63,7 @@ impl PooledPage {
             .slabs
             .free
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .pop()
             .unwrap_or_else(|| Box::new(Block([0; super::PAGE_BYTES])));
         let mut page = Self {
