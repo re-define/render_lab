@@ -49,6 +49,9 @@ pub struct QueueFamilies {
 pub(super) struct Gpu {
     pub dev: vulkanalia::Device,
     pub queues: Vec<vk::Queue>,
+    pub queue_family_for_queue: Vec<u32>,
+    pub unique_queue_families: Vec<u32>,
+    pub queue_stage_masks: Vec<vk::PipelineStageFlags2>,
     pub queue_families: QueueFamilies,
     pub physical: vk::PhysicalDevice,
     pub family: u32,
@@ -56,6 +59,7 @@ pub(super) struct Gpu {
     pub stream_adapter: Option<[u8; 8]>,
     pub checkpoints: bool,
     pub memory_budget: bool,
+    pub memory_priority: bool,
     pub display_timing: bool,
     pub explicit_queue_count: bool,
     pub memory: vk::PhysicalDeviceMemoryProperties,
@@ -73,6 +77,38 @@ pub(super) struct Gpu {
     pub buffer_atomic64: bool,
     pub pipeline_cache: super::pipeline_cache::PipelineCache,
     owner: Arc<DeviceOwner>,
+}
+
+fn supported_stages_for_flags(flags: vk::QueueFlags) -> vk::PipelineStageFlags2 {
+    use vk::PipelineStageFlags2 as S;
+    let mut stages = S::TOP_OF_PIPE
+        | S::BOTTOM_OF_PIPE
+        | S::ALL_COMMANDS
+        | S::ALL_TRANSFER
+        | S::COPY
+        | S::CLEAR
+        | S::HOST;
+    if flags.contains(vk::QueueFlags::COMPUTE) {
+        stages |= S::DRAW_INDIRECT
+            | S::COMPUTE_SHADER
+            | S::ACCELERATION_STRUCTURE_BUILD_KHR
+            | S::RAY_TRACING_SHADER_KHR;
+    }
+    if flags.contains(vk::QueueFlags::GRAPHICS) {
+        stages |= S::ALL_GRAPHICS
+            | S::DRAW_INDIRECT
+            | S::VERTEX_INPUT
+            | S::VERTEX_SHADER
+            | S::TASK_SHADER_EXT
+            | S::MESH_SHADER_EXT
+            | S::FRAGMENT_SHADER
+            | S::EARLY_FRAGMENT_TESTS
+            | S::LATE_FRAGMENT_TESTS
+            | S::COLOR_ATTACHMENT_OUTPUT
+            | S::BLIT
+            | S::RESOLVE;
+    }
+    stages
 }
 
 impl Drop for Gpu {
@@ -115,7 +151,7 @@ impl Gpu {
         if let Some(&cached) = self.image_req_cache.lock().unwrap().get(&key) {
             return cached;
         }
-        let mut create = Image::create_info(desc, usage);
+        let mut create = Image::create_info(desc, usage, &self.unique_queue_families);
         create.flags |= vk::ImageCreateFlags::ALIAS;
         let mut dedicated = vk::MemoryDedicatedRequirements::default();
         let mut out = vk::MemoryRequirements2::builder().push_next(&mut dedicated);
@@ -264,6 +300,19 @@ impl Gpu {
                 if has_as && supported(partitioned_ext) {
                     query = query.push_next(&mut partitioned_feature);
                 }
+                let has_memory_priority_ext = supported(vk::EXT_MEMORY_PRIORITY_EXTENSION.name);
+                let mut memory_priority_feature =
+                    vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default();
+                if has_memory_priority_ext {
+                    query = query.push_next(&mut memory_priority_feature);
+                }
+                let has_pageable_ext = has_memory_priority_ext
+                    && supported(vk::EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION.name);
+                let mut pageable_feature =
+                    vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT::default();
+                if has_pageable_ext {
+                    query = query.push_next(&mut pageable_feature);
+                }
                 if has_as {
                     query = query.push_next(&mut acceleration);
                     if supported(pipeline_ext) {
@@ -344,11 +393,53 @@ impl Gpu {
                     Err(std::env::VarError::NotPresent) => 3,
                     Err(e) => return Err(e.into()),
                 };
-                let priorities = vec![1.; q.queue_count.min(queue_count) as usize];
-                let queues = [vk::DeviceQueueCreateInfo::builder()
-                    .queue_family_index(family as u32)
-                    .queue_priorities(&priorities)
-                    .build()];
+                let mut queue_specs: Vec<(u32, u32, vk::QueueFlags)> =
+                    vec![(family as u32, 0, q.queue_flags)];
+                let mut universal_used = 1u32;
+                if queue_count >= 2 {
+                    if let Some(cf) = dedicated_compute {
+                        queue_specs.push((cf, 0, families[cf as usize].queue_flags));
+                    } else if universal_used < q.queue_count {
+                        queue_specs.push((family as u32, universal_used, q.queue_flags));
+                        universal_used += 1;
+                    }
+                }
+                if queue_count >= 3 {
+                    if let Some(tf) = dedicated_transfer {
+                        queue_specs.push((tf, 0, families[tf as usize].queue_flags));
+                    } else if universal_used < q.queue_count {
+                        queue_specs.push((family as u32, universal_used, q.queue_flags));
+                    }
+                }
+                let mut family_counts: Vec<(u32, usize)> = Vec::new();
+                for &(fam, _, _) in &queue_specs {
+                    if let Some((_, count)) = family_counts.iter_mut().find(|(f, _)| *f == fam) {
+                        *count += 1;
+                    } else {
+                        family_counts.push((fam, 1));
+                    }
+                }
+                let queue_priorities: Vec<Vec<f32>> = family_counts
+                    .iter()
+                    .map(|&(_, count)| vec![1.0f32; count])
+                    .collect();
+                let queues: Vec<vk::DeviceQueueCreateInfo> = family_counts
+                    .iter()
+                    .zip(&queue_priorities)
+                    .map(|(&(fam, _), prios)| {
+                        vk::DeviceQueueCreateInfo::builder()
+                            .queue_family_index(fam)
+                            .queue_priorities(prios)
+                            .build()
+                    })
+                    .collect();
+                let unique_queue_families: Vec<u32> =
+                    family_counts.iter().map(|&(fam, _)| fam).collect();
+                let timestamp_bits = unique_queue_families
+                    .iter()
+                    .map(|&fam| families[fam as usize].timestamp_valid_bits)
+                    .min()
+                    .unwrap_or(q.timestamp_valid_bits);
                 let mut exts = vec![
                     c"VK_EXT_descriptor_heap".as_ptr(),
                     c"VK_KHR_swapchain".as_ptr(),
@@ -436,6 +527,17 @@ impl Gpu {
                 let memory_budget = supported(vk::EXT_MEMORY_BUDGET_EXTENSION.name);
                 if memory_budget {
                     exts.push(vk::EXT_MEMORY_BUDGET_EXTENSION.name.as_ptr());
+                }
+                let memory_priority =
+                    has_memory_priority_ext && memory_priority_feature.memory_priority != 0;
+                if memory_priority {
+                    exts.push(vk::EXT_MEMORY_PRIORITY_EXTENSION.name.as_ptr());
+                }
+                let pageable_memory = memory_priority
+                    && has_pageable_ext
+                    && pageable_feature.pageable_device_local_memory != 0;
+                if pageable_memory {
+                    exts.push(vk::EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_EXTENSION.name.as_ptr());
                 }
                 let clock = [
                     vk::KHR_CALIBRATED_TIMESTAMPS_EXTENSION.name,
@@ -547,6 +649,14 @@ impl Gpu {
                 if ray_caps.partitioned_tlas {
                     create = create.push_next(&mut partitioned_feature);
                 }
+                memory_priority_feature.next = std::ptr::null_mut();
+                if memory_priority {
+                    create = create.push_next(&mut memory_priority_feature);
+                }
+                pageable_feature.next = std::ptr::null_mut();
+                if pageable_memory {
+                    create = create.push_next(&mut pageable_feature);
+                }
                 let dev = ins.create_device(pd, &create, None)?;
                 let memory = ins.get_physical_device_memory_properties(pd);
                 let owner = Arc::new(DeviceOwner {
@@ -559,8 +669,15 @@ impl Gpu {
                     Ok(context) => (Some(context), None),
                     Err(error) => (None, Some(format!("{error:#}"))),
                 };
-                let queues = (0..priorities.len())
-                    .map(|i| dev.get_device_queue(family as u32, i as u32))
+                let queues: Vec<vk::Queue> = queue_specs
+                    .iter()
+                    .map(|&(fam, idx, _)| dev.get_device_queue(fam, idx))
+                    .collect();
+                let queue_family_for_queue: Vec<u32> =
+                    queue_specs.iter().map(|&(fam, _, _)| fam).collect();
+                let queue_stage_masks: Vec<vk::PipelineStageFlags2> = queue_specs
+                    .iter()
+                    .map(|&(_, _, flags)| supported_stages_for_flags(flags))
                     .collect();
                 let queue_families = QueueFamilies {
                     graphics: family as u32,
@@ -573,6 +690,9 @@ impl Gpu {
                 return Ok(Arc::new(Self {
                     dev,
                     queues,
+                    queue_family_for_queue,
+                    unique_queue_families,
+                    queue_stage_masks,
                     queue_families,
                     allocator: std::sync::Mutex::new(Allocator::new(config)),
                     image_req_cache: Default::default(),
@@ -580,6 +700,7 @@ impl Gpu {
                     family: family as u32,
                     stream_adapter,
                     memory_budget,
+                    memory_priority,
                     checkpoints,
                     display_timing,
                     name: props.device_name.to_string(),
@@ -587,7 +708,7 @@ impl Gpu {
                     memory,
                     limits: props.limits,
                     heap,
-                    timestamp_bits: q.timestamp_valid_bits,
+                    timestamp_bits,
                     common_clock: clock.is_some(),
                     ray: ray_properties,
                     ray_caps,
@@ -628,11 +749,8 @@ impl Buffer {
         self.backing.memory
     }
     pub(super) fn map_staging(&self) -> Result<std::ptr::NonNull<u8>> {
-        if self.allocation.pooled {
-            return self
-                .backing
-                .host_ptr(self.allocation.offset)
-                .context("buffer block is not host visible");
+        if let Some(ptr) = self.backing.host_ptr(self.allocation.offset) {
+            return Ok(ptr);
         }
         unsafe {
             let ptr = self.gpu.dev.map_memory(
@@ -645,7 +763,7 @@ impl Buffer {
         }
     }
     pub(super) fn unmap_staging(&self) {
-        if self.allocation.pooled {
+        if self.backing.is_mapped() {
             return;
         }
         unsafe {
@@ -719,12 +837,15 @@ impl Buffer {
                     &mut t.create_buffer_ms
                 },
                 || {
-                    d.create_buffer(
-                        &vk::BufferCreateInfo::builder()
-                            .size(bytes)
-                            .usage(usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS),
-                        None,
-                    )
+                    let mut info = vk::BufferCreateInfo::builder()
+                        .size(bytes)
+                        .usage(usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS);
+                    if gpu.unique_queue_families.len() > 1 {
+                        info = info
+                            .sharing_mode(vk::SharingMode::CONCURRENT)
+                            .queue_family_indices(&gpu.unique_queue_families);
+                    }
+                    d.create_buffer(&info, None)
                 },
             )?;
             let mut b = Self {
@@ -742,9 +863,14 @@ impl Buffer {
                 uploaded: None,
             };
             (b.backing, b.allocation) = {
-                let mut allocator = gpu.allocator.lock().unwrap();
-                let mut bind = |flags| {
-                    allocator.allocate(gpu, Target::Buffer(raw, bytes), flags, prefer_local, tag)
+                let bind = |flags| {
+                    Allocator::allocate_unlocked(
+                        gpu,
+                        Target::Buffer(raw, bytes),
+                        flags,
+                        prefer_local,
+                        tag,
+                    )
                 };
                 if prefer_host_cached && !memory.contains(vk::MemoryPropertyFlags::HOST_CACHED) {
                     match bind(memory | vk::MemoryPropertyFlags::HOST_CACHED) {
@@ -792,12 +918,9 @@ impl Buffer {
             return f(&mut []);
         }
         unsafe {
-            if self.allocation.pooled {
-                // This Buffer exclusively owns this bound interval until after its last GPU use.
-                let data = self
-                    .backing
-                    .host_slice(self.allocation.offset, bytes)
-                    .context("buffer block is not host visible")?;
+            if let Some(data) = self.backing.host_slice(self.allocation.offset, bytes) {
+                // Both pooled ranges and persistently-mapped dedicated buffers avoid per-frame
+                // vkMapMemory/vkUnmapMemory syscalls.
                 return f(data);
             }
             let ptr = self.gpu.dev.map_memory(
@@ -823,8 +946,10 @@ impl Drop for Buffer {
                 || self.gpu.dev.destroy_buffer(self.raw, None),
             );
             if !self.allocation.pooled && !self.backing.memory.is_null() {
-                // A dedicated allocation has one owner. Keep it charged to the ledger
-                // until the driver returns, without holding the allocator lock during free.
+                // A dedicated allocation has one owner. Unmap and free outside the allocator lock.
+                if self.backing.is_mapped() {
+                    self.gpu.dev.unmap_memory(self.backing.memory);
+                }
                 driver_profile::measure(
                     |t| &mut t.free_memory_ms,
                     || self.gpu.dev.free_memory(self.backing.memory, None),
@@ -836,11 +961,11 @@ impl Drop for Buffer {
                     .finish_dedicated_release(self.backing, &self.allocation);
                 return;
             }
-            self.gpu
-                .allocator
-                .lock()
-                .unwrap()
-                .release(&self.gpu, self.backing, &self.allocation);
+            self.gpu.allocator.lock().unwrap().release_pooled(
+                self.backing,
+                &self.allocation,
+                false,
+            );
         }
     }
 }
@@ -856,10 +981,7 @@ pub(super) struct ImageBlock {
 impl ImageBlock {
     pub fn new(gpu: &Arc<Gpu>, memory_type: u32, bytes: u64, tag: Purpose<'_>) -> Result<Self> {
         let (backing, allocation) =
-            gpu.allocator
-                .lock()
-                .unwrap()
-                .allocate_arena(gpu, memory_type, bytes, tag)?;
+            Allocator::allocate_arena_unlocked(gpu, memory_type, bytes, tag)?;
         Ok(Self {
             gpu: gpu.clone(),
             backing,
@@ -870,11 +992,19 @@ impl ImageBlock {
 
 impl Drop for ImageBlock {
     fn drop(&mut self) {
-        self.gpu
-            .allocator
-            .lock()
-            .unwrap()
-            .release(&self.gpu, self.backing, &self.allocation);
+        if !self.backing.memory.is_null() {
+            unsafe {
+                driver_profile::measure(
+                    |t| &mut t.free_memory_ms,
+                    || self.gpu.dev.free_memory(self.backing.memory, None),
+                );
+            }
+            self.gpu
+                .allocator
+                .lock()
+                .unwrap()
+                .finish_dedicated_release(self.backing, &self.allocation);
+        }
     }
 }
 
@@ -920,7 +1050,11 @@ impl Image {
         }
     }
 
-    pub fn create_info(desc: ImageDesc, usage: vk::ImageUsageFlags) -> vk::ImageCreateInfo {
+    pub fn create_info(
+        desc: ImageDesc,
+        usage: vk::ImageUsageFlags,
+        queue_families: &[u32],
+    ) -> vk::ImageCreateInfo {
         let (format, _) = Self::format_aspect(desc.format);
         let (image_type, depth, flags) = match desc.dimension {
             ImageViewDimension::D2 | ImageViewDimension::D2Array => {
@@ -935,7 +1069,7 @@ impl Image {
                 (vk::ImageType::_2D, 1, vk::ImageCreateFlags::CUBE_COMPATIBLE)
             }
         };
-        vk::ImageCreateInfo::builder()
+        let mut info = vk::ImageCreateInfo::builder()
             .flags(flags)
             .image_type(image_type)
             .format(format)
@@ -947,8 +1081,13 @@ impl Image {
             .mip_levels(desc.mip_levels.max(1))
             .array_layers(desc.array_layers.max(1))
             .samples(vk::SampleCountFlags::_1)
-            .usage(usage)
-            .build()
+            .usage(usage);
+        if queue_families.len() > 1 {
+            info = info
+                .sharing_mode(vk::SharingMode::CONCURRENT)
+                .queue_family_indices(queue_families);
+        }
+        info.build()
     }
 
     pub fn usage_for(format: ImageFormat, declared: ImageUsage) -> vk::ImageUsageFlags {
@@ -998,7 +1137,7 @@ impl Image {
     ) -> Result<Self> {
         unsafe {
             let (format, aspect) = Self::format_aspect(desc.format);
-            let mut create = Self::create_info(desc, usage);
+            let mut create = Self::create_info(desc, usage, &gpu.unique_queue_families);
             if arena.is_some() {
                 create.flags |= vk::ImageCreateFlags::ALIAS;
             }
@@ -1054,7 +1193,7 @@ impl Image {
     ) -> Result<Self> {
         unsafe {
             let mut img = Self::create_uninitialized(gpu, desc, usage, None)?;
-            (img.backing, img.allocation) = gpu.allocator.lock().unwrap().allocate(
+            (img.backing, img.allocation) = Allocator::allocate_unlocked(
                 gpu,
                 Target::Image(img.raw),
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
@@ -1092,12 +1231,24 @@ impl Drop for Image {
                 d.destroy_image_view(self.view, None);
             }
             d.destroy_image(self.raw, None);
-            if self.arena.is_none() {
-                self.gpu.allocator.lock().unwrap().release(
-                    &self.gpu,
-                    self.backing,
-                    &self.allocation,
-                );
+            if self.arena.is_none() && !self.backing.memory.is_null() {
+                if !self.allocation.pooled {
+                    driver_profile::measure(
+                        |t| &mut t.free_memory_ms,
+                        || d.free_memory(self.backing.memory, None),
+                    );
+                    self.gpu
+                        .allocator
+                        .lock()
+                        .unwrap()
+                        .finish_dedicated_release(self.backing, &self.allocation);
+                } else {
+                    self.gpu.allocator.lock().unwrap().release_pooled(
+                        self.backing,
+                        &self.allocation,
+                        true,
+                    );
+                }
             }
         }
     }

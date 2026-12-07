@@ -1,7 +1,7 @@
 //! Backend-agnostic RHI execution trait and Vulkan-free CPU [`NullRhiBackend`] for headless testing.
 use super::{
     Frame, FrameCounters, FrameMemory, FrameProfile, FrameSubmission, PassReport, PipelineLibrary,
-    RayCapabilities, WindowHandle, frame::QueueBatch,
+    PipelineWarmup, QueueFamilies, RayCapabilities, WindowHandle, frame::QueueBatch,
 };
 use crate::rdg::{Op, ViewId};
 use anyhow::Result;
@@ -19,8 +19,22 @@ pub trait RhiBackend: Send {
     fn buffer_atomic64(&self) -> bool;
     fn dlss_unavailable(&self) -> Option<String>;
     fn stream_adapter(&self) -> Option<[u8; 8]>;
+    fn queue_families(&self) -> QueueFamilies;
+    fn set_device_local_budget(&mut self, limit: Option<u64>) -> Result<()>;
+    fn set_stream_budget(&mut self, bytes: u64);
+    fn prewarm_plan(
+        &self,
+        plan: &FrameSubmission,
+        tasks: &rayon::ThreadPool,
+    ) -> Result<PipelineWarmup>;
     fn select_view(&mut self, view: ViewId, retain_views: &[ViewId]);
     fn execute(&mut self, plan: FrameSubmission, tasks: &rayon::ThreadPool) -> Result<Frame>;
+    fn execute_to(
+        &mut self,
+        plan: FrameSubmission,
+        tasks: &rayon::ThreadPool,
+        window: Option<WindowHandle>,
+    ) -> Result<Frame>;
     fn enqueue(
         &mut self,
         plan: FrameSubmission,
@@ -54,12 +68,41 @@ impl RhiBackend for super::Backend {
         self.stream_adapter()
     }
 
+    fn queue_families(&self) -> QueueFamilies {
+        self.queue_families()
+    }
+
+    fn set_device_local_budget(&mut self, limit: Option<u64>) -> Result<()> {
+        self.set_device_local_budget(limit)
+    }
+
+    fn set_stream_budget(&mut self, bytes: u64) {
+        self.set_stream_budget(bytes);
+    }
+
+    fn prewarm_plan(
+        &self,
+        plan: &FrameSubmission,
+        tasks: &rayon::ThreadPool,
+    ) -> Result<PipelineWarmup> {
+        self.prewarm_plan(plan, tasks)
+    }
+
     fn select_view(&mut self, view: ViewId, retain_views: &[ViewId]) {
         self.select_view(view, retain_views);
     }
 
     fn execute(&mut self, plan: FrameSubmission, tasks: &rayon::ThreadPool) -> Result<Frame> {
         self.execute(plan, tasks)
+    }
+
+    fn execute_to(
+        &mut self,
+        plan: FrameSubmission,
+        tasks: &rayon::ThreadPool,
+        window: Option<WindowHandle>,
+    ) -> Result<Frame> {
+        self.execute_to(plan, tasks, window)
     }
 
     fn enqueue(
@@ -155,6 +198,7 @@ impl NullRhiBackend {
                     op: pass.op.kind_label(),
                     name: pass.name.clone(),
                     parents: step.parents.clone(),
+                    barrier_count: step.barriers.len(),
                     barriers: Vec::new(),
                     resources: Vec::new(),
                     ms: 0.0,
@@ -175,6 +219,7 @@ impl NullRhiBackend {
             build_ms: plan.telemetry.build_ms,
             compile_ms: plan.compile_ms,
             rdg_template_hit: plan.template_hit,
+            resource_count: plan.graph.resources.len().saturating_sub(plan.unused.len()),
             culled_passes: plan.culled_passes,
             ..Default::default()
         };
@@ -217,11 +262,44 @@ impl RhiBackend for NullRhiBackend {
         None
     }
 
+    fn queue_families(&self) -> QueueFamilies {
+        QueueFamilies {
+            graphics: 0,
+            compute: 0,
+            transfer: 0,
+            has_dedicated_compute: false,
+            has_dedicated_transfer: false,
+        }
+    }
+
+    fn set_device_local_budget(&mut self, _limit: Option<u64>) -> Result<()> {
+        Ok(())
+    }
+
+    fn set_stream_budget(&mut self, _bytes: u64) {}
+
+    fn prewarm_plan(
+        &self,
+        _plan: &FrameSubmission,
+        _tasks: &rayon::ThreadPool,
+    ) -> Result<PipelineWarmup> {
+        Ok(PipelineWarmup::default())
+    }
+
     fn select_view(&mut self, view: ViewId, _retain_views: &[ViewId]) {
         self.active_view = view;
     }
 
     fn execute(&mut self, plan: FrameSubmission, _tasks: &rayon::ThreadPool) -> Result<Frame> {
+        Ok(self.synthesize(plan))
+    }
+
+    fn execute_to(
+        &mut self,
+        plan: FrameSubmission,
+        _tasks: &rayon::ThreadPool,
+        _window: Option<WindowHandle>,
+    ) -> Result<Frame> {
         Ok(self.synthesize(plan))
     }
 

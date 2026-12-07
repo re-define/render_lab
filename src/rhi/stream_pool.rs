@@ -247,7 +247,8 @@ impl Compaction {
             return Ok(0);
         }
         if self.recorder.is_none() {
-            self.recorder = Some(Recorder::new(gpu)?);
+            let q = queues::physical_queue(Queue::Transfer, gpu.queues.len());
+            self.recorder = Some(Recorder::new_for_queue(gpu, q)?);
         }
         let recorder = self.recorder.as_ref().unwrap();
         unsafe {

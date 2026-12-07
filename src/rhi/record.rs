@@ -22,21 +22,42 @@ pub(super) struct Recorder {
     pub(super) barriers_count: [usize; 3],
     pub(super) render_passes_recorded: usize,
     pub(super) gpu: Arc<Gpu>,
+    pub(super) physical_queue: usize,
+    stage_mask: vk::PipelineStageFlags2,
     pub(super) pool: vk::CommandPool,
     pub(super) cmd: vk::CommandBuffer,
 }
 
+#[derive(Default)]
+struct RecordState {
+    heap_bound: bool,
+    bound_pipeline: [vk::Pipeline; 3],
+    cluster_pipeline: Option<vk::Pipeline>,
+}
+
+impl RecordState {
+    fn reset(&mut self) {
+        self.heap_bound = false;
+        self.bound_pipeline = [vk::Pipeline::null(); 3];
+    }
+}
+
 impl Recorder {
-    pub(super) fn new(g: &Arc<Gpu>) -> Result<Self> {
+    pub(super) fn new_for_queue(g: &Arc<Gpu>, physical_queue: usize) -> Result<Self> {
+        let q = physical_queue.min(g.queue_family_for_queue.len().saturating_sub(1));
+        let family = g.queue_family_for_queue[q];
+        let stage_mask = g.queue_stage_masks[q];
         unsafe {
             let pool = g.dev.create_command_pool(
-                &vk::CommandPoolCreateInfo::builder().queue_family_index(g.family),
+                &vk::CommandPoolCreateInfo::builder().queue_family_index(family),
                 None,
             )?;
             let mut r = Self {
                 barriers_count: [0; 3],
                 render_passes_recorded: 0,
                 gpu: g.clone(),
+                physical_queue: q,
+                stage_mask,
                 pool,
                 cmd: vk::CommandBuffer::null(),
             };
@@ -193,13 +214,23 @@ impl Recorder {
             let (mut src, mut access, mut old) = (S::empty(), A::empty(), L::UNDEFINED);
             for a in b.from {
                 let (s, m, l) = scope(a);
-                src |= s;
-                access |= m;
+                let supported = s & self.stage_mask;
+                if !supported.is_empty() {
+                    src |= supported;
+                    // Only retain access flags when all stages for this access are supported on
+                    // this queue family; cross-family writes are already made visible by the
+                    // timeline semaphore wait preceding this batch.
+                    if supported == s {
+                        access |= m;
+                    }
+                }
                 if !b.discard && l != L::UNDEFINED {
                     old = l;
                 }
             }
-            let (dst, next, layout) = scope(b.to);
+            let (dst_raw, next, layout) = scope(b.to);
+            let dst = dst_raw & self.stage_mask;
+            let dst = if dst.is_empty() { S::ALL_COMMANDS } else { dst };
             if b.from.is_empty()
                 && matches!(&pass.op,Op::UploadAtlas{image,preserve:true,..} if *image==b.resource)
             {
@@ -317,6 +348,14 @@ impl Recorder {
             pipes,
             image,
         };
+        let mut state = RecordState {
+            heap_bound: false,
+            bound_pipeline: [vk::Pipeline::null(); 3],
+            cluster_pipeline: pipes
+                .iter()
+                .find(|((shader, _, _), _)| shader.supports_clusters())
+                .map(|(_, pipe)| pipe.1),
+        };
         let queue_count = self.gpu.queues.len().min(plan.queue_limit);
         let mut offset = 0;
         while offset < steps.len() {
@@ -357,10 +396,22 @@ impl Recorder {
                         break;
                     }
                 }
-                self.record_draw_batch(&cx, &steps[offset..end], query_pool, base_rank + offset)?;
+                self.record_draw_batch(
+                    &cx,
+                    &mut state,
+                    &steps[offset..end],
+                    query_pool,
+                    base_rank + offset,
+                )?;
                 offset = end;
             } else {
-                self.record_step(&cx, &steps[offset], query_pool, base_rank + offset)?;
+                self.record_step(
+                    &cx,
+                    &mut state,
+                    &steps[offset],
+                    query_pool,
+                    base_rank + offset,
+                )?;
                 offset += 1;
             }
         }
@@ -368,59 +419,86 @@ impl Recorder {
         Ok(())
     }
 
-    unsafe fn bind_program(&self, cx: &RecordContext<'_>, pass: &Pass, p: &Dispatch) {
+    unsafe fn bind_program(
+        &self,
+        cx: &RecordContext<'_>,
+        state: &mut RecordState,
+        pass: &Pass,
+        p: &Dispatch,
+    ) {
         let d = &self.gpu.dev;
         let cmd = self.cmd;
-        let point = match p.shader {
+        let (point, slot_idx) = match p.shader {
             Shader::Mesh(..) | Shader::TaskMesh(..) | Shader::VertexFragment(..) => {
-                vk::PipelineBindPoint::GRAPHICS
+                (vk::PipelineBindPoint::GRAPHICS, 0)
             }
             Shader::RayTracing(..) | Shader::ClusterShadows(..) | Shader::ClusterRays(..) => {
-                vk::PipelineBindPoint::RAY_TRACING_KHR
+                (vk::PipelineBindPoint::RAY_TRACING_KHR, 2)
             }
-            _ => vk::PipelineBindPoint::COMPUTE,
+            _ => (vk::PipelineBindPoint::COMPUTE, 1),
         };
         let key = pipeline::pass_pipeline_key(&cx.plan.graph, pass).unwrap();
-        d.cmd_bind_pipeline(cmd, point, cx.pipes[&key].1);
-        d.cmd_bind_resource_heap_ext(cmd, cx.heap);
-        let mut data = p
-            .bindings
-            .iter()
-            .flat_map(|&(r, access)| {
-                let slot = if access.is_storage_image() {
-                    cx.storage_slots[r.0]
-                } else {
-                    cx.descriptor_slots[r.0]
-                };
-                debug_assert_ne!(
-                    slot,
-                    u32::MAX,
-                    "bound resource missing descriptor heap slot"
-                );
-                slot.to_ne_bytes()
-            })
-            .collect::<Vec<_>>();
-        data.extend(&p.push);
-        if let Op::TraceRays { tlas, .. } | Op::RayQuery { tlas, .. } = pass.op {
-            let addr = match &cx.res[tlas.0] {
+        let pipe = cx.pipes[&key].1;
+        if state.bound_pipeline[slot_idx] != pipe {
+            d.cmd_bind_pipeline(cmd, point, pipe);
+            state.bound_pipeline[slot_idx] = pipe;
+        }
+        if !state.heap_bound {
+            d.cmd_bind_resource_heap_ext(cmd, cx.heap);
+            state.heap_bound = true;
+        }
+        let ray_addr = match pass.op {
+            Op::TraceRays { tlas, .. } | Op::RayQuery { tlas, .. } => Some(match &cx.res[tlas.0] {
                 Physical::Acceleration(tlas) => tlas.address,
                 Physical::PartitionedTlas(ptlas) => ptlas.address,
                 _ => unreachable!(),
+            }),
+            _ => None,
+        };
+        let total = p.bindings.len() * 4 + p.push.len() + if ray_addr.is_some() { 8 } else { 0 };
+        if total == 0 {
+            return;
+        }
+        let mut stack = [0u8; 256];
+        let mut overflow = Vec::new();
+        let buf: &mut [u8] = if total <= stack.len() {
+            &mut stack[..total]
+        } else {
+            overflow.resize(total, 0);
+            &mut overflow
+        };
+        let mut cursor = 0usize;
+        for &(r, access) in &p.bindings {
+            let slot = if access.is_storage_image() {
+                cx.storage_slots[r.0]
+            } else {
+                cx.descriptor_slots[r.0]
             };
-            data.extend(addr.to_ne_bytes());
-        }
-        if !data.is_empty() {
-            d.cmd_push_data_ext(
-                cmd,
-                &vk::PushDataInfoEXT {
-                    data: vk::HostAddressRangeConstEXT {
-                        address: data.as_ptr().cast(),
-                        size: data.len(),
-                    },
-                    ..Default::default()
-                },
+            debug_assert_ne!(
+                slot,
+                u32::MAX,
+                "bound resource missing descriptor heap slot"
             );
+            buf[cursor..cursor + 4].copy_from_slice(&slot.to_ne_bytes());
+            cursor += 4;
         }
+        if !p.push.is_empty() {
+            buf[cursor..cursor + p.push.len()].copy_from_slice(&p.push);
+            cursor += p.push.len();
+        }
+        if let Some(addr) = ray_addr {
+            buf[cursor..cursor + 8].copy_from_slice(&addr.to_ne_bytes());
+        }
+        d.cmd_push_data_ext(
+            cmd,
+            &vk::PushDataInfoEXT {
+                data: vk::HostAddressRangeConstEXT {
+                    address: buf.as_ptr().cast(),
+                    size: total,
+                },
+                ..Default::default()
+            },
+        );
     }
 
     /// Batch consecutive compatible `Op::Draw` steps sharing `(color, depth)` targets into a single
@@ -428,6 +506,7 @@ impl Recorder {
     unsafe fn record_draw_batch(
         &mut self,
         cx: &RecordContext<'_>,
+        state: &mut RecordState,
         batch: &[Step],
         query_pool: vk::QueryPool,
         base_rank: usize,
@@ -514,7 +593,7 @@ impl Recorder {
             else {
                 unreachable!()
             };
-            self.bind_program(cx, pass, program);
+            self.bind_program(cx, state, pass, program);
             match count {
                 DrawCount::Vertices {
                     vertices,
@@ -540,6 +619,7 @@ impl Recorder {
     unsafe fn record_step(
         &mut self,
         cx: &RecordContext<'_>,
+        state: &mut RecordState,
         step: &Step,
         query_pool: vk::QueryPool,
         rank: usize,
@@ -564,8 +644,16 @@ impl Recorder {
         let pass = &plan.graph.passes[step.index];
         let op = &pass.op;
         if let Some(p) = op.program() {
-            self.bind_program(cx, pass, p);
+            self.bind_program(cx, state, pass, p);
         }
+        let bind_cluster_pipe = |state: &mut RecordState| {
+            if let Some(pipe) = state.cluster_pipeline
+                && state.bound_pipeline[2] != pipe
+            {
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::RAY_TRACING_KHR, pipe);
+                state.bound_pipeline[2] = pipe;
+            }
+        };
         match *op {
             Op::Draw { .. } => unreachable!("Op::Draw handled by record_draw_batch"),
             Op::RayQuery {
@@ -596,12 +684,7 @@ impl Recorder {
                 let Physical::Clusters(allocation) = &res[output.0] else {
                     unreachable!()
                 };
-                if let Some((_, key)) = pipes
-                    .iter()
-                    .find(|((shader, _, _), _)| shader.supports_clusters())
-                {
-                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::RAY_TRACING_KHR, key.1);
-                }
+                bind_cluster_pipe(state);
                 let Storage::Acceleration(active_shape) = plan.graph.resources[output.0].1 else {
                     unreachable!()
                 };
@@ -628,12 +711,7 @@ impl Recorder {
                 let Physical::Clusters(allocation) = &res[output.0] else {
                     unreachable!()
                 };
-                if let Some((_, key)) = pipes
-                    .iter()
-                    .find(|((shader, _, _), _)| shader.supports_clusters())
-                {
-                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::RAY_TRACING_KHR, key.1);
-                }
+                bind_cluster_pipe(state);
                 let Storage::Acceleration(active_shape) = plan.graph.resources[output.0].1 else {
                     unreachable!()
                 };
@@ -659,12 +737,7 @@ impl Recorder {
                 let Physical::Clusters(allocation) = &res[output.0] else {
                     unreachable!()
                 };
-                if let Some((_, key)) = pipes
-                    .iter()
-                    .find(|((shader, _, _), _)| shader.supports_clusters())
-                {
-                    d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::RAY_TRACING_KHR, key.1);
-                }
+                bind_cluster_pipe(state);
                 let Storage::Acceleration(active_shape) = plan.graph.resources[output.0].1 else {
                     unreachable!()
                 };
@@ -685,10 +758,10 @@ impl Recorder {
                 let mut pending = Vec::with_capacity(builds.len());
                 for b in builds {
                     let (acceleration, build, scratch_addr) = match &res[b.output.0] {
-                        Physical::StaticBlas { blas, scratch } => (
+                        Physical::StaticBlas { blas, needs_build } => (
                             &blas.acceleration,
-                            scratch.is_some(),
-                            blas.acceleration.scratch_address,
+                            *needs_build,
+                            as_scratch_addrs.get(&b.output.0).copied().unwrap_or(0),
                         ),
                         Physical::Acceleration(a) => (
                             a.as_ref(),
@@ -765,7 +838,9 @@ impl Recorder {
                                     .dst_stage_mask(S::COPY)
                                     .dst_access_mask(A::TRANSFER_READ)
                                     .src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
-                                    .dst_queue_family_index(self.gpu.family)
+                                    .dst_queue_family_index(
+                                        self.gpu.queue_family_for_queue[self.physical_queue],
+                                    )
                                     .buffer(import.buffer)
                                     .offset(import.offset)
                                     .size(copy.bytes as u64)
@@ -776,7 +851,9 @@ impl Recorder {
                                     .src_stage_mask(S::COPY)
                                     .src_access_mask(A::TRANSFER_READ)
                                     .dst_stage_mask(S::NONE)
-                                    .src_queue_family_index(self.gpu.family)
+                                    .src_queue_family_index(
+                                        self.gpu.queue_family_for_queue[self.physical_queue],
+                                    )
                                     .dst_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
                                     .buffer(import.buffer)
                                     .offset(import.offset)
@@ -909,6 +986,8 @@ impl Recorder {
                     .as_ref()
                     .context("DLSS unavailable")?
                     .evaluate(cmd, images, dlss)?;
+                // NGX binds its own pipelines and descriptor state on `cmd`.
+                state.reset();
             }
             Op::Present(r) => {
                 if let Some(frame) = image {

@@ -295,6 +295,7 @@ impl Backend {
                 }
             }
         };
+        let detailed_reports = detailed_reports_enabled();
         let mut resource_map = BTreeMap::<usize, ResourceReport>::new();
         for rank in 0..plan.steps.len() {
             let pair = [raw_queries[2 * rank][0], raw_queries[2 * rank + 1][0]];
@@ -317,52 +318,60 @@ impl Backend {
                 pair[1].wrapping_sub(pair[0]) & (u64::MAX >> (64 - self.gpu.timestamp_bits));
             let pass = &plan.graph.passes[step.index];
             let mut pass_resources = Vec::new();
-            let mut seen_res = BTreeMap::<usize, usize>::new();
-            for (res, access) in pass.op.uses() {
-                let (kind, backing, detail, bytes) = describe_resource(res);
-                let name = &plan.graph.resources[res.0].0;
-                let entry = resource_map.entry(res.0).or_insert_with(|| ResourceReport {
-                    id: res.0,
-                    name: name.clone(),
-                    kind,
-                    backing,
-                    detail: detail.clone(),
-                    bytes,
-                    first_pass: rank,
-                    last_pass: rank,
-                    writers: Vec::new(),
-                    readers: Vec::new(),
-                });
-                entry.first_pass = entry.first_pass.min(rank);
-                entry.last_pass = entry.last_pass.max(rank);
-                if access.writes() && entry.writers.last() != Some(&rank) {
-                    entry.writers.push(rank);
-                }
-                if access.reads() && entry.readers.last() != Some(&rank) {
-                    entry.readers.push(rank);
-                }
-                if let Some(&idx) = seen_res.get(&res.0) {
-                    let prev: &mut PassResourceReport = &mut pass_resources[idx];
-                    prev.reads |= access.reads();
-                    prev.writes |= access.writes();
-                    let label = format!("{access:?}");
-                    if !prev.access.contains(&label) {
-                        prev.access.push_str(" | ");
-                        prev.access.push_str(&label);
-                    }
-                } else {
-                    seen_res.insert(res.0, pass_resources.len());
-                    pass_resources.push(PassResourceReport {
+            let barriers = if detailed_reports {
+                let mut seen_res = BTreeMap::<usize, usize>::new();
+                pass.op.for_each_use(|res, access| {
+                    let (kind, backing, detail, bytes) = describe_resource(res);
+                    let name = &plan.graph.resources[res.0].0;
+                    let entry = resource_map.entry(res.0).or_insert_with(|| ResourceReport {
                         id: res.0,
                         name: name.clone(),
                         kind,
-                        detail,
-                        access: format!("{access:?}"),
-                        reads: access.reads(),
-                        writes: access.writes(),
+                        backing,
+                        detail: detail.clone(),
+                        bytes,
+                        first_pass: rank,
+                        last_pass: rank,
+                        writers: Vec::new(),
+                        readers: Vec::new(),
                     });
-                }
-            }
+                    entry.first_pass = entry.first_pass.min(rank);
+                    entry.last_pass = entry.last_pass.max(rank);
+                    if access.writes() && entry.writers.last() != Some(&rank) {
+                        entry.writers.push(rank);
+                    }
+                    if access.reads() && entry.readers.last() != Some(&rank) {
+                        entry.readers.push(rank);
+                    }
+                    if let Some(&idx) = seen_res.get(&res.0) {
+                        let prev: &mut PassResourceReport = &mut pass_resources[idx];
+                        prev.reads |= access.reads();
+                        prev.writes |= access.writes();
+                        let label = format!("{access:?}");
+                        if !prev.access.contains(&label) {
+                            prev.access.push_str(" | ");
+                            prev.access.push_str(&label);
+                        }
+                    } else {
+                        seen_res.insert(res.0, pass_resources.len());
+                        pass_resources.push(PassResourceReport {
+                            id: res.0,
+                            name: name.clone(),
+                            kind,
+                            detail,
+                            access: format!("{access:?}"),
+                            reads: access.reads(),
+                            writes: access.writes(),
+                        });
+                    }
+                });
+                step.barriers
+                    .iter()
+                    .map(|b| format!("{} → {:?}", plan.graph.resources[b.resource.0].0, b.to))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             passes.push(PassReport {
                 batch: batch.clone(),
                 interval,
@@ -371,11 +380,8 @@ impl Backend {
                 op: pass.op.kind_label(),
                 name: pass.name.clone(),
                 parents: step.parents.iter().map(|&i| rows[i]).collect(),
-                barriers: step
-                    .barriers
-                    .iter()
-                    .map(|b| format!("{} → {:?}", plan.graph.resources[b.resource.0].0, b.to))
-                    .collect(),
+                barrier_count: step.barriers.len(),
+                barriers,
                 resources: pass_resources,
                 ms: ticks as f64 * self.gpu.limits.timestamp_period as f64 * 1e-6,
             });
@@ -497,20 +503,12 @@ impl Backend {
                 }
                 Physical::Clusters(a) => a.allocations().for_each(&mut account),
                 Physical::PartitionedTlas(a) => a.allocations().for_each(&mut account),
-                Physical::StaticBlas { blas, scratch } => {
+                Physical::StaticBlas { blas, .. } => {
                     if shared.insert(blas.acceleration.address) {
                         blas.acceleration.allocations().for_each(&mut account);
                     }
-                    if let Some(scratch) = scratch {
-                        account(&scratch.allocation);
-                    }
                 }
                 Physical::Acceleration(a) => a.allocations().for_each(&mut account),
-            }
-        }
-        for resource in &mut slot.resources {
-            if let Physical::StaticBlas { scratch, .. } = resource {
-                scratch.take();
             }
         }
         if let Some(r) = plan
@@ -579,6 +577,7 @@ impl Backend {
         profile.recording_workers = workers.len();
         profile.recording_chunks = recorders.len();
         profile.overlapping_recordings = peak as usize;
+        profile.resource_count = plan.graph.resources.len().saturating_sub(plan.unused.len());
         profile.dependency_edges = plan.steps.iter().map(|s| s.parents.len()).sum();
         profile.resource_barriers = plan.steps.iter().map(|s| s.barriers.len()).sum();
         profile.barrier_calls = barriers[0];

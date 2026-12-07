@@ -609,7 +609,7 @@ impl Backend {
         let mut uploads = UploadBytes::default();
         let mut pooled = HashMap::<usize, Arc<Buffer>>::new();
 
-        self.static_blas.prune();
+        self.static_blas.prune(frame_now);
         let mut ranges = HashMap::<Resource, Arc<stream_pool::BufferRange>>::new();
         let mut claimed = BTreeSet::new();
         let mut prior_arenas = std::mem::take(&mut slot.image_arenas);
@@ -1027,7 +1027,7 @@ impl Backend {
             if let Storage::Acceleration(shape) = s
                 && let Some(sources) = requirements[i].blas_sources
             {
-                slot.resources[i] = self.static_blas.bind(g, *shape, sources, tag)?;
+                slot.resources[i] = self.static_blas.bind(g, *shape, sources, frame_now, tag)?;
                 if desc_slot != u32::MAX {
                     slot.heap.slots[desc_slot as usize] = None;
                 }
@@ -1136,20 +1136,33 @@ impl Backend {
             match p.op {
                 Op::BuildBlas { ref builds } => {
                     for b in builds {
-                        if let Physical::Acceleration(blas) = &mut slot.resources[b.output.0] {
-                            blas.prepare_blas(
-                                (b.vertex_offset == 0)
-                                    .then(|| resident_source(plan, b.vertices))
-                                    .flatten(),
-                                resident_source(plan, b.topology),
-                            );
-                            if blas.needs_build {
-                                let align = blas.scratch_alignment.max(1);
+                        match &mut slot.resources[b.output.0] {
+                            Physical::Acceleration(blas) => {
+                                blas.prepare_blas(
+                                    (b.vertex_offset == 0)
+                                        .then(|| resident_source(plan, b.vertices))
+                                        .flatten(),
+                                    resident_source(plan, b.topology),
+                                );
+                                if blas.needs_build {
+                                    let align = blas.scratch_alignment.max(1);
+                                    max_align = max_align.max(align);
+                                    let off = blas_scratch_cursor.next_multiple_of(align);
+                                    blas_offsets.push((b.output.0, off));
+                                    blas_scratch_cursor = off + blas.scratch_size;
+                                }
+                            }
+                            Physical::StaticBlas {
+                                blas,
+                                needs_build: true,
+                            } => {
+                                let align = blas.acceleration.scratch_alignment.max(1);
                                 max_align = max_align.max(align);
                                 let off = blas_scratch_cursor.next_multiple_of(align);
                                 blas_offsets.push((b.output.0, off));
-                                blas_scratch_cursor = off + blas.scratch_size;
+                                blas_scratch_cursor = off + blas.acceleration.scratch_size;
                             }
+                            _ => {}
                         }
                     }
                 }
@@ -1176,8 +1189,8 @@ impl Backend {
                         for instance in instances {
                             let (address, changed) = match &slot.resources[instance.blas.0] {
                                 Physical::Acceleration(blas) => (blas.address, blas.needs_build),
-                                Physical::StaticBlas { blas, scratch } => {
-                                    (blas.acceleration.address, scratch.is_some())
+                                Physical::StaticBlas { blas, needs_build } => {
+                                    (blas.acceleration.address, *needs_build)
                                 }
                                 Physical::Clusters(blas) => {
                                     (blas.bottom_address(instance.blas_index), true)
@@ -1209,8 +1222,8 @@ impl Backend {
                         for instance in instances {
                             let (address, changed) = match &slot.resources[instance.blas.0] {
                                 Physical::Acceleration(blas) => (blas.address, blas.needs_build),
-                                Physical::StaticBlas { blas, scratch } => {
-                                    (blas.acceleration.address, scratch.is_some())
+                                Physical::StaticBlas { blas, needs_build } => {
+                                    (blas.acceleration.address, *needs_build)
                                 }
                                 Physical::Clusters(blas) => {
                                     (blas.bottom_address(instance.blas_index), true)

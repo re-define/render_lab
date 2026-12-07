@@ -32,6 +32,14 @@ impl device::RayProperties {
     }
 }
 
+/// Force a full TLAS BVH rebuild after this many consecutive incremental `UPDATE` refits
+/// to prevent tree-quality degradation as dynamic instances drift across the scene.
+const TLAS_FULL_REBUILD_INTERVAL: u32 = 64;
+
+/// Retain inactive static BLAS allocations across this many submissions so transiently culled
+/// meshes do not pay repeated build costs on re-entry.
+const STATIC_BLAS_GRACE_FRAMES: u64 = 30;
+
 pub(super) struct Acceleration {
     gpu: Arc<Gpu>,
     pub raw: vk::AccelerationStructureKHR,
@@ -39,16 +47,13 @@ pub(super) struct Acceleration {
     pub shape: AccelerationShape,
     flags: vk::BuildAccelerationStructureFlagsKHR,
     backing: Buffer,
-    /// Dedicated one-shot scratch buffer used only for static BLASes (released on first retirement).
-    /// Dynamic BLAS/TLAS builds share a pooled per-`FrameSlot` scratch buffer instead.
-    scratch: Option<Buffer>,
-    pub scratch_address: u64,
     pub scratch_size: u64,
     pub scratch_alignment: u64,
     instance: Option<Buffer>,
     source: Option<BuildSource>,
     pub needs_build: bool,
     pub update: bool,
+    updates_since_build: u32,
 }
 
 /// The CPU versions keep pointer-based keys unique until every referencing frame retires.
@@ -58,12 +63,20 @@ pub(super) struct StaticBlas {
     pub ready: std::sync::OnceLock<(usize, u64)>,
 }
 
+struct StaticCacheEntry {
+    blas: Arc<StaticBlas>,
+    last_used_frame: u64,
+}
+
 #[derive(Default)]
-pub(super) struct StaticCache(HashMap<(usize, usize, u32, u32), Weak<StaticBlas>>);
+pub(super) struct StaticCache(HashMap<(usize, usize, u32, u32), StaticCacheEntry>);
 
 impl StaticCache {
-    pub fn prune(&mut self) {
-        self.0.retain(|_, v| v.strong_count() != 0);
+    pub fn prune(&mut self, current_frame: u64) {
+        self.0.retain(|_, entry| {
+            Arc::strong_count(&entry.blas) > 1
+                || current_frame.saturating_sub(entry.last_used_frame) <= STATIC_BLAS_GRACE_FRAMES
+        });
     }
 
     pub fn bind(
@@ -71,6 +84,7 @@ impl StaticCache {
         g: &Arc<Gpu>,
         shape: AccelerationShape,
         sources: [&Arc<[u8]>; 2],
+        frame: u64,
         tag: Purpose<'_>,
     ) -> Result<Physical> {
         let AccelerationShape::Triangles { vertices, count } = shape else {
@@ -82,29 +96,37 @@ impl StaticCache {
             vertices,
             count,
         );
-        if let Some(blas) = self.0.get(&key).and_then(Weak::upgrade)
-            && blas.ready.get().is_some()
+        if let Some(entry) = self.0.get_mut(&key)
+            && entry.blas.ready.get().is_some()
         {
+            entry.last_used_frame = frame;
             return Ok(Physical::StaticBlas {
-                blas,
-                scratch: None,
+                blas: entry.blas.clone(),
+                needs_build: false,
             });
         }
-        let mut acceleration = Acceleration::new_with_flags(
+        let acceleration = Acceleration::new_with_flags(
             g,
             shape,
             vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE,
-            true,
             Purpose { slot: None, ..tag },
         )?;
-        let scratch = acceleration.scratch.take();
         let blas = Arc::new(StaticBlas {
             acceleration,
             _sources: sources.map(Arc::clone),
             ready: Default::default(),
         });
-        self.0.insert(key, Arc::downgrade(&blas));
-        Ok(Physical::StaticBlas { blas, scratch })
+        self.0.insert(
+            key,
+            StaticCacheEntry {
+                blas: blas.clone(),
+                last_used_frame: frame,
+            },
+        );
+        Ok(Physical::StaticBlas {
+            blas,
+            needs_build: true,
+        })
     }
 }
 
@@ -172,14 +194,13 @@ impl Acceleration {
             vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE
                 | vk::BuildAccelerationStructureFlagsKHR::ALLOW_UPDATE
         };
-        Self::new_with_flags(gpu, shape, flags, false, tag)
+        Self::new_with_flags(gpu, shape, flags, tag)
     }
 
     pub fn new_with_flags(
         gpu: &Arc<Gpu>,
         shape: AccelerationShape,
         flags: vk::BuildAccelerationStructureFlagsKHR,
-        own_scratch: bool,
         tag: Purpose<'_>,
     ) -> Result<Self> {
         unsafe {
@@ -230,21 +251,6 @@ impl Acceleration {
                 .build_scratch_size
                 .max(sizes.update_scratch_size)
                 .max(16);
-            let (scratch, scratch_address) = if own_scratch {
-                let buf = Buffer::device(
-                    gpu,
-                    scratch_size + alignment - 1,
-                    vk::BufferUsageFlags::STORAGE_BUFFER,
-                    Purpose {
-                        class: Class::BuildScratch,
-                        ..tag
-                    },
-                )?;
-                let addr = buf.address.next_multiple_of(alignment);
-                (Some(buf), addr)
-            } else {
-                (None, 0)
-            };
             let instance = if matches!(shape, AccelerationShape::Instances { .. }) {
                 Some(Buffer::new(
                     gpu,
@@ -277,9 +283,8 @@ impl Acceleration {
                 shape,
                 flags,
                 update: false,
+                updates_since_build: 0,
                 backing,
-                scratch,
-                scratch_address,
                 scratch_size,
                 scratch_alignment: alignment,
                 instance,
@@ -312,10 +317,17 @@ impl Acceleration {
         });
     }
     pub fn prepare_tlas(&mut self, records: Vec<[u32; 16]>, changed: bool) -> Result<()> {
-        self.update = matches!(self.source, Some(BuildSource::Instances(_)));
+        let can_update = matches!(self.source, Some(BuildSource::Instances(_)))
+            && self.updates_since_build < TLAS_FULL_REBUILD_INTERVAL;
         self.needs_build =
             changed || !matches!(&self.source,Some(BuildSource::Instances(old)) if *old==records);
+        self.update = self.needs_build && can_update;
         if self.needs_build {
+            if self.update {
+                self.updates_since_build += 1;
+            } else {
+                self.updates_since_build = 0;
+            }
             let instance = self.instance.as_mut().context("expected TLAS")?;
             let offset = (instance.address.next_multiple_of(16) - instance.address) as usize;
             let bytes = bytemuck::cast_slice(&records);
@@ -384,7 +396,6 @@ impl Acceleration {
 
     pub fn allocations(&self) -> impl Iterator<Item = &AllocationInfo> {
         std::iter::once(&self.backing.allocation)
-            .chain(self.scratch.iter().map(|b| &b.allocation))
             .chain(self.instance.iter().map(|buffer| &buffer.allocation))
     }
 }

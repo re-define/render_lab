@@ -146,6 +146,7 @@ pub struct FrameProfile {
     pub recording_chunks: usize,
     pub overlapping_recordings: usize,
     pub dependency_edges: usize,
+    pub resource_count: usize,
     pub culled_passes: usize,
     pub pipeline_creations: usize,
     pub pipeline_create_ms: f64,
@@ -294,6 +295,9 @@ pub struct PassReport {
     pub name: String,
     /// Indices in Frame::passes, in submission order.
     pub parents: Vec<usize>,
+    /// Total RDG resource barriers attached to this pass (always populated even when detailed
+    /// inspector barrier strings are omitted).
+    pub barrier_count: usize,
     pub barriers: Vec<String>,
     pub resources: Vec<PassResourceReport>,
     pub ms: f64,

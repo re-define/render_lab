@@ -114,6 +114,7 @@ mod tests {
             op: "Compute",
             name: format!("Q{queue}"),
             parents: Vec::new(),
+            barrier_count: 0,
             barriers: Vec::new(),
             resources: Vec::new(),
             ms: end - start,

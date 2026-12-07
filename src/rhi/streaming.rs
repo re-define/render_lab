@@ -97,11 +97,8 @@ impl Backend {
     pub(super) fn trim_idle_allocations(&mut self, standby: u64) {
         self.stream_pool.trim(self.submitted_frames, standby);
         self.transient_heaps.trim(self.submitted_frames, standby);
-        self.gpu
-            .allocator
-            .lock()
-            .unwrap()
-            .trim_standby(&self.gpu.dev, standby);
+        let freed = self.gpu.allocator.lock().unwrap().take_standby(standby);
+        allocator::Allocator::free_standby(&self.gpu.dev, freed);
     }
 
     pub(super) fn update_stream_pressure(&mut self, plan: &FrameSubmission) {

@@ -5,7 +5,10 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 use vulkanalia::prelude::v1_4::*;
 
@@ -25,6 +28,8 @@ pub(super) struct PipelineCache {
     path: Option<PathBuf>,
     key: CacheDeviceKey,
     compiled: AtomicUsize,
+    flushed: AtomicUsize,
+    persist_lock: Mutex<()>,
 }
 
 impl PipelineCache {
@@ -57,6 +62,8 @@ impl PipelineCache {
             path,
             key,
             compiled: AtomicUsize::new(0),
+            flushed: AtomicUsize::new(0),
+            persist_lock: Mutex::new(()),
         })
     }
 
@@ -68,14 +75,38 @@ impl PipelineCache {
         self.compiled.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Incrementally persist newly compiled pipelines to disk right after warmup batches
+    /// so compiled shader binaries survive abnormal exit or crashes.
+    pub(super) fn flush_if_dirty(&self, dev: &vulkanalia::Device) {
+        if self.raw == vk::PipelineCache::null() {
+            return;
+        }
+        let current = self.compiled.load(Ordering::Relaxed);
+        if current <= self.flushed.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(path) = self.path.as_deref() else {
+            return;
+        };
+        let Ok(_guard) = self.persist_lock.try_lock() else {
+            return;
+        };
+        if self.persist(dev, path).is_ok() {
+            self.flushed.store(current, Ordering::Relaxed);
+        }
+    }
+
     pub(super) fn flush_and_destroy(&mut self, dev: &vulkanalia::Device) {
         if self.raw == vk::PipelineCache::null() {
             return;
         }
-        if self.compiled.load(Ordering::Relaxed) > 0
+        let current = self.compiled.load(Ordering::Relaxed);
+        if current > self.flushed.load(Ordering::Relaxed)
             && let Some(path) = self.path.as_deref()
         {
+            let _guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
             let _ = self.persist(dev, path);
+            self.flushed.store(current, Ordering::Relaxed);
         }
         unsafe {
             dev.destroy_pipeline_cache(self.raw, None);

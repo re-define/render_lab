@@ -56,26 +56,27 @@ impl PipelineLibrary {
         }
     }
 
+    fn canonical_key(key: PipelineKey) -> PipelineKey {
+        match key.0.reflected_binding_count() {
+            Ok(reflected) if reflected <= key.1 => (key.0, reflected, key.2),
+            _ => key,
+        }
+    }
+
     pub(super) fn get(&self, key: PipelineKey) -> Option<Arc<Pipeline>> {
+        let canonical = Self::canonical_key(key);
         let slots = self.slots.read().unwrap();
         slots
-            .get(&key)
+            .get(&canonical)
             .and_then(|s| s.value.get().cloned())
-            .or_else(|| {
-                let reflected = key.0.reflected_binding_count().ok()?;
-                (reflected <= key.1)
-                    .then(|| slots.get(&(key.0, reflected, key.2))?.value.get().cloned())
-                    .flatten()
-            })
+            .or_else(|| slots.get(&key).and_then(|s| s.value.get().cloned()))
     }
     fn is_warm(slots: &HashMap<PipelineKey, Arc<PipelineSlot>>, key: PipelineKey) -> bool {
-        slots.get(&key).is_some_and(|s| s.value.get().is_some())
-            || key.0.reflected_binding_count().ok().is_some_and(|r| {
-                r <= key.1
-                    && slots
-                        .get(&(key.0, r, key.2))
-                        .is_some_and(|s| s.value.get().is_some())
-            })
+        let canonical = Self::canonical_key(key);
+        slots
+            .get(&canonical)
+            .is_some_and(|s| s.value.get().is_some())
+            || slots.get(&key).is_some_and(|s| s.value.get().is_some())
     }
     pub fn warm_shaders(
         &self,
@@ -141,6 +142,7 @@ impl PipelineLibrary {
         let missing: std::collections::HashSet<_> = {
             let slots = self.slots.read().unwrap();
             variants
+                .map(Self::canonical_key)
                 .filter(|&key| !Self::is_warm(&slots, key))
                 .collect()
         };
@@ -168,6 +170,9 @@ impl PipelineLibrary {
                 })
                 .sum::<Result<usize>>()
         })?;
+        if created > 0 {
+            gpu.pipeline_cache.flush_if_dirty(&gpu.dev);
+        }
         Ok(PipelineWarmup {
             created,
             elapsed_ms: started.elapsed().as_secs_f64() * 1000.,

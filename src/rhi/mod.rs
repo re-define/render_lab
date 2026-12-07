@@ -78,7 +78,7 @@ enum Physical {
     PartitionedTlas(Box<ptlas::PartitionedTlas>),
     StaticBlas {
         blas: Arc<ray::StaticBlas>,
-        scratch: Option<Buffer>,
+        needs_build: bool,
     },
     Clusters(Box<clusters::Allocation>),
 }
@@ -147,6 +147,23 @@ type HistoryBuffers = HashMap<(u64, usize, [u32; 2]), HistoryEntry>;
 
 pub(crate) fn device_lost(e: &anyhow::Error) -> bool {
     e.downcast_ref::<vk::ErrorCode>() == Some(&vk::ErrorCode::DEVICE_LOST)
+}
+
+static DETAILED_REPORTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Enable or disable per-pass resource/barrier string reports during frame retirement
+/// (automatically turned on when the RDG inspector UI is open or via env vars).
+pub fn set_detailed_reports(enabled: bool) {
+    DETAILED_REPORTS.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(super) fn detailed_reports_enabled() -> bool {
+    static ENV_DETAILED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    DETAILED_REPORTS.load(std::sync::atomic::Ordering::Relaxed)
+        || *ENV_DETAILED.get_or_init(|| {
+            std::env::var_os("RENDER_LAB_PROFILE_GRAPH").is_some()
+                || std::env::var_os("RENDER_LAB_INSPECT_REPORTS").is_some()
+        })
 }
 
 #[derive(Default)]
@@ -445,9 +462,17 @@ impl Backend {
             .timelines
             .recording_layout(&plan, tasks.current_num_threads());
         let slot = &mut self.slots[index];
-        while slot.recorders.len() < layout.chunks.len() {
-            slot.recorders.push(Recorder::new(&self.gpu)?);
-        }
+        let chunk_queues: Vec<usize> = layout
+            .chunks
+            .iter()
+            .map(|range| {
+                queues::physical_queue(
+                    plan.graph.passes[plan.steps[range.start].index].queue,
+                    queue_count,
+                )
+            })
+            .collect();
+        slot.acquire_recorders(&chunk_queues)?;
         let output = plan.output;
         let pixels =
             plan.graph.output_extent()[0] as usize * plan.graph.output_extent()[1] as usize * 4;
@@ -574,7 +599,7 @@ impl Backend {
                 for b in builds {
                     if let Physical::StaticBlas {
                         blas,
-                        scratch: Some(_),
+                        needs_build: true,
                     } = &slot.resources[b.output.0]
                     {
                         let _ = blas.ready.set((batch.queue, batch.signal));
@@ -692,7 +717,7 @@ impl Backend {
                         resource,
                         Physical::Clusters(_)
                             | Physical::StaticBlas {
-                                scratch: Some(_),
+                                needs_build: true,
                                 ..
                             }
                     ) || matches!(resource, Physical::Acceleration(acceleration) if acceleration.needs_build && !acceleration.update)

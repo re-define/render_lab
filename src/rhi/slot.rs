@@ -354,6 +354,7 @@ pub(super) struct FrameSlot {
     gpu: Arc<Gpu>,
     // Drop command buffers before releasing the descriptor heap address.
     pub recorders: Vec<Recorder>,
+    recorder_pool: [Vec<Recorder>; 3],
     pub heap: Heap,
     pub query_pool: vk::QueryPool,
     query_capacity: u32,
@@ -387,9 +388,26 @@ impl FrameSlot {
             as_scratch_addrs: HashMap::new(),
             image_arenas: Vec::new(),
             recorders: Vec::new(),
+            recorder_pool: Default::default(),
             address_scratch: Vec::new(),
             layout: Vec::new(),
         })
+    }
+
+    /// Assign one command buffer recorder per recording chunk from the matching queue family pool.
+    pub fn acquire_recorders(&mut self, chunk_queues: &[usize]) -> Result<()> {
+        for rec in self.recorders.drain(..) {
+            self.recorder_pool[rec.physical_queue].push(rec);
+        }
+        self.recorders.reserve(chunk_queues.len());
+        for &q in chunk_queues {
+            let rec = match self.recorder_pool[q].pop() {
+                Some(existing) => existing,
+                None => Recorder::new_for_queue(&self.gpu, q)?,
+            };
+            self.recorders.push(rec);
+        }
+        Ok(())
     }
 
     pub fn prepare_queries(&mut self, steps: usize) -> Result<vk::QueryPool> {

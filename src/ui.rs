@@ -423,7 +423,7 @@ impl Studio {
                             vram_budget_mib,
                             vram_pct,
                             passes: f.passes.len(),
-                            resources: f.resources.len(),
+                            resources: f.profile.resource_count,
                             template_hit: f.profile.rdg_template_hit,
                             history_frame_ms: self.tracker.frame_ms.iter().copied().collect(),
                             history_gpu_ms: self.tracker.gpu_ms.iter().copied().collect(),
@@ -623,6 +623,7 @@ impl Render for Studio {
                 toolbar_button("rdg-toggle", "Inspector", self.console.ui.show_graph).on_click(
                     cx.listener(|this, _, _, cx| {
                         this.console.ui.show_graph = !this.console.ui.show_graph;
+                        render_lab::rhi::set_detailed_reports(this.console.ui.show_graph);
                         cx.notify();
                     }),
                 ),

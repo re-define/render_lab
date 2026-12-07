@@ -9,7 +9,7 @@ pub(super) enum Target {
 }
 
 impl Target {
-    fn requirements(self, g: &Gpu) -> (vk::MemoryRequirements, bool) {
+    fn requirements(self, g: &Gpu) -> (vk::MemoryRequirements, bool, bool) {
         let mut dedicated = vk::MemoryDedicatedRequirements::default();
         let mut result = vk::MemoryRequirements2::builder().push_next(&mut dedicated);
         unsafe {
@@ -25,10 +25,9 @@ impl Target {
             }
         }
         let req = result.memory_requirements;
-        // A driver preference does not prohibit suballocation. A hard requirement
-        // still binds the resource to its own VkDeviceMemory allocation.
         let requires_dedicated = dedicated.requires_dedicated_allocation != 0;
-        (req, requires_dedicated)
+        let prefers_dedicated = dedicated.prefers_dedicated_allocation != 0;
+        (req, requires_dedicated, prefers_dedicated)
     }
 
     fn allocate_memory(
@@ -37,6 +36,7 @@ impl Target {
         ty: u32,
         bytes: u64,
         dedicated: bool,
+        priority: f32,
     ) -> Result<vk::DeviceMemory, vk::ErrorCode> {
         let mut info = vk::MemoryAllocateInfo::builder()
             .allocation_size(bytes)
@@ -53,11 +53,45 @@ impl Target {
         if dedicated {
             info = info.push_next(&mut owner);
         }
+        let mut prio = vk::MemoryPriorityAllocateInfoEXT::builder().priority(priority);
+        if g.memory_priority {
+            info = info.push_next(&mut prio);
+        }
         driver_profile::measure(
             |t| &mut t.allocate_memory_ms,
             || unsafe { g.dev.allocate_memory(&info, None) },
         )
     }
+}
+
+const fn class_priority(class: Class) -> f32 {
+    match class {
+        Class::Infrastructure | Class::History | Class::Acceleration => 1.0,
+        Class::Asset | Class::StreamPage | Class::StreamTexture => 0.75,
+        Class::Transient | Class::BuildScratch | Class::PoolFree => 0.5,
+    }
+}
+
+fn map_if_host_coherent(
+    g: &Gpu,
+    memory: vk::DeviceMemory,
+    ty: u32,
+    bytes: u64,
+) -> Result<Option<Mapping>, vk::ErrorCode> {
+    let coherent = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+    if !g.memory.memory_types[ty as usize]
+        .property_flags
+        .contains(coherent)
+    {
+        return Ok(None);
+    }
+    let ptr = unsafe {
+        g.dev
+            .map_memory(memory, 0, bytes, vk::MemoryMapFlags::empty())?
+    };
+    Ok(Some(Mapping(
+        NonNull::new(ptr.cast()).expect("mapped Vulkan pointer"),
+    )))
 }
 
 #[derive(Clone, Copy)]
@@ -77,6 +111,9 @@ pub(super) struct Backing {
 }
 
 impl Backing {
+    pub(super) fn is_mapped(&self) -> bool {
+        self.mapping.is_some()
+    }
     pub(super) fn host_ptr(&self, offset: u64) -> Option<NonNull<u8>> {
         self.mapping.map(|m| unsafe { m.0.add(offset as usize) })
     }
@@ -118,11 +155,9 @@ impl FreeRanges {
     }
 }
 struct Block {
-    image: bool,
     local: bool,
     empty_since: Option<u64>,
     backing: Backing,
-    ty: u32,
     bytes: u64,
     free: FreeRanges,
 }
@@ -130,7 +165,9 @@ struct Block {
 pub(super) struct Allocator {
     block_bytes: u64,
     pub stats: ManagedMemory,
-    blocks: Vec<Block>,
+    /// Blocks indexed by `(memory_type, is_image)` so suballocation and release avoid scanning
+    /// unrelated memory types or resource domains.
+    blocks: HashMap<(u32, bool), Vec<Block>>,
     tracker: purposes::Tracker,
 }
 
@@ -144,39 +181,317 @@ impl std::fmt::Display for NoCompatibleMemoryType {
 }
 impl std::error::Error for NoCompatibleMemoryType {}
 
+enum BindStep {
+    Pooled(Backing, AllocationInfo),
+    NeedBlock {
+        ty: u32,
+        bytes: u64,
+        local: bool,
+        opener: usize,
+        binding: AllocationInfo,
+        is_image: bool,
+    },
+    NeedDedicated {
+        ty: u32,
+        local: bool,
+        id: usize,
+        binding: AllocationInfo,
+    },
+    OverBudget,
+    StreamBudgetExceeded {
+        live: u64,
+        request: u64,
+        limit: u64,
+    },
+}
+
 impl Allocator {
     pub fn new(config: crate::config::Rhi) -> Self {
         Self {
             block_bytes: u64::from(config.persistent_heap_mib) << 20,
             stats: ManagedMemory::default(),
-            blocks: Vec::new(),
+            blocks: HashMap::new(),
             tracker: Default::default(),
         }
     }
 
-    pub fn allocate(
-        &mut self,
+    /// Allocate and bind memory while releasing `g.allocator` around driver `vkAllocateMemory`
+    /// and `vkMapMemory` calls so concurrent threads do not stall on driver allocations.
+    pub fn allocate_unlocked(
         g: &Gpu,
         target: Target,
         flags: vk::MemoryPropertyFlags,
         prefer_local: bool,
         tag: Purpose<'_>,
     ) -> Result<(Backing, AllocationInfo)> {
-        let (mut backing, info) = self.bind(g, target, flags, prefer_local, tag)?;
+        let class = tag.class;
+        let is_image = matches!(target, Target::Image(_));
+        let (req, requires_dedicated, prefers_dedicated) = target.requirements(g);
+        // Honor driver dedicated-allocation preference for large images/attachments (>= 4 MiB)
+        // to preserve lossless compression (DCC) and avoid fragmenting suballocation pools.
+        let dedicated =
+            requires_dedicated || (is_image && prefers_dedicated && req.size >= 4 << 20);
+        let compatible = (0..g.memory.memory_type_count).filter(|&ty| {
+            req.memory_type_bits & (1 << ty) != 0
+                && g.memory.memory_types[ty as usize]
+                    .property_flags
+                    .contains(flags)
+        });
+        let local_type = |ty: u32| {
+            g.memory.memory_types[ty as usize]
+                .property_flags
+                .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        };
+        let candidates: Vec<u32> = compatible
+            .clone()
+            .filter(|&ty| prefer_local && local_type(ty))
+            .chain(compatible.filter(|&ty| !prefer_local || !local_type(ty)))
+            .collect();
+        let mut oom = None;
+        let mut over_budget = false;
+        let mut result_pair = None;
+        for ty in candidates {
+            let step = {
+                let mut alloc = g.allocator.lock().unwrap();
+                alloc.plan_bind(g, target, ty, req, dedicated, tag)
+            };
+            match step {
+                BindStep::Pooled(backing, info) => {
+                    result_pair = Some((backing, info));
+                    break;
+                }
+                BindStep::StreamBudgetExceeded {
+                    live,
+                    request,
+                    limit,
+                } => {
+                    return Err(memory::BudgetExceeded {
+                        live,
+                        request,
+                        limit,
+                    }
+                    .into());
+                }
+                BindStep::OverBudget => {
+                    over_budget = true;
+                    continue;
+                }
+                BindStep::NeedBlock {
+                    ty,
+                    bytes,
+                    local,
+                    opener,
+                    mut binding,
+                    is_image,
+                } => {
+                    // Allocate and persistently map new pool block outside the allocator lock.
+                    let driver_res = target
+                        .allocate_memory(g, ty, bytes, false, class_priority(Class::PoolFree))
+                        .and_then(|memory| {
+                            let mapping = if is_image {
+                                None
+                            } else {
+                                match map_if_host_coherent(g, memory, ty, bytes) {
+                                    Ok(m) => m,
+                                    Err(err) => {
+                                        unsafe {
+                                            g.dev.free_memory(memory, None);
+                                        }
+                                        return Err(err);
+                                    }
+                                }
+                            };
+                            Ok((memory, mapping))
+                        });
+                    match driver_res {
+                        Ok((memory, mapping)) => {
+                            let mut alloc = g.allocator.lock().unwrap();
+                            if !alloc.stats.allows(local, bytes) {
+                                drop(alloc);
+                                unsafe {
+                                    if mapping.is_some() {
+                                        g.dev.unmap_memory(memory);
+                                    }
+                                    g.dev.free_memory(memory, None);
+                                }
+                            } else {
+                                alloc.stats.allocate(Class::PoolFree, local, bytes);
+                                alloc.tracker.row(opener).driver_allocated(bytes);
+                                let mut block = Block {
+                                    local,
+                                    empty_since: None,
+                                    backing: Backing {
+                                        memory,
+                                        mapping,
+                                        purpose: opener,
+                                        ..Default::default()
+                                    },
+                                    bytes,
+                                    free: FreeRanges::new(bytes),
+                                };
+                                let offset = block
+                                    .free
+                                    .take(req.size, req.alignment)
+                                    .expect("new block fits first range");
+                                let backing = Backing {
+                                    purpose: opener,
+                                    ..block.backing
+                                };
+                                alloc.blocks.entry((ty, is_image)).or_default().push(block);
+                                alloc.stats.pool_blocks += 1;
+                                binding.pooled = true;
+                                binding.offset = offset;
+                                alloc.stats.range(class, local, req.size, true);
+                                result_pair = Some((backing, binding));
+                                break;
+                            }
+                        }
+                        Err(
+                            vk::ErrorCode::OUT_OF_DEVICE_MEMORY | vk::ErrorCode::MEMORY_MAP_FAILED,
+                        ) => {
+                            // Fall through to try an exact dedicated allocation for this type.
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                    // Pool block failed (OOM or budget race): fall back to dedicated allocation.
+                    let dedicated_step = {
+                        let mut alloc = g.allocator.lock().unwrap();
+                        alloc.plan_dedicated(g, ty, req.size, tag)
+                    };
+                    match dedicated_step {
+                        BindStep::NeedDedicated {
+                            ty,
+                            local,
+                            id,
+                            binding,
+                        } => {
+                            match Self::allocate_dedicated_unlocked(
+                                g, target, ty, req.size, local, id, class, binding,
+                            )? {
+                                Ok(pair) => {
+                                    result_pair = Some(pair);
+                                    break;
+                                }
+                                Err(e) => oom = Some(e),
+                            }
+                        }
+                        BindStep::OverBudget => over_budget = true,
+                        BindStep::StreamBudgetExceeded {
+                            live,
+                            request,
+                            limit,
+                        } => {
+                            return Err(memory::BudgetExceeded {
+                                live,
+                                request,
+                                limit,
+                            }
+                            .into());
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                BindStep::NeedDedicated {
+                    ty,
+                    local,
+                    id,
+                    binding,
+                } => {
+                    match Self::allocate_dedicated_unlocked(
+                        g, target, ty, req.size, local, id, class, binding,
+                    )? {
+                        Ok(pair) => {
+                            result_pair = Some(pair);
+                            break;
+                        }
+                        Err(e) => oom = Some(e),
+                    }
+                }
+            }
+        }
+        let Some((mut backing, info)) = result_pair else {
+            if let Some(e) = oom {
+                return Err(e.into());
+            }
+            if over_budget {
+                let alloc = g.allocator.lock().unwrap();
+                return Err(memory::BudgetExceeded {
+                    live: alloc.stats.device_local.total(),
+                    request: req.size,
+                    limit: alloc.stats.budget_bytes.expect("explicit limit"),
+                }
+                .into());
+            }
+            return Err(NoCompatibleMemoryType.into());
+        };
         let capacity = match target {
             Target::Buffer(_, bytes) => bytes,
             Target::Image(_) => info.allocated_bytes,
         };
-        self.tracker
-            .row(backing.purpose)
-            .bind(info.allocated_bytes, capacity);
+        {
+            let mut alloc = g.allocator.lock().unwrap();
+            alloc
+                .tracker
+                .row(backing.purpose)
+                .bind(info.allocated_bytes, capacity);
+        }
         backing.capacity = capacity;
         backing.used = capacity;
         Ok((backing, info))
     }
 
-    pub fn allocate_arena(
-        &mut self,
+    #[allow(clippy::too_many_arguments)]
+    fn allocate_dedicated_unlocked(
+        g: &Gpu,
+        target: Target,
+        ty: u32,
+        bytes: u64,
+        local: bool,
+        id: usize,
+        class: Class,
+        binding: AllocationInfo,
+    ) -> Result<std::result::Result<(Backing, AllocationInfo), vk::ErrorCode>> {
+        let is_image = matches!(target, Target::Image(_));
+        match target.allocate_memory(g, ty, bytes, true, class_priority(class)) {
+            Ok(memory) => {
+                // Persistently map dedicated host-visible coherent buffers (e.g. descriptor heaps)
+                // so repeated CPU writes execute zero vkMapMemory/vkUnmapMemory syscalls per frame.
+                let mapping = if is_image {
+                    None
+                } else {
+                    match map_if_host_coherent(g, memory, ty, bytes) {
+                        Ok(m) => m,
+                        Err(vk::ErrorCode::MEMORY_MAP_FAILED) => None,
+                        Err(err) => {
+                            unsafe {
+                                g.dev.free_memory(memory, None);
+                            }
+                            return Err(err.into());
+                        }
+                    }
+                };
+                let mut alloc = g.allocator.lock().unwrap();
+                alloc.stats.allocate(class, local, bytes);
+                if class == Class::StreamPage {
+                    alloc.stats.stream_pool_bytes += bytes;
+                }
+                alloc.tracker.row(id).driver_allocated(bytes);
+                Ok(Ok((
+                    Backing {
+                        memory,
+                        mapping,
+                        purpose: id,
+                        ..Default::default()
+                    },
+                    binding,
+                )))
+            }
+            Err(e @ vk::ErrorCode::OUT_OF_DEVICE_MEMORY) => Ok(Err(e)),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn allocate_arena_unlocked(
         g: &Gpu,
         ty: u32,
         bytes: u64,
@@ -188,22 +503,33 @@ impl Allocator {
         let local = g.memory.memory_heaps[heap_index as usize]
             .flags
             .contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
-        if !self.stats.allows(local, bytes) {
-            return Err(memory::BudgetExceeded {
-                live: self.stats.device_local.total(),
-                request: bytes,
-                limit: self.stats.budget_bytes.expect("explicit limit"),
+        {
+            let alloc = g.allocator.lock().unwrap();
+            if !alloc.stats.allows(local, bytes) {
+                return Err(memory::BudgetExceeded {
+                    live: alloc.stats.device_local.total(),
+                    request: bytes,
+                    limit: alloc.stats.budget_bytes.expect("explicit limit"),
+                }
+                .into());
             }
-            .into());
         }
-        let info = vk::MemoryAllocateInfo::builder()
+        let mut info = vk::MemoryAllocateInfo::builder()
             .allocation_size(bytes)
             .memory_type_index(ty);
-        let memory = unsafe { g.dev.allocate_memory(&info, None)? };
-        let id = self.tracker.identify(tag, heap_index, local);
-        self.stats.allocate(class, local, bytes);
-        self.tracker.row(id).driver_allocated(bytes);
-        self.tracker.row(id).bind(bytes, bytes);
+        let mut prio = vk::MemoryPriorityAllocateInfoEXT::builder().priority(class_priority(class));
+        if g.memory_priority {
+            info = info.push_next(&mut prio);
+        }
+        let memory = driver_profile::measure(
+            |t| &mut t.allocate_memory_ms,
+            || unsafe { g.dev.allocate_memory(&info, None) },
+        )?;
+        let mut alloc = g.allocator.lock().unwrap();
+        let id = alloc.tracker.identify(tag, heap_index, local);
+        alloc.stats.allocate(class, local, bytes);
+        alloc.tracker.row(id).driver_allocated(bytes);
+        alloc.tracker.row(id).bind(bytes, bytes);
         Ok((
             Backing {
                 memory,
@@ -236,16 +562,17 @@ impl Allocator {
         report
     }
 
-    fn bind(
+    fn plan_bind(
         &mut self,
         g: &Gpu,
         target: Target,
-        flags: vk::MemoryPropertyFlags,
-        prefer_local: bool,
+        ty: u32,
+        req: vk::MemoryRequirements,
+        dedicated: bool,
         tag: Purpose<'_>,
-    ) -> Result<(Backing, AllocationInfo)> {
+    ) -> BindStep {
         let class = tag.class;
-        let (req, dedicated) = target.requirements(g);
+        let is_image = matches!(target, Target::Image(_));
         let poolable = !dedicated
             && matches!(
                 class,
@@ -256,195 +583,97 @@ impl Allocator {
                     | Class::BuildScratch
             )
             && req.size <= self.block_bytes / 2;
-        let compatible = (0..g.memory.memory_type_count).filter(|&ty| {
-            req.memory_type_bits & (1 << ty) != 0
-                && g.memory.memory_types[ty as usize]
-                    .property_flags
-                    .contains(flags)
-        });
-        let local_type = |ty: u32| {
-            g.memory.memory_types[ty as usize]
-                .property_flags
-                .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+        let ty_info = g.memory.memory_types[ty as usize];
+        let heap_index = ty_info.heap_index;
+        let local = g.memory.memory_heaps[heap_index as usize]
+            .flags
+            .contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
+        let id = self.tracker.identify(tag, heap_index, local);
+        let mut binding = AllocationInfo {
+            allocated_bytes: req.size,
+            memory_type: ty,
+            heap_index,
+            device_local: local,
+            ..Default::default()
         };
-        let mut oom = None;
-        let mut over_budget = false;
-        for ty in compatible
-            .clone()
-            .filter(|&ty| prefer_local && local_type(ty))
-            .chain(compatible.filter(|&ty| !prefer_local || !local_type(ty)))
-        {
-            let ty_info = g.memory.memory_types[ty as usize];
-            let heap_index = ty_info.heap_index;
-            let local = g.memory.memory_heaps[heap_index as usize]
-                .flags
-                .contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
-            let id = self.tracker.identify(tag, heap_index, local);
-            let mut binding = AllocationInfo {
-                allocated_bytes: req.size,
-                memory_type: ty,
-                heap_index,
-                device_local: local,
-                ..Default::default()
+        if poolable {
+            if let Some(bucket) = self.blocks.get_mut(&(ty, is_image)) {
+                for block in bucket.iter_mut() {
+                    if let Some(offset) = block.free.take(req.size, req.alignment) {
+                        block.empty_since = None;
+                        binding.pooled = true;
+                        binding.offset = offset;
+                        self.stats.range(class, local, req.size, true);
+                        return BindStep::Pooled(
+                            Backing {
+                                purpose: id,
+                                ..block.backing
+                            },
+                            binding,
+                        );
+                    }
+                }
+            }
+            // Progressive VMA-style block sizing: 1/8 -> 1/4 -> 1/2 -> 1x persistent_heap_mib.
+            let existing = self.blocks.get(&(ty, is_image)).map_or(0, Vec::len);
+            let step = match existing {
+                0 => (self.block_bytes / 8).max(2 << 20),
+                1 => (self.block_bytes / 4).max(2 << 20),
+                2 => (self.block_bytes / 2).max(2 << 20),
+                _ => self.block_bytes,
             };
-            if poolable
-                && let Some((backing, offset)) =
-                    self.try_range(g, target, req.alignment, &binding, id)?
-            {
-                binding.pooled = true;
-                binding.offset = offset;
-                self.stats.range(class, local, req.size, true);
-                return Ok((
-                    Backing {
-                        purpose: id,
-                        ..backing
-                    },
+            let bytes = if req.size <= 128 << 10 {
+                step.min(self.block_bytes).min(2 << 20)
+            } else {
+                step.max(req.size.next_multiple_of(64 << 10))
+                    .min(self.block_bytes)
+            };
+            if self.stats.allows(local, bytes) {
+                return BindStep::NeedBlock {
+                    ty,
+                    bytes,
+                    local,
+                    opener: id,
                     binding,
-                ));
-            }
-            if class == Class::StreamPage && req.size > self.stats.stream_available() {
-                let limit = self.stats.stream_budget_bytes.expect("limited stream pool");
-                return Err(memory::BudgetExceeded {
-                    live: limit - self.stats.stream_available(),
-                    request: req.size,
-                    limit,
-                }
-                .into());
-            }
-            // A block can exceed available budget or contiguous memory while the exact range fits.
-            if !self.stats.allows(local, req.size) {
-                over_budget = true;
-                continue;
-            }
-            match target.allocate_memory(g, ty, req.size, true) {
-                Ok(memory) => {
-                    self.stats.allocate(class, local, req.size);
-                    if class == Class::StreamPage {
-                        self.stats.stream_pool_bytes += req.size;
-                    }
-                    self.tracker.row(id).driver_allocated(req.size);
-                    return Ok((
-                        Backing {
-                            memory,
-                            purpose: id,
-                            ..Default::default()
-                        },
-                        binding,
-                    ));
-                }
-                Err(e @ vk::ErrorCode::OUT_OF_DEVICE_MEMORY) => oom = Some(e),
-                Err(e) => return Err(e.into()),
+                    is_image,
+                };
             }
         }
-        if let Some(e) = oom {
-            return Err(e.into());
-        }
-        if over_budget {
-            return Err(memory::BudgetExceeded {
-                live: self.stats.device_local.total(),
-                request: req.size,
-                limit: self.stats.budget_bytes.expect("explicit limit"),
-            }
-            .into());
-        }
-        Err(NoCompatibleMemoryType.into())
+        self.plan_dedicated(g, ty, req.size, tag)
     }
 
-    fn try_range(
-        &mut self,
-        g: &Gpu,
-        target: Target,
-        alignment: u64,
-        info: &AllocationInfo,
-        opener: usize,
-    ) -> Result<Option<(Backing, u64)>> {
-        let size = info.allocated_bytes;
-        let ty = info.memory_type;
-        for block in self
-            .blocks
-            .iter_mut()
-            .filter(|block| block.ty == ty && block.image == matches!(target, Target::Image(_)))
-        {
-            if let Some(offset) = block.free.take(size, alignment) {
-                block.empty_since = None;
-                return Ok(Some((block.backing, offset)));
-            }
+    fn plan_dedicated(&mut self, g: &Gpu, ty: u32, size: u64, tag: Purpose<'_>) -> BindStep {
+        let class = tag.class;
+        if class == Class::StreamPage && size > self.stats.stream_available() {
+            let limit = self.stats.stream_budget_bytes.expect("limited stream pool");
+            return BindStep::StreamBudgetExceeded {
+                live: limit - self.stats.stream_available(),
+                request: size,
+                limit,
+            };
         }
-        // Small resources need little standby space, especially on host-visible heaps.
-        let bytes = if size <= 128 << 10 {
-            self.block_bytes.min(2 << 20)
-        } else {
-            self.block_bytes
+        let ty_info = g.memory.memory_types[ty as usize];
+        let heap_index = ty_info.heap_index;
+        let local = g.memory.memory_heaps[heap_index as usize]
+            .flags
+            .contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
+        if !self.stats.allows(local, size) {
+            return BindStep::OverBudget;
+        }
+        let id = self.tracker.identify(tag, heap_index, local);
+        let binding = AllocationInfo {
+            allocated_bytes: size,
+            memory_type: ty,
+            heap_index,
+            device_local: local,
+            ..Default::default()
         };
-        if !self.stats.allows(info.device_local, bytes) {
-            return Ok(None);
-        }
-        match self.open_block(g, target, ty, bytes, info.device_local, opener) {
-            Ok(block) => {
-                let offset = block
-                    .free
-                    .take(size, alignment)
-                    .expect("new block fits first range");
-                Ok(Some((block.backing, offset)))
-            }
-            Err(vk::ErrorCode::OUT_OF_DEVICE_MEMORY | vk::ErrorCode::MEMORY_MAP_FAILED) => Ok(None),
-            Err(e) => Err(e.into()),
-        }
-    }
-
-    fn open_block(
-        &mut self,
-        g: &Gpu,
-        target: Target,
-        ty: u32,
-        bytes: u64,
-        local: bool,
-        opener: usize,
-    ) -> Result<&mut Block, vk::ErrorCode> {
-        let memory = target.allocate_memory(g, ty, bytes, false)?;
-        self.stats.allocate(Class::PoolFree, local, bytes);
-        self.tracker.row(opener).driver_allocated(bytes);
-        let coherent =
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-        let mapping = if g.memory.memory_types[ty as usize]
-            .property_flags
-            .contains(coherent)
-        {
-            match unsafe {
-                g.dev
-                    .map_memory(memory, 0, bytes, vk::MemoryMapFlags::empty())
-            } {
-                Ok(ptr) => Some(Mapping(
-                    NonNull::new(ptr.cast()).expect("mapped Vulkan pointer"),
-                )),
-                Err(error) => {
-                    unsafe {
-                        g.dev.free_memory(memory, None);
-                    }
-                    self.stats.free(Class::PoolFree, local, bytes);
-                    self.tracker.row(opener).driver_freed(bytes);
-                    return Err(error);
-                }
-            }
-        } else {
-            None
-        };
-        self.blocks.push(Block {
-            image: matches!(target, Target::Image(_)),
-            local,
-            empty_since: None,
-            backing: Backing {
-                memory,
-                mapping,
-                purpose: opener,
-                ..Default::default()
-            },
+        BindStep::NeedDedicated {
             ty,
-            bytes,
-            free: FreeRanges::new(bytes),
-        });
-        self.stats.pool_blocks += 1;
-        Ok(self.blocks.last_mut().unwrap())
+            local,
+            id,
+            binding,
+        }
     }
 
     pub(super) fn finish_dedicated_release(&mut self, backing: Backing, info: &AllocationInfo) {
@@ -459,29 +688,22 @@ impl Allocator {
             .free(class, info.device_local, info.allocated_bytes);
     }
 
-    pub fn release(&mut self, g: &Gpu, backing: Backing, info: &AllocationInfo) {
+    pub fn release_pooled(&mut self, backing: Backing, info: &AllocationInfo, is_image: bool) {
         if backing.memory.is_null() {
             return;
         }
-        if !info.pooled {
-            unsafe {
-                driver_profile::measure(
-                    |t| &mut t.free_memory_ms,
-                    || g.dev.free_memory(backing.memory, None),
-                );
-            }
-            self.finish_dedicated_release(backing, info);
-            return;
-        }
+        debug_assert!(info.pooled);
         let row = self.tracker.row(backing.purpose);
         let class = row.class;
         row.unbind(info.allocated_bytes, backing.capacity, backing.used);
-        let i = self
+        let bucket = self
             .blocks
-            .iter()
-            .position(|b| b.backing.memory == backing.memory)
+            .get_mut(&(info.memory_type, is_image))
+            .expect("live pool bucket");
+        let block = bucket
+            .iter_mut()
+            .find(|b| b.backing.memory == backing.memory)
             .expect("live buffer block");
-        let block = &mut self.blocks[i];
         block
             .free
             .release(info.offset..info.offset + info.allocated_bytes);
@@ -491,31 +713,46 @@ impl Allocator {
             block.empty_since = Some(self.stats.submission);
         }
     }
-    pub fn trim_standby(&mut self, device: &vulkanalia::Device, standby: u64) {
-        for i in (0..self.blocks.len()).rev() {
-            if self.blocks[i]
-                .empty_since
-                .is_none_or(|frame| self.stats.submission.saturating_sub(frame) < standby)
-            {
-                continue;
+
+    pub fn take_standby(&mut self, standby: u64) -> Vec<(vk::DeviceMemory, bool)> {
+        let mut freed = Vec::new();
+        for bucket in self.blocks.values_mut() {
+            for i in (0..bucket.len()).rev() {
+                if bucket[i]
+                    .empty_since
+                    .is_none_or(|frame| self.stats.submission.saturating_sub(frame) < standby)
+                {
+                    continue;
+                }
+                let block = bucket.swap_remove(i);
+                freed.push((block.backing.memory, block.backing.mapping.is_some()));
+                self.stats.free(Class::PoolFree, block.local, block.bytes);
+                self.tracker
+                    .row(block.backing.purpose)
+                    .driver_freed(block.bytes);
+                self.stats.pool_blocks -= 1;
             }
-            let block = self.blocks.swap_remove(i);
-            let backing = block.backing;
+        }
+        freed
+    }
+
+    pub fn free_standby(device: &vulkanalia::Device, items: Vec<(vk::DeviceMemory, bool)>) {
+        for (memory, mapped) in items {
             unsafe {
-                if backing.mapping.is_some() {
-                    device.unmap_memory(backing.memory);
+                if mapped {
+                    device.unmap_memory(memory);
                 }
                 driver_profile::measure(
                     |t| &mut t.free_memory_ms,
-                    || device.free_memory(backing.memory, None),
+                    || device.free_memory(memory, None),
                 );
             }
-            self.stats.free(Class::PoolFree, block.local, block.bytes);
-            self.tracker
-                .row(block.backing.purpose)
-                .driver_freed(block.bytes);
-            self.stats.pool_blocks -= 1;
         }
+    }
+
+    pub fn trim_standby(&mut self, device: &vulkanalia::Device, standby: u64) {
+        let items = self.take_standby(standby);
+        Self::free_standby(device, items);
     }
 }
 
