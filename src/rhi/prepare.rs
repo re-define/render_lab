@@ -417,7 +417,7 @@ impl PhysicalRequest<'_> {
             }
             (Physical::Clusters(c), Storage::Acceleration(shape)) => {
                 let fits =
-                    |alloc: u32, req: u32| alloc >= req && alloc <= req.saturating_mul(2).max(64);
+                    |alloc: u32, req: u32| alloc >= req && alloc <= req.saturating_mul(4).max(256);
                 match (c.shape, *shape) {
                     (
                         AccelerationShape::TriangleClusterTemplates {
@@ -434,7 +434,7 @@ impl PhysicalRequest<'_> {
                             position_truncate_bits: rp,
                             implicit: true,
                         },
-                    ) => ap == rp && fits(ac, rc) && fits(av, rv) && fits(at, rt),
+                    ) => ap == rp && fits(ac, rc) && av >= rv && at >= rt,
                     (
                         AccelerationShape::InstantiatedClusters {
                             count: ac,
@@ -448,7 +448,7 @@ impl PhysicalRequest<'_> {
                             triangles: rt,
                             options: ro,
                         },
-                    ) if ao.implicit && ao == ro => fits(ac, rc) && fits(av, rv) && fits(at, rt),
+                    ) if ao.implicit && ao == ro => fits(ac, rc) && av >= rv && at >= rt,
                     (
                         AccelerationShape::ClusterBottom {
                             count: ac,
@@ -468,7 +468,7 @@ impl PhysicalRequest<'_> {
             }
             (Physical::PartitionedTlas(p), Storage::Acceleration(shape)) => {
                 let fits =
-                    |alloc: u32, req: u32| alloc >= req && alloc <= req.saturating_mul(2).max(64);
+                    |alloc: u32, req: u32| alloc >= req && alloc <= req.saturating_mul(4).max(256);
                 match (p.shape, *shape) {
                     (
                         AccelerationShape::PartitionedInstances {
@@ -613,6 +613,15 @@ impl Backend {
         let mut ranges = HashMap::<Resource, Arc<stream_pool::BufferRange>>::new();
         let mut claimed = BTreeSet::new();
         let mut prior_arenas = std::mem::take(&mut slot.image_arenas);
+        // Harvest slot-owned cluster / PTLAS allocations by shape rather than volatile RDG index,
+        // so ±N resource index shifts (e.g. from dynamic LOD pass count changes) never thrash
+        // hundreds of MiB of acceleration-structure memory.
+        let mut prior_accel: Vec<Physical> = Vec::new();
+        for item in &mut slot.resources {
+            if matches!(item, Physical::Clusters(_) | Physical::PartitionedTlas(_)) {
+                prior_accel.push(std::mem::replace(item, Physical::Vacant));
+            }
+        }
         let mut frame_arenas = Vec::with_capacity(reuse.image_arenas.len());
         for arena_plan in &reuse.image_arenas {
             let reusable = prior_arenas.iter().position(|existing| {
@@ -1051,17 +1060,33 @@ impl Backend {
                 }
                 // Destroy any prior aliased VkImage before creating a replacement on the arena.
                 release_and_bind(&mut timing, &mut slot.resources[i], Physical::Vacant);
-                let item = profiled(
-                    &mut timing,
-                    || physical.allocate(tag),
-                    |sample, item, ms| {
-                        if let Ok(Physical::Buffer(b)) = item {
-                            sample.allocations += 1;
-                            sample.allocated_bytes += b.size;
-                            sample.allocation_ms += ms;
+                let recycled = matches!(s, Storage::Acceleration(_))
+                    .then(|| {
+                        prior_accel
+                            .iter()
+                            .position(|cand| physical.matches(cand, &mut None))
+                            .map(|pos| prior_accel.swap_remove(pos))
+                    })
+                    .flatten();
+                let item = match recycled {
+                    Some(existing) => {
+                        if let Some(sample) = timing.as_deref_mut() {
+                            sample.reuses += 1;
                         }
-                    },
-                )?;
+                        existing
+                    }
+                    None => profiled(
+                        &mut timing,
+                        || physical.allocate(tag),
+                        |sample, item, ms| {
+                            if let Ok(Physical::Buffer(b)) = item {
+                                sample.allocations += 1;
+                                sample.allocated_bytes += b.size;
+                                sample.allocation_ms += ms;
+                            }
+                        },
+                    )?,
+                };
                 slot.resources[i] = item;
             } else if let Some(sample) = timing.as_deref_mut() {
                 sample.reuses += 1;

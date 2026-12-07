@@ -192,6 +192,37 @@ impl Allocation {
             props.max_vertices_per_cluster >= 64 && props.max_triangles_per_cluster >= 64,
             "64-element meshlets exceed CLAS limits"
         );
+        // Implicit triangle cluster templates / instantiations size storage by cluster count on
+        // current drivers; size storage and scratch for the per-cluster 64v/64t upper bound so
+        // drifting average vertex/triangle densities never force redundant reallocations while
+        // `count` remains within capacity.
+        let shape = match shape {
+            AccelerationShape::TriangleClusterTemplates {
+                count,
+                vertices,
+                triangles,
+                position_truncate_bits,
+                implicit: true,
+            } => AccelerationShape::TriangleClusterTemplates {
+                count,
+                vertices: vertices.max(count.saturating_mul(64)),
+                triangles: triangles.max(count.saturating_mul(64)),
+                position_truncate_bits,
+                implicit: true,
+            },
+            AccelerationShape::InstantiatedClusters {
+                count,
+                vertices,
+                triangles,
+                options,
+            } if options.implicit => AccelerationShape::InstantiatedClusters {
+                count,
+                vertices: vertices.max(count.saturating_mul(64)),
+                triangles: triangles.max(count.saturating_mul(64)),
+                options,
+            },
+            other => other,
+        };
         let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
         unsafe {
             with_input(shape, |input| {
