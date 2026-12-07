@@ -87,15 +87,14 @@ inline uint2 addressFor(uint id) {
 // Bit 31 of VkClusterAccelerationStructureGeometryIndexAndGeometryFlagsNV:
 // geometry_flags occupies bits [29..32], and VK_CLUSTER_ACCELERATION_STRUCTURE_GEOMETRY_OPAQUE_BIT_NV = 4.
 static const uint CLUSTER_GEOM_OPAQUE = 0x80000000u;
-// Truncate bottom 8 mantissa bits of f32 vertex positions (bits [18..24]) to compress CLAS storage.
-static const uint CLUSTER_POS_TRUNCATE = 8u << 18u;
 
 inline void record(uint slot, uint id, uint triangles, uint vertices, uint face, uint vertex, bool opaque) {
     // VkClusterAccelerationStructureBuildTriangleClusterInfoNV, 64 bytes.
+    // Keep full f32 precision for world-space shadow vertices so thin foliage never self-shadows from quantization.
     words[4u * slot] = uint4(
         id,
         0u,
-        triangles | (vertices << 9u) | CLUSTER_POS_TRUNCATE | 0x11000000u,
+        triangles | (vertices << 9u) | 0x11000000u,
         opaque ? CLUSTER_GEOM_OPAQUE : 0u
     );
     words[4u * slot + 1u] = uint4(1u | (12u << 16u), 0u, advance(ptr[1], 4u * face));
@@ -265,17 +264,9 @@ void main(
     float wind = 0.0;
     uint windPhase = 0u;
     if ((obj.tex.w & WIND_DEFORM) != 0u) {
-        float3 worldCenter = mul(obj.model, float4(cluster.sphere.xyz, 1.0)).xyz;
-        float camDist = length(worldCenter - view.eyeFocal.xyz);
-        float rawWind = plantWindWeight(obj, assetTree(asset)[0].geometry, view);
-        if (rawWind >= 0.08 && camDist < 75.0) {
-            // Distance-tiered + instance-staggered refresh avoids rebuilding every cluster each frame.
-            float hz = (camDist < 32.0) ? 10.0 : 4.0;
-            float phaseOffset = float(mix32(ownerKey) & 1023u) * (1.0 / 1024.0);
-            wind = floor(rawWind * 16.0 + 0.5) * (1.0 / 16.0);
-            windPhase = 1u + uint(floor(max(0.0, view.settings.z * hz + phaseOffset)));
-        } else {
-            obj.tex.w &= ~WIND_DEFORM;
+        wind = plantWindWeight(obj, assetTree(asset)[0].geometry, view);
+        if (wind > 0.0) {
+            windPhase = asuint(view.settings.z);
         }
     }
     uint pageKey = (job.y & 0x3fffffffu)

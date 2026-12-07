@@ -63,6 +63,7 @@ struct View {
     foliage: [f32; 4],
     caster_rays: [[f32; 4]; 2],
     inverse_vp: [f32; 16],
+    jitter: [f32; 4],
 }
 #[derive(Clone, Copy)]
 struct Work {
@@ -900,10 +901,12 @@ impl ClusterLod {
                     crate::scene::regions::cell_offset(s.region_origin, old)
                 })
         };
+        let jitter = s.temporal.as_ref().map_or([0.; 2], |f| f.jitter);
         let camera = View {
             caster_rays,
             vp: s.view_projection().to_cols_array(),
             inverse_vp: s.view_projection().inverse().to_cols_array(),
+            jitter: [jitter[0], jitter[1], 0., 0.],
             eye: s
                 .camera
                 .eye()

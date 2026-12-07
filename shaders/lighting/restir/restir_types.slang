@@ -85,7 +85,12 @@ inline Radiance measure(float3 rgb) {
 }
 
 inline bool compatible(Surface a, Surface b, float radius) {
-    if (a.id == 0u || a.id != b.id || dot(surfaceNormal(a), surfaceNormal(b)) < 0.93) return false;
+    if (a.id == 0u || a.id != b.id) return false;
     float3 delta = a.point.xyz - b.point.xyz;
+    if (a.sky < 0.0 && b.sky < 0.0) {
+        float r = radius * 2.0;
+        return dot(delta, delta) < r * r;
+    }
+    if (dot(surfaceNormal(a), surfaceNormal(b)) < 0.93) return false;
     return abs(dot(delta, surfaceNormal(a))) < 0.035 + 0.003 * a.point.w && dot(delta, delta) < radius * radius;
 }

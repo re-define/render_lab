@@ -29,6 +29,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
     static const float kernel[3] = { 0.375, 0.25, 0.0625 };
     float sigma = max(sqrt(center.moments.z), center.color.w * 0.09 + 0.026);
     if (center.moments.y <= 1.0) sigma = max(sigma, 0.38);
+    bool leaf = a.sky < 0.0;
+    float3 na = surfaceNormal(a);
     for (int y = -2; y <= 2; ++y) {
         for (int x = -2; x <= 2; ++x) {
             int2 p = int2(xy) + int2(x, y) * wavelet.stride;
@@ -37,9 +39,18 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
             Surface b = surfaces[j];
             if (!compatible(a, b, 0.03 + 0.014 * a.point.w * float(wavelet.stride + 1))) continue;
             Radiance tap = inputLight[j];
-            float dw = abs(dot(b.point.xyz - a.point.xyz, surfaceNormal(a))) / (0.015 + 0.003 * a.point.w);
+            float3 nb = surfaceNormal(b);
             float lw = abs(center.color.w - tap.color.w) / (3.5 * sigma + sqrt(tap.moments.z));
-            float weight = kernel[abs(x)] * kernel[abs(y)] * pow(max(dot(surfaceNormal(a), surfaceNormal(b)), 0.0), 24.0) * exp(-dw - lw);
+            float geomWeight;
+            if (leaf) {
+                float radial = length(b.point.xyz - a.point.xyz) / (0.08 + 0.02 * a.point.w * float(wavelet.stride + 1));
+                float nWeight = pow(max(abs(dot(na, nb)), 0.25), 2.0);
+                geomWeight = nWeight * exp(-radial - lw);
+            } else {
+                float dw = abs(dot(b.point.xyz - a.point.xyz, na)) / (0.015 + 0.003 * a.point.w);
+                geomWeight = pow(max(dot(na, nb), 0.0), 24.0) * exp(-dw - lw);
+            }
+            float weight = kernel[abs(x)] * kernel[abs(y)] * geomWeight;
             sum += tap.color * weight;
             variance += weight * weight * tap.moments.z;
             total += weight;

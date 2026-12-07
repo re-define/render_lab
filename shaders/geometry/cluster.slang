@@ -42,6 +42,7 @@ struct View {
     float4 foliage;
     float4 casterRays[2];
     float4x4 inverseVP;
+    float4 jitter;
 };
 
 static const uint LIGHT_EMITTER = 8192u;

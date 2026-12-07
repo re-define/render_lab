@@ -231,7 +231,7 @@ pub(super) fn publish(
             vertices,
             triangles,
             options: crate::rdg::ClusterBuildOptions {
-                position_truncate_bits: 8,
+                position_truncate_bits: 0,
                 implicit: false,
                 fast_build: false,
             },

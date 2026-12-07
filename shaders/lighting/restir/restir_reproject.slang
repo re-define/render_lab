@@ -22,6 +22,9 @@ inline uint historyPixel(uint2 xy, Surface surface, MotionSample sampleValue) {
     int2 base = int2(floor(old));
     float best = 1.0;
     uint result = 0xffffffffu;
+    bool leaf = surface.sky < 0.0;
+    float minNormalDot = leaf ? 0.50 : 0.93;
+    float depthTol = max(2e-6, (leaf ? 0.08 : 0.03) * sampleValue.previousDepth);
     for (int y = 0; y < 2; ++y) {
         for (int x = 0; x < 2; ++x) {
             int2 p = base + int2(x, y);
@@ -31,8 +34,8 @@ inline uint historyPixel(uint2 xy, Surface surface, MotionSample sampleValue) {
             if (distance2 >= best) continue;
             uint i = indexAt(uint2(p));
             Previous prev = loadPrevious(i);
-            if (prev.tag != sampleValue.previousTag || dot(prev.normal, surfaceNormal(surface)) < 0.93) continue;
-            if (abs(prev.depth - sampleValue.previousDepth) > max(2e-6, 0.03 * sampleValue.previousDepth)) continue;
+            if (prev.tag != sampleValue.previousTag || dot(prev.normal, surfaceNormal(surface)) < minNormalDot) continue;
+            if (abs(prev.depth - sampleValue.previousDepth) > depthTol) continue;
             best = distance2;
             result = i;
         }
