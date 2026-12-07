@@ -178,8 +178,8 @@ pub(crate) fn raster_plain(
         item,
         (
             Shader::Mesh(
-                include_bytes!(concat!(env!("OUT_DIR"), "/plain.mesh.spv")),
-                include_bytes!(concat!(env!("OUT_DIR"), "/visibility.frag.spv")),
+                crate::render::spirv!("plain.mesh"),
+                crate::render::spirv!("visibility.frag"),
             ),
             &[],
             None,

@@ -21,10 +21,7 @@ pub use crowd::{
     CROWD_SNAPSHOT, CharacterProxy, CrowdSnapshot, PlanarGrid, SeparationBody, separate_capsules,
 };
 use glam::Vec3;
-pub use platforms::{
-    ENGINE_SPRING, ENGINE_TURNTABLE, PredictedSpring, SPRING, Spring, SpringSet, TURNTABLE,
-    Turntables,
-};
+pub use platforms::{PredictedSpring, SPRING, Spring, SpringSet, TURNTABLE, Turntables};
 use serde::{Deserialize, Serialize};
 pub use support::SupportFace;
 pub(crate) use sweep::{depenetrate_capsule, sweep_capsule};

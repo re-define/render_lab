@@ -139,7 +139,7 @@ pub(crate) fn software(g: &mut FrameGraph, dynamic_only: bool) -> Result<Softwar
             } else {
                 "Refit ray BVH level"
             },
-            include_bytes!(concat!(env!("OUT_DIR"), "/ray_refit.comp.spv")),
+            crate::render::spirv!("ray_refit.comp"),
             vec![
                 (triangles, Access::ComputeRead),
                 (
@@ -192,7 +192,7 @@ fn gather(g: &mut FrameGraph, surfaces: &[Surface], count: u32, name: &str) -> R
         let pass = dispatch(
             g,
             "Gather shared ray triangles",
-            include_bytes!(concat!(env!("OUT_DIR"), "/ray_gather.comp.spv")),
+            crate::render::spirv!("ray_gather.comp"),
             vec![
                 (s.vertices, Access::ComputeRead),
                 (s.faces, Access::ComputeRead),
@@ -257,6 +257,84 @@ fn packed_resident_indices(faces_bytes: &Arc<[u8]>, count: u32) -> Option<Arc<[u
     Some(packed)
 }
 
+fn ensure_mesh_blas(
+    g: &mut FrameGraph,
+    source: &Surface,
+    pending_builds: &mut Vec<crate::rdg::BlasBuild>,
+) -> Result<Resource> {
+    let surface = source.geometry;
+    let key = (
+        surface.vertices,
+        surface.vertex_offset,
+        surface.faces,
+        source.topology,
+        surface.count,
+    );
+    if let Some(&blas) = g.accel.ray_meshes.get(&key) {
+        return Ok(blas);
+    }
+    let Storage::Buffer { bytes, .. } = g.resources[surface.vertices.0].1 else {
+        anyhow::bail!("ray surface needs vertex buffer")
+    };
+    let idx_key = (surface.faces, surface.count);
+    let indices = if let Some(&cached) = g.accel.ray_indices.get(&idx_key) {
+        cached
+    } else {
+        let resident_faces = g
+            .is_resident_input(surface.faces)
+            .then(|| match &g.resources[surface.faces.0].1 {
+                Storage::Buffer {
+                    initial: Some(raw), ..
+                } => packed_resident_indices(raw, surface.count),
+                _ => None,
+            })
+            .flatten();
+        let indices = if let Some(packed_bytes) = resident_faces {
+            g.resident_input("Packed native ray indices", packed_bytes)
+        } else {
+            let indices = buffer(g, "Packed native ray indices", surface.count as usize * 12);
+            dispatch(
+                g,
+                "Pack native ray indices",
+                crate::render::spirv!("ray_indices.comp"),
+                vec![
+                    (surface.faces, Access::ComputeRead),
+                    (indices, Access::ComputeWrite),
+                ],
+                surface.count.to_ne_bytes().to_vec(),
+                surface.count,
+            );
+            indices
+        };
+        g.accel.ray_indices.insert(idx_key, indices);
+        indices
+    };
+    let vertex_count = if surface.vertex_count != 0 {
+        surface.vertex_count
+    } else {
+        u32::try_from(bytes / 32)?.saturating_sub(surface.vertex_offset)
+    };
+    let blas = g.resource(
+        "Mesh BLAS",
+        Storage::Acceleration(AccelerationShape::Triangles {
+            count: surface.count,
+            vertices: vertex_count,
+        }),
+    );
+    if let Some(owner) = source.owner {
+        g.set_scratch_owner(blas, owner);
+    }
+    pending_builds.push(crate::rdg::BlasBuild {
+        vertices: surface.vertices,
+        vertex_offset: u64::from(surface.vertex_offset) * 32,
+        indices,
+        topology: source.topology,
+        output: blas,
+    });
+    g.accel.ray_meshes.insert(key, blas);
+    Ok(blas)
+}
+
 pub(crate) fn native_scene(
     g: &mut FrameGraph,
     surfaces: &[Surface],
@@ -296,78 +374,7 @@ pub(crate) fn native_scene_masked(
         {
             (batch.cblas, bottom_idx)
         } else {
-            let key = (
-                surface.vertices,
-                surface.vertex_offset,
-                surface.faces,
-                source.topology,
-                surface.count,
-            );
-            let blas = if let Some(&blas) = g.accel.ray_meshes.get(&key) {
-                blas
-            } else {
-                let Storage::Buffer { bytes, .. } = g.resources[surface.vertices.0].1 else {
-                    anyhow::bail!("ray surface needs vertex buffer")
-                };
-                let idx_key = (surface.faces, surface.count);
-                let indices = if let Some(&cached) = g.accel.ray_indices.get(&idx_key) {
-                    cached
-                } else {
-                    let resident_faces = g
-                        .is_resident_input(surface.faces)
-                        .then(|| match &g.resources[surface.faces.0].1 {
-                            Storage::Buffer {
-                                initial: Some(raw), ..
-                            } => packed_resident_indices(raw, surface.count),
-                            _ => None,
-                        })
-                        .flatten();
-                    let indices = if let Some(packed_bytes) = resident_faces {
-                        g.resident_input("Packed native ray indices", packed_bytes)
-                    } else {
-                        let indices =
-                            buffer(g, "Packed native ray indices", surface.count as usize * 12);
-                        dispatch(
-                            g,
-                            "Pack native ray indices",
-                            include_bytes!(concat!(env!("OUT_DIR"), "/ray_indices.comp.spv")),
-                            vec![
-                                (surface.faces, Access::ComputeRead),
-                                (indices, Access::ComputeWrite),
-                            ],
-                            surface.count.to_ne_bytes().to_vec(),
-                            surface.count,
-                        );
-                        indices
-                    };
-                    g.accel.ray_indices.insert(idx_key, indices);
-                    indices
-                };
-                let vertex_count = if surface.vertex_count != 0 {
-                    surface.vertex_count
-                } else {
-                    u32::try_from(bytes / 32)?.saturating_sub(surface.vertex_offset)
-                };
-                let blas = g.resource(
-                    "Mesh BLAS",
-                    Storage::Acceleration(AccelerationShape::Triangles {
-                        count: surface.count,
-                        vertices: vertex_count,
-                    }),
-                );
-                if let Some(owner) = source.owner {
-                    g.set_scratch_owner(blas, owner);
-                }
-                pending_builds.push(crate::rdg::BlasBuild {
-                    vertices: surface.vertices,
-                    vertex_offset: u64::from(surface.vertex_offset) * 32,
-                    indices,
-                    topology: source.topology,
-                    output: blas,
-                });
-                g.accel.ray_meshes.insert(key, blas);
-                blas
-            };
+            let blas = ensure_mesh_blas(g, source, &mut pending_builds)?;
             meshes.insert(blas);
             (blas, 0u32)
         };
@@ -408,78 +415,7 @@ pub(crate) fn native_scene_masked(
     }
     for source in extra_occluders {
         let surface = source.geometry;
-        let key = (
-            surface.vertices,
-            surface.vertex_offset,
-            surface.faces,
-            source.topology,
-            surface.count,
-        );
-        let blas = if let Some(&blas) = g.accel.ray_meshes.get(&key) {
-            blas
-        } else {
-            let Storage::Buffer { bytes, .. } = g.resources[surface.vertices.0].1 else {
-                anyhow::bail!("ray surface needs vertex buffer")
-            };
-            let idx_key = (surface.faces, surface.count);
-            let indices = if let Some(&cached) = g.accel.ray_indices.get(&idx_key) {
-                cached
-            } else {
-                let resident_faces = g
-                    .is_resident_input(surface.faces)
-                    .then(|| match &g.resources[surface.faces.0].1 {
-                        Storage::Buffer {
-                            initial: Some(raw), ..
-                        } => packed_resident_indices(raw, surface.count),
-                        _ => None,
-                    })
-                    .flatten();
-                let indices = if let Some(packed_bytes) = resident_faces {
-                    g.resident_input("Packed native ray indices", packed_bytes)
-                } else {
-                    let indices =
-                        buffer(g, "Packed native ray indices", surface.count as usize * 12);
-                    dispatch(
-                        g,
-                        "Pack native ray indices",
-                        include_bytes!(concat!(env!("OUT_DIR"), "/ray_indices.comp.spv")),
-                        vec![
-                            (surface.faces, Access::ComputeRead),
-                            (indices, Access::ComputeWrite),
-                        ],
-                        surface.count.to_ne_bytes().to_vec(),
-                        surface.count,
-                    );
-                    indices
-                };
-                g.accel.ray_indices.insert(idx_key, indices);
-                indices
-            };
-            let vertex_count = if surface.vertex_count != 0 {
-                surface.vertex_count
-            } else {
-                u32::try_from(bytes / 32)?.saturating_sub(surface.vertex_offset)
-            };
-            let blas = g.resource(
-                "Mesh BLAS",
-                Storage::Acceleration(AccelerationShape::Triangles {
-                    count: surface.count,
-                    vertices: vertex_count,
-                }),
-            );
-            if let Some(owner) = source.owner {
-                g.set_scratch_owner(blas, owner);
-            }
-            pending_builds.push(crate::rdg::BlasBuild {
-                vertices: surface.vertices,
-                vertex_offset: u64::from(surface.vertex_offset) * 32,
-                indices,
-                topology: source.topology,
-                output: blas,
-            });
-            g.accel.ray_meshes.insert(key, blas);
-            blas
-        };
+        let blas = ensure_mesh_blas(g, source, &mut pending_builds)?;
         if meshes.insert(blas) {
             blases.push(blas);
         }
@@ -576,9 +512,9 @@ pub(crate) fn hardware(g: &mut FrameGraph, s: &Snapshot, view: u32) -> Result<Re
             extent,
             program: Dispatch {
                 shader: Shader::RayTracing(
-                    include_bytes!(concat!(env!("OUT_DIR"), "/ray_preview.rgen.spv")),
-                    include_bytes!(concat!(env!("OUT_DIR"), "/ray_preview.rmiss.spv")),
-                    include_bytes!(concat!(env!("OUT_DIR"), "/ray_preview.rchit.spv")),
+                    crate::render::spirv!("ray_preview.rgen"),
+                    crate::render::spirv!("ray_preview.rmiss"),
+                    crate::render::spirv!("ray_preview.rchit"),
                 ),
                 bindings: vec![
                     (triangles, Access::RayRead),
@@ -622,7 +558,7 @@ pub(crate) fn inspect(g: &mut FrameGraph, s: &Snapshot, mode: &str) -> Result<Re
     dispatch(
         g,
         "Trace software inspection rays",
-        include_bytes!(concat!(env!("OUT_DIR"), "/ray_inspect.comp.spv")),
+        crate::render::spirv!("ray_inspect.comp"),
         vec![
             (scene.nodes, Access::ComputeRead),
             (scene.triangles, Access::ComputeRead),

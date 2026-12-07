@@ -375,10 +375,7 @@ pub(crate) fn build_dynamic_cluster_batch(
         "Prepare dynamic cluster templates",
         Op::Compute {
             program: Dispatch {
-                shader: Shader::Compute(include_bytes!(concat!(
-                    env!("OUT_DIR"),
-                    "/skinned_templates.comp.spv"
-                ))),
+                shader: Shader::Compute(crate::render::spirv!("skinned_templates.comp")),
                 bindings: vec![
                     (descs_buf, Access::ComputeRead),
                     (tpl_ptr, Access::ComputeRead),
@@ -432,10 +429,7 @@ pub(crate) fn build_dynamic_cluster_batch(
         "Pose and prepare dynamic cluster instantiations",
         Op::Compute {
             program: Dispatch {
-                shader: Shader::Compute(include_bytes!(concat!(
-                    env!("OUT_DIR"),
-                    "/skinned_instantiate.comp.spv"
-                ))),
+                shader: Shader::Compute(crate::render::spirv!("skinned_instantiate.comp")),
                 bindings: vec![
                     (descs_buf, Access::ComputeRead),
                     (remap_buf, Access::ComputeRead),

@@ -65,10 +65,7 @@ impl PostProcessAlgorithm for TaaPostAlgorithm {
                 "Visualize motion vectors",
                 Op::Compute {
                     program: Dispatch {
-                        shader: Shader::Compute(include_bytes!(concat!(
-                            env!("OUT_DIR"),
-                            "/motion_view.comp.spv"
-                        ))),
+                        shader: Shader::Compute(crate::render::spirv!("motion_view.comp")),
                         bindings: vec![(inputs.motion, R), (output, W)],
                         push: bytemuck::bytes_of(&extent).to_vec(),
                     },

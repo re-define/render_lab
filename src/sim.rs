@@ -4,9 +4,9 @@ mod clocks;
 mod context;
 mod plan;
 mod transforms;
+mod undo;
 use crate::scene::{Id, World};
 use anyhow::Result;
-use context::Change;
 pub use context::SystemContext;
 use plan::Plan;
 use rayon::{ThreadPool, prelude::*};
@@ -17,6 +17,7 @@ use std::{
     time::Duration,
 };
 pub use transforms::{TransformBindings, TransformTargets};
+use undo::Change;
 
 pub type Edit = Box<dyn FnOnce(&mut World) + Send>;
 
@@ -351,7 +352,7 @@ pub struct Schedule {
     profiling: bool,
     profile: TickProfile,
     system_profile: SystemProfile,
-    undo: context::UndoArena,
+    undo: undo::UndoArena,
     phases: Vec<Phase>,
     fixed_owners: std::collections::BTreeSet<&'static str>,
     compiled: OnceLock<std::result::Result<Plan, String>>,
@@ -957,7 +958,7 @@ struct Profiler<'a> {
 fn run_substep(
     phase: &Phase,
     segments: &mut [plan::Segment],
-    undo: &mut context::UndoArena,
+    undo: &mut undo::UndoArena,
     world: &mut Arc<World>,
     dt: f32,
     pool: &ThreadPool,

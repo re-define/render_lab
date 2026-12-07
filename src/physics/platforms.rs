@@ -13,9 +13,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub use crate::scene::keys::{SPRING, TURNTABLE};
-/// Canonical engine-namespaced aliases alongside the legacy `lab.physics.*` keys.
-pub const ENGINE_SPRING: &str = "engine.physics.spring_plate";
-pub const ENGINE_TURNTABLE: &str = "engine.physics.turntable";
 
 fn default_plate_mass() -> f32 {
     crate::config::simulation::physics().spring.mass_kg

@@ -310,9 +310,9 @@ impl SkinBatches {
                     Op::Compute {
                         program: Dispatch {
                             shader: Shader::Compute(if previous {
-                                include_bytes!(concat!(env!("OUT_DIR"), "/skin_previous.comp.spv"))
+                                crate::render::spirv!("skin_previous.comp")
                             } else {
-                                include_bytes!(concat!(env!("OUT_DIR"), "/skin.comp.spv"))
+                                crate::render::spirv!("skin.comp")
                             }),
                             bindings: vec![
                                 (input.vertices, Access::ComputeRead),

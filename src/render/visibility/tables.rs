@@ -134,14 +134,14 @@ impl SurfaceRecords {
         };
         bindings.push((output, access));
         let shader: &'static [u8] = if self.ordinary.placed_models.is_empty() {
-            include_bytes!(concat!(env!("OUT_DIR"), "/ordinary_slots.comp.spv"))
+            crate::render::spirv!("ordinary_slots.comp")
         } else {
             let placed = g.table(
                 "Placed surface transforms",
                 &Rows::new(&self.ordinary.placed_models),
             );
             bindings.push((placed, Access::ComputeRead));
-            include_bytes!(concat!(env!("OUT_DIR"), "/ordinary_placed.comp.spv"))
+            crate::render::spirv!("ordinary_placed.comp")
         };
         let groups = count.div_ceil(64);
         g.pass_in(

@@ -303,7 +303,7 @@ mod tests {
     fn custom_bin_uses_its_declared_resources_in_shader_order() -> Result<()> {
         let mut world = World::demo();
         let mut programs = MaterialPrograms::default();
-        let shader = include_bytes!(concat!(env!("OUT_DIR"), "/character_gi.comp.spv"));
+        let shader = crate::render::spirv!("character_gi.comp");
         let id =
             programs.register_lighting("Independent material", shader, LightingInput::INDIRECT)?;
         world.spawn(crate::scene::Entity {
