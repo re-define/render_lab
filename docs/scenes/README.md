@@ -1,6 +1,6 @@
 # 实验场景渲染流程总览
 
-本文档目录针对 Render Lab 中每个已发布的实验场景，给出从快照提取（`Snapshot`）、动画/变形、可见性几何提交、阴影与光追/光照计算、材质分箱着色、场景特效与大气、透明合成到时域重建与显示的**逐阶段、逐 Pass 详细渲染流程**。所有流程均核对自当前核心渲染骨架 [pipeline.rs](../../src/render/pipeline.rs)、[composition.rs](../../src/render/pipeline/composition.rs) 与实验装配入口 [assembly.rs](../../src/experiments/assembly.rs)。
+本文档目录针对 Render Lab 中每个已发布的实验场景，给出从快照提取（`Snapshot`）、动画/变形、可见性几何提交、阴影与光追/光照计算、材质分箱着色、场景特效与大气、透明合成到时域重建与显示的**逐阶段、逐 Pass 详细渲染流程**。所有流程均核对自当前核心渲染骨架 [pipeline.rs](../../src/render/pipeline.rs)、[composition.rs](../../src/render/pipeline/composition.rs) 与实验装配入口 [assembly.rs](../../src/experiments/assembly.rs)。关于全引擎已实现渲染技术的盘点与跨场景统一模块化插拔方案，见[统一模块化渲染架构设计方案](../architecture/modular-rendering-architecture.md)。
 
 ## 分场景详细渲染流程文档
 

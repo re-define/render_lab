@@ -1,6 +1,6 @@
 # 从世界更新到 Vulkan 提交
 
-当前改动、尚未达标的指标和每一步的验证结果见[引擎重构进度](refactor-progress.md)，各模块尚存的设计债与优先级梳理见[全模块设计审查与问题清单](design-review.md)。
+当前改动、尚未达标的指标和每一步的验证结果见[引擎重构进度](refactor-progress.md)，各模块尚存的设计债与优先级梳理见[全模块设计审查与问题清单](design-review.md)，面向全场景复用的渲染技术盘点与统一插拔架构规划见[统一模块化渲染架构设计方案](modular-rendering-architecture.md)。
 
 在 Citadel 中，同一帧会用到驻留、角色模拟、蒙皮、植被、光照和显示几个模块。确认开销归属时，先沿 `Engine::tick` 找到执行线程，再看该线程内部的计时。[引擎入口](../../src/engine.rs) · [本机测量](../citadel-benchmark.md)
 
