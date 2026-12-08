@@ -8,6 +8,7 @@
 | `highlands` | 翠岭朝圣道。默认主轴长 8,192 米，每个道路格配置 14 名行人，相机视觉半径 864 米，预取外延 192 米。沿线组合簇级几何、体素植被、太阳虚拟阴影、运动角色和物理场景。[场景参数](../config/highlands.json) · [驻留与巡游测量](architecture/seamless-large-world.md) | [Highlands 渲染流程](scenes/highlands-pipeline.md) |
 | `windward-reach` | [潮汐港穿越验收](windward-reach.md)。12.288 × 1.056 公里海岸、3,072 名居民、分区港村与体素树冠。镜头先看巡检员越过 1,024 米分区边界，再沿港口往返约 4.1 公里。 | [Windward Reach 渲染流程](scenes/windward-reach-pipeline.md) |
 | `mistwood` | [雾溪森林](mistwood.md)。3.072 × 3.072 公里，混交林、河谷、林下草丛、巡逻角色、地形碰撞及远景树冠。支持 `--npcs 0..32` 和 `--tour`。 | [Mistwood 渲染流程](scenes/mistwood-pipeline.md) |
+| `solstice` | 至日柱廊中庭。同屏综合验证全部 7 类物理光源、程序天空硬件 Cubemap IBL、NVIDIA RTXDI ReSTIR DI + SVGF 2.0、GI-1.2 多反弹色溢、UE5 风格 48 B 统一 `BonePose` 骨骼风动林木与 GPU 粒子（纯解耦 `engine.lighting.*` 装配）。[场景实现](../src/experiments/solstice.rs) | [全实验渲染总览](scenes/README.md) |
 
 全部场景的横向对比与共享核心 RDG 骨架见[全实验场景渲染流程总览](scenes/README.md)。
 

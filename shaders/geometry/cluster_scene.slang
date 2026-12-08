@@ -45,27 +45,11 @@ inline uint2 clusterIdxPtr(Asset asset, Cluster c) {
     return pageSlot == 0u ? asset.indices : assetPages(asset)[pageSlot - 1u];
 }
 
-// Unified object-space vertex skinning for Tier 2 actor skeletons (via assetPose).
-inline float4 clusterActorSkinnedPosition(Asset asset, Instance obj, Cluster c, uint local) {
-    uint v = (c.meta.z >> 8u) == 0u ? assetIndices(asset)[c.span.x + local] : (c.span.x + local);
-    WeightedVertex* verts = (WeightedVertex*)packU64(clusterVertPtr(asset, c));
-    WeightedVertex vertex = verts[v];
-    float3 p = vertex.p.xyz;
-    if ((obj.tex.w & SKELETAL_POSE) != 0u) {
-        p = mulBonePoint(blendBonePose(vertex, assetPose(asset), obj.routing.w), p);
-    }
-    return float4(p, 1.0);
-}
-
 // Actor 48-byte header sits at slot (obj.routing.w - 1):
 //   r0 = conservative world actorSphere (xyz, radius)
 //   r1 = (maxScale, maxObjectDisplacement, priorValid, 0)
 inline BonePose actorHeader(Asset asset, Instance obj) {
     return assetPose(asset)[obj.routing.w - 1u];
-}
-
-inline float4 actorSphere(Asset asset, Instance obj) {
-    return actorHeader(asset, obj).r0;
 }
 
 // Tight conservative world-space bounding sphere for culling & Hi-Z:

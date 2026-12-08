@@ -46,20 +46,20 @@ Citadel 建场时会调用 `cartoon::disable_image_outline` 关闭角色默认�
 
 独立光照栈和组合渲染都会在几何阶段前查询启用的光照模块是否需要阴影射线。启用 ReSTIR 时，光追距离内的蒙皮角色向光线场景发布当帧变形几何。软件后端逐帧更新动态投射物，静态投射物继续复用刚体 BVH。[光照入口](../../src/render/lighting.rs) · [组合渲染](../../src/render/pipeline/composition.rs) · [蒙皮阴影回归](../../src/experiments/restir.rs)
 
-| 分支 | Citadel 内置设置 | 当帧工作 |
+| 分支 | Citadel / Solstice 典型配置 | 当帧工作 |
 | --- | --- | --- |
-| ReSTIR DI | 场景光源，每个采样位置 6 个候选，时域及空域复用 | 由可见深度和材质重建接收面，结合可重投影历史生成初始水库，再对邻域重采样，对选出的光样本查询可见性，输出原始直接漫反射。 |
-| SVGF | 时域矩估计，随后使用步长 1、2、4 的 à-trous 滤波 | 结合表面、运动、历史和当前直接光抑制噪声，输出供材质请求的直接光信号。 |
-| GI-1.2 | `gi: multi` | 每 8×8 像素产生屏幕探针，每个探针 8 条路径。复用接收面、灯光、光线场景和历史；屏幕空间预追踪与场景遍历补全命中。世界空间哈希缓存积累首命中辐射并延迟传递二次反弹，最后将探针结果解析回像素。 |
-| Studio HDR IBL | 曝光 −0.35 EV，旋转 26 度，`sky: false` | 向请求环境项的材质提供照明；天空背景开关独立于材质的环境光。 |
+| ReSTIR DI（NVIDIA RTXDI） | 场景全 7 类光源，Vose $O(N)$ Alias Table，候选采样 + Pairwise MIS 时空复用 | 独立数学模块（`restir/math.rs`、`restir_math.slang`、`restir_rtxdi.slang`）与 32 B `DiReservoir` / 16 B Thin-GBuffer `SurfaceMaterial`：经初始 RIS + 可见性校验时域持久化 + Pairwise MIS 空间复用，按物理 GGX 分离输出未调制直接漫反射与高光辐射度。 |
+| SVGF 2.0 | 双波瓣（漫反射 + 高光）FP16 时域矩估计与 5 步 `[1, 2, 4, 8, 16]` À-trous 滤波 | 结合法线、深度、粗糙度与运动向量分别降噪直接漫反射与直接高光，内置萤火虫辐射夹紧与 `PassthroughDenoiser` 无损直通对照。 |
+| GI-1.2 | `gi: multi`（核心算法保持不变） | 每 8×8 像素产生屏幕探针，每个探针 8 条路径。复用统一 `RayScene` 16 B `RayInstanceAttr` 属性编码与 `ray_bindings.slang` 着色器绑定表（`RAY_TLAS_PUSH_OFFSET(N)`）；世界空间哈希缓存积累首命中辐射并支持浮动原点平移探针偏移，最后将探针结果解析回像素。 |
+| 硬件 Cubemap IBL | `Source::Studio`（Citadel / Mistwood）或 `Source::Sky` 程序 Rayleigh+Mie 天空（Solstice），支持外部 `.hdr` | 预过滤 128×128×6×7 mip `TextureCube<float4>`（嵌入式硬件三线性采样器）+ L2 球谐漫反射；结合 Fdez-Agüera 2019 多散射能量补偿与 Heitz 2014 Smith-GGX 提供精确镜面反射与环境漫反射；当 GI-1.2 开启时自动消除 GI 与 IBL 的漫反射重复叠加，全管线零硬编码回退灯。 |
 
-GI 和 DI 共享接收面数据，GI 不依赖 SVGF 输出。`restir gi direct` 禁用间接漫反射，`single`、`multi` 和 `uncached` 提供其他探针模式。Auto 尽量为间接光选择光追管线，随后按能力使用内联查询或软件遍历。在兼容的设备和后端模式上，Citadel 的 `prefer_mega_shadows` 自动选用原生硬件簇加速结构（可变形植物走持久化显式 `TriangleClusterTemplates` + 每帧全帧率风动 `INSTANTIATE_TRIANGLE_CLUSTER`，静态簇复用显式 CLAS 缓存池，动态蒙皮角色走模板实例化 + Multi-CBLAS + PTLAS）。[直接光图](../../src/render/lighting/restir/graph.rs) · [SVGF](../../src/render/lighting/denoise.rs) · [GI-1.2](../../src/render/lighting/diffuse_gi.rs) · [遍历策略](../../src/render/lighting/restir.rs) · [阴影簇与模板](cluster-voxels.md)
+GI 和 DI 共享接收面数据与统一 `RayScene` 属性/绑定表，GI 不依赖 SVGF 输出。`restir gi direct` 禁用间接漫反射，`single`、`multi` 和 `uncached` 提供其他探针模式。Auto 尽量为间接光选择光追管线，随后按能力使用内联查询或软件遍历。在兼容的设备和后端模式上，Citadel 的 `prefer_mega_shadows` 自动选用原生硬件簇加速结构（可变形植物走持久化显式 `TriangleClusterTemplates` + 每帧全帧率风动 `INSTANTIATE_TRIANGLE_CLUSTER`，静态簇复用显式 CLAS 缓存池，动态蒙皮角色走模板实例化 + Multi-CBLAS + PTLAS）。[直接光图](../../src/render/lighting/restir/graph.rs) · [ReSTIR 数学模块](../../src/render/lighting/restir/math.rs) · [SVGF 2.0](../../src/render/lighting/denoise.rs) · [GI-1.2](../../src/render/lighting/diffuse_gi.rs) · [硬件 Cubemap IBL](../../src/render/lighting/ibl.rs) · [统一光线属性](../../src/render/accel/attributes.rs) · [阴影簇与模板](cluster-voxels.md)
 
 ## 场景效果和最终合成
 
-- 两处瀑布按程序积分水粒子，重建水面顶点，把当前几何交给可见性与光线表面收集，历史可用时计算前一帧位置。其自定义像素着色使用固定光向、天空渐变、Fresnel 与泡沫。只有河流材质生成河面反射 pass。[流水求解](../../src/render/features/effects/water.rs) · [几何接入](../../src/render/features/effects.rs) · [实际水材质](../../shaders/materials/effect_material.slang)
+- 两处瀑布按程序积分水粒子，重建水面顶点，把当前几何交给可见性与光线表面收集，历史可用时计算前一帧位置。其自定义像素着色使用场景物理光源与天空渐变、Fresnel 与泡沫（不再硬编码光照方向）。只有河流材质生成河面反射 pass。[流水求解](../../src/render/features/effects/water.rs) · [几何接入](../../src/render/features/effects.rs) · [实际水材质](../../shaders/materials/effect_material.slang)
 - 角色 VSM（`engine.vsm.skinned` / `SkinnedVsmShadowAlgorithm`）与区域 VSM（`engine.vsm.regional` / `RegionalVsmShadowAlgorithm`）在统一材质着色器光照 ABI v2（[lighting_abi.slang](../../shaders/materials/lighting_abi.slang)）下全部稳定走**着色前 `ShadowMaskSlot` 路径**：`skinned_vsm_mask.comp`（高度范围 `[-3, 18] m`，无蒙皮实例时跳过）与 `regional_vsm_mask.comp` 产出逐像素 `[0, 1]` 太阳可见性缓冲，多阴影共存时经 `shadow_mask_combine.comp` 按 `min(dst, src)` 合并，再由所有材质着色器仅调制直接太阳光，不再压暗 GI、IBL 与自发光；随后再执行大气、透明合成和时域后处理。[多阴影合成](../../src/render/lighting/shadows/interface.rs) · [帧编排](../../src/render/pipeline.rs) · [虚拟阴影页](virtual-shadow-maps.md)
-- `citadel`、`highlands` 和 `mistwood` 在场景组件中声明 `"engine.post_mode": "taa"`，无论通过 CLI、showcase 还是库接口 `experiments::open` / `DefaultWorldLoader` 打开都会自动启用 TAA；未声明该组件的场景沿用引擎默认后处理设置。TAA 读取当前 HDR 颜色、深度、运动向量、历史颜色和表面标签，重投影后存回历史，再进行色调映射。同一视口与分辨率下，急转可复用颜色、深度和标签的 GPU 存储。历史头记录上次写入的颜色代次。重置帧或代次不匹配时采用当前帧颜色。DLSS/DLAA 需显式选择并具备可用的 NVIDIA NGX 后端。[CLI](../../src/main.rs) · [场景装配](../../src/experiments/assembly.rs) · [TAA](../../src/render/post/taa.rs) · [后处理接口](../../src/render/post.rs)
+- `citadel`、`highlands`、`mistwood` 和 `solstice` 在场景组件中声明 `"engine.post_mode": "taa"`，无论通过 CLI、showcase 还是库接口 `experiments::open` / `DefaultWorldLoader` 打开都会自动启用 TAA；未声明该组件的场景沿用引擎默认后处理设置。TAA 采用 Catmull-Rom 历史采样 + Karis 加权 YCoCg 方差裁剪与 8-bit 响应掩码（来自半透明、粒子、SSR）；DLSS/DLAA 支持 FP16 HDR 原生输入、`pInBiasCurrentColorMask` 及每视图独立 NGX 句柄；屏幕描边对齐当前帧抖动像素坐标。[CLI](../../src/main.rs) · [场景装配](../../src/experiments/assembly.rs) · [TAA](../../src/render/post/taa.rs) · [后处理接口](../../src/render/post.rs)
 
 场景装配、光源、IBL、ReSTIR、植被与 VSM 的预设在 [citadel.json](../../config/citadel.json)。资产写入场景的实际参数随世界保存。可见性格式、GI 探针数据结构、图像绑定和 shader push 布局与两侧代码共同演进；修改这些约定需要同时更新 Rust 和 Slang。[GPU 探针布局](../../shaders/lighting/gi/gi12_types.slang) · [渲染图校验](../architecture/render-graph.md)
 

@@ -12,7 +12,7 @@ flowchart TD
         O["普通刚体 / 池化蒙皮 / AlphaMask\nOrdinaryDrawList 或 plain.mesh"]
         HLOD["区域 HLOD 轮廓\ndistrict.mesh / district_partial.mesh"]
         FX["动态水面与河道\nwater / river compute + raster_plain"]
-        CL["Cluster LOD 三角簇\n场景实例 + WorldIndex 区域代理\ncluster.mesh / cluster_plant.mesh"]
+        CL["Cluster LOD 三角簇\n场景实例 + WorldIndex 区域代理\n统一 cluster.mesh"]
         VX["4x4x4 稀疏体素砖\nbrick_raster.comp 或 brick.mesh\n(合成 hit 页编码)"]
         OUT["几何描边 Hull / Quad\nvis = (0, 1)"]
         BL["半透明 AlphaMode::Blend\nblend_bins.comp (不写主可见性)"]
@@ -26,7 +26,7 @@ flowchart TD
 
     subgraph Downstream["共享下游消费者 (surfaceTriangle)"]
         SHADE["材质分箱与间接着色\nclassify -> allocate -> scatter -> resolve.glsl"]
-        MV["统一运动矢量\nsurface_motion.comp (6 种运动源)"]
+        MV["统一运动矢量\nsurface_motion.comp (5 种运动源)"]
         GI["ReSTIR DI + GI-1.2\nrestir_surface.comp / gi12_cluster.rchit"]
         VT["虚拟纹理反馈 / 屏幕描边 / 区域计数\nmaterial_feedback / outline_image / count_region_visibility"]
         VSM["VSM 太阳阴影解析\nregional_vsm_resolve / skinned_vsm_resolve"]
@@ -96,8 +96,8 @@ flowchart TD
   - `tex: uvec4`（16 B）：`[atlas_offset, width, height, flags]`，其中 `tex.w` 编码共享几何与材质状态位：
     - `bit 0`：`edge_ink`（按三角形边掩码描边）；`bit 5`：`visualize_lod`（LOD 调色板可视化）；
     - `bit 6`：`PLANT`（植物骨骼加权顶点）；`bit 8`：`HAS_VOXEL`（参与叶冠混合 LOD）；`bit 9`：`GEOMETRY_VIEW`（三角橙 / 体素青视图）；
-    - `bit 10`：`TEMPORAL_REACTIVE`（通知 TAA 降低历史权重）；`bit 12`：`WIND_DEFORM`（采样风动骨骼调色板）；
-    - `bit 13`：`LIGHT_EMITTER`（排除出 ReSTIR 接收面）；`bit 14`：`WEIGHTED_VERTICES`（64 B 加权顶点）；`bit 15`：`SKELETAL_POSE`（采样集群骨骼姿态）；
+    - `bit 10`：`TEMPORAL_REACTIVE`（通知 TAA 降低历史权重）；`bit 14`：`WEIGHTED_VERTICES`（64 B 加权顶点）；
+    - `bit 13`：`LIGHT_EMITTER`（排除出 ReSTIR 接收面）；`bit 15`：`SKELETAL_POSE`（采样统一 48 B `BonePose` 骨骼姿态：角色实例或 32 相位共享物种风动银行）；
     - `bit 16`：`material.ink`（默认屏幕空间描边资格）；`bits 17..31`：虚拟纹理句柄（`sampleVirtual`）。
   - `routing: uvec4`（16 B）：在 `ShadeItem.obj` 中存放 `[material_bin, face_sdf_offset, palette_addr_slot, palette_base_offset]`；在剔除专用表 `ClusterScene.instances` 中则复用为 `[regional_coverage_seed_weight, surface_id, asset_index, palette_base_offset]`。
   - `mr: uvec4`（16 B）：`[pbr_atlas_offset, pbr_w, pbr_h, material_slot]`。
@@ -115,19 +115,19 @@ flowchart TD
 所有着色器、运动矢量、ReSTIR 接收面、虚拟纹理反馈与 GI-1.2 簇光追命中都调用 [shaders/materials/surface.slang](../../shaders/materials/surface.slang) 中的 `surfaceTriangleWithPalette(...)`，按三分支完成世界空间三角形与属性重建：
 
 1. **普通几何分支（`item.refs.w == 0`）**：从 `addr[refs.y]` 直接读取 `uvec4(v0, v1, v2, edgeMask)`，按 `WEIGHTED_VERTICES` / `PLANT` / 默认 32 B `Vertex` 读取顶点并乘以 `obj.model`。
-2. **簇三角分支（`item.refs.w != 0` 且 `(c.meta.w & VOXEL_CLUSTER) == 0`）**：通过 `c = Meshlets(addr[refs.z]).v[primitive >> 6]` 取簇头；若 `pageSlot = c.meta.z >> 8` 非零，则从 `SurfacePageTable(addr[refs.w - 2]).pages[pageSlot - 1]` 重定向顶点与索引地址；解包簇内 3 个字节局部索引，再经同一顶点提取路径完成静态变换、植物风动（`plantMatrix`）或加权蒙皮（`skeletalTransform`）。
-3. **簇体素分支（`item.refs.w != 0` 且 `(c.meta.w & VOXEL_CLUSTER) != 0`）**：读取合成命中页的暴露面字 `faceWord = index.v[c.span.z + (primitive & 63) / 2]`，从 `BrickWords` 中取出 `PlantCell` 与 `PlantBrick`，算出该体素单元包围盒 8 角点中的当前面 3 个角点，若启用 `WIND_DEFORM` 则施加砖块绑定骨骼的风动矩阵，并用 3-lobe 球面法线 `cellNormal(cell, face)` 与单元常数 `cell.uv` 输出完全相同的 `(clip, pos, norms, uv)`。
+2. **簇三角分支（`item.refs.w != 0` 且 `(c.meta.w & VOXEL_CLUSTER) == 0`）**：通过 `c = Meshlets(addr[refs.z]).v[primitive >> 6]` 取簇头；若 `pageSlot = c.meta.z >> 8` 非零，则从 `SurfacePageTable(addr[refs.w - 2]).pages[pageSlot - 1]` 重定向顶点与索引地址；解包簇内 3 个字节局部索引，再经同一顶点提取路径完成静态变换或统一 48 B `BonePose` 骨骼线性混合蒙皮（覆盖角色骨骼与 32 相位共享物种植被风动，含逆转置法线矩阵）。
+3. **簇体素分支（`item.refs.w != 0` 且 `(c.meta.w & VOXEL_CLUSTER) != 0`）**：读取合成命中页的暴露面字 `faceWord = index.v[c.span.z + (primitive & 63) / 2]`，从 `BrickWords` 中取出 `PlantCell` 与 `PlantBrick`，算出该体素单元包围盒 8 角点中的当前面 3 个角点，若启用 `SKELETAL_POSE` 则施加砖块绑定骨骼的 48 B `BonePose` 矩阵，并用 3-lobe 球面法线 `cellNormal(cell, face)` 与单元常数 `cell.uv` 输出完全相同的 `(clip, pos, norms, uv)`。
 
 ## 4. 七类几何的前端准备、光栅与阴影/光追接入细节
 
 ### 4.1 普通刚体与 GPU 池化蒙皮
-- **蒙皮**：`SkinBatches` 将全部普通蒙皮网格打包进两个场景级局部缓冲 `"GPU-skinned vertices"`（32 B/顶点）与 `"Previous GPU-skinned positions"`（16 B/顶点），由 `skin.comp` 与 `skin_previous.comp` 在世界空间求值。CPU 侧 `SkinnedLods` 按屏幕跨度为无拓扑依赖的蒙皮网格选择 2 级简化网格。[蒙皮池](../../src/render/geometry/skin.rs) · [蒙皮 LOD](../../src/render/geometry/skinned_lod.rs)
+- **蒙皮**：`SkinBatches` 将全部普通蒙皮网格打包进两个场景级局部缓冲 `"GPU-skinned vertices"`（32 B/顶点）与 `"Previous GPU-skinned positions"`（16 B/顶点），由 `skin.comp` 与 `skin_previous.comp` 读取与集群骨骼完全一致的统一 48 B `BonePose`（`float3x4`）在世界空间求值。CPU 侧 `SkinnedLods` 按屏幕跨度为无拓扑依赖的蒙皮网格选择 2 级简化网格。[蒙皮池](../../src/render/geometry/skin.rs) · [蒙皮 LOD](../../src/render/geometry/skinned_lod.rs)
 - **光栅批处理**：小于 16 个表面或参考绘制模式直接逐表面发射 `plain.mesh` + `visibility.frag`；16–256 个表面打包进 `OrdinaryDrawList`，依次运行 `ordinary_cull.comp`（刚体测 8 角点、蒙皮扫变形顶点）→ `ordinary_work.comp`（保序前缀和生成间接参数）→ `ordinary.mesh`（二分查找所属表面，每工作组输出至多 32 三角形）。[批量光栅](../../src/render/geometry/draw_list.rs)
 - **几何描边**：`Edges` 运行 `outline_edges.comp` 生成逐面边掩码供 `resolve.glsl` 着色；`Hull` 与 `Quad` 直接向同一组可见性/深度附件写入 `(0, 1)`。[描边模块](../../src/render/outline.rs)
 
 ### 4.2 Cluster LOD 三角簇与混合稀疏体素砖
 - **离线与分页**：每个网格经 `meshoptimizer_rs::clusterlod` 生成单调簇 DAG 与 8 叉空间 BVH，可附加 `4×4×4` 稀疏体素砖替换粗层叶冠，并持久化为 `.clod` v2 归档 + 64 KiB `.pages`/`.index` 虚拟细页包。最粗根层永久常驻，非根细组按 GPU 反馈由共享 `ScenePagePool` 异步流送。[BVH 打包](../../src/render/geometry/clusters/bvh.rs) · [细页流送](../../src/render/geometry/clusters/paging.rs) · [归档格式](../../src/render/geometry/clusters/archive.rs)
-- **三类形变统一进簇**：静态簇用 32 B 顶点 + `obj.model`；植物风动用 `plants.comp` 生成每实例风动骨骼调色板；加权蒙皮簇（`engine.clusters.weighted`）由 `clusters/gpu/skeleton.rs` 上传按角色排列的 `[保守包围球, 根矩阵, 关节矩阵...]`，在 `cluster.mesh`、`surface.glsl`、`mega_clusters.comp` 与 `surface_motion.comp` 中实时线性混合蒙皮。
+- **两类形变统一为 48 B `BonePose`**：静态簇用 32 B 顶点 + `obj.model`；植物风动（32 相位去重共享物种风动银行 + 每视图双缓冲零拷贝历史）与加权角色骨骼（`engine.clusters.weighted`）共用完全一致的 48 B `BonePose`（`float3x4`）与 `SKELETAL_POSE` 标志，在统一的 `cluster.mesh`、`surface.slang`、`mega_clusters.slang` 与 `surface_motion.slang` 中实时线性混合蒙皮。
 - **两阶段 Hi-Z 与体素光栅**：
   1. `instances.comp` → 逐层 `bvh.comp`（输出缺页反馈）→ `cluster_cull.comp`（LOD 切面与叶冠过渡带判断）→ `occlusion.comp`（对照上帧带浮动原点平移修正的 Hi-Z，分出首轮三角、暂缓簇与按 256 对数深度分桶的体素砖任务）。
   2. 首轮 `cluster.mesh` 与普通几何写入主可见性/深度。
@@ -143,7 +143,7 @@ flowchart TD
 
 ### 4.4 下游消费者、VSM 阴影与光追 / MegaGeometry CLAS
 - **材质分箱与着色**：`classify.comp` 按 `items[vis.x-1].obj.routing.x` 统计各材质像素数 → `allocate.comp` 分配紧凑工作队列偏移 → `scatter.comp` 散布像素坐标 → 各注册材质核以 `Op::ComputeIndirect` 调用 `resolve.glsl` 完成表面重建与着色。[着色分发](../../src/render/material/shading.rs)
-- **运动矢量**：`surface_motion.comp` 根据 `PreviousSurface.info.z` 分 6 种运动源重建上一帧位置（`0=Camera`、`1=Rigid`、`2=OrdinarySkin/Water`、`3=PlantWind`、`4=Unavailable`、`5=ClusterSkin`），并将 `SURFACE_ORDINARY(1)` / `SURFACE_CLUSTER_TRIANGLE(2)` / `SURFACE_VOXEL(3)` 编入表面标签低位，避免三角↔体素切换产生拖影。[运动矢量](../../shaders/geometry/surface_motion.slang)
+- **运动矢量**：`surface_motion.comp` 根据 `PreviousSurface.info.z` 分 5 种运动源重建上一帧位置（`0=Camera`、`1=Rigid`、`2=OrdinarySkin/Water`、`4=Unavailable`、`5=ClusterSkin`——植物骨骼风动与加权角色骨骼统一走 `5=ClusterSkin`），通过轻量纯位置解码 `surfaceTrianglePositionsWithPalette` 跳过法线/UV 解包，并将 `SURFACE_ORDINARY(1)` / `SURFACE_CLUSTER_TRIANGLE(2)` / `SURFACE_VOXEL(3)` 编入表面标签低位，避免三角↔体素切换产生拖影。[运动矢量](../../shaders/geometry/surface_motion.slang)
 - **VSM 太阳阴影**：静态与区域投影体由 CPU 预简化轮廓（或 6×5×6 八面体叶冠包络）分箱后经 `vsm_raster.comp` 软件光栅；蒙皮投影体经 `vsm_skin_bounds.comp` → `vsm_skin_jobs.comp` → `vsm_raster_skinned.comp` 更新脏页。解析阶段读取主深度与 `vis.x != 0` 反向投影，在着色后直接乘入场景颜色。[VSM](../../src/render/lighting/shadows.rs)
 - **光追与 MegaGeometry CLAS**：
   - 普通网格与水面注册为 `accel::Surface`，走软件 BVH、硬件内联查询或 RT 管线 BLAS/TLAS（支持 `GeometryAssets::shadow_proxy` 替换遮挡网格）。
