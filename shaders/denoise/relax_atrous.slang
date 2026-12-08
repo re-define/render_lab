@@ -80,14 +80,21 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
     float centerDL = luma(centerD.rgb);
     // Stride 1 runs a 3x3 Gaussian variance pre-filter; wider strides reuse the already-smoothed variance.
     float varD = stride == 1 ? prefilterVariance(xy, inDiffVar) : max(centerD.a, 0.0);
+    bool splitSun = restirPrimarySunIndex() >= 0;
     float phiD =
 #ifdef RELAX_INDIRECT
         2.6;
 #else
-        3.2;
+        (stride >= 4 ? (splitSun ? 1.25 : 1.55) : (splitSun ? 1.85 : 2.15));
 #endif
-    float sigmaDiff = max(sqrt(varD) * phiD, centerDL * 0.08 + 0.02);
+    float sigmaDiff = max(sqrt(varD) * phiD, centerDL * 0.08 + 0.018);
+#ifdef RELAX_INDIRECT
     if (diffAge < 3.0) sigmaDiff = max(sigmaDiff, 0.35);
+#else
+    if (diffAge < 2.5) sigmaDiff = max(sigmaDiff, 0.14);
+    // Keep wide À-trous strides from bleeding sunlit floor into narrow character shadows.
+    if (stride >= 4) sigmaDiff = min(sigmaDiff, centerDL * (splitSun ? 0.65 : 1.15) + (splitSun ? 0.06 : 0.12));
+#endif
 
     float planeScale = (0.013 + 0.0028 * a.point.w) * float(stride);
     float radialScale = (0.08 + 0.024 * a.point.w) * float(stride + 1);

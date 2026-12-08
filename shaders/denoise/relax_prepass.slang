@@ -114,8 +114,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
 
             float spatialW = (dx == 0 || dy == 0) ? 0.35 : 0.18;
             // Tight pre-blur preserves sharp shadow edges by penalizing large radiance jumps.
-            float lumaScale = max(max(centerDiffLuma, dl), 0.12);
-            float lumaW = exp(-abs(centerDiffLuma - dl) / (1.8 * lumaScale));
+            float lumaScale = max(max(centerDiffLuma, dl), 0.10);
+            float lumaW = exp(-abs(centerDiffLuma - dl) / (0.85 * lumaScale));
             float wd = spatialW * gDiff * lumaW;
             blurDiff += tapDiff * wd;
             wDiffSum += wd;

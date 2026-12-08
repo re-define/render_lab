@@ -56,6 +56,7 @@ inline void evaluateShadow(uint2 xy) {
         SurfaceMaterial mat = surfaceMaterials[i];
         float3 camEye = restirCfg.cameraEye.xyz;
         float rayBias = 0.012 + 0.0005 * max(s.point.w, 0.0);
+        float vsmSunVis = restirHasSunShadowMask() ? saturate(sunShadowMask[i]) : 1.0;
 
         if (restirCfg.options.x == 0u) {
             // Unbiased 1-spp uniform baseline (for variance / convergence benchmarking).
@@ -63,10 +64,14 @@ inline void evaluateShadow(uint2 xy) {
             float2 uv = rtxdiRand2(seed);
             RtxdiLightEval ev = rtxdiEvaluateSample(s, mat, light, uv, camEye, rayBias);
             if (ev.valid) {
-                bool vis = ev.rayDist < 0.003 || !rayOccluded(ev.rayOrigin, ev.rayDir, ev.rayDist);
-                if (vis) {
-                    diffuse = ev.diffuse * float(lightCount);
-                    specular = ev.specular * float(lightCount);
+                SceneLight lInfo = sceneLightAt(light);
+                float maskVis = (sceneLightKind(lInfo) == LIGHT_KIND_DIRECTIONAL && lInfo.radiance.w < 0.5) ? vsmSunVis : 1.0;
+                if (maskVis > 0.001) {
+                    bool vis = ev.rayDist < 0.003 || !rayOccluded(ev.rayOrigin, ev.rayDir, ev.rayDist);
+                    if (vis) {
+                        diffuse = ev.diffuse * (float(lightCount) * maskVis);
+                        specular = ev.specular * (float(lightCount) * maskVis);
+                    }
                 }
             }
         } else if (restirCfg.options.x == 3u) {
@@ -78,7 +83,10 @@ inline void evaluateShadow(uint2 xy) {
                 uint lo = j * lightCount / strata;
                 uint hi = (j + 1u) * lightCount / strata;
                 uint light = lo + min(uint(rtxdiRand(seed) * float(hi - lo)), hi - lo - 1u);
-                float weight = float(hi - lo) / float(areaSubsamples);
+                SceneLight lInfo = sceneLightAt(light);
+                float maskVis = (sceneLightKind(lInfo) == LIGHT_KIND_DIRECTIONAL && lInfo.radiance.w < 0.5) ? vsmSunVis : 1.0;
+                if (maskVis <= 0.001) continue;
+                float weight = float(hi - lo) * maskVis / float(areaSubsamples);
                 float offU = rtxdiRand(seed);
                 float offV = rtxdiRand(seed);
                 for (uint sub = 0u; sub < areaSubsamples; ++sub) {
@@ -98,7 +106,9 @@ inline void evaluateShadow(uint2 xy) {
             //   1. Trace 1 ray to the spatially resampled local/secondary reservoir (light, uv).
             //   2. When a dominant directional sun is split out (`restirPrimarySunIndex() >= 0`),
             //      evaluate it deterministically with 1 low-discrepancy R2 solar-disk ray (0 rays on
-            //      sun-backfacing pixels) so sun-vs-local-light competition never adds variance.
+            //      sun-backfacing or VSM-occluded pixels) so sun-vs-local-light competition never adds
+            //      variance AND far-field Skinned VSM shadows (> ray_distance) combine cleanly with
+            //      zero double-darkening of local lights, sky fill, GI-1.2, or IBL.
             int sunIdx = restirPrimarySunIndex();
             DiReservoir r = selected[i];
             if (rtxdiIsValid(r)) {
@@ -110,6 +120,12 @@ inline void evaluateShadow(uint2 xy) {
                         if (vis) {
                             // Clamp extreme firefly weights mildly only on unbounded edge cases while preserving unbiased energy.
                             float w = min(r.weightSum, 1e6);
+                            if (sunIdx < 0) {
+                                SceneLight lInfo = sceneLightAt(light);
+                                if (sceneLightKind(lInfo) == LIGHT_KIND_DIRECTIONAL && lInfo.radiance.w < 0.5) {
+                                    w *= vsmSunVis;
+                                }
+                            }
                             diffuse = ev.diffuse * w;
                             specular = ev.specular * w;
                         } else {
@@ -119,7 +135,7 @@ inline void evaluateShadow(uint2 xy) {
                     }
                 }
             }
-            if (sunIdx >= 0 && uint(sunIdx) < lightCount) {
+            if (sunIdx >= 0 && uint(sunIdx) < lightCount && vsmSunVis > 0.001) {
                 // Cranley-Patterson scrambled R2 quasi-random sequence across frames for fast
                 // solar-disk penumbra convergence in NRD ReLAX / TAA with zero light-selection variance.
                 uint sunSeed = rtxdiHash(i ^ 0x9e3779b9u);
@@ -130,8 +146,8 @@ inline void evaluateShadow(uint2 xy) {
                 );
                 RtxdiLightEval sunEv = rtxdiEvaluateSample(s, mat, uint(sunIdx), sunUv, camEye, rayBias);
                 if (sunEv.valid && (sunEv.rayDist < 0.003 || !rayOccluded(sunEv.rayOrigin, sunEv.rayDir, sunEv.rayDist))) {
-                    diffuse += sunEv.diffuse;
-                    specular += sunEv.specular;
+                    diffuse += sunEv.diffuse * vsmSunVis;
+                    specular += sunEv.specular * vsmSunVis;
                 }
             }
         }

@@ -16,21 +16,26 @@
 #define RAY_SHADOW_HISTORY_BINDING            3
 #define RAY_SHADOW_SELECTED_BINDING           4
 
-// Hardware shadow ray bindings (Proxy / Inline: 7 bindings, Mega: 9 bindings).
+// Hardware shadow ray bindings (Proxy/Inline: 7 initial / 8 final, Mega: 9 initial / 10 final).
 #define RAY_SHADOW_HW_RAW_BINDING             5
 #define RAY_SHADOW_HW_MATERIALS_BINDING       6
 #define RAY_SHADOW_HW_CLUSTER_META_BINDING    7
 #define RAY_SHADOW_HW_CLUSTER_VIEW_BINDING    8
+#define RAY_SHADOW_HW_PROXY_SUN_MASK_BINDING  7
+#define RAY_SHADOW_HW_MEGA_SUN_MASK_BINDING   9
 #define RAY_SHADOW_PROXY_BINDING_COUNT        7
+#define RAY_SHADOW_PROXY_FINAL_BINDING_COUNT  8
 #define RAY_SHADOW_MEGA_BINDING_COUNT         9
+#define RAY_SHADOW_MEGA_FINAL_BINDING_COUNT   10
 
-// Software BVH shadow ray bindings (11 bindings).
+// Software BVH shadow ray bindings (11 initial / 12 final).
 #define RAY_SHADOW_SW_NODES_BINDING           5
 #define RAY_SHADOW_SW_TRIANGLES_BINDING       6
 #define RAY_SHADOW_SW_RAW_BINDING             7
 #define RAY_SHADOW_SW_DEFORMED_NODES_BINDING  8
 #define RAY_SHADOW_SW_DEFORMED_TRIS_BINDING   9
 #define RAY_SHADOW_SW_MATERIALS_BINDING       10
+#define RAY_SHADOW_SW_SUN_MASK_BINDING        11
 
 // -----------------------------------------------------------------------------
 // GI-1.2 Ray Contract (`gi12_trace`, `gi12_inline`, `gi12_proxy`, `gi12_mega`,

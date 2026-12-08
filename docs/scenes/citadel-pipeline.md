@@ -54,7 +54,8 @@ flowchart TD
     subgraph G3["阶段 4：PipelineModules 光照 DAG（ReSTIR DI + GI-1.2 + NRD ReLAX + IBL）"]
         V --> R1["restir_surface.comp 重建 32B 接收面（区分双面薄树叶 sky < 0）"]
         R1 --> R2["ReSTIR DI 2-ray：restir_reproject → restir_initial → 初始可见性射线 → restir_temporal + Boiling Filter → restir_spatial"]
-        M5 --> R3["Trace Mega Geometry shadow rays\nmega_shadow.rgen + mega_shadow.rahit（去 TAA 抖动过渡掩码）"]
+        M5 --> R3["Trace Mega Geometry shadow rays\nmega_shadow.rgen + mega_shadow.rahit（融合 Pre-shade 角色 VSM ShadowMaskSlot）"]
+        V --> R3
         R2 --> R3
         R3 --> R4["独立 NRD ReLAX（Direct）：pre-pass → Fast/Main 时域 + Anti-Lag → History Fix → 4 步 3×3 À-trous → History Clamping"]
         R1 --> GI1["GI-1.2：8×8 屏幕探针（每探针 8 路径）\ngi12_clear → 屏幕空间预追踪 + 硬件光追 → gi12_cache → gi12_probe → gi12_store → gi12_resolve"]
@@ -115,9 +116,9 @@ flowchart TD
 1. **接收面重建与远景防闪烁**：`restir_surface.comp` 与 `resolve.slang` 共用 [pbr_diffuse.slang](../../shaders/common/pbr_diffuse.slang) 的重心预滤波 `samplePbrPaletteBary`（消除粗 Cluster LOD 跨材质三角形的幽灵材质与亚像素跳变）以及 [surface.slang](../../shaders/materials/surface.slang) 的解析重心导数 Geometric Specular AA（`geometricSpecularAaRoughness`），同时重建 32 字节 `Surface`（薄双面树叶存为负值 `-(1 + sky)`）。
 2. **ReSTIR DI 2-ray + 主太阳确定性拆分**（[restir/graph.rs](../../src/render/lighting/restir/graph.rs) · [restir/math.rs](../../src/render/lighting/restir/math.rs)）：
    - `primary_directional_sun` 自动选出主导平行光（太阳/月光）并从 Vose Alias Table 中剔除，令剩余 21 盏本地/天顶灯独占 100% 水库采样预算；`restir_reproject.comp`（含同实体紧深度曲率凹槽回退 `nd ≥ 0.60`）→ `restir_initial.comp`（每像素 6 候选）→ 第 1 条初始可见性射线丢弃遮挡样本 → `restir_temporal.comp` + 8×8 Boiling Filter → `restir_spatial.comp` 自适应 Pairwise MIS 空间复用。
-   - `Trace Mega Geometry shadow rays`（`mega_shadow.rgen` + `mega_shadow.rahit` + `mega_shadow.rmiss`）：每像素对局部光水库发射最终着色射线，并对拆分出的主太阳/月光独立以低差异 Cranley-Patterson R2 盘面序列确定性追踪 1 条软影射线（背光面 0 射线，按视图深度缩放 `rayBias = 0.012 + 0.0005 * depth` 避免远距粗 LOD 自交），总直接光严格无偏（`E[Sun] + E[ReSTIR(Lights \ {Sun})] == E[All Lights]`）。
+   - `Trace Mega Geometry shadow rays`（`mega_shadow.rgen` + `mega_shadow.rahit` + `mega_shadow.rmiss`）：每像素对局部光水库发射最终着色射线，并对拆分出的主太阳/月光独立以低差异 Cranley-Patterson R2 盘面序列确定性追踪 1 条软影射线（背光面 0 射线，按视图深度缩放 `rayBias = 0.012 + 0.0005 * depth` 避免远距粗 LOD 自交），同时直接消费着色前角色 VSM 的 `ShadowMaskSlot`（仅调制拆分主太阳直接光，VSM 全遮挡像素跳过太阳射线，零压暗本地信标灯、天顶补光、GI-1.2 或 IBL，使全广场 160 名 NPC 在 `0..89 m` 均投射清晰地面阴影），总直接光严格无偏（`E[Sun] + E[ReSTIR(Lights \ {Sun})] == E[All Lights]`）。
 3. **独立 NRD ReLAX 时空降噪（Direct + Indirect）**（[denoise.rs](../../src/render/denoise.rs) · [relax.rs](../../src/render/denoise/relax.rs)）：
-   - 先经 `restir_commit_reservoir.comp` 写回空间前 `R_temp` 水库历史，再对直接光（漫反射 + GGX 高光）与 GI-1.2 解析输出分别执行原生 5 阶段 NRD ReLAX（Pre-pass → Fast/Main 双历史时域与 Anti-Lag → History Fix → 4/3 步 3×3 À-trous → History Clamping & Ping-Pong Commit），产出稳定的 `Signal::Direct` 与 `Signal::IndirectDiffuse`（仍可通过 `restir denoise svgf/spatial/off` 切换对照）。
+   - 先经 `restir_commit_reservoir.comp` 写回空间前 `R_temp` 水库历史，再对直接光（漫反射 + GGX 高光）与 GI-1.2 解析输出分别执行原生 5 阶段 NRD ReLAX（Pre-pass → Fast/Main 双历史时域与动态阴影 Anti-Lag → History Fix → 4/3 步 3×3 À-trous → History Clamping & Ping-Pong Commit），产出稳定的 `Signal::Direct` 与 `Signal::IndirectDiffuse`（仍可通过 `restir denoise svgf/spatial/off` 切换对照）。
 4. **GI-1.2 多反弹漫反射全局光**（[diffuse_gi.rs](../../src/render/lighting/diffuse_gi.rs#L216-L330)）：
    - 每 8×8 像素生成一个屏幕探针，每探针追踪 8 条路径（核心算法保持不变）。
    - `gi12_clear.comp` 清理采样并淘汰过期世界体素格 → 屏幕空间预追踪 + 硬件光追补全首命中并采样世界哈希缓存 → `gi12_cache.comp` 解析首命中直接光与延迟二次反弹 → `gi12_probe.comp` 积分探针并传递二次命中 → `gi12_store.comp` 存探针历史 → `gi12_resolve.comp` 上采样解析为 `Signal::RawIndirectDiffuse`，再由独立降噪模块完成全分辨率时域/空域降噪。
@@ -148,7 +149,7 @@ flowchart TD
 
 | 边界项 | 默认值 | 影响范围 |
 | --- | --- | --- |
-| 蒙皮光追距离 `ray_distance` | `48.0 m` | 超过 48 m 的 NPC 不进入动态 CBLAS/PTLAS（失去 ReSTIR 光追影） |
+| 蒙皮光追距离 `ray_distance` | `48.0 m` | 超过 48 m 的 NPC 不进入动态 CBLAS/PTLAS，由着色前角色 VSM（`ShadowMaskSlot`）无缝接管其太阳影并融合进 ReSTIR DI 主太阳通道 |
 | 角色 VSM 覆盖范围与高度 | 约 `±67–89 m`（`1.4 m × 16 × 4`），高度 `[-3, 18] m` | 超出范围或高于 18 m 的接收面无角色 VSM 太阳影 |
 | 屏外 Mega Geometry 阴影截断 | `52.0 m`（球面距离） | 移出视锥且距相机 > 52 m 的树木/遗迹不再投射长阴影 |
 | 区域可视半径 `visual_radius` | `280.0 m`（`prefetch: 48 m`） | 超过 280 m 的区域树林/地标跳过光栅与阴影 |

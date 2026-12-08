@@ -107,7 +107,7 @@ mod tests {
         let relax_pre = step("ReLAX Direct: pre-pass");
         let relax_temp = step("ReLAX Direct: temporal accumulation");
         let relax_fix = step("ReLAX Direct: history fix");
-        let relax_a16 = step("ReLAX Direct: À-trous step 16");
+        let relax_a8 = step("ReLAX Direct: À-trous step 8");
         let relax_clamp = step("ReLAX Direct: history clamping");
         let gi_resolve = step("GI-1.2 interpolate");
         let relax_ind_pre = step("ReLAX Indirect: pre-pass");
@@ -126,7 +126,7 @@ mod tests {
         assert!(relax_temp.parents.contains(&relax_pre.index));
         assert!(relax_temp.parents.contains(&motion.index));
         assert!(relax_fix.parents.contains(&relax_temp.index));
-        assert!(relax_clamp.parents.contains(&relax_a16.index));
+        assert!(relax_clamp.parents.contains(&relax_a8.index));
         assert!(relax_ind_pre.parents.contains(&gi_resolve.index));
         assert!(step("Shade PBR").parents.contains(&relax_clamp.index));
         assert!(step("Shade PBR").parents.contains(&relax_ind_clamp.index));

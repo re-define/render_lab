@@ -250,16 +250,27 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
         float alphaFast = 1.0 / max(diffFastAge, 1.0);
         outDiffFast = lerp(prevDiffFast, curDiff, alphaFast);
 
-        // NRD ReLAX Fast-vs-Main Anti-Lag: smoothly pulls back history length only on genuine transitions.
+        // NRD ReLAX Fast-vs-Main Anti-Lag: on real shadow/light motion (such as walking NPC
+        // shadows crossing static ground), track the new lighting rapidly while keeping
+        // `outDiffAge >= 4.0` so History Fix (meant for disoccluded 1-spp pixels) never smears
+        // bright sunlit floor across the moving shadow silhouette.
         float antilag = relaxAntiLag(luma(outDiffFast), luma(prevDiffMain), prevDiffVar);
+#ifdef RELAX_INDIRECT
         float effAge = lerp(prevDiffAge, min(prevDiffAge, maxFastAge), antilag * 0.80);
         outDiffAge = min(effAge + 1.0, softMatch ? 8.0 : maxDiffAge);
         float alphaMain = max(1.0 / outDiffAge, 1.0 / maxDiffAge);
-        alphaMain = lerp(alphaMain, max(alphaMain, 0.28), antilag);
+        alphaMain = lerp(alphaMain, max(alphaMain, 0.35), antilag);
+#else
+        float floorAge = prevDiffAge >= 4.0 ? 4.0 : prevDiffAge;
+        float effAge = lerp(prevDiffAge, min(prevDiffAge, floorAge), antilag * 0.90);
+        outDiffAge = min(effAge + 1.0, softMatch ? 8.0 : maxDiffAge);
+        float alphaMain = max(1.0 / outDiffAge, 1.0 / maxDiffAge);
+        alphaMain = lerp(alphaMain, max(alphaMain, 0.85), antilag);
+#endif
         outDiffMain = lerp(prevDiffMain, curDiff, alphaMain);
 
         float diffErr = curDiffLuma - luma(outDiffMain);
-        float alphaVar = max(1.0 / outDiffAge, lerp(0.10, 0.35, antilag));
+        float alphaVar = max(1.0 / outDiffAge, lerp(0.10, 0.30, antilag));
         nextDiffVar = lerp(prevDiffVar, diffErr * diffErr, alphaVar);
     } else {
         nextDiffVar = max(spatialSeedVariance(xy, a, leaf, na, inDiff), curDiffLuma * curDiffLuma * 0.08);
@@ -282,19 +293,20 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
         float maxSpecAge = lerp(12.0, 28.0, roughA);
         maxSpecAge = lerp(maxSpecAge, 4.0, specParallaxPenalty * (1.0 - roughA));
 
-        float specFastAge = min(prevSpecAge + 1.0, 4.0);
+        float specFastAge = min(prevSpecAge + 1.0, 2.5);
         float alphaSpecFast = 1.0 / max(specFastAge, 1.0);
         outSpecFast = lerp(prevSpecFast, curSpec, alphaSpecFast);
 
         float specAntilag = relaxAntiLag(luma(outSpecFast), luma(prevSpecMain), prevSpecVar);
-        float effSpecAge = lerp(prevSpecAge, min(prevSpecAge, 4.0), specAntilag * 0.85);
+        float floorSpecAge = prevSpecAge >= 4.0 ? 4.0 : prevSpecAge;
+        float effSpecAge = lerp(prevSpecAge, min(prevSpecAge, floorSpecAge), specAntilag * 0.90);
         outSpecAge = min(effSpecAge + 1.0, softMatch ? 5.0 : maxSpecAge);
         float alphaSpec = max(1.0 / outSpecAge, 1.0 / maxSpecAge);
-        alphaSpec = lerp(alphaSpec, max(alphaSpec, 0.32), specAntilag);
+        alphaSpec = lerp(alphaSpec, max(alphaSpec, 0.85), specAntilag);
         outSpecMain = lerp(prevSpecMain, curSpec, alphaSpec);
 
         float specErr = curSpecLuma - luma(outSpecMain);
-        float alphaSpecVar = max(1.0 / outSpecAge, lerp(0.12, 0.38, specAntilag));
+        float alphaSpecVar = max(1.0 / outSpecAge, lerp(0.12, 0.30, specAntilag));
         nextSpecVar = lerp(prevSpecVar, specErr * specErr, alphaSpecVar);
     } else {
         nextSpecVar = max(spatialSeedVariance(xy, a, leaf, na, inSpec), curSpecLuma * curSpecLuma * 0.12);

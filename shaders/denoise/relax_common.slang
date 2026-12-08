@@ -12,7 +12,7 @@
 
 static const float RELAX_MAX_COLOR        = 65000.0;
 static const float RELAX_DIRECT_MAX_DIFF  = 32.0;
-static const float RELAX_DIRECT_MAX_FAST  = 6.0;
+static const float RELAX_DIRECT_MAX_FAST  = 2.5;
 static const float RELAX_INDIRECT_MAX_AGE = 24.0;
 static const float RELAX_INDIRECT_FAST    = 5.0;
 
@@ -278,7 +278,7 @@ inline float relaxSpecGeomWeight(
 // by expected Monte Carlo standard deviation. Stays near 0 under steady-state noise
 // and smoothly ramps toward 1 during real light/shadow motion.
 inline float relaxAntiLag(float fastLuma, float mainLuma, float mainVar) {
-    float sigma = sqrt(max(mainVar, 0.0)) + 0.07 * max(fastLuma, mainLuma) + 0.035;
+    float sigma = sqrt(max(mainVar, 0.0)) + 0.04 * max(fastLuma, mainLuma) + 0.018;
     float divergence = abs(fastLuma - mainLuma) / max(sigma, 1e-4);
-    return smoothstep(1.35, 3.40, divergence);
+    return smoothstep(1.10, 2.50, divergence);
 }

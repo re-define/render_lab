@@ -425,13 +425,25 @@ impl ShadowCasters {
     ) -> Result<VirtualShadowMap> {
         let stage = FrameGraph::profile_start();
         let (anchor, world_offset, _) = self.anchor.lock().unwrap().resolve(s.region_origin);
-        // Track dynamic directional sun updates per frame rather than freezing at world load.
+        // Track the dominant non-sky directional sun per frame (matching ReSTIR DI's primary sun
+        // split) rather than freezing at world load or picking a secondary zenith sky-fill light.
+        let sun_luma = |l: &crate::render::RenderLight| {
+            0.2126 * l.radiance[0] + 0.7152 * l.radiance[1] + 0.0722 * l.radiance[2]
+        };
         let live_sun_dir = s
             .scene
             .lights
             .entries
             .iter()
-            .find(|l| l.kind == LightKind::Directional)
+            .filter(|l| l.kind == LightKind::Directional && l.sky_fraction < 0.5)
+            .max_by(|a, b| sun_luma(a).total_cmp(&sun_luma(b)))
+            .or_else(|| {
+                s.scene
+                    .lights
+                    .entries
+                    .iter()
+                    .find(|l| l.kind == LightKind::Directional)
+            })
             .map(|l| (-l.direction).normalize_or_zero())
             .filter(|dir| dir.length_squared() > 0.5);
         let effective_cfg = match live_sun_dir {

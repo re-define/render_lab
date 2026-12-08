@@ -43,8 +43,8 @@ flowchart LR
    - 收集几何一致的 `3×3` 邻域统计量，对孤立 1-spp 萤火虫做保色上限钳位（自动跳过 `Sampling::Reference` 确定性真值模式），并叠加轻度几何保边预滤波以稳定后续方差估计。
 2. **双历史时域累积与 Anti-Lag（[relax_temporal.slang](../../shaders/denoise/relax_temporal.slang)）**：
    - 使用 Ping-Pong A/B 历史缓冲（每像素 **64 B** 单缓存行存储 Direct，`48 B` 存储 Indirect；头字 `uint4[0].x` 携带帧时钟校验 `curClock - prevClock == 1`，在首帧、切镜、分辨率变更或开关切换时零残留自动重置）。
-   - 同时维护 **Fast 历史**（快速跟踪光影变化，Direct 6 帧 / Indirect 5 帧）与 **Main 历史**（稳态收敛，Direct 32 帧 / Indirect 24 帧）。
-   - **Fast-vs-Main Anti-Lag**：按噪声标准差归一化比较 `|luma(Fast) - luma(Main)|`，静态噪声下保持 `0` 避免砍断已收敛历史，真实光影移动时平滑收缩历史年龄以消除拖影；高光通道另结合粗糙度与法线变化自动收敛历史上限。
+   - 同时维护 **Fast 历史**（快速跟踪动态光影变化，Direct 2.5 帧 / Indirect 5 帧）与 **Main 历史**（稳态收敛，Direct 32 帧 / Indirect 24 帧）。
+   - **Fast-vs-Main Anti-Lag**：按噪声标准差归一化比较 `|luma(Fast) - luma(Main)|`，静态噪声下保持 `0` 避免砍断已收敛历史，动态角色阴影滑过静态地面时对漫反射与高光双通道同步快速追踪（保持 `age ≥ 4` 绕开 `History Fix` 宽核抹平，并在 `History Clamping` 中直接与重投影的上一帧稳态历史比对 Anti-Lag）；`History Fix` 对角色脚后新暴露像素补加直接漫反射亮度保边权重，`À-trous` 宽步长（`stride ≥ 4`）在拆分主太阳模式下收紧亮度阈值，防止亮地渗入细长人物剪影。
 3. **遮挡暴露修复 History Fix（[relax_history_fix.slang](../../shaders/denoise/relax_history_fix.slang)）**：
    - `age >= 4` 的收敛像素零开销直通；`age < 4` 的新暴露/首帧像素按自适应步长 `round(4 / age)`（`4 → 2 → 1`）做稀疏双边重建并补充紧邻 `±1` 回退，消除镜头移动与动态遮挡边缘的闪烁弹跳。
 4. **方差引导 À-trous 小波滤波（[relax_atrous.slang](../../shaders/denoise/relax_atrous.slang)）**：

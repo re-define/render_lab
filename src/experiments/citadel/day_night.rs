@@ -180,7 +180,7 @@ pub fn sample_celestial(hour: f32) -> CelestialFrame {
             Vec3::new(1.0, 0.44, 0.16)
         };
         let col = low_color.lerp(Vec3::new(1.0, 0.96, 0.89), high_sun);
-        let intensity = 0.025 + sun_vis * (0.46 + 0.28 * high_sun);
+        let intensity = 0.025 + sun_vis * (1.05 + 0.45 * high_sun);
         let radius = lerp_f32(0.46, 0.27, high_sun);
         (col.to_array(), intensity, radius)
     } else {
@@ -197,10 +197,10 @@ pub fn sample_celestial(hour: f32) -> CelestialFrame {
     let sky_fill_color = base_sky
         .lerp(Vec3::new(0.78, 0.48, 0.62), twilight * 0.65)
         .to_array();
-    let sky_fill_intensity_scale = lerp_f32(0.22, 0.86, smoothstep(-0.14, 0.45, sun_elev));
+    let sky_fill_intensity_scale = lerp_f32(0.14, 0.38, smoothstep(-0.14, 0.45, sun_elev));
 
     let beacon_intensity_scale = lerp_f32(0.45, 1.95, night_t);
-    let ibl_exposure_offset = lerp_f32(-2.15, -0.22, smoothstep(-0.16, 0.40, sun_elev));
+    let ibl_exposure_offset = lerp_f32(-2.20, -0.55, smoothstep(-0.16, 0.40, sun_elev));
 
     let phase = if sun_elev < -0.14 {
         "Astral Night"
@@ -455,7 +455,7 @@ mod tests {
         assert!(night.key_color[2] > night.key_color[0]);
         // Local beacons shine dramatically brighter at night than at midday.
         assert!(night.beacon_intensity_scale > noon.beacon_intensity_scale * 3.5);
-        assert!(night.ibl_exposure_offset < noon.ibl_exposure_offset - 1.8);
+        assert!(night.ibl_exposure_offset < noon.ibl_exposure_offset - 1.5);
     }
 
     #[test]

@@ -18,10 +18,20 @@
 #endif
 [[vk::binding(RAY_SHADOW_HW_MATERIALS_BINDING, 0)]] StructuredBuffer<SurfaceMaterial> surfaceMaterials;
 
+#ifdef INITIAL_VISIBILITY
 #ifdef PROXY_SHADOWS
 #define TLAS_OFFSET RAY_TLAS_PUSH_OFFSET(RAY_SHADOW_PROXY_BINDING_COUNT)
 #else
 #define TLAS_OFFSET RAY_TLAS_PUSH_OFFSET(RAY_SHADOW_MEGA_BINDING_COUNT)
+#endif
+#else
+#ifdef PROXY_SHADOWS
+[[vk::binding(RAY_SHADOW_HW_PROXY_SUN_MASK_BINDING, 0)]] StructuredBuffer<float> sunShadowMask;
+#define TLAS_OFFSET RAY_TLAS_PUSH_OFFSET(RAY_SHADOW_PROXY_FINAL_BINDING_COUNT)
+#else
+[[vk::binding(RAY_SHADOW_HW_MEGA_SUN_MASK_BINDING, 0)]] StructuredBuffer<float> sunShadowMask;
+#define TLAS_OFFSET RAY_TLAS_PUSH_OFFSET(RAY_SHADOW_MEGA_FINAL_BINDING_COUNT)
+#endif
 #endif
 #define SCENE_RAY_HARDWARE
 #include "lighting/accel/scene_ray_query.slang"

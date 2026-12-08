@@ -5,7 +5,7 @@ struct RestirConfigData {
     uint4 options;           // sampling mode, point lights, initial candidates, reference samples
     uint4 viewport;
     float4 controls;         // exposure, denoiser, light normalization, indirect estimator
-    float4 canopySky;        // summed diffuse sky irradiance of active scene lights, linear RGB
+    float4 canopySky;        // .rgb: summed diffuse sky irradiance of active scene lights; .w: >0.5 when pre-shade VSM sunShadowMask is bound
     float4x4 viewProjection; // current camera view-projection for short-range screen-space ray march
     int4 worldVoxelOrigin;   // .xyz: wrapped (region_origin * 200) for GI-1.2 cells; .w: split primary sun index (-1 = disabled)
     float4 rebaseShift;      // floating-origin offset added to prior-frame world anchors on rebase frames
@@ -19,6 +19,10 @@ struct RestirConfigData {
 
 inline int restirPrimarySunIndex() {
     return restirCfg.worldVoxelOrigin.w;
+}
+
+inline bool restirHasSunShadowMask() {
+    return restirCfg.canopySky.w > 0.5;
 }
 
 inline uint indexAt(uint2 xy) {

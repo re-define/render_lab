@@ -44,8 +44,9 @@ inline float4 fixChannel(
     float radialScale = (0.08 + 0.025 * a.point.w) * float(stride + 1);
 
     float3 sum = centerVal.rgb;
-    float sumL = luma(centerVal.rgb);
-    float sumL2 = sumL * sumL;
+    float centerL = luma(centerVal.rgb);
+    float sumL = centerL;
+    float sumL2 = centerL * centerL;
     float wSum = 1.0;
 
     for (int dy = -1; dy <= 1; ++dy) {
@@ -65,6 +66,13 @@ inline float4 fixChannel(
             if (w <= 1e-4) continue;
             float3 tap = relaxSanitize(srcTex.Load(int3(p, 0)).rgb);
             float tl = luma(tap);
+#ifndef RELAX_INDIRECT
+            // Protect shadow edges on floor pixels disoccluded behind walking characters.
+            if (!isSpec) {
+                float lumaScale = max(max(centerL, tl) * 0.45 + 0.06, 0.06);
+                w *= exp(-abs(centerL - tl) / lumaScale);
+            }
+#endif
             sum += tap * w;
             sumL += tl * w;
             sumL2 += tl * tl * w;
@@ -72,7 +80,7 @@ inline float4 fixChannel(
         }
     }
 
-    // If wide sparse taps mostly missed (thin objects), reinforce with immediate ±1 neighbors.
+    // If wide sparse taps mostly missed (thin objects or shadow edges), reinforce with ±1 neighbors.
     if (wSum < 2.2 && stride > 1) {
         float p1 = 0.016 + 0.004 * a.point.w;
         float r1 = 0.08 + 0.025 * a.point.w;
@@ -93,6 +101,12 @@ inline float4 fixChannel(
                 if (w <= 1e-4) continue;
                 float3 tap = relaxSanitize(srcTex.Load(int3(p, 0)).rgb);
                 float tl = luma(tap);
+#ifndef RELAX_INDIRECT
+                if (!isSpec) {
+                    float lumaScale = max(max(centerL, tl) * 0.45 + 0.06, 0.06);
+                    w *= exp(-abs(centerL - tl) / lumaScale);
+                }
+#endif
                 sum += tap * w;
                 sumL += tl * w;
                 sumL2 += tl * tl * w;

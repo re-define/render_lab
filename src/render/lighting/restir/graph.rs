@@ -178,6 +178,16 @@ pub(super) fn receivers(
         .then(|| math::primary_directional_sun(s.scene.lights.bytes(), amount))
         .flatten();
     let primary_sun_i32 = primary_sun.map_or(-1i32, |idx| idx as i32);
+    let has_sun_shadow_mask = g
+        .blackboard
+        .get::<crate::render::pipeline::ShadowMaskSlot>()
+        .is_some();
+    let mut canopy_sky = if authored {
+        s.scene.lights.diffuse_sky
+    } else {
+        [0.; 4]
+    };
+    canopy_sky[3] = if has_sun_shadow_mask { 1.0 } else { 0.0 };
     let config = Uniform {
         reprojection: [jitter[0], jitter[1], 1.2, 0.],
         options: [
@@ -201,11 +211,7 @@ pub(super) fn receivers(
             normalization,
             cfg.gi as u32 as f32,
         ],
-        canopy_sky: if authored {
-            s.scene.lights.diffuse_sky
-        } else {
-            [0.; 4]
-        },
+        canopy_sky,
         view_projection: s.view_projection().to_cols_array(),
         world_voxel_origin: [
             (s.region_origin[0].rem_euclid(1 << 20) as i32) * 200,
@@ -551,6 +557,16 @@ pub(super) fn sample_direct(
         (initial_candidates, initial_candidates)
     };
     let raw = pixel_buffer(g, "Raw diffuse direct light", 32);
+    let sun_mask = g
+        .blackboard
+        .get::<crate::render::pipeline::ShadowMaskSlot>()
+        .copied()
+        .unwrap_or_else(|| {
+            g.input(
+                "Empty directional shadow mask",
+                1.0_f32.to_ne_bytes().to_vec(),
+            )
+        });
     let visibility = if cfg.sampling == Sampling::Reference {
         "Stratified direct-light reference"
     } else {
@@ -571,6 +587,7 @@ pub(super) fn sample_direct(
                         (selected, R),
                         (raw, W),
                         (materials, R),
+                        (sun_mask, R),
                     ],
                 );
                 g.pass_in(PassPhase::Lighting, "Trace inline proxy shadow rays", op);
@@ -587,6 +604,7 @@ pub(super) fn sample_direct(
                         (raw, Access::RayWrite),
                         (materials, read),
                     ],
+                    sun_mask,
                 );
             }
         }
@@ -612,6 +630,7 @@ pub(super) fn sample_direct(
                     (dynamic.nodes, R),
                     (dynamic.triangles, R),
                     (materials, R),
+                    (sun_mask, R),
                 ],
                 vec![],
             );
@@ -702,6 +721,10 @@ mod tests {
                 bytemuck::cast_slice(&empty_bounds).to_vec(),
             );
             let raw = pixel_buffer(&mut g, "Direct radiance", 32);
+            let sun_mask = g.input(
+                "Empty directional shadow mask",
+                1.0_f32.to_ne_bytes().to_vec(),
+            );
             pass(
                 &mut g,
                 PassPhase::Lighting,
@@ -719,6 +742,7 @@ mod tests {
                     (dynamic_nodes, R),
                     (dynamic_triangles, R),
                     (materials, R),
+                    (sun_mask, R),
                 ],
                 vec![],
             );
@@ -731,6 +755,176 @@ mod tests {
                 component(9) > 0.48 && component(9) > component(8) && component(8) > component(10)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan descriptor heap"]
+    fn sun_shadow_mask_occludes_split_sun_without_darkening_local_or_sky_light() -> Result<()> {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
+        let mut gpu = crate::rhi::Backend::open()?;
+        let mut g = FrameGraph::new([16, 1]);
+        // Two upward-facing ground pixels (+Z oct=(0,0)), identical except pixel 1 is VSM-occluded.
+        let mut receivers = [0u32; 16 * 8];
+        for i in 0..2 {
+            receivers[i * 8 + 6] = 1.0_f32.to_bits();
+            receivers[i * 8 + 7] = (i + 1) as u32;
+        }
+        let surface = g.input(
+            "Ground receivers",
+            bytemuck::cast_slice(&receivers).to_vec(),
+        );
+        // Light 0: dominant directional sun facing +Z (radiance = [10, 10, 10], sky_fraction = 0).
+        // Light 1: local point light at (0, 0, 2) (radiance = [4, 0, 0], range = 10).
+        let lamp: [f32; 36] = [
+            f32::from_bits(2),
+            0.,
+            0.,
+            0.,
+            0.,
+            0.,
+            0.,
+            0.,
+            0.,
+            0.,
+            1.,
+            0.,
+            10.,
+            10.,
+            10.,
+            0.,
+            0.,
+            0.,
+            0.,
+            0.,
+            0.,
+            0.,
+            2.,
+            1.,
+            0.,
+            0.,
+            0.,
+            10.,
+            4.,
+            0.,
+            0.,
+            0.,
+            0.,
+            0.,
+            0.,
+            0.,
+        ];
+        let lights = g.input(
+            "Sun + local point light",
+            bytemuck::cast_slice(&lamp).to_vec(),
+        );
+        let config = g.input(
+            "Split sun with VSM mask",
+            bytemuck::bytes_of(&Uniform {
+                options: [Sampling::Restir as u32, 2, 1, 1],
+                viewport: [16, 1, 0, 0],
+                controls: [1., 0., 1., 0.],
+                // Sky fill = [0, 0, 0.5]; w = 1.0 activates sunShadowMask[] lookup.
+                canopy_sky: [0., 0., 0.5, 1.0],
+                // world_voxel_origin[3] = 0 splits light 0 as primary directional sun.
+                world_voxel_origin: [0, 0, 0, 0],
+                camera_eye: [0., 0., 5., 1.],
+                ..Uniform::zeroed()
+            })
+            .to_vec(),
+        );
+        let clock = g.input("Light sampling clock", vec![0; 16]);
+        // Both pixels have a valid reservoir selecting local light 1 with weightSum = 1.0.
+        let mut reservoirs = vec![0u32; 16 * 8];
+        for i in 0..2 {
+            // lightData = RTXDI_LIGHT_VALID_BIT | lightIdx; weightSum = 1.0; targetPdf = 1.0; M = 1.0.
+            reservoirs[i * 8] = 0x8000_0000 | 1;
+            reservoirs[i * 8 + 2] = 1.0_f32.to_bits();
+            reservoirs[i * 8 + 3] = 1.0_f32.to_bits();
+            reservoirs[i * 8 + 4] = 1.0_f32.to_bits();
+        }
+        let selected = g.input(
+            "Local reservoirs",
+            bytemuck::cast_slice(&reservoirs).to_vec(),
+        );
+        let one_h = half::f16::from_f32(1.0).to_bits() as u32;
+        let rough_h = half::f16::from_f32(0.8).to_bits() as u32;
+        let mut mats = vec![0u32; 16 * 4];
+        for i in 0..2 {
+            mats[i * 4] = one_h | (one_h << 16);
+            mats[i * 4 + 1] = one_h | (rough_h << 16);
+        }
+        let materials = g.input("Test materials", bytemuck::cast_slice(&mats).to_vec());
+        let triangles = g.input("Rigid triangles", vec![0; 128]);
+        let dynamic_triangles = g.input("Deformed triangles", vec![0; 128]);
+        let empty_bounds = [1f32, 0., 0., f32::from_bits(1), -1., 0., 0., 0.];
+        let nodes = g.input(
+            "Empty BVH root",
+            bytemuck::cast_slice(&empty_bounds).to_vec(),
+        );
+        let dynamic_nodes = g.input(
+            "Empty deformed root",
+            bytemuck::cast_slice(&empty_bounds).to_vec(),
+        );
+        let mut mask_vals = [1.0_f32; 16];
+        mask_vals[1] = 0.0; // pixel 1 is occluded by VSM caster
+        let sun_mask = g.input("Sun shadow mask", bytemuck::cast_slice(&mask_vals).to_vec());
+        let raw = pixel_buffer(&mut g, "Direct radiance", 32);
+        pass(
+            &mut g,
+            PassPhase::Lighting,
+            "Trace split sun + VSM mask",
+            spirv!("restir_light"),
+            vec![
+                (surface, R),
+                (lights, R),
+                (config, R),
+                (clock, R),
+                (selected, R),
+                (nodes, R),
+                (triangles, R),
+                (raw, W),
+                (dynamic_nodes, R),
+                (dynamic_triangles, R),
+                (materials, R),
+                (sun_mask, R),
+            ],
+            vec![],
+        );
+        g.set_output(raw);
+        let frame = gpu.execute(g.compile()?, &pool)?;
+        let comp = |px: usize, c: usize| {
+            let idx = (px * 8 + c) * 4;
+            f32::from_ne_bytes(frame.pixels[idx..idx + 4].try_into().unwrap())
+        };
+        let lit = [comp(0, 0), comp(0, 1), comp(0, 2)];
+        let shadowed = [comp(1, 0), comp(1, 1), comp(1, 2)];
+        // Pixel 0 receives sun + local red point + blue sky fill.
+        // Pixel 1 loses ONLY sun (green channel drops to ~0), while local red and blue sky remain intact!
+        assert!(
+            lit[1] > 2.5,
+            "unoccluded pixel must receive split sun irradiance, got {lit:?}"
+        );
+        assert!(
+            shadowed[1] < 1e-4,
+            "VSM-occluded pixel must zero out split sun irradiance, got {shadowed:?}"
+        );
+        assert!(
+            shadowed[0] > 0.15,
+            "VSM occlusion must NOT darken local point light, got {shadowed:?}"
+        );
+        assert!(
+            shadowed[2] > 0.10,
+            "VSM occlusion must NOT darken canopy sky fill, got {shadowed:?}"
+        );
+        assert!(
+            (lit[0] - lit[1] - shadowed[0]).abs() < 1e-3,
+            "local point contribution must be identical on lit vs VSM-shadowed pixel: lit={lit:?} shadowed={shadowed:?}"
+        );
+        assert!(
+            (lit[2] - lit[1] - shadowed[2]).abs() < 1e-3,
+            "sky fill contribution must be identical on lit vs VSM-shadowed pixel: lit={lit:?} shadowed={shadowed:?}"
+        );
         Ok(())
     }
 

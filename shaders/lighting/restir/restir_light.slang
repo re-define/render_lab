@@ -22,6 +22,9 @@
 [[vk::binding(RAY_SHADOW_SW_RAW_BINDING, 0)]] RWStructuredBuffer<Radiance> raw;
 #endif
 [[vk::binding(RAY_SHADOW_SW_MATERIALS_BINDING, 0)]] StructuredBuffer<SurfaceMaterial> surfaceMaterials;
+#ifndef INITIAL_VISIBILITY
+[[vk::binding(RAY_SHADOW_SW_SUN_MASK_BINDING, 0)]] StructuredBuffer<float> sunShadowMask;
+#endif
 
 #include "lighting/restir/restir_shadow_eval.slang"
 

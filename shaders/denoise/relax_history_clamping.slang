@@ -188,9 +188,15 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
     float nextStabAge = 1.0;
 
     if (hasStab) {
+        // Measure Anti-Lag against the actual reprojected stabilized history (`prevStabDiff`)
+        // rather than `fixD`, so moving shadows immediately break out of stale bright-floor history.
+        float stabAntilag = max(
+            diffAntilag,
+            relaxAntiLag(luma(fastDA.rgb), luma(prevStabDiff), fixD.a)
+        );
         float3 dMean, dStd;
         localEnvelope3x3(xy, a, na, leaf, filteredDiffVar, curFiltDiff, dMean, dStd);
-        float gammaD = lerp(2.25, 0.90, diffAntilag);
+        float gammaD = lerp(2.25, 0.55, stabAntilag);
         float3 dMargin = max(dStd * gammaD, dMean * 0.04 + float3(0.008));
         float3 clampedPrevD = clamp(prevStabDiff, max(dMean - dMargin, float3(0.0)), dMean + dMargin);
         nextStabAge = min(prevStabAge + 1.0, 20.0);
@@ -200,7 +206,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
 #else
             0.15;
 #endif
-        float alphaStabD = max(1.0 / nextStabAge, lerp(baseAlpha, 0.50, diffAntilag));
+        float alphaStabD = max(1.0 / nextStabAge, lerp(baseAlpha, 0.88, stabAntilag));
         finalDiff = lerp(clampedPrevD, curFiltDiff, alphaStabD);
     }
 
@@ -227,12 +233,16 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
 #else
     float3 finalSpec = curFiltSpec;
     if (hasStab) {
+        float stabSpecAntilag = max(
+            specAntilag,
+            relaxAntiLag(luma(fastSA.rgb), luma(prevStabSpec), fixS.a)
+        );
         float3 sMean, sStd;
         localEnvelope3x3(xy, a, na, leaf, filteredSpecVar, curFiltSpec, sMean, sStd);
-        float gammaS = lerp(2.0, 0.85, specAntilag);
+        float gammaS = lerp(2.0, 0.50, stabSpecAntilag);
         float3 sMargin = max(sStd * gammaS, sMean * 0.06 + float3(0.01));
         float3 clampedPrevS = clamp(prevStabSpec, max(sMean - sMargin, float3(0.0)), sMean + sMargin);
-        float alphaStabS = max(1.0 / nextStabAge, lerp(lerp(0.24, 0.14, roughA), 0.55, specAntilag));
+        float alphaStabS = max(1.0 / nextStabAge, lerp(lerp(0.24, 0.14, roughA), 0.88, stabSpecAntilag));
         finalSpec = lerp(clampedPrevS, curFiltSpec, alphaStabS);
     }
 
