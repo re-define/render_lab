@@ -91,15 +91,40 @@ impl VisibilityRenderer {
     }
 
     pub(crate) fn build_with_atlas(&self, s: &Snapshot, atlas: Arc<Atlas>) -> Result<FrameGraph> {
-        build_frame_with_modules(
-            s,
-            atlas,
-            &self.modules,
-            |g, t| self.draw_subset(g, t, s, |_| true),
-            |_, _| Ok(FrameLighting::default()),
-            |_, _| Ok(()),
-            |_, _| Ok(()),
-        )
+        let submit = |g: &mut FrameGraph, t: &mut DrawContext| -> Result<()> {
+            if let Some(geometry) = &self.modules.geometry {
+                geometry.submit(g, t, s)
+            } else {
+                self.draw_subset(g, t, s, |_| true)
+            }
+        };
+        if self.modules.has_lighting() {
+            let need_rays = self.modules.uses_shadow_rays(s);
+            let accel = self.modules.accel.as_deref();
+            build_modules_with_pipeline_and_atlas(
+                s,
+                atlas,
+                &self.modules,
+                |g, t| {
+                    g.accel.request_ray_proxies |= need_rays;
+                    composition::prepare_core_ray_hints_with_accel(g, s, accel)?;
+                    submit(g, t)
+                },
+                Vec::new(),
+                |_, _| Ok(()),
+                |_, _| Ok(()),
+            )
+        } else {
+            build_frame_with_modules(
+                s,
+                atlas,
+                &self.modules,
+                submit,
+                |_, _| Ok(FrameLighting::default()),
+                |_, _| Ok(()),
+                |_, _| Ok(()),
+            )
+        }
     }
 
     pub(crate) fn prewarm_base_shaders(shaders: &mut Vec<Shader>) {
@@ -122,8 +147,8 @@ impl Technique for VisibilityRenderer {
         Self::prewarm_base_shaders(shaders);
         self.modules.prewarm_shaders(shaders);
     }
-    fn needs_surface_motion(&self, _snapshot: &Snapshot) -> bool {
-        self.modules.post_override.is_some()
+    fn needs_surface_motion(&self, snapshot: &Snapshot) -> bool {
+        self.modules.needs_surface_motion(snapshot)
     }
     fn build(&self, s: &Snapshot) -> Result<FrameGraph> {
         self.build_with_atlas(s, Atlas::cached(&s.scene)?)
@@ -442,23 +467,11 @@ pub(crate) fn build_frame_with_staged_modules(
     Ok(g)
 }
 
-#[cfg(test)]
-pub(crate) fn build_lit_surfaces(
-    s: &Snapshot,
-    surfaces: Vec<PosedSurface<'_>>,
-    layers: Vec<AddLight<'_>>,
-    shadow_rays: bool,
-    overlay: OverlayFn,
-) -> Result<FrameGraph> {
-    let modules = PipelineModules::default();
-    build_lit_surfaces_with_pipeline(s, &modules, surfaces, layers, shadow_rays, overlay)
-}
-
-pub(crate) fn build_lit_surfaces_with_pipeline(
-    s: &Snapshot,
-    modules: &PipelineModules,
-    surfaces: Vec<PosedSurface<'_>>,
-    layers: Vec<AddLight<'_>>,
+pub(crate) fn build_lit_surfaces_with_pipeline<'a>(
+    s: &'a Snapshot,
+    modules: &'a PipelineModules,
+    surfaces: Vec<PosedSurface<'a>>,
+    layers: Vec<AddLight<'a>>,
     shadow_rays: bool,
     overlay: OverlayFn,
 ) -> Result<FrameGraph> {
@@ -466,29 +479,55 @@ pub(crate) fn build_lit_surfaces_with_pipeline(
         s,
         modules,
         |g, t| {
-            g.accel.request_ray_proxies |= shadow_rays;
-            g.geometry.instance_visits += surfaces.len();
-            geometry::draw_surfaces(g, t, s, surfaces)
+            g.accel.request_ray_proxies |= shadow_rays || modules.uses_shadow_rays(s);
+            composition::prepare_core_ray_hints_with_accel(g, s, modules.accel.as_deref())?;
+            if let Some(geometry) = &modules.geometry {
+                geometry.submit(g, t, s)
+            } else {
+                g.geometry.instance_visits += surfaces.len();
+                geometry::draw_surfaces(g, t, s, surfaces)
+            }
         },
         layers,
         |_, _| Ok(()),
         |g, view| overlay(g, s, view.ids, view.color),
     )
 }
-pub(crate) fn build_modules_with_pipeline(
-    s: &Snapshot,
-    modules: &PipelineModules,
+pub(crate) fn build_modules_with_pipeline<'a>(
+    s: &'a Snapshot,
+    modules: &'a PipelineModules,
     geometry: impl FnOnce(&mut FrameGraph, &mut crate::render::DrawContext) -> Result<()>,
-    layers: Vec<AddLight<'_>>,
+    layers: Vec<AddLight<'a>>,
     scene: impl FnOnce(&mut FrameGraph, crate::render::SceneLayers) -> Result<()>,
     display: impl FnOnce(&mut FrameGraph, crate::render::DisplayLayers) -> Result<()>,
 ) -> Result<FrameGraph> {
+    build_modules_with_pipeline_and_atlas(
+        s,
+        Atlas::cached(&s.scene)?,
+        modules,
+        geometry,
+        layers,
+        scene,
+        display,
+    )
+}
+
+fn build_modules_with_pipeline_and_atlas<'a>(
+    s: &'a Snapshot,
+    atlas: Arc<Atlas>,
+    modules: &'a PipelineModules,
+    geometry: impl FnOnce(&mut FrameGraph, &mut crate::render::DrawContext) -> Result<()>,
+    mut layers: Vec<AddLight<'a>>,
+    scene: impl FnOnce(&mut FrameGraph, crate::render::SceneLayers) -> Result<()>,
+    display: impl FnOnce(&mut FrameGraph, crate::render::DisplayLayers) -> Result<()>,
+) -> Result<FrameGraph> {
+    lighting::collect_module_stages(s, modules, &mut layers)?;
     let layers = lighting::order(layers, &s.materials)?;
     let sky: std::rc::Rc<Cell<Option<SkyBackdrop>>> = std::rc::Rc::new(Cell::new(None));
     let sky_read = sky.clone();
     build_frame_with_staged_modules(
         s,
-        Atlas::cached(&s.scene)?,
+        atlas,
         modules,
         geometry,
         move |g, inputs| {

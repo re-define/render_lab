@@ -132,10 +132,7 @@ fn backdrop(
         "Environment backdrop",
         Op::Compute {
             program: Dispatch {
-                shader: Shader::Compute(include_bytes!(concat!(
-                    env!("OUT_DIR"),
-                    "/ibl_sky.comp.spv"
-                ))),
+                shader: Shader::Compute(crate::render::spirv!("ibl_sky.comp")),
                 bindings: vec![
                     (ids, Access::ComputeSample),
                     (color, RW),
@@ -152,6 +149,9 @@ fn backdrop(
 /// Pluggable environment/sky lighting algorithm publishing [`Signal::Environment`].
 pub trait EnvironmentAlgorithm: RenderAlgorithm {
     fn stage<'a>(&'a self, s: &'a Snapshot) -> Result<AddLight<'a>>;
+    fn stage_for<'a>(&'a self, s: &'a Snapshot) -> Result<Option<AddLight<'a>>> {
+        self.stage(s).map(Some)
+    }
 }
 
 /// Cooked HDR cubemap diffuse irradiance + GGX prefilter + BRDF LUT environment.
@@ -173,10 +173,7 @@ impl RenderAlgorithm for BakedIblEnvironment {
     }
 
     fn prewarm_shaders(&self, shaders: &mut Vec<Shader>) {
-        shaders.push(Shader::Compute(include_bytes!(concat!(
-            env!("OUT_DIR"),
-            "/ibl_sky.comp.spv"
-        ))));
+        shaders.push(Shader::Compute(crate::render::spirv!("ibl_sky.comp")));
     }
 }
 
@@ -242,40 +239,16 @@ pub(crate) const REGISTRATION: Registration = Registration {
     camera: || Ok(CAMERA),
 };
 impl Producer for BakedIblEnvironment {
+    fn as_environment(&self) -> Option<&dyn EnvironmentAlgorithm> {
+        Some(self)
+    }
+
     fn prewarm_shaders(&self, shaders: &mut Vec<Shader>) {
         <Self as RenderAlgorithm>::prewarm_shaders(self, shaders);
     }
 
     fn prepare<'a>(&'a self, s: &'a Snapshot, _: &[PosedSurface<'_>]) -> Result<Vec<AddLight<'a>>> {
         Ok(vec![self.stage(s)?])
-    }
-}
-
-impl Producer for Ibl {
-    fn prewarm_shaders(&self, shaders: &mut Vec<Shader>) {
-        shaders.push(Shader::Compute(include_bytes!(concat!(
-            env!("OUT_DIR"),
-            "/ibl_sky.comp.spv"
-        ))));
-    }
-
-    fn prepare<'a>(&'a self, s: &'a Snapshot, _: &[PosedSurface<'_>]) -> Result<Vec<AddLight<'a>>> {
-        let cfg = decode(
-            s.scene
-                .setting(SETTING)
-                .context("scene has no IBL settings")?,
-        )?;
-        Ok(vec![AddLight::new(
-            "IBL",
-            &[],
-            Signal::Environment,
-            move |g, _, _| {
-                Ok(Contribution::Environment(
-                    self.resources(g, s, cfg),
-                    cfg.sky.then_some(backdrop),
-                ))
-            },
-        )])
     }
 }
 
@@ -327,7 +300,10 @@ mod tests {
         let mut materials = MaterialPrograms::default();
         crate::render::lighting::LightStack::register_builtin(&mut materials);
         let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build()?;
-        let ibl = Ibl(pool.install(bake::tables)?);
+        let ibl = Arc::new(BakedIblEnvironment(Ibl(pool.install(bake::tables)?)));
+        let renderer = crate::render::Forward::default().with_modules(
+            crate::render::pipeline::PipelineModules::default().with_environment(ibl),
+        );
         let mut gpu = Backend::open()?;
         let camera = CAMERA;
         let extent = [320, 200];
@@ -340,17 +316,8 @@ mod tests {
                 .components
                 .insert(SETTING.into(), serde_json::to_value(cfg)?);
             let view = Snapshot::new(&world, camera, extent, Arc::new(materials.clone()))?;
-            let surfaces = crate::render::Forward::default().posed_surfaces(&view, |_| true)?;
-            let layer = ibl.prepare(&view, &surfaces)?;
             gpu.execute(
-                crate::render::pipeline::build_lit_surfaces(
-                    &view,
-                    surfaces,
-                    layer,
-                    ibl.uses_shadow_rays(),
-                    |_, _, _, _| Ok(()),
-                )?
-                .compile()?,
+                crate::render::Technique::build(&renderer, &view)?.compile()?,
                 &pool,
             )
         };

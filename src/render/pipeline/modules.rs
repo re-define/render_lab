@@ -319,6 +319,61 @@ impl PipelineModules {
         }
     }
 
+    /// True when any lighting stage slot is configured on this pipeline bundle.
+    pub fn has_lighting(&self) -> bool {
+        self.environment.is_some()
+            || self.direct_lighting.is_some()
+            || self.global_illumination.is_some()
+            || self.denoiser.is_some()
+    }
+
+    /// True when any configured direct-lighting or GI algorithm requires ray tracing / proxies.
+    pub fn uses_shadow_rays(&self, s: &Snapshot) -> bool {
+        self.direct_lighting
+            .as_ref()
+            .is_some_and(|d| d.uses_shadow_rays_for(s))
+            || self
+                .global_illumination
+                .as_ref()
+                .is_some_and(|gi| gi.uses_shadow_rays_for(s))
+    }
+
+    /// True when any configured post-process, direct-light, denoiser, or GI module needs motion.
+    pub fn needs_surface_motion(&self, s: &Snapshot) -> bool {
+        self.post_override.is_some()
+            || self
+                .direct_lighting
+                .as_ref()
+                .is_some_and(|d| d.needs_motion(s))
+            || self.denoiser.as_ref().is_some_and(|d| d.needs_motion(s))
+            || self
+                .global_illumination
+                .as_ref()
+                .is_some_and(|gi| gi.needs_motion(s))
+    }
+
+    /// Fill unset optional algorithm slots from `defaults` without overriding caller choices.
+    pub(in crate::render) fn merge_defaults_from(&mut self, defaults: &Self) {
+        if self.geometry.is_none() {
+            self.geometry = defaults.geometry.clone();
+        }
+        if self.accel.is_none() {
+            self.accel = defaults.accel.clone();
+        }
+        if self.environment.is_none() {
+            self.environment = defaults.environment.clone();
+        }
+        if self.direct_lighting.is_none() {
+            self.direct_lighting = defaults.direct_lighting.clone();
+        }
+        if self.global_illumination.is_none() {
+            self.global_illumination = defaults.global_illumination.clone();
+        }
+        if self.denoiser.is_none() {
+            self.denoiser = defaults.denoiser.clone();
+        }
+    }
+
     pub fn prewarm_shaders(&self, shaders: &mut Vec<Shader>) {
         if let Some(geometry) = &self.geometry {
             geometry.prewarm_shaders(shaders);
@@ -462,6 +517,289 @@ mod tests {
         bb.publish::<HdrColorSlot>(Resource(11));
         assert_eq!(bb.require::<DepthSlot>()?, &Resource(7));
         assert_eq!(bb.get::<HdrColorSlot>(), Some(&Resource(11)));
+        Ok(())
+    }
+
+    #[test]
+    fn all_six_newly_wired_slots_execute_in_standalone_and_production_light_stack() -> Result<()> {
+        use crate::render::{
+            Camera, DrawContext, Forward, MaterialPrograms, SceneExtractor, Technique,
+            accel::{RayScene, RaySceneRequest, SoftwareBvhAccel},
+            lighting::{
+                AddLight, Contribution, LightStack, Samples, Signal, SurfaceLighting,
+                denoise::DenoiserAlgorithm,
+                diffuse_gi::{DiffuseGi, Gi12ScreenProbeGi, GlobalIlluminationAlgorithm},
+                ibl, restir,
+            },
+        };
+        use crate::scene::{Entity, World};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingGeometry(Arc<AtomicUsize>);
+        impl RenderAlgorithm for CountingGeometry {
+            fn meta(&self) -> AlgorithmMeta {
+                AlgorithmMeta {
+                    id: "test.geometry",
+                    label: "Test Geometry",
+                    module: RenderModuleKind::Geometry,
+                }
+            }
+        }
+        impl GeometryAlgorithm for CountingGeometry {
+            fn submit(
+                &self,
+                g: &mut FrameGraph,
+                ctx: &mut DrawContext,
+                s: &Snapshot,
+            ) -> Result<()> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                OrdinaryMeshGeometry.submit(g, ctx, s)
+            }
+        }
+
+        struct CountingAccel(Arc<AtomicUsize>);
+        impl RenderAlgorithm for CountingAccel {
+            fn meta(&self) -> AlgorithmMeta {
+                AlgorithmMeta {
+                    id: "test.accel",
+                    label: "Test Accel",
+                    module: RenderModuleKind::Acceleration,
+                }
+            }
+        }
+        impl AccelAlgorithm for CountingAccel {
+            fn traversal(&self) -> Traversal {
+                Traversal::Software
+            }
+            fn build_ray_scene(
+                &self,
+                g: &mut FrameGraph,
+                request: &RaySceneRequest,
+            ) -> Result<RayScene> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                SoftwareBvhAccel.build_ray_scene(g, request)
+            }
+        }
+
+        struct CountingEnvironment(Arc<AtomicUsize>);
+        impl RenderAlgorithm for CountingEnvironment {
+            fn meta(&self) -> AlgorithmMeta {
+                AlgorithmMeta {
+                    id: "test.environment",
+                    label: "Test Environment",
+                    module: RenderModuleKind::Environment,
+                }
+            }
+        }
+        impl EnvironmentAlgorithm for CountingEnvironment {
+            fn stage<'a>(&'a self, s: &'a Snapshot) -> Result<AddLight<'a>> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                DisabledEnvironment.stage(s)
+            }
+        }
+
+        struct CountingDirect(Arc<AtomicUsize>);
+        impl RenderAlgorithm for CountingDirect {
+            fn meta(&self) -> AlgorithmMeta {
+                AlgorithmMeta {
+                    id: "test.direct",
+                    label: "Test Direct",
+                    module: RenderModuleKind::DirectLighting,
+                }
+            }
+        }
+        impl DirectLightAlgorithm for CountingDirect {
+            fn uses_shadow_rays(&self) -> bool {
+                true
+            }
+            fn stage<'a>(&'a self, _s: &'a Snapshot) -> AddLight<'a> {
+                let hits = self.0.clone();
+                AddLight::new(
+                    "Test direct",
+                    &[Signal::Surfaces],
+                    Signal::RawDirect,
+                    move |g, _, _| {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        Ok(Contribution::RawDirect(Samples {
+                            raw: g.input("Test raw direct", vec![0; 32]),
+                            initial: g.input("Test initial reservoirs", vec![0; 16]),
+                        }))
+                    },
+                )
+            }
+        }
+
+        struct CountingDenoiser(Arc<AtomicUsize>);
+        impl RenderAlgorithm for CountingDenoiser {
+            fn meta(&self) -> AlgorithmMeta {
+                AlgorithmMeta {
+                    id: "test.denoiser",
+                    label: "Test Denoiser",
+                    module: RenderModuleKind::Denoiser,
+                }
+            }
+        }
+        impl DenoiserAlgorithm for CountingDenoiser {
+            fn denoise(
+                &self,
+                g: &mut FrameGraph,
+                _scene: &SurfaceLighting,
+                _samples: Samples,
+            ) -> Resource {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                g.input("Test denoised direct", vec![0; 32])
+            }
+        }
+
+        struct CountingGi(Arc<AtomicUsize>);
+        impl RenderAlgorithm for CountingGi {
+            fn meta(&self) -> AlgorithmMeta {
+                AlgorithmMeta {
+                    id: "test.gi",
+                    label: "Test GI",
+                    module: RenderModuleKind::GlobalIllumination,
+                }
+            }
+        }
+        impl GlobalIlluminationAlgorithm for CountingGi {
+            fn mode(&self) -> DiffuseGi {
+                DiffuseGi::Uncached
+            }
+            fn stage<'a>(&'a self, _s: &'a Snapshot) -> AddLight<'a> {
+                let hits = self.0.clone();
+                AddLight::new(
+                    "Test GI",
+                    &[Signal::Surfaces],
+                    Signal::IndirectDiffuse,
+                    move |g, _, _| {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        Ok(Contribution::IndirectDiffuse(
+                            g.input("Test GI output", vec![0; 16]),
+                        ))
+                    },
+                )
+            }
+        }
+
+        // 1. Standalone Forward + PipelineModules without any LightStack or lab.restir component:
+        //    proves geometry, accel, environment, direct_lighting, denoiser, and GI all run live.
+        let mut world = World::demo();
+        let mut materials = MaterialPrograms::default();
+        LightStack::register_builtin(&mut materials);
+        let snap = SceneExtractor::default().snapshot(
+            &world,
+            Camera::fit(&world)?,
+            [64, 64],
+            Arc::new(materials.clone()),
+        )?;
+
+        let geom_hits = Arc::new(AtomicUsize::new(0));
+        let accel_hits = Arc::new(AtomicUsize::new(0));
+        let env_hits = Arc::new(AtomicUsize::new(0));
+        let direct_hits = Arc::new(AtomicUsize::new(0));
+        let denoise_hits = Arc::new(AtomicUsize::new(0));
+        let gi_hits = Arc::new(AtomicUsize::new(0));
+
+        let custom_modules = PipelineModules::default()
+            .with_geometry(Arc::new(CountingGeometry(geom_hits.clone())))
+            .with_accel(Arc::new(CountingAccel(accel_hits.clone())))
+            .with_environment(Arc::new(CountingEnvironment(env_hits.clone())))
+            .with_direct_lighting(Arc::new(CountingDirect(direct_hits.clone())))
+            .with_denoiser(Arc::new(CountingDenoiser(denoise_hits.clone())))
+            .with_global_illumination(Arc::new(CountingGi(gi_hits.clone())));
+
+        let _plan = Forward::default()
+            .with_modules(custom_modules.clone())
+            .build(&snap)?
+            .compile()?;
+        assert_eq!(geom_hits.load(Ordering::Relaxed), 1, "geometry slot");
+        assert_eq!(accel_hits.load(Ordering::Relaxed), 1, "accel slot");
+        assert_eq!(env_hits.load(Ordering::Relaxed), 1, "environment slot");
+        assert_eq!(direct_hits.load(Ordering::Relaxed), 1, "direct slot");
+        assert_eq!(denoise_hits.load(Ordering::Relaxed), 1, "denoiser slot");
+        assert_eq!(gi_hits.load(Ordering::Relaxed), 1, "GI slot");
+
+        // 2. Standalone GI-1.2 without ReSTIR DI (auto-provisions surfaces via modules.accel).
+        let gi_only_accel = Arc::new(AtomicUsize::new(0));
+        let gi_only = PipelineModules::default()
+            .with_accel(Arc::new(CountingAccel(gi_only_accel.clone())))
+            .with_global_illumination(Arc::new(Gi12ScreenProbeGi::new(DiffuseGi::Uncached)));
+        let gi_plan = Forward::default()
+            .with_modules(gi_only)
+            .build(&snap)?
+            .compile()?;
+        assert_eq!(gi_only_accel.load(Ordering::Relaxed), 1);
+        assert!(
+            gi_plan
+                .graph()
+                .passes
+                .iter()
+                .any(|p| p.name.contains("Uncached GI")),
+            "standalone GI-1.2 pass should compile without Restir"
+        );
+
+        // 3. Real production LightStack (lab.restir + lab.ibl) populates all 5 lighting/accel slots
+        //    AND honors explicit overrides via with_modules(...).
+        world.spawn(Entity {
+            name: "Lighting settings".into(),
+            components: [
+                (
+                    restir::SETTING.into(),
+                    serde_json::to_value(restir::Settings::default())?,
+                ),
+                (
+                    ibl::SETTING.into(),
+                    serde_json::to_value(ibl::Settings::default())?,
+                ),
+            ]
+            .into(),
+            ..Default::default()
+        });
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
+        let mut stack_mats = MaterialPrograms::default();
+        let (stack, _) = LightStack::open_modules(
+            &world,
+            &mut stack_mats,
+            &pool,
+            crate::render::lighting::BUILTIN_LIGHT_REGISTRY,
+            |_| 0,
+            |_, _, _, _| Ok(()),
+        )?
+        .expect("light stack");
+        let ids: Vec<_> = stack
+            .modules()
+            .catalog()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        for expected in [
+            "accel.scene_auto",
+            "environment.scene_ibl",
+            "lighting.direct.scene_restir",
+            "denoise.scene_restir",
+            "gi.scene_gi12",
+        ] {
+            assert!(
+                ids.contains(&expected),
+                "LightStack should populate {expected} in PipelineModules, got {ids:?}"
+            );
+        }
+        let stack_snap = SceneExtractor::default().snapshot(
+            &world,
+            Camera::fit(&world)?,
+            [64, 64],
+            Arc::new(stack_mats),
+        )?;
+        let _override_plan = stack
+            .with_modules(custom_modules)
+            .build(&stack_snap)?
+            .compile()?;
+        assert_eq!(geom_hits.load(Ordering::Relaxed), 2);
+        assert_eq!(accel_hits.load(Ordering::Relaxed), 2);
+        assert_eq!(env_hits.load(Ordering::Relaxed), 2);
+        assert_eq!(direct_hits.load(Ordering::Relaxed), 2);
+        assert_eq!(denoise_hits.load(Ordering::Relaxed), 2);
+        assert_eq!(gi_hits.load(Ordering::Relaxed), 2);
         Ok(())
     }
 }

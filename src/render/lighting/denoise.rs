@@ -2,11 +2,12 @@ use super::{AddLight, Contribution, Samples, Signal, SurfaceLighting, pass, pixe
 use crate::{
     rdg::{Access, PassPhase, Resource, Shader},
     render::{
-        FrameGraph,
+        FrameGraph, Snapshot,
         pipeline::modules::{AlgorithmMeta, RenderAlgorithm, RenderModuleKind},
     },
 };
 use Access::{ComputeRead as R, ComputeReadWrite as RW, ComputeWrite as W};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -25,6 +26,10 @@ macro_rules! spirv {
 
 /// Pluggable spatiotemporal denoiser transforming [`Signal::RawDirect`] into [`Signal::Direct`].
 pub trait DenoiserAlgorithm: RenderAlgorithm {
+    fn needs_motion(&self, _s: &Snapshot) -> bool {
+        false
+    }
+
     fn denoise(&self, g: &mut FrameGraph, scene: &SurfaceLighting, samples: Samples) -> Resource;
 
     fn stage<'a>(&'a self) -> AddLight<'a> {
@@ -41,6 +46,10 @@ pub trait DenoiserAlgorithm: RenderAlgorithm {
                 ))
             },
         )
+    }
+
+    fn stage_for<'a>(&'a self, _s: &'a Snapshot) -> Result<Option<AddLight<'a>>> {
+        Ok(Some(self.stage()))
     }
 }
 
@@ -66,6 +75,10 @@ impl RenderAlgorithm for SvgfDenoiser {
 }
 
 impl DenoiserAlgorithm for SvgfDenoiser {
+    fn needs_motion(&self, _s: &Snapshot) -> bool {
+        true
+    }
+
     fn denoise(&self, g: &mut FrameGraph, scene: &SurfaceLighting, samples: Samples) -> Resource {
         resolve(g, scene, samples, Denoise::Svgf)
     }

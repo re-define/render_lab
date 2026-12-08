@@ -2,6 +2,7 @@
 use crate::render::{
     DrawContext, Forward, FrameGraph, PosedSurface, RenderInstance, SceneLayers, Snapshot,
     Technique, clusters,
+    geometry::interface::GeometryAlgorithm,
     lighting::{self as light_stack, LightStack, shadows::ShadowAlgorithm},
     pipeline::modules::{
         AlgorithmMeta, EffectAlgorithm, EffectStage, PipelineModules, RenderAlgorithm,
@@ -55,7 +56,6 @@ pub(crate) struct GeometryModules {
     ordinary: Option<Box<OrdinaryDraw>>,
     providers: Vec<Arc<dyn Technique>>,
     pub modules: PipelineModules,
-    modules_customized: bool,
     pub layers: Contributors,
     pub scene_shaders: Vec<crate::rdg::Shader>,
 }
@@ -136,13 +136,11 @@ impl GeometryModules {
             self.layers.skinned_shadow_views.push(coverage);
         }
         self.modules.add_shadow(shadow);
-        self.modules_customized = true;
     }
 
     /// Register a staged [`EffectAlgorithm`] executed in deterministic [`EffectStage`] order.
     pub(crate) fn install_effect(&mut self, effect: Arc<dyn EffectAlgorithm>) {
         self.modules.add_effect(effect);
-        self.modules_customized = true;
     }
 
     pub(crate) fn install_skinned_vsm(
@@ -165,61 +163,84 @@ impl GeometryModules {
             cluster,
             routes,
             ordinary,
-            modules,
-            modules_customized,
+            mut modules,
             layers,
             mut providers,
             scene_shaders,
             shared_pager: _,
         } = self;
-        let has_contributors = modules_customized
-            || !layers.geometry.is_empty()
+        let has_contributors = !layers.geometry.is_empty()
             || !layers.display.is_empty()
             || !modules.shadows.is_empty()
             || !modules.effects.is_empty()
+            || modules.geometry.is_some()
+            || modules.accel.is_some()
+            || modules.has_lighting()
             || modules.post_override.is_some();
         match (providers.len(), lights) {
             (0, Some(lights)) if !has_contributors => Arc::new(lights),
             (0, None) if !has_contributors => Arc::new(Forward::default().with_modules(modules)),
             (1, None) if !has_contributors => providers.pop().unwrap(),
             (_, lights) => {
-                let mut shaders = scene_shaders;
-                Forward::prewarm_base_shaders(&mut shaders);
-                modules.prewarm_shaders(&mut shaders);
-                for provider in &providers {
-                    provider.prewarm_shaders(&mut shaders);
-                }
+                let has_cluster = cluster.is_some();
                 if let Some(stack) = &lights {
-                    stack.prewarm_shaders(&mut shaders);
+                    modules.merge_defaults_from(stack.modules());
                 }
-                Arc::new(SceneRenderer {
-                    hooks,
+                let composed = Arc::new(ComposedGeometry {
                     cluster,
                     routes,
                     ordinary,
+                    supplemental: layers.geometry,
+                    skinned_shadow_views: layers.skinned_shadow_views,
+                    providers,
+                });
+                if modules.geometry.is_none() {
+                    modules.geometry = Some(composed.clone());
+                }
+                Arc::new(SceneRenderer {
+                    hooks,
+                    has_cluster,
+                    composed,
                     modules,
                     lights,
-                    layers,
-                    shaders,
+                    display: layers.display,
+                    shaders: scene_shaders,
                 })
             }
         }
     }
 }
 
-/// Populate ray-shadow hints for core ReSTIR lighting from snapshot settings.
-pub(crate) fn prepare_core_ray_hints(g: &mut FrameGraph, s: &Snapshot) -> Result<()> {
+/// Populate ray-shadow hints while honoring any explicit [`AccelAlgorithm`] in [`PipelineModules::accel`].
+pub(crate) fn prepare_core_ray_hints_with_accel(
+    g: &mut FrameGraph,
+    s: &Snapshot,
+    accel: Option<&dyn crate::render::accel::AccelAlgorithm>,
+) -> Result<()> {
     if let Some(cfg) = s
         .scene
         .setting(light_stack::restir::SETTING)
         .map(light_stack::restir::decode)
         .transpose()?
     {
-        let traversal =
-            cfg.selected_rays(s.ray_caps, s.scene.setting(clusters::plant::PLANT_SETTING))?;
+        let traversal = match accel {
+            Some(a) => a.resolve_traversal(s)?,
+            None => {
+                cfg.selected_rays(s.ray_caps, s.scene.setting(clusters::plant::PLANT_SETTING))?
+            }
+        };
         g.accel.ray_shadow_hints = Some(crate::render::RayShadowHints {
             indirect: cfg.indirect(),
             scene_lights: cfg.scene_lights(s),
+            pipeline_rays: traversal == crate::render::accel::Traversal::Pipeline,
+        });
+    } else if let Some(a) = accel
+        && g.accel.request_ray_proxies
+    {
+        let traversal = a.resolve_traversal(s)?;
+        g.accel.ray_shadow_hints = Some(crate::render::RayShadowHints {
+            indirect: true,
+            scene_lights: s.scene.lights.present,
             pipeline_rays: traversal == crate::render::accel::Traversal::Pipeline,
         });
     }
@@ -239,90 +260,28 @@ pub(crate) struct Contributors {
 
 pub(crate) struct RenderHooks {
     pub color_revision: light_stack::ColorRevisionFn,
-    pub prepare_rays: fn(&mut FrameGraph, &Snapshot) -> Result<()>,
     pub overlays: light_stack::OverlayFn,
 }
 
-struct SceneRenderer {
-    hooks: RenderHooks,
-    shaders: Vec<crate::rdg::Shader>,
+/// Production [`GeometryAlgorithm`](crate::render::geometry::interface::GeometryAlgorithm)
+/// combining Cluster LOD, ordinary/skinned surfaces, custom [`SurfaceRoute`]s, and supplemental
+/// geometry providers so `PipelineModules::geometry` drives every composed scene.
+struct ComposedGeometry {
     cluster: Option<Arc<clusters::ClusterLod>>,
     routes: Vec<SurfaceRoute>,
     ordinary: Option<Box<OrdinaryDraw>>,
-    modules: PipelineModules,
-    lights: Option<LightStack>,
-    layers: Contributors,
+    supplemental: Vec<Box<SupplementalGeometry>>,
+    skinned_shadow_views: Vec<crate::render::geometry::CasterCoverage>,
+    providers: Vec<Arc<dyn Technique>>,
 }
 
-impl Technique for SceneRenderer {
-    fn convergence_counters(&self) -> &'static [&'static str] {
-        const CLUSTER_AND_SHADOW: &[&str] = &[
-            "Virtual cluster deferred units",
-            "Virtual cluster page uploads",
-            "Sun shadow uncovered interior pixels",
-            "Sun shadow deferred pages",
-        ];
-        const SHADOW_ONLY: &[&str] = &[
-            "Sun shadow uncovered interior pixels",
-            "Sun shadow deferred pages",
-        ];
-        let has_vsm_shadow = self
-            .modules
-            .shadows
-            .iter()
-            .any(|s| s.meta().id.starts_with("shadow.vsm"));
-        match (self.cluster.is_some(), has_vsm_shadow) {
-            (true, true) => CLUSTER_AND_SHADOW,
-            (true, false) => &[
-                "Virtual cluster deferred units",
-                "Virtual cluster page uploads",
-            ],
-            (false, true) => SHADOW_ONLY,
-            (false, false) => &[],
-        }
-    }
-    fn residency_views(&self, camera: crate::render::Camera, sources: &mut Vec<glam::Vec3>) {
-        sources.push(camera.eye());
-        if self.cluster.is_some()
-            || self
-                .modules
-                .shadows
-                .iter()
-                .any(|s| s.caster_coverage().is_some())
-        {
-            let target = camera.target;
-            if target.distance_squared(camera.eye()) > 1.0 {
-                sources.push(target);
-            }
-        }
-    }
-    fn prewarm_shaders(&self, shaders: &mut Vec<crate::rdg::Shader>) {
-        shaders.extend_from_slice(&self.shaders);
-        self.modules.prewarm_shaders(shaders);
-    }
-    fn color_revision(&self, scene: &crate::render::RenderScene) -> u64 {
-        (self.hooks.color_revision)(scene)
-    }
-    fn prepare_feature(
-        &self,
-        feature: &str,
-        world: &World,
-        tasks: &rayon::ThreadPool,
-    ) -> Result<()> {
-        if let Some(stack) = &self.lights {
-            stack.prepare_feature(feature, world, tasks)?;
-        }
-        Ok(())
-    }
-    fn accepts_temporal_inputs(&self, _: &Snapshot) -> bool {
-        true
-    }
-    fn needs_surface_motion(&self, s: &Snapshot) -> bool {
-        self.lights
-            .as_ref()
-            .is_some_and(|l| l.needs_surface_motion(s))
-    }
-    fn build(&self, s: &Snapshot) -> Result<FrameGraph> {
+struct Partitioned<'a> {
+    custom: Vec<(&'a SurfaceRoute, &'a Arc<RenderInstance>)>,
+    ordinary: Vec<&'a Arc<RenderInstance>>,
+}
+
+impl ComposedGeometry {
+    fn partition<'a>(&'a self, s: &'a Snapshot) -> Result<Partitioned<'a>> {
         use rayon::iter::Either;
         let candidates = if self.cluster.is_some() {
             Either::Left(
@@ -353,47 +312,184 @@ impl Technique for SceneRenderer {
                 ordinary.push(instance);
             }
         }
-        let visits = custom.len() + ordinary.len();
-        let ordinary = Forward::default().prepare_surfaces(s, ordinary)?;
+        Ok(Partitioned { custom, ordinary })
+    }
+
+    fn prepare_ordinary<'a>(&'a self, s: &'a Snapshot) -> Result<Vec<PosedSurface<'a>>> {
+        let partitioned = self.partition(s)?;
+        Forward::default().prepare_surfaces(s, partitioned.ordinary)
+    }
+}
+
+impl RenderAlgorithm for ComposedGeometry {
+    fn meta(&self) -> AlgorithmMeta {
+        AlgorithmMeta {
+            id: if self.cluster.is_some() {
+                "geometry.composed_clustered"
+            } else {
+                "geometry.composed"
+            },
+            label: "Composed Scene Geometry",
+            module: RenderModuleKind::Geometry,
+        }
+    }
+
+    fn prewarm_shaders(&self, shaders: &mut Vec<crate::rdg::Shader>) {
+        for provider in &self.providers {
+            provider.prewarm_shaders(shaders);
+        }
+    }
+}
+
+impl crate::render::geometry::interface::GeometryAlgorithm for ComposedGeometry {
+    fn submit(&self, g: &mut FrameGraph, t: &mut DrawContext, s: &Snapshot) -> Result<()> {
+        g.geometry.skinned_shadow_views = Some(self.skinned_shadow_views.clone());
+        let Partitioned {
+            custom,
+            ordinary: ordinary_instances,
+        } = self.partition(s)?;
+        let visits = custom.len() + ordinary_instances.len();
+        let ordinary = Forward::default().prepare_surfaces(s, ordinary_instances)?;
+        g.geometry.instance_visits += visits;
+        let draw = |g: &mut FrameGraph, t: &mut crate::render::DrawContext| {
+            if let Some(draw) = &self.ordinary {
+                draw(g, t, s, ordinary)?;
+            } else {
+                crate::render::geometry::draw_surfaces(g, t, s, ordinary)?;
+            }
+            for draw in &self.supplemental {
+                draw(g, t, s)?;
+            }
+            for (route, instance) in custom {
+                (route.draw)(g, t, s, instance)?;
+            }
+            Ok(())
+        };
+        if let Some(clusters) = &self.cluster {
+            clusters.draw_with(g, t, s, draw)
+        } else {
+            draw(g, t)
+        }
+    }
+}
+
+struct SceneRenderer {
+    hooks: RenderHooks,
+    shaders: Vec<crate::rdg::Shader>,
+    has_cluster: bool,
+    composed: Arc<ComposedGeometry>,
+    modules: PipelineModules,
+    lights: Option<LightStack>,
+    display: Vec<DisplayPass>,
+}
+
+impl Technique for SceneRenderer {
+    fn convergence_counters(&self) -> &'static [&'static str] {
+        const CLUSTER_AND_SHADOW: &[&str] = &[
+            "Virtual cluster deferred units",
+            "Virtual cluster page uploads",
+            "Sun shadow uncovered interior pixels",
+            "Sun shadow deferred pages",
+        ];
+        const SHADOW_ONLY: &[&str] = &[
+            "Sun shadow uncovered interior pixels",
+            "Sun shadow deferred pages",
+        ];
+        let has_vsm_shadow = self
+            .modules
+            .shadows
+            .iter()
+            .any(|s| s.meta().id.starts_with("shadow.vsm"));
+        match (self.has_cluster, has_vsm_shadow) {
+            (true, true) => CLUSTER_AND_SHADOW,
+            (true, false) => &[
+                "Virtual cluster deferred units",
+                "Virtual cluster page uploads",
+            ],
+            (false, true) => SHADOW_ONLY,
+            (false, false) => &[],
+        }
+    }
+    fn residency_views(&self, camera: crate::render::Camera, sources: &mut Vec<glam::Vec3>) {
+        sources.push(camera.eye());
+        if self.has_cluster
+            || self
+                .modules
+                .shadows
+                .iter()
+                .any(|s| s.caster_coverage().is_some())
+        {
+            let target = camera.target;
+            if target.distance_squared(camera.eye()) > 1.0 {
+                sources.push(target);
+            }
+        }
+    }
+    fn prewarm_shaders(&self, shaders: &mut Vec<crate::rdg::Shader>) {
+        Forward::prewarm_base_shaders(shaders);
+        shaders.extend_from_slice(&self.shaders);
+        self.modules.prewarm_shaders(shaders);
+        if let Some(stack) = &self.lights {
+            stack.prewarm_custom_producers(shaders);
+        }
+    }
+    fn color_revision(&self, scene: &crate::render::RenderScene) -> u64 {
+        (self.hooks.color_revision)(scene)
+    }
+    fn prepare_feature(
+        &self,
+        feature: &str,
+        world: &World,
+        tasks: &rayon::ThreadPool,
+    ) -> Result<()> {
+        if let Some(stack) = &self.lights {
+            stack.prepare_feature(feature, world, tasks)?;
+        }
+        Ok(())
+    }
+    fn accepts_temporal_inputs(&self, _: &Snapshot) -> bool {
+        true
+    }
+    fn needs_surface_motion(&self, s: &Snapshot) -> bool {
+        self.modules.needs_surface_motion(s)
+            || self
+                .lights
+                .as_ref()
+                .is_some_and(|l| l.needs_surface_motion(s))
+    }
+    fn build(&self, s: &Snapshot) -> Result<FrameGraph> {
+        let need_software_rigid = self.lights.is_some()
+            && self.modules.accel.as_ref().is_some_and(|a| {
+                a.resolve_traversal(s).ok() == Some(crate::render::accel::Traversal::Software)
+            });
+        let software_surfaces = if need_software_rigid {
+            self.composed.prepare_ordinary(s)?
+        } else {
+            Vec::new()
+        };
         let layers = self
             .lights
             .as_ref()
-            .map(|l| l.layers(s, &ordinary))
+            .map(|l| l.layers_for_modules(s, &software_surfaces, &self.modules))
             .transpose()?
             .unwrap_or_default();
         super::build_modules_with_pipeline(
             s,
             &self.modules,
             |g, t| {
-                g.geometry.skinned_shadow_views = Some(self.layers.skinned_shadow_views.clone());
-                g.accel.request_ray_proxies |=
-                    self.lights.as_ref().is_some_and(|l| l.uses_shadow_rays(s));
-                (self.hooks.prepare_rays)(g, s)?;
-                g.geometry.instance_visits += visits;
-                let draw = |g: &mut FrameGraph, t: &mut crate::render::DrawContext| {
-                    if let Some(draw) = &self.ordinary {
-                        draw(g, t, s, ordinary)?;
-                    } else {
-                        crate::render::geometry::draw_surfaces(g, t, s, ordinary)?;
-                    }
-                    for draw in &self.layers.geometry {
-                        draw(g, t, s)?;
-                    }
-                    for (route, instance) in custom {
-                        (route.draw)(g, t, s, instance)?;
-                    }
-                    Ok(())
-                };
-                if let Some(clusters) = &self.cluster {
-                    clusters.draw_with(g, t, s, draw)
+                g.accel.request_ray_proxies |= self.modules.uses_shadow_rays(s)
+                    || self.lights.as_ref().is_some_and(|l| l.uses_shadow_rays(s));
+                prepare_core_ray_hints_with_accel(g, s, self.modules.accel.as_deref())?;
+                if let Some(geometry) = &self.modules.geometry {
+                    geometry.submit(g, t, s)
                 } else {
-                    draw(g, t)
+                    self.composed.submit(g, t, s)
                 }
             },
             layers,
             |_, _| Ok(()),
             |g, inputs| {
-                for draw in &self.layers.display {
+                for draw in &self.display {
                     draw(g, s, inputs)?;
                 }
                 (self.hooks.overlays)(g, s, inputs.ids, inputs.color)

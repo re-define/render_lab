@@ -4,7 +4,7 @@ use crate::{
     rdg::{Access, Op, PassPhase},
     render::{
         FrameGraph, ResolveInputs,
-        accel::{RayScene, RaySceneRequest, accel_algorithm},
+        accel::{RayScene, RaySceneRequest},
         lighting::{Samples, SurfaceLighting, light_revision, pass, pixel_buffer},
     },
 };
@@ -33,12 +33,29 @@ struct Uniform {
 #[cfg(test)]
 pub(crate) fn build(s: &Snapshot, technique: &Restir, cfg: Settings) -> Result<FrameGraph> {
     let surfaces = crate::render::Forward::default().posed_surfaces(s, |_| true)?;
-    let layer = technique.prepare_with(s, &surfaces, cfg)?;
-    crate::render::pipeline::build_lit_surfaces(
+    let accel: Arc<dyn crate::render::accel::AccelAlgorithm> =
+        Arc::from(crate::render::accel::accel_algorithm(
+            cfg.selected_rays(s.ray_caps, s.scene.setting(VEGETATION_SETTING))?,
+        ));
+    let modules = crate::render::pipeline::PipelineModules::default()
+        .with_accel(accel.clone())
+        .with_direct_lighting(Arc::new(RestirDirectAlgorithm::new(cfg)))
+        .with_denoiser(Arc::from(denoise::algorithm(cfg.denoise)))
+        .with_global_illumination(Arc::from(diffuse_gi::algorithm(cfg.gi)));
+    let layer = vec![technique.surfaces_stage_with(
         s,
+        &surfaces,
+        cfg,
+        accel,
+        cfg.indirect(),
+        cfg.uses_history(),
+    )?];
+    crate::render::pipeline::build_lit_surfaces_with_pipeline(
+        s,
+        &modules,
         surfaces,
         layer,
-        technique.uses_shadow_rays(),
+        modules.uses_shadow_rays(s),
         |_, _, _, _| Ok(()),
     )
 }
@@ -98,12 +115,15 @@ impl ShadowCache {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn receivers(
     g: &mut FrameGraph,
     s: &Snapshot,
     technique: &Restir,
     cfg: Settings,
-    backend: Traversal,
+    accel: Arc<dyn crate::render::accel::AccelAlgorithm>,
+    indirect: bool,
+    uses_history: bool,
     ResolveInputs {
         ids,
         objects,
@@ -115,6 +135,7 @@ pub(super) fn receivers(
     rigid: RigidInputs,
 ) -> Result<SurfaceLighting> {
     let [w, h] = s.extent;
+    let backend = accel.resolve_traversal(s)?;
     let authored = cfg.scene_lights(s);
     let amount = if authored {
         u32::try_from(s.scene.lights().len())?
@@ -126,7 +147,7 @@ pub(super) fn receivers(
         "ReSTIR supports up to {LIGHT_MAX} active light instances"
     );
     let normalization = if authored { 1. } else { 1. / amount as f32 };
-    let motion = motion.filter(|_| cfg.uses_history());
+    let motion = motion.filter(|_| uses_history);
     let jitter = s.temporal.as_ref().map_or([0.; 2], |f| f.jitter_delta);
     let packed =
         |p: Option<Arc<geometry::Packed>>| p.map(|p| [p.acceleration.clone(), p.triangles.clone()]);
@@ -134,20 +155,17 @@ pub(super) fn receivers(
         .ray_surfaces()
         .iter()
         .any(|surface| surface.shadow_proxy.is_some());
-    let accel = accel_algorithm(backend);
-    let combined_hardware = separate && cfg.indirect() && backend != Traversal::Software;
-    let scene = if combined_hardware {
-        RayScene::build_combined_masked(g, backend, packed(rigid.occlusion))?
-    } else {
-        accel.build_ray_scene(
-            g,
-            &RaySceneRequest {
-                hit_attributes: !separate && cfg.indirect(),
-                occlusion_only: separate,
-                rigid_bvh: packed(rigid.occlusion),
-            },
-        )?
-    };
+    let combined_hardware = separate && indirect && backend != Traversal::Software;
+    let scene = accel.build_ray_scene_for(
+        g,
+        s,
+        &RaySceneRequest {
+            hit_attributes: !separate && indirect,
+            occlusion_only: separate,
+            combined_masked: combined_hardware,
+            rigid_bvh: packed(rigid.occlusion),
+        },
+    )?;
     let config = Uniform {
         reprojection: [jitter[0], jitter[1], 1.2, 0.],
         options: [
@@ -306,14 +324,16 @@ pub(super) fn receivers(
         authored.then_some(s.scene.lights.signature),
     )
         .hash(&mut gi_key);
-    let material_hits = (cfg.indirect() && separate && !combined_hardware)
+    let material_hits = (indirect && separate && !combined_hardware)
         .then(|| {
-            accel.build_material_hits(
+            accel.build_material_hits_for(
                 g,
+                s,
                 &scene,
                 &RaySceneRequest {
                     hit_attributes: true,
                     occlusion_only: false,
+                    combined_masked: false,
                     rigid_bvh: packed(rigid.visual),
                 },
             )

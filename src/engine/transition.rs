@@ -136,7 +136,7 @@ impl WorldLoader for DefaultWorldLoader {
             &mut materials,
             &ctx.tasks,
             crate::render::lighting::BUILTIN_LIGHT_REGISTRY,
-            core_color_revision,
+            crate::render::lighting::default_color_revision,
             |_, _, _, _| Ok(()),
         )?;
         let (lights, light_camera) = lights.map_or((None, None), |(l, c)| (Some(l), Some(c)));
@@ -147,8 +147,7 @@ impl WorldLoader for DefaultWorldLoader {
         let technique = geometry.finish(
             lights,
             crate::render::pipeline::composition::RenderHooks {
-                color_revision: core_color_revision,
-                prepare_rays: crate::render::pipeline::composition::prepare_core_ray_hints,
+                color_revision: crate::render::lighting::default_color_revision,
                 overlays: |_, _, _, _| Ok(()),
             },
         );
@@ -165,18 +164,6 @@ impl WorldLoader for DefaultWorldLoader {
             post_mode: post::configured_mode(world)?,
         })
     }
-}
-
-fn core_color_revision(scene: &crate::render::RenderScene) -> u64 {
-    let layout = scene
-        .setting(crate::render::lighting::COMPOSITION_SETTING)
-        .and_then(|cfg| cfg["color_revision"].as_u64())
-        .unwrap_or(0);
-    scene
-        .setting(crate::render::lighting::restir::SETTING)
-        .map_or(layout, |raw| {
-            crate::render::lighting::restir::color_revision(raw, layout)
-        })
 }
 
 /// Authored spatial sensor volume that preloads a target map on approach and switches seamlessly on entry.
@@ -1246,8 +1233,7 @@ mod tests {
         let technique = geometry.finish(
             None,
             crate::render::pipeline::composition::RenderHooks {
-                color_revision: core_color_revision,
-                prepare_rays: crate::render::pipeline::composition::prepare_core_ray_hints,
+                color_revision: crate::render::lighting::default_color_revision,
                 overlays: |_, _, _, _| Ok(()),
             },
         );

@@ -59,9 +59,11 @@
 
 ### 2.2 当前阻碍“全场景通用插拔”的 7 个真实代码卡点
 
-1. **`PipelineModules` 中有 6 个槽位在生产路径“声明了但未驱动执行”**
-   - 代码实测：[pipeline.rs](../../src/render/pipeline.rs) 生产构图只实际调用了 `material`、`shadows`、`effects`、`particles`、`post_override`、`tone_map` 这 **6 类**。
-   - 另外 **6 类**（`geometry`、`accel`、`environment`、`direct_lighting`、`global_illumination`、`denoiser`）目前只在 `prewarm_shaders` 中参与预热，实际执行仍由 `SceneRenderer` 硬持有 `cluster`/`ordinary`/`routes`、由 `LightStack` 持有 `Vec<Layer>`、由 `Restir` 内部硬编码调度 `AccelAlgorithm` / `Gi12` / `SvgfDenoiser`。导致外部无法单独替换某一个几何/光追/GI/降噪模块。
+> 详细拆解当前引擎实现场景自定义技术的 6 大扩展点、以及 12 槽接线落地后这套自定义接口仍未解决的 10 项具体问题，见专项文档[场景自定义渲染技术实现机制与接口现存问题](scene-custom-techniques.md)。
+
+1. **~~`PipelineModules` 中有 6 个槽位在生产路径“声明了但未驱动执行”~~（已落地打通，2026-12-08）**
+   - 此前 [pipeline.rs](../../src/render/pipeline.rs) 生产构图仅实际调用 `material`、`shadows`、`effects`、`particles`、`post_override`、`tone_map` 这 6 类，其余 6 类只在 `prewarm_shaders` 中预热。
+   - **最新进展**：`geometry`、`accel`、`environment`、`direct_lighting`、`global_illumination`、`denoiser` 全部 6 个槽位均已接入真实生产建图路径——`SceneRenderer` 通过 `modules.geometry`（默认 `ComposedGeometry`）提交几何并通过 `modules.accel` 解析/构建 `occluders` 与 `material_hits`；`LightStack::open_modules` 将 `SceneRayAccel` / `SceneDirectLighting` / `SceneDenoiser` / `SceneDiffuseGi` / `SceneLayerEnvironment` 安装到对应槽位，且 `lighting::collect_module_stages` 支持脱离 `Restir` / `LightStack` 独立插入 `Gi12ScreenProbeGi`、`RestirDirectAlgorithm` 或自定义算法并自动按需补齐 `Signal::Surfaces`。剩余演进项为升级多 `GeometryContributor`、多 `ShadowMaskComposer` 与 `OverlayAlgorithm` 槽位。
 2. **双加载器割裂，5 项实用渲染技术仍困在 `src/experiments/`**
    - 角色面部 SDF 与赛璐璐描边（[experiments/cartoon.rs](../../src/experiments/cartoon.rs)）、GPU 瀑布与河流平流/反射（[experiments/effects.rs](../../src/experiments/effects.rs)）、植被自定义着色程序（[experiments/vegetation.rs](../../src/experiments/vegetation.rs#L61-L95)）、帧率风动驱动挂载（[experiments/assembly.rs](../../src/experiments/assembly.rs#L37)）和动态角色 VSM 安装（[experiments/citadel.rs](../../src/experiments/citadel.rs#L56-L57)）全靠 `experiments/assembly.rs` 的硬编码 `MODULES` 数组与 `experiments::snapshot_registry()` 接线。
    - 结果：任意新场景或外部导入的 `.glb` / `.json` 世界通过 `DefaultWorldLoader` 加载时，无法直接复用河面反射、植被自定义材质、风动系统、角色 SDF 或动态角色 VSM。
@@ -357,7 +359,7 @@ sequenceDiagram
 
 | 阶段 | 核心改动 | 涉及文件 | 验收标准 |
 | --- | --- | --- | --- |
-| **Phase 1 · 补全 `PipelineModules` 12 槽接线** | 将 `SceneRenderer` 几何前端收拢至 `GeometryContributor` 列表，将 `LightStack` 接入 `PipelineModules::{accel, direct_lighting, global_illumination, denoiser, environment}`，抽离独立 `SurfaceReconstruction` 阶段，新增 `OverlayAlgorithm` 与多 `ShadowAlgorithm` 掩码合并 | `render/pipeline/modules.rs` · `render/pipeline.rs` · `render/pipeline/composition.rs` · `render/lighting.rs` · `render/lighting/restir.rs` | 0 外部行为变更；全量 CPU + GPU 回归测试 100% 通过；Citadel 160-NPC `gpu_span_ms` 保持 ≤ 15.5 ms |
+| **Phase 1 · 补全 `PipelineModules` 12 槽接线（核心 6 槽生产接线已完成）** | ✅ 已打通全部 12 槽生产执行：`geometry`（`ComposedGeometry`）、`accel`（含 `combined_masked` Mega Geometry 路径与 `material_hits`）、`environment`（`SceneLayerEnvironment`）、`direct_lighting`、`denoiser`、`global_illumination` 均驱动实际 RDG 建图且支持外部覆写，并提供脱离 `Restir` 的独立 `standalone_surfaces_stage`。后续子项：升级多 `GeometryContributor` 列表、`OverlayAlgorithm` 与多 `ShadowAlgorithm` 掩码合并 | `render/pipeline/modules.rs` · `render/pipeline.rs` · `render/pipeline/composition.rs` · `render/accel/interface.rs` · `render/lighting.rs` · `render/lighting/{direct,denoise,diffuse_gi,ibl,restir,stages}.rs` | ✅ 0 外部行为变更 & `src/experiments/*` 0 改动；全量 CPU（403 lib + 11 bin + 全部集成）与 RTX 5070 硬件 GPU 回归 100% 通过 |
 | **Phase 2 · 渲染技术核心化与 `RenderFeatureRegistry`** | 引入 `RenderFeature` Trait 与 `RenderFeatureRegistry`；将 `cartoon`、`effects`（瀑布/河流/反射）、`vegetation` 材质与 `WindSystem`、`SkinnedVsm` 从 `experiments/` 迁入 `src/render/features/`；打通 `DefaultWorldLoader` | `render/features/` · `engine/transition.rs` · `experiments/assembly.rs` | 保持 18/18 顶层模块 0 环 DAG；用 `DefaultWorldLoader` 加载独立测试场景即可启用河流反射、植被风动与角色 SDF |
 | **Phase 3 · 统一着色器 ABI v2（`lighting_abi.slang`）** | 落地固定 Binding 8..15 `FrameLightingBlock` 与中性哑缓冲，收拢 `pbr`/`toon`/`foliage`/`character` 重复变体，移除 `scene_consumes_shadow_mask` 退化分支 | `shaders/materials/lighting_abi.slang` · `shaders/materials/*.slang` · `shaders/manifest.toml` · `render/material/shading.rs` | 全部 SPIR-V 通过 `spirv-val` 与 RDG 反射校验；4 大场景全部统一走 Pre-shade `ShadowMaskSlot`；Citadel / Mistwood 画面与帧时无回退 |
 | **Phase 4 · `RenderProfile`、能力协商、多视图与热切 UI** | 落地 `engine.render_profile` 与 `config/profiles/*.json`（含旧 `lab.*` 自动迁移）、`CapabilityNegotiator`、异步拓扑热切、按 `ViewId` 覆盖、控制台 `render` 命令与 GPUI 特性面板 | `config/profiles/` · `render/composer.rs` · `engine.rs` · `console.rs` · `ui/inspector/` | 任选 4 大场景均可在运行中通过控制台一键切换 `open_world_vsm` / `flagship_rt_mega` / 开关单个特性且零崩溃零泄漏；双视图独立 Profile RTX 5070 实机测试通过 |

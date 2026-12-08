@@ -1,7 +1,7 @@
 //! Assembly of independently configured raster geometry, lighting and overlays.
-use super::{assembly::LIGHT_REGISTRY, restir};
+use super::assembly::LIGHT_REGISTRY;
 #[cfg(test)]
-use super::{cartoon, effects, motion, vegetation};
+use super::{cartoon, effects, motion, restir, vegetation};
 #[cfg(test)]
 use crate::render::FrameGraph;
 use crate::{
@@ -35,13 +35,7 @@ pub(super) fn snapshot_layer_enabled(
 }
 
 pub(super) fn color_revision(scene: &crate::render::RenderScene) -> u64 {
-    let layout = scene
-        .setting(SETTING)
-        .and_then(|cfg| cfg["color_revision"].as_u64())
-        .unwrap_or(0);
-    scene
-        .setting(restir::SETTING)
-        .map_or(layout, |raw| restir::color_revision(raw, layout))
+    light_stack::default_color_revision(scene)
 }
 
 #[cfg(test)]
@@ -50,9 +44,7 @@ pub(super) fn light_revision(scene: &crate::render::RenderScene, layer: &str) ->
 }
 
 pub(super) type Configured = (Arc<dyn Technique>, Camera);
-pub(super) use crate::render::pipeline::composition::{
-    GeometryModules, SurfaceRoute, prepare_core_ray_hints as prepare_rays,
-};
+pub(super) use crate::render::pipeline::composition::{GeometryModules, SurfaceRoute};
 pub(super) fn assemble(
     world: &World,
     tasks: &rayon::ThreadPool,
@@ -85,7 +77,6 @@ pub(super) fn assemble(
     };
     let hooks = RenderHooks {
         color_revision,
-        prepare_rays,
         overlays: super::draw_visibility_overlays,
     };
     Ok((geometry.finish(lights, hooks), camera))

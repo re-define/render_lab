@@ -1,6 +1,6 @@
 # 从世界更新到 Vulkan 提交
 
-当前改动、尚未达标的指标和每一步的验证结果见[引擎重构进度](refactor-progress.md)，各模块尚存的设计债与优先级梳理见[全模块设计审查与问题清单](design-review.md)，面向全场景复用的渲染技术盘点与统一插拔架构规划见[统一模块化渲染架构设计方案](modular-rendering-architecture.md)。
+当前改动、尚未达标的指标和每一步的验证结果见[引擎重构进度](refactor-progress.md)，各模块尚存的设计债与优先级梳理见[全模块设计审查与问题清单](design-review.md)，当前场景自定义渲染技术的完整实现机制与接口现存问题见[场景自定义渲染技术实现机制与接口现存问题](scene-custom-techniques.md)，面向全场景复用的渲染技术盘点与统一插拔架构规划见[统一模块化渲染架构设计方案](modular-rendering-architecture.md)。
 
 在 Citadel 中，同一帧会用到驻留、角色模拟、蒙皮、植被、光照和显示几个模块。确认开销归属时，先沿 `Engine::tick` 找到执行线程，再看该线程内部的计时。[引擎入口](../../src/engine.rs) · [本机测量](../citadel-benchmark.md)
 
@@ -75,7 +75,7 @@
 | --- | --- |
 | 可随分区激活的实体或附件 | 用持久放置键标识实例，定义预制体和存档覆盖。实体身份、模拟驻留和渲染代理分别维护。[实体生命周期](entity-resource-streaming.md) |
 | 通用角色、动画或物理系统 | 声明时钟、读写数据和变换目标，在内建模拟装配注册。实验模块在自己的注册项中安装专有系统。[基础装配](../../src/engine/assembly.rs) · [实验注册](../../src/experiments/assembly.rs) · [调度](world-runtime.md) |
-| 新几何路由或光照贡献 | 几何贡献向共享可见性目标写入。光照贡献声明输入信号和输出，消费可见表面。组合器负责路由冲突、阶段顺序及预热，场景提供相机与算法策略。[渲染组合器](../../src/render/pipeline/composition.rs) · [场景策略](../../src/experiments/composition.rs) · [快照提取](extraction.md) |
+| 新几何路由或光照贡献 | 几何贡献向共享可见性目标写入。光照贡献声明输入信号和输出，消费可见表面。组合器负责路由冲突、阶段顺序及预热，场景提供相机与算法策略；完整接入机制与接口现存问题见[场景自定义渲染技术](scene-custom-techniques.md)。[渲染组合器](../../src/render/pipeline/composition.rs) · [场景策略](../../src/experiments/composition.rs) · [快照提取](extraction.md) |
 | 新的实验控制台命令 | 在实验命令表登记用法及处理函数。帮助文本和查询、修改命令的分发读取同一项。[命令登记](../../src/experiments/commands.rs) |
 | 新的 GPU 资源路径 | 在图中声明资源、使用范围及访问模式。后端准备帧槽并按当前绑定信息更新描述符。[RDG 与 RHI](render-graph.md) |
 

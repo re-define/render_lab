@@ -53,19 +53,19 @@ flowchart LR
 
 | 渲染模块 | 核心 Trait 接口 | 内建具体算法实现 | 源码位置 |
 | --- | --- | --- | --- |
-| 通用帧总线与装配 | `RenderAlgorithm`, `FrameBlackboard`, `PipelineModules`, `ViewId` | 强类型 RDG 槽位（`VisibilitySlot`、`DepthSlot`、`MotionSlot`、`HdrColorSlot`、`DisplayColorSlot`、`ParticleStatsSlot`）与 `BackdropSlot` | [modules.rs](../../src/render/pipeline/modules.rs) |
-| 几何前端 | `GeometryAlgorithm` | `OrdinaryMeshGeometry`, `ClusterLodGeometry` | [geometry/interface.rs](../../src/render/geometry/interface.rs) |
-| 光追加速结构 | `AccelAlgorithm`（`build_ray_scene` + `build_material_hits`） | `HardwareRayPipelineAccel`, `InlineRayQueryAccel`, `SoftwareBvhAccel` | [accel/interface.rs](../../src/render/accel/interface.rs) |
+| 通用帧总线与装配 | `RenderAlgorithm`, `FrameBlackboard`, `PipelineModules`, `ViewId` | 强类型 RDG 槽位（`VisibilitySlot`、`DepthSlot`、`MotionSlot`、`ShadowMaskSlot`、`SurfaceViewSlot`、`HdrColorSlot`、`DisplayColorSlot`、`ParticleStatsSlot`、`BackdropSlot`） | [modules.rs](../../src/render/pipeline/modules.rs) |
+| 几何前端 | `GeometryAlgorithm` | `ComposedGeometry`（生产默认）、`OrdinaryMeshGeometry`、`ClusterLodGeometry` | [geometry/interface.rs](../../src/render/geometry/interface.rs) · [composition.rs](../../src/render/pipeline/composition.rs) |
+| 光追加速结构 | `AccelAlgorithm`（`resolve_traversal` + `build_ray_scene_for` + `build_material_hits_for`） | `SceneRayAccel`（生产默认，含 Mega Geometry `combined_masked`）、`HardwareRayPipelineAccel`、`InlineRayQueryAccel`、`SoftwareBvhAccel` | [accel/interface.rs](../../src/render/accel/interface.rs) · [lighting/restir.rs](../../src/render/lighting/restir.rs) |
 | 材质着色 | `MaterialAlgorithm` | `VisibilityBinMaterialShading` | [material/interface.rs](../../src/render/material/interface.rs) |
 | 阴影 | `ShadowAlgorithm` | `RegionalVsmShadowAlgorithm`, `SkinnedVsmShadowAlgorithm`, `NullShadowAlgorithm` | [shadows/interface.rs](../../src/render/lighting/shadows/interface.rs) |
-| 直接光 | `DirectLightAlgorithm` | `RestirDirectAlgorithm`（核心 ReSTIR DI 运行时）、`DisabledDirectAlgorithm` | [lighting/direct.rs](../../src/render/lighting/direct.rs) · [lighting/restir.rs](../../src/render/lighting/restir.rs) |
-| 全局光照 (GI) | `GlobalIlluminationAlgorithm` | `Gi12ScreenProbeGi`（Single / Multi / Uncached）, `DisabledGi` | [lighting/diffuse_gi.rs](../../src/render/lighting/diffuse_gi.rs) |
-| 降噪 | `DenoiserAlgorithm` | `SvgfDenoiser`, `SpatialAtrousDenoiser`, `PassthroughDenoiser` | [lighting/denoise.rs](../../src/render/lighting/denoise.rs) |
-| 环境光 / IBL | `EnvironmentAlgorithm` | `BakedIblEnvironment`（已接入 `ibl::open_producer`）, `DisabledEnvironment` | [lighting/ibl.rs](../../src/render/lighting/ibl.rs) |
+| 直接光 | `DirectLightAlgorithm` | `SceneDirectLighting`（生产默认）、`RestirDirectAlgorithm`（核心 ReSTIR DI 运行时）、`DisabledDirectAlgorithm` | [lighting/direct.rs](../../src/render/lighting/direct.rs) · [lighting/restir.rs](../../src/render/lighting/restir.rs) |
+| 全局光照 (GI) | `GlobalIlluminationAlgorithm` | `SceneDiffuseGi`（生产默认）、`Gi12ScreenProbeGi`（Single / Multi / Uncached，支持脱离 `Restir` 独立运行）、`DisabledGi` | [lighting/diffuse_gi.rs](../../src/render/lighting/diffuse_gi.rs) · [lighting/restir.rs](../../src/render/lighting/restir.rs) |
+| 降噪 | `DenoiserAlgorithm` | `SceneDenoiser`（生产默认）、`SvgfDenoiser`、`SpatialAtrousDenoiser`、`PassthroughDenoiser` | [lighting/denoise.rs](../../src/render/lighting/denoise.rs) · [lighting/restir.rs](../../src/render/lighting/restir.rs) |
+| 环境光 / IBL | `EnvironmentAlgorithm` | `SceneLayerEnvironment`（生产默认，延迟绑定 `BakedIblEnvironment`）、`BakedIblEnvironment`、`DisabledEnvironment` | [lighting/ibl.rs](../../src/render/lighting/ibl.rs) · [lighting.rs](../../src/render/lighting.rs) |
 | 后处理与色调映射 | `PostProcessAlgorithm`（含 `supports_upscaling` 校验）, `ToneMapAlgorithm` | `TaaPostAlgorithm`, `DlssPostAlgorithm`, `PassthroughPostAlgorithm`, `AcesToneMapAlgorithm` | [post.rs](../../src/render/post.rs) |
 | 场景特效与粒子 | `EffectAlgorithm`, `ParticleAlgorithm` | `GpuComputeParticleAlgorithm`（按 `(world_epoch, ViewId)` 隔离时钟与 `geometry_history` 抗缩容历史）, `NullParticleAlgorithm` | [particles.rs](../../src/render/particles.rs) |
 
-新算法只需实现对应模块的 Trait 并通过 `PipelineModules` / `GeometryModules` 替换，即可自动接入 RDG 屏障、跨帧历史、死 Pass 裁剪与管线预热。
+新算法只需实现对应模块的 Trait 并通过 `PipelineModules` / `GeometryModules` 替换，即可自动接入 RDG 屏障、跨帧历史、死 Pass 裁剪与管线预热。关于场景自定义技术的完整装配路径与这套接口当前尚未解决的 10 个结构性限制，见[场景自定义渲染技术实现机制与接口现存问题](scene-custom-techniques.md)。
 
 ---
 

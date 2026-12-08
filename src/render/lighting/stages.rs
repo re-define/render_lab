@@ -103,6 +103,14 @@ impl<'a> AddLight<'a> {
             build: Box::new(build),
         }
     }
+
+    pub(in crate::render) fn inputs(&self) -> &'static [Signal] {
+        self.inputs
+    }
+
+    pub(in crate::render) fn output(&self) -> Signal {
+        self.output
+    }
 }
 
 pub(in crate::render) fn order<'a>(

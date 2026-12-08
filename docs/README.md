@@ -11,6 +11,7 @@
 | 普通网格、蒙皮、三角簇与稀疏体素砖怎么统一渲染？ | [多几何统一管线](architecture/unified-geometry.md) |
 | 全量 Slang 着色器目录、全模块 RDG 算法接口与 GPU 粒子怎么设计？ | [Slang 统一着色器、模块化 RDG 接口与 GPU 粒子系统](architecture/slang-modules-particles.md) |
 | 引擎已实现哪些渲染技术？如何统一模块化复用到所有场景并与引擎各层交互？ | [渲染技术盘点与统一模块化渲染架构设计方案](architecture/modular-rendering-architecture.md) |
+| 当前如何为一个场景实现自定义渲染技术？这套自定义接口还有哪些问题没改？ | [场景自定义渲染技术实现机制与接口现存问题](architecture/scene-custom-techniques.md) |
 | `World`、`Entity`、资产池和流式推送整体怎么配合？（通俗图解版） | [一文看懂 World、Entity、资源管理与流式推送](architecture/world-entity-assets-streaming-guide.md) |
 | 场景几何、碰撞区域、GPU 页如何驻留？ | [区域与流送](architecture/entity-resource-streaming.md) · [Highlands 的驻留、长帧与主线程计时](architecture/seamless-large-world.md) · [虚拟资源](algorithms/virtual-resources.md) |
 | 正常窗口的帧率和显示间隔怎么测？ | [Highlands 可见窗口巡游与采样](architecture/seamless-large-world.md#普通窗口的玩家视角采样) |

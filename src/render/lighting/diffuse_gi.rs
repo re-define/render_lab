@@ -39,7 +39,16 @@ macro_rules! shader {
 /// into the RDG lighting DAG without touching callers or material shaders.
 pub trait GlobalIlluminationAlgorithm: RenderAlgorithm {
     fn mode(&self) -> DiffuseGi;
+    fn uses_shadow_rays_for(&self, _s: &Snapshot) -> bool {
+        self.mode() != DiffuseGi::Direct
+    }
+    fn needs_motion(&self, _s: &Snapshot) -> bool {
+        matches!(self.mode(), DiffuseGi::Single | DiffuseGi::Multi)
+    }
     fn stage<'a>(&'a self, s: &'a Snapshot) -> super::AddLight<'a>;
+    fn stage_for<'a>(&'a self, s: &'a Snapshot) -> Result<Option<super::AddLight<'a>>> {
+        Ok(Some(self.stage(s)))
+    }
 }
 
 /// GI-1.2 screen-probe + two-bounce world radiance hash cache algorithm.

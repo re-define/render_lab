@@ -3,7 +3,7 @@
 use crate::{
     rdg::Shader,
     render::{
-        FrameGraph,
+        FrameGraph, Snapshot,
         accel::{RayScene, Traversal},
         pipeline::modules::{AlgorithmMeta, RenderAlgorithm, RenderModuleKind},
         spirv,
@@ -17,6 +17,7 @@ use std::sync::Arc;
 pub struct RaySceneRequest {
     pub hit_attributes: bool,
     pub occlusion_only: bool,
+    pub combined_masked: bool,
     pub rigid_bvh: Option<[Arc<[u8]>; 2]>,
 }
 
@@ -24,7 +25,18 @@ pub struct RaySceneRequest {
 /// (hardware RT pipeline TLAS/BLAS/CLAS, inline ray-query TLAS/BLAS, or GPU software BVH).
 pub trait AccelAlgorithm: RenderAlgorithm {
     fn traversal(&self) -> Traversal;
+    fn resolve_traversal(&self, _s: &Snapshot) -> Result<Traversal> {
+        Ok(self.traversal())
+    }
     fn build_ray_scene(&self, g: &mut FrameGraph, request: &RaySceneRequest) -> Result<RayScene>;
+    fn build_ray_scene_for(
+        &self,
+        g: &mut FrameGraph,
+        _s: &Snapshot,
+        request: &RaySceneRequest,
+    ) -> Result<RayScene> {
+        self.build_ray_scene(g, request)
+    }
     fn build_material_hits(
         &self,
         g: &mut FrameGraph,
@@ -32,6 +44,15 @@ pub trait AccelAlgorithm: RenderAlgorithm {
         request: &RaySceneRequest,
     ) -> Result<RayScene> {
         occluders.material_hits(g, self.traversal(), request.rigid_bvh.clone())
+    }
+    fn build_material_hits_for(
+        &self,
+        g: &mut FrameGraph,
+        _s: &Snapshot,
+        occluders: &RayScene,
+        request: &RaySceneRequest,
+    ) -> Result<RayScene> {
+        self.build_material_hits(g, occluders, request)
     }
 }
 
@@ -61,7 +82,9 @@ impl AccelAlgorithm for HardwareRayPipelineAccel {
         Traversal::Pipeline
     }
     fn build_ray_scene(&self, g: &mut FrameGraph, request: &RaySceneRequest) -> Result<RayScene> {
-        if request.occlusion_only {
+        if request.combined_masked {
+            RayScene::build_combined_masked(g, Traversal::Pipeline, request.rigid_bvh.clone())
+        } else if request.occlusion_only {
             RayScene::occluders(g, Traversal::Pipeline, request.rigid_bvh.clone())
         } else {
             RayScene::build(
@@ -100,7 +123,9 @@ impl AccelAlgorithm for InlineRayQueryAccel {
         Traversal::Inline
     }
     fn build_ray_scene(&self, g: &mut FrameGraph, request: &RaySceneRequest) -> Result<RayScene> {
-        if request.occlusion_only {
+        if request.combined_masked {
+            RayScene::build_combined_masked(g, Traversal::Inline, request.rigid_bvh.clone())
+        } else if request.occlusion_only {
             RayScene::occluders(g, Traversal::Inline, request.rigid_bvh.clone())
         } else {
             RayScene::build(
