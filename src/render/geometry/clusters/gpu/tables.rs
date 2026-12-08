@@ -53,14 +53,15 @@ pub(super) fn prepare(
     g: &mut FrameGraph,
     t: &mut DrawContext,
     s: &Snapshot,
-    assets: &[[u32; 8]],
+    assets: &[[u32; 12]],
     count: u32,
     extra_instances: u32,
-    wind: Option<Resource>,
+    prev_wind_valid: bool,
+    origin_wind_phase: f32,
     history: &ClusterHistory,
     regional: &regions::Draws,
     sources: &RegionTables,
-) -> Result<(Resource, Option<Resource>)> {
+) -> Result<Resource> {
     let routes = &s.scene.routes;
     let layout = g.resident_input("Cluster slot bindings", routes.bindings.clone());
     let (current, mat) = t.materials.scene_tables(g, s)?;
@@ -94,20 +95,8 @@ pub(super) fn prepare(
         "Cluster and ordinary motion",
         if temporal.is_some() { total * 80 } else { 16 },
     );
-    let old_plants = buffer(
-        "Previous plant transforms",
-        if wind.is_some() {
-            total_cluster * 80
-        } else {
-            16
-        },
-    );
     // Visibility writes only the current logical rows. Let the frame slot keep its backing
     // allocation as streaming adds and removes placements.
-    let palette = wind
-        .map(|r| t.records.motion_address(r))
-        .transpose()?
-        .unwrap_or(0);
     let valid = if matches!(history, ClusterHistory::Remapped(_)) {
         2
     } else {
@@ -125,8 +114,8 @@ pub(super) fn prepare(
             n,
             u32::from(temporal.is_some()),
             valid,
-            u32::from(wind.is_some()),
-            palette,
+            u32::from(prev_wind_valid),
+            origin_wind_phase.to_bits(),
             s.camera.eye().x.to_bits(),
             s.camera.eye().z.to_bits(),
             s.region_visual_radius.unwrap_or(0.).to_bits(),
@@ -148,7 +137,6 @@ pub(super) fn prepare(
                         (cull, access),
                         (shading, access),
                         (motion, access),
-                        (old_plants, access),
                     ],
                     bytemuck::bytes_of(&push).to_vec(),
                 ),
@@ -187,5 +175,5 @@ pub(super) fn prepare(
         shade: shading,
         motion: temporal.map(|_| motion),
     });
-    Ok((cull, wind.map(|_| old_plants)))
+    Ok(cull)
 }

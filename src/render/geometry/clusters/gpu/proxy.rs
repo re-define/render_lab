@@ -168,7 +168,7 @@ impl Batch {
         let palette = pose.or(palette).unwrap_or_else(|| {
             g.input(
                 "Ray proxy rest pose",
-                bytemuck::bytes_of(&Mat4::IDENTITY.to_cols_array()).to_vec(),
+                bytemuck::bytes_of(&skeleton::IDENTITY_BONE_POSE).to_vec(),
             )
         });
         let (vertex_name, face_name) = if plant_vertices.is_some() {

@@ -216,12 +216,6 @@ source = "geometry/plants.slang"
 stage = "compute"
 
 [[shader]]
-out = "plants_previous.comp"
-source = "geometry/plants.slang"
-stage = "compute"
-defines = ["-DPREVIOUS"]
-
-[[shader]]
 out = "plant_proxy.comp"
 source = "geometry/plant_proxy.slang"
 stage = "compute"
@@ -335,12 +329,6 @@ defines = ["-DSOURCE_WINNERS"]
 out = "cluster.mesh"
 source = "geometry/cluster_mesh.slang"
 stage = "mesh"
-
-[[shader]]
-out = "cluster_plant.mesh"
-source = "geometry/cluster_mesh.slang"
-stage = "mesh"
-defines = ["-DPLANTS"]
 
 [[shader]]
 out = "brick.mesh"

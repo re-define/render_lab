@@ -162,9 +162,10 @@ pub fn prepare_selected(world: &mut World, select: impl Fn(Id, &Entity) -> bool)
             && e.plant.is_none()
             && mesh.normals.len() == mesh.positions.len()
             && mesh.uv.len() == mesh.positions.len();
-        let skin = (e.plant.is_none() && !mesh.weights.is_empty())
-            .then(|| skin_attributes(mesh))
-            .transpose()?;
+        let skin = (e.plant.as_ref().is_none_or(|p| p.voxel_cell_size.is_none())
+            && !mesh.weights.is_empty())
+        .then(|| skin_attributes(mesh))
+        .transpose()?;
         let mut weights = Vec::new();
         if use_palette_attrs {
             weights.extend([0.5, 0.5, 0.5, 1.5, 0.6]);
@@ -291,6 +292,8 @@ pub(crate) fn new_shared_page_pool() -> Result<SharedPagePool> {
     ))))
 }
 
+type WindBankHistory = Mutex<std::collections::HashMap<crate::render::ViewId, (u64, u64, u8)>>;
+
 pub struct ClusterLod {
     default_pixel_error: f32,
     shadow_budget: shadow_budget::Settings,
@@ -298,6 +301,7 @@ pub struct ClusterLod {
     pager: SharedPagePool,
     region_tables: Mutex<std::collections::HashMap<crate::render::ViewId, gpu::RegionTables>>,
     hiz_origin: Mutex<std::collections::HashMap<crate::render::ViewId, [i64; 2]>>,
+    wind_bank_state: WindBankHistory,
     history: u64,
 }
 impl Default for ClusterLod {
@@ -351,6 +355,7 @@ impl ClusterLod {
             cache: Mutex::default(),
             region_tables: Default::default(),
             hiz_origin: Default::default(),
+            wind_bank_state: Default::default(),
             pager,
             default_pixel_error: policy.cluster_pixel_error,
             shadow_budget,

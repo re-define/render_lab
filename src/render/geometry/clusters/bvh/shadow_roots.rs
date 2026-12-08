@@ -78,14 +78,15 @@ impl Packed {
         );
         let root = native.ids.first().context("missing native shadow root")?;
         let owner = original_clusters[*root as usize].meta[0];
-        let padding = self.plant.as_ref().map_or(0., |p| p.displacement_bound);
+        let plant_bones = self.plant.as_ref().map(|p| p.bones.as_slice());
         let mut clusters = Vec::new();
         let mut indices = Vec::new();
         pack_triangles(
             &self.mesh,
             &faces,
             [owner, NONE, 0, 0],
-            padding,
+            plant_bones,
+            0.0002,
             &mut indices,
             &mut clusters,
         )?;

@@ -123,7 +123,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
 [[vk::binding(2, 0)]] StructuredBuffer<View> cameraBuf;
 // Layout: [0..1] = uvec4 head, [2 + i] = uvec2 jobs[i]
 [[vk::binding(3, 0)]] StructuredBuffer<uint2> jobsBuf;
-[[vk::binding(4, 0)]] StructuredBuffer<float4x4> jointPalette;
+[[vk::binding(4, 0)]] StructuredBuffer<BonePose> jointPalette;
 
 #include "geometry/cluster_pose.slang"
 #include "common/scene_slots.slang"
@@ -283,13 +283,7 @@ inline void writeVertex(uint vIndex, float3 pos) {
 
 inline void poseClusterVertices(Asset asset, Instance obj, Cluster cluster, bool voxel, uint v) {
     uint4 span = cluster.span;
-    if ((obj.tex.w & WEIGHTED_VERTICES) != 0u) {
-        for (uint j = 0u; j < span.y; ++j) {
-            writeVertex(v + j, clusterWeightedPosition(asset, obj, cluster, j).xyz);
-        }
-        return;
-    }
-    bool deform = (obj.tex.w & WIND_DEFORM) != 0u;
+    bool deform = (obj.tex.w & SKELETAL_POSE) != 0u;
     uint2 vPtr = clusterVertPtr(asset, cluster);
     if (voxel) {
         // Compute brick load + world*joint matrix once per brick and emit 8 corners per cell directly.
@@ -306,7 +300,7 @@ inline void poseClusterVertices(Asset asset, Instance obj, Cluster cluster, bool
             if (brickIdx != cachedBrick) {
                 cachedBrick = brickIdx;
                 brick = loadBrick(bWords, span.x, brickIdx);
-                worldPose = deform ? mul(obj.model, jointPalette[obj.routing.w + brick.joint]) : obj.model;
+                worldPose = deform ? mul(obj.model, bonePoseToMat4(jointPalette[obj.routing.w + brick.joint])) : obj.model;
             }
             float4 bounds = cellBounds(brick, location);
             float3 center = mul(worldPose, float4(bounds.xyz, 1.0)).xyz;
@@ -333,23 +327,18 @@ inline void poseClusterVertices(Asset asset, Instance obj, Cluster cluster, bool
     }
     bool paged = (cluster.meta.z >> 8u) != 0u;
     uint* idxStream = paged ? (uint*)0 : assetIndices(asset);
-    if ((obj.tex.w & PLANT) != 0u) {
+    if ((obj.tex.w & WEIGHTED_VERTICES) != 0u) {
         WeightedVertex* verts = (WeightedVertex*)packU64(vPtr);
+        bool plantWind = (obj.tex.w & PLANT) != 0u;
         for (uint j = 0u; j < span.y; ++j) {
             uint vi = paged ? (span.x + j) : idxStream[span.x + j];
             WeightedVertex vertex = verts[vi];
-            float4 pLocal = float4(vertex.p.xyz, 1.0);
             float3 pObj = vertex.p.xyz;
             if (deform) {
-                float3 skinned = float3(0.0);
-                [unroll]
-                for (uint k = 0u; k < 4u; ++k) {
-                    float w = vertex.weights[k];
-                    if (w != 0.0) {
-                        skinned += w * mul(jointPalette[obj.routing.w + vertex.joints[k]], pLocal).xyz;
-                    }
-                }
-                pObj = skinned;
+                BonePose pose = plantWind
+                    ? blendBonePoseBuf(vertex, jointPalette, obj.routing.w)
+                    : blendBonePose(vertex, assetPose(asset), obj.routing.w);
+                pObj = mulBonePoint(pose, pObj);
             }
             writeVertex(v + j, mul(obj.model, float4(pObj, 1.0)).xyz);
         }
@@ -435,7 +424,8 @@ void main(
         if (!opaqueCluster) InterlockedAdd(sCounters[3], 1u, sDummy);
         if (voxel) InterlockedAdd(sCounters[4], 1u, sDummy);
 
-        if ((obj.tex.w & WIND_DEFORM) != 0u) {
+        bool plantWind = (obj.tex.w & (PLANT | SKELETAL_POSE)) == (PLANT | SKELETAL_POSE);
+        if (plantWind) {
             wind = plantWindWeight(obj, assetTree(asset)[0].geometry, view);
             if (wind > 0.0) {
                 windPhase = asuint(view.settings.z);
@@ -443,7 +433,7 @@ void main(
         }
 #ifdef SHADOW_TEMPLATES
         uint tplBase = ranges[2u * obj.routing.z + 1u].x;
-        bool animated = (wind > 0.0) || ((obj.tex.w & SKELETAL_POSE) != 0u);
+        bool animated = (wind > 0.0) || isActorSkeleton(obj);
         useTemplate = opaqueCluster && animated && (tplBase != 0xffffffffu);
         if (useTemplate) {
             tplSlot = tplBase + job.y;
@@ -657,10 +647,11 @@ void main(
     }
     metadata[id] = uint4(transition, job.y, obj.mr.w);
     selected[i + 1u] = addressFor(id);
+    bool isPlantWind = (obj.tex.w & (PLANT | SKELETAL_POSE)) == (PLANT | SKELETAL_POSE);
     uint pageKey = (job.y & 0x3fffffffu)
         | (opaqueCluster ? 0x40000000u : 0u)
-        | (((obj.tex.w & WIND_DEFORM) != 0u) ? 0x80000000u : 0u);
-    uint4 version = uint4(transform, asuint(wind), (obj.tex.w & SKELETAL_POSE) != 0u ? cache.frameToken : windPhase);
+        | (isPlantWind ? 0x80000000u : 0u);
+    uint4 version = uint4(transform, asuint(wind), isActorSkeleton(obj) ? cache.frameToken : windPhase);
     uint4 oldGeometry = stamps[id].geometry;
     uint oldPageKey;
     InterlockedAdd(stamps[id].epochY, 0u, oldPageKey);

@@ -1,19 +1,15 @@
 #include "geometry/cluster_scene.slang"
-#ifdef PLANTS
 #include "geometry/plant_geometry.slang"
-[[vk::binding(4, 0)]] StructuredBuffer<float4x4> jointPalette;
-#include "geometry/cluster_pose.slang"
-#define BASE_OFFSET 20
-#else
-#define BASE_OFFSET 16
-#endif
 
 [[vk::binding(2, 0)]] StructuredBuffer<View> cameraBuf;
 // Layout: [0..1] = uvec4 head, [2 + i] = uvec2 visible[i]
 [[vk::binding(3, 0)]] StructuredBuffer<uint2> visibleBuf;
+[[vk::binding(4, 0)]] StructuredBuffer<BonePose> windBank;
+
+#include "geometry/cluster_pose.slang"
 
 struct Params {
-    [[vk::offset(BASE_OFFSET)]] uint base;
+    [[vk::offset(20)]] uint base;
 };
 [[vk::push_constant]] Params p;
 
@@ -26,6 +22,8 @@ struct PrimOut {
     [[vk::location(1)]] nointerpolation uint2 transition : TRANSITION_OUT;
 };
 
+// Single unified cluster mesh shader handling rigid clusters, Tier 1 UE5 foliage wind skeletons,
+// and Tier 2 articulated character skeletons with zero shader permutations.
 [shader("mesh")]
 [outputtopology("triangle")]
 [numthreads(32, 1, 1)]
@@ -51,33 +49,12 @@ void main(
     Asset asset = assets[obj.routing.z];
     float4x4 clip = mul(view.vp, obj.model);
     Cluster cluster = assetClusters(asset)[pair.y];
-#ifdef PLANTS
     uint2 fade = cameraCoverage(obj, clusterFade(asset, obj, cluster, view));
-#else
-    uint2 fade = cameraCoverage(obj, uint2(0xffff0000u, 0u));
-    uint pageSlot = cluster.meta.z >> 8u;
-    float4* vBuf = (float4*)packU64(clusterVertPtr(asset, cluster));
-    uint* iBuf = (uint*)packU64(clusterIdxPtr(asset, cluster));
-#endif
     for (uint i = groupThreadID.x; i < span.y; i += 32u) {
-        if ((obj.tex.w & WEIGHTED_VERTICES) != 0u) {
-            verts[i].position = mul(view.vp, clusterWeightedPosition(asset, obj, cluster, i));
-            continue;
-        }
-#ifdef PLANTS
-        verts[i].position = mul(clip, clusterPosition(asset, obj, cluster, i, jointPalette));
-#else
-        uint vi = pageSlot == 0u ? iBuf[span.x + i] : (span.x + i);
-        verts[i].position = mul(clip, float4(vBuf[2u * vi].xyz, 1.0));
-#endif
+        verts[i].position = mul(clip, clusterPosition(asset, obj, cluster, i, windBank));
     }
     for (uint t = groupThreadID.x; t < span.w; t += 32u) {
-#ifdef PLANTS
         tris[t] = clusterIndices(asset, cluster, false, t);
-#else
-        uint packed = iBuf[span.z + t];
-        tris[t] = (uint3(packed, packed, packed) >> uint3(0u, 8u, 16u)) & 255u;
-#endif
         prims[t].id = uint2(obj.routing.y + 1u, (pair.y << 6u) | t);
         prims[t].transition = fade;
     }

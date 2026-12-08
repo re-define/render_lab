@@ -29,6 +29,11 @@ inline uint* assetIndices(Asset a) { return (uint*)packU64(a.indices); }
 inline uint4 assetBoneCount(Asset a) { return *((uint4*)packU64(a.bones)); }
 inline Bone* assetBones(Asset a) { return (Bone*)(packU64(a.bones) + 16ull); }
 inline uint2* assetPages(Asset a) { return (uint2*)packU64(a.pages); }
+inline BonePose* assetPose(Asset a) { return (BonePose*)packU64(a.bones); }
+
+inline bool isActorSkeleton(Instance obj) {
+    return (obj.tex.w & (SKELETAL_POSE | PLANT)) == SKELETAL_POSE;
+}
 
 inline uint2 clusterVertPtr(Asset asset, Cluster c) {
     uint pageSlot = c.meta.z >> 8u;
@@ -40,49 +45,75 @@ inline uint2 clusterIdxPtr(Asset asset, Cluster c) {
     return pageSlot == 0u ? asset.indices : assetPages(asset)[pageSlot - 1u];
 }
 
-inline float4 clusterWeightedPosition(Asset asset, Instance obj, Cluster c, uint local) {
+// Unified object-space vertex skinning for Tier 2 actor skeletons (via assetPose).
+inline float4 clusterActorSkinnedPosition(Asset asset, Instance obj, Cluster c, uint local) {
     uint v = (c.meta.z >> 8u) == 0u ? assetIndices(asset)[c.span.x + local] : (c.span.x + local);
     WeightedVertex* verts = (WeightedVertex*)packU64(clusterVertPtr(asset, c));
     WeightedVertex vertex = verts[v];
-    float4x4 transform = obj.model;
+    float3 p = vertex.p.xyz;
     if ((obj.tex.w & SKELETAL_POSE) != 0u) {
-        transform = skeletalTransform(vertex, (float4x4*)packU64(asset.bones), obj.routing.w);
+        p = mulBonePoint(blendBonePose(vertex, assetPose(asset), obj.routing.w), p);
     }
-    return mul(transform, float4(vertex.p.xyz, 1.0));
+    return float4(p, 1.0);
+}
+
+// Actor 48-byte header sits at slot (obj.routing.w - 1):
+//   r0 = conservative world actorSphere (xyz, radius)
+//   r1 = (maxScale, maxObjectDisplacement, priorValid, 0)
+inline BonePose actorHeader(Asset asset, Instance obj) {
+    return assetPose(asset)[obj.routing.w - 1u];
 }
 
 inline float4 actorSphere(Asset asset, Instance obj) {
-    float4x4* pose = (float4x4*)packU64(asset.bones);
-    return matCol(pose[obj.routing.w], 0);
+    return actorHeader(asset, obj).r0;
 }
 
-// All groups of a posed actor use the same conservative distance. This keeps the
-// parent/child LOD decision consistent when joints move away from the instance origin.
+// Tight conservative world-space bounding sphere for culling & Hi-Z:
+// picks the tighter of per-cluster displaced sphere vs whole-actor sphere.
+inline float4 clusterTightWorldSphere(Asset asset, Instance obj, float4 bound) {
+    if (isActorSkeleton(obj)) {
+        BonePose hdr = actorHeader(asset, obj);
+        float4 actor = hdr.r0;
+        float scale = hdr.r1.x;
+        float disp = hdr.r1.y;
+        float3 center = mul(obj.model, float4(bound.xyz, 1.0)).xyz;
+        float tightR = (bound.w + disp) * scale;
+        return tightR < actor.w ? float4(center, tightR) : actor;
+    }
+    float3 center = mul(obj.model, float4(bound.xyz, 1.0)).xyz;
+    return float4(center, bound.w * obj.params.z);
+}
+
+// Monotonically nested displaced distance metric for DAG cut selection:
+// parent spheres enclose child spheres in rest space, so adding a uniform
+// per-actor displacement keeps parent/child refinement strictly monotonic.
 inline float clusterDistance(Asset asset, Instance obj, float4 bound, View view) {
-    if ((obj.tex.w & SKELETAL_POSE) != 0u) {
-        float4 world = actorSphere(asset, obj);
-        return max(view.settings.y, length(world.xyz - view.eyeFocal.xyz) - world.w);
+    if (isActorSkeleton(obj)) {
+        BonePose hdr = actorHeader(asset, obj);
+        float scale = hdr.r1.x;
+        float disp = hdr.r1.y;
+        float3 center = mul(obj.model, float4(bound.xyz, 1.0)).xyz;
+        return max(view.settings.y, length(center - view.eyeFocal.xyz) - (bound.w + disp) * scale);
     }
     return max(view.settings.y, length(mul(obj.model, float4(bound.xyz, 1.0)).xyz - view.eyeFocal.xyz) - bound.w * obj.params.z);
 }
 
 inline float clusterRefinement(Asset asset, float error, float4 bound, Instance obj, View view) {
-    if ((obj.tex.w & SKELETAL_POSE) == 0u) return refinementWeight(error, bound, obj, view);
+    if (!isActorSkeleton(obj)) return refinementWeight(error, bound, obj, view);
     if (view.settings.x == 0.0 || error >= 3.4028234e38) return 1.0;
-    float4x4* pose = (float4x4*)packU64(asset.bones);
-    float scale = matCol(pose[obj.routing.w], 1).x;
+    float scale = actorHeader(asset, obj).r1.x;
     return float(error * scale * view.eyeFocal.w > view.settings.x * clusterDistance(asset, obj, bound, view));
 }
 
 inline bool clusterOutside(Asset asset, Instance obj, float4 bound, View view) {
-    if ((obj.tex.w & SKELETAL_POSE) != 0u) {
+    if (isActorSkeleton(obj)) {
         float4x4 ident = float4x4(
             1, 0, 0, 0,
             0, 1, 0, 0,
             0, 0, 1, 0,
             0, 0, 0, 1
         );
-        return outsideCasterVolume(ident, actorSphere(asset, obj), view);
+        return outsideCasterVolume(ident, clusterTightWorldSphere(asset, obj, bound), view);
     }
     return outsideCasterVolume(obj.model, bound, view);
 }

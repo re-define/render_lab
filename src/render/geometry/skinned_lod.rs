@@ -184,6 +184,33 @@ impl SkinnedLods {
                 .to_array(),
         )
     }
+
+    /// Maximum object-space vertex displacement across all joints under `local_bones`.
+    /// By convexity of nonnegative normalized skinning weights, every skinned vertex stays
+    /// within this radius of its rest position, enabling tight per-cluster culling bounds.
+    pub(in crate::render) fn max_local_displacement(&self, local_bones: &[Mat4]) -> f32 {
+        let mut max_disp = 0f32;
+        for &(joint, local) in &self.joints {
+            let Some(&m) = local_bones.get(usize::from(joint)) else {
+                continue;
+            };
+            if !m.is_finite() {
+                return f32::INFINITY;
+            }
+            for ix in 0..2 {
+                let x = if ix == 0 { local.lo.x } else { local.hi.x };
+                for iy in 0..2 {
+                    let y = if iy == 0 { local.lo.y } else { local.hi.y };
+                    for iz in 0..2 {
+                        let z = if iz == 0 { local.lo.z } else { local.hi.z };
+                        let p = Vec3::new(x, y, z);
+                        max_disp = max_disp.max(m.transform_point3(p).distance(p));
+                    }
+                }
+            }
+        }
+        max_disp
+    }
     fn posed_bounds(
         &self,
         model: Mat4,

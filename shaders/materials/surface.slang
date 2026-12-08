@@ -63,7 +63,7 @@ inline void surfaceTriangleWithPalette(
     uint2 idxAddr = surfaceAddrs[item.refs.y];
     uint3 tri;
     mask = 7u;
-    bool deform = (obj.tex.w & WIND_DEFORM) != 0u;
+    bool deform = (obj.tex.w & SKELETAL_POSE) != 0u;
     float3x3 nm = transpose(inverse3x3(mat3FromMat4(obj.model)));
     if (item.refs.w != 0u) {
         Cluster c = ((Cluster*)packU64(surfaceAddrs[item.refs.z]))[primitive >> 6u];
@@ -83,18 +83,14 @@ inline void surfaceTriangleWithPalette(
             PlantBrick brick = loadBrick(words, c.span.x, (cell.location >> 6u) & 127u);
             float4 bounds = cellBounds(brick, cell.location);
             uint3 corners = voxelIndices(face, hit);
-            float4x4 pose = float4x4(
-                1, 0, 0, 0,
-                0, 1, 0, 0,
-                0, 0, 1, 0,
-                0, 0, 0, 1
-            );
-            if (deform) {
-                pose = ((float4x4*)packU64(palette))[obj.routing.w + brick.joint];
-            }
-            float3 normal = normalize(mul(nm, mul(mat3FromMat4(pose), cellNormal(cell, face))));
+            BonePose pose = deform
+                ? ((BonePose*)packU64(palette))[obj.routing.w + brick.joint]
+                : identityBonePose();
+            float3x3 poseNm = transpose(inverse3x3(bonePoseMat3(pose)));
+            float3 normal = safeNormalize(mul(nm, mul(poseNm, cellNormal(cell, face))));
             for (uint j = 0u; j < 3u; ++j) {
-                float4 wp = mul(obj.model, mul(pose, float4(voxelCorner(bounds, corners[j]), 1.0)));
+                float3 localP = mulBonePoint(pose, voxelCorner(bounds, corners[j]));
+                float4 wp = mul(obj.model, float4(localP, 1.0));
                 pos[j] = wp.xyz;
                 clip[j] = mul(cam.vp, float4(pos[j], 1.0));
                 norms[j] = normal;
@@ -116,34 +112,19 @@ inline void surfaceTriangleWithPalette(
     for (int j = 0; j < 3; ++j) {
         if ((obj.tex.w & WEIGHTED_VERTICES) != 0u) {
             WeightedVertex v = ((WeightedVertex*)packU64(vertAddr))[tri[j]];
-            float4x4 transform = obj.model;
-            if ((obj.tex.w & SKELETAL_POSE) != 0u) {
-                transform = skeletalTransform(v, (float4x4*)packU64(palette), obj.routing.w);
-            }
-            float4 p = mul(transform, float4(v.p.xyz, 1.0));
-            pos[j] = p.xyz;
-            clip[j] = mul(cam.vp, p);
-            uv[j] = float2(v.p.w, v.n.w);
-            float3 n = mul(transpose(inverse3x3(mat3FromMat4(transform))), v.n.xyz);
-            norms[j] = dot(n, n) > 0.0 ? normalize(n) : float3(0.0);
-            continue;
-        }
-        if ((obj.tex.w & PLANT) != 0u) {
-            WeightedVertex v = ((WeightedVertex*)packU64(vertAddr))[tri[j]];
-            float4x4 pose = float4x4(
-                1, 0, 0, 0,
-                0, 1, 0, 0,
-                0, 0, 1, 0,
-                0, 0, 0, 1
-            );
+            float3 localP = v.p.xyz;
+            float3 localN = v.n.xyz;
             if (deform) {
-                pose = plantMatrix(v, (float4x4*)packU64(palette), obj.routing.w);
+                BonePose pose = blendBonePose(v, (BonePose*)packU64(palette), obj.routing.w);
+                localP = mulBonePoint(pose, localP);
+                localN = mul(transpose(inverse3x3(bonePoseMat3(pose))), localN);
             }
-            float4 p = mul(obj.model, mul(pose, float4(v.p.xyz, 1.0)));
-            clip[j] = mul(cam.vp, p);
+            float4 p = mul(obj.model, float4(localP, 1.0));
             pos[j] = p.xyz;
-            norms[j] = normalize(mul(nm, mul(mat3FromMat4(pose), v.n.xyz)));
+            clip[j] = mul(cam.vp, p);
             uv[j] = float2(v.p.w, v.n.w);
+            float3 n = mul(nm, localN);
+            norms[j] = dot(n, n) > 0.0 ? normalize(n) : float3(0.0);
             continue;
         }
         Vertex v = ((Vertex*)packU64(vertAddr))[tri[j]];
@@ -165,7 +146,7 @@ inline void surfaceTriangle(
     out float2 uv[3],
     out uint mask
 ) {
-    uint2 palette = (item.obj.tex.w & (WIND_DEFORM | SKELETAL_POSE)) != 0u
+    uint2 palette = (item.obj.tex.w & SKELETAL_POSE) != 0u
         ? surfaceAddrs[item.obj.routing.z]
         : uint2(0u, 0u);
     surfaceTriangleWithPalette(item, primitive, palette, clip, pos, norms, uv, mask);
@@ -184,7 +165,7 @@ inline void surfaceTrianglePositionsWithPalette(
     uint2 vertAddr = surfaceAddrs[item.refs.x];
     uint2 idxAddr = surfaceAddrs[item.refs.y];
     uint3 tri;
-    bool deform = (obj.tex.w & WIND_DEFORM) != 0u;
+    bool deform = (obj.tex.w & SKELETAL_POSE) != 0u;
     if (item.refs.w != 0u) {
         Cluster c = ((Cluster*)packU64(surfaceAddrs[item.refs.z]))[primitive >> 6u];
         uint pageSlot = c.meta.z >> 8u;
@@ -203,17 +184,12 @@ inline void surfaceTrianglePositionsWithPalette(
             PlantBrick brick = loadBrick(words, c.span.x, (cell.location >> 6u) & 127u);
             float4 bounds = cellBounds(brick, cell.location);
             uint3 corners = voxelIndices(face, hit);
-            float4x4 pose = float4x4(
-                1, 0, 0, 0,
-                0, 1, 0, 0,
-                0, 0, 1, 0,
-                0, 0, 0, 1
-            );
-            if (deform) {
-                pose = ((float4x4*)packU64(palette))[obj.routing.w + brick.joint];
-            }
+            BonePose pose = deform
+                ? ((BonePose*)packU64(palette))[obj.routing.w + brick.joint]
+                : identityBonePose();
             for (uint j = 0u; j < 3u; ++j) {
-                float4 wp = mul(obj.model, mul(pose, float4(voxelCorner(bounds, corners[j]), 1.0)));
+                float3 localP = mulBonePoint(pose, voxelCorner(bounds, corners[j]));
+                float4 wp = mul(obj.model, float4(localP, 1.0));
                 pos[j] = wp.xyz;
                 clip[j] = mul(cam.vp, float4(pos[j], 1.0));
             }
@@ -232,29 +208,14 @@ inline void surfaceTrianglePositionsWithPalette(
     for (int j = 0; j < 3; ++j) {
         if ((obj.tex.w & WEIGHTED_VERTICES) != 0u) {
             WeightedVertex v = ((WeightedVertex*)packU64(vertAddr))[tri[j]];
-            float4x4 transform = obj.model;
-            if ((obj.tex.w & SKELETAL_POSE) != 0u) {
-                transform = skeletalTransform(v, (float4x4*)packU64(palette), obj.routing.w);
-            }
-            float4 p = mul(transform, float4(v.p.xyz, 1.0));
-            pos[j] = p.xyz;
-            clip[j] = mul(cam.vp, p);
-            continue;
-        }
-        if ((obj.tex.w & PLANT) != 0u) {
-            WeightedVertex v = ((WeightedVertex*)packU64(vertAddr))[tri[j]];
-            float4x4 pose = float4x4(
-                1, 0, 0, 0,
-                0, 1, 0, 0,
-                0, 0, 1, 0,
-                0, 0, 0, 1
-            );
+            float3 localP = v.p.xyz;
             if (deform) {
-                pose = plantMatrix(v, (float4x4*)packU64(palette), obj.routing.w);
+                BonePose pose = blendBonePose(v, (BonePose*)packU64(palette), obj.routing.w);
+                localP = mulBonePoint(pose, localP);
             }
-            float4 p = mul(obj.model, mul(pose, float4(v.p.xyz, 1.0)));
-            clip[j] = mul(cam.vp, p);
+            float4 p = mul(obj.model, float4(localP, 1.0));
             pos[j] = p.xyz;
+            clip[j] = mul(cam.vp, p);
             continue;
         }
         Vertex v = ((Vertex*)packU64(vertAddr))[tri[j]];
@@ -270,7 +231,7 @@ inline void surfaceTrianglePositions(
     out float4 clip[3],
     out float3 pos[3]
 ) {
-    uint2 palette = (item.obj.tex.w & (WIND_DEFORM | SKELETAL_POSE)) != 0u
+    uint2 palette = (item.obj.tex.w & SKELETAL_POSE) != 0u
         ? surfaceAddrs[item.obj.routing.z]
         : uint2(0u, 0u);
     surfaceTrianglePositionsWithPalette(item, primitive, palette, clip, pos);

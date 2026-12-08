@@ -2,7 +2,8 @@
 #include "geometry/cluster_scene.slang"
 #include "geometry/plant_geometry.slang"
 
-// Callers declaring `StructuredBuffer<float4x4> jointPalette;` can use clusterPosition directly.
+// Unified cluster transition & object-space BonePose evaluation shared by cluster.mesh,
+// brick rasterizers, and Mega Geometry CLAS shaders.
 inline uint2 clusterFade(Asset asset, Instance obj, Cluster cluster, View view) {
     float low = 0.0;
     float high = 1.0;
@@ -20,26 +21,21 @@ inline uint2 clusterFade(Asset asset, Instance obj, Cluster cluster, View view) 
     return uint2(packUnorm2x16(float2(low, high)), obj.routing.y);
 }
 
-inline float4 clusterPosition(Asset asset, Instance obj, Cluster cluster, uint i, StructuredBuffer<float4x4> jointPalette) {
+// Unified object-space vertex evaluation for rigid, Tier 1 foliage wind bank, and Tier 2 actor skeletons.
+inline float4 clusterPosition(Asset asset, Instance obj, Cluster cluster, uint i, StructuredBuffer<BonePose> windBank) {
     uint4 span = cluster.span;
-    bool deform = (obj.tex.w & WIND_DEFORM) != 0u;
     uint2 vPtr = clusterVertPtr(asset, cluster);
     uint v = (cluster.meta.z >> 8u) == 0u ? assetIndices(asset)[span.x + i] : (span.x + i);
-    if ((obj.tex.w & PLANT) != 0u) {
+    if ((obj.tex.w & WEIGHTED_VERTICES) != 0u) {
         WeightedVertex vertex = ((WeightedVertex*)packU64(vPtr))[v];
-        float4 p = float4(vertex.p.xyz, 1.0);
-        if (deform) {
-            float3 skinned = float3(0.0);
-            [unroll]
-            for (uint k = 0u; k < 4u; ++k) {
-                float w = vertex.weights[k];
-                if (w != 0.0) {
-                    skinned += w * mul(jointPalette[obj.routing.w + vertex.joints[k]], p).xyz;
-                }
-            }
-            return float4(skinned, 1.0);
+        float3 p = vertex.p.xyz;
+        if ((obj.tex.w & SKELETAL_POSE) != 0u) {
+            BonePose pose = (obj.tex.w & PLANT) != 0u
+                ? blendBonePoseBuf(vertex, windBank, obj.routing.w)
+                : blendBonePose(vertex, assetPose(asset), obj.routing.w);
+            p = mulBonePoint(pose, p);
         }
-        return p;
+        return float4(p, 1.0);
     }
     return float4(((float4*)packU64(vPtr))[2u * v].xyz, 1.0);
 }

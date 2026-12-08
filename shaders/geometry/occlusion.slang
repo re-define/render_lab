@@ -101,14 +101,14 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID) {
     Cluster c = assetClusters(asset)[pair.y];
     float4x4 model = obj.model;
     float4 bounds = c.sphere;
-    if ((obj.tex.w & SKELETAL_POSE) != 0u) {
+    if (isActorSkeleton(obj)) {
         model = float4x4(
             1.0, 0.0, 0.0, 0.0,
             0.0, 1.0, 0.0, 0.0,
             0.0, 0.0, 1.0, 0.0,
             0.0, 0.0, 0.0, 1.0
         );
-        bounds = actorSphere(asset, obj);
+        bounds = clusterTightWorldSphere(asset, obj, c.sphere);
     }
     View view = cameraBuf[0];
     if (view.foliage.y != 0.0 && outsideFrustum(mul(view.vp, model), bounds)) return;

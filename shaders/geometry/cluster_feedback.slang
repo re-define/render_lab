@@ -14,8 +14,8 @@ inline void requestClusterGroup(Asset asset, Instance obj, Group group, View vie
     // Encode footprint separately: finest groups can carry a saturated error.
     // Quantize in logarithmic steps and slightly favor still-visible resident
     // groups so small camera changes do not churn pages at the budget boundary.
-    float radius = (obj.tex.w & SKELETAL_POSE) != 0u
-        ? actorSphere(asset, obj).w
+    float radius = isActorSkeleton(obj)
+        ? clusterTightWorldSphere(asset, obj, group.sphere).w
         : group.sphere.w * obj.params.z;
     float footprint = radius * view.eyeFocal.w / (distance + radius);
     if ((group.level & GROUP_RESIDENT) != 0u) footprint *= 1.33;

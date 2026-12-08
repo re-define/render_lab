@@ -6,6 +6,7 @@
 struct AssetRow {
     uint4 refs;
     uint4 flags;
+    uint4 skin;
 };
 
 struct Item {
@@ -37,14 +38,13 @@ PAGED_TABLE(3, SceneMaterial, MaterialPage, MaterialRoot, materialAt, 9)
 [[vk::binding(5, 0)]] RWStructuredBuffer<Instance> instances;
 [[vk::binding(6, 0)]] RWStructuredBuffer<Item> items;
 [[vk::binding(7, 0)]] RWStructuredBuffer<Previous> motions;
-[[vk::binding(8, 0)]] RWStructuredBuffer<Previous> oldPlants;
 
 struct Params {
-    [[vk::offset(36)]] uint count;
+    [[vk::offset(32)]] uint count;
     uint temporal;
     uint valid;
-    uint oldWind;
-    uint motionPalette;
+    uint prevWindValid;
+    float originWindPhase;
     float eyeX;
     float eyeZ;
     float radius;
@@ -170,7 +170,17 @@ void main(
         obj.tex.w |= TEMPORAL_REACTIVE;
     }
 #endif
-    if ((obj.tex.w & SKELETAL_POSE) != 0u) obj.routing.w *= asset.flags.w;
+    if ((obj.tex.w & SKELETAL_POSE) != 0u) {
+        if ((obj.tex.w & PLANT) != 0u) {
+            // World-absolute cyclic phase slot: trunk & canopy at the same origin.xz share 1 slice.
+            float phase = dot(matCol(now.model, 3).xz, float2(0.27, 0.34)) + p.originWindPhase;
+            uint phaseSlot = uint(floor(frac(phase * (1.0 / TWO_PI)) * float(WIND_BANK_PHASES))) & (WIND_BANK_PHASES - 1u);
+            obj.routing.w = asset.skin.y + phaseSlot * asset.skin.x;
+        } else {
+            // Tier 2 articulated actor: slot 0 is the 48-byte actor header, bones start at +1.
+            obj.routing.w = slot.w * asset.skin.x + 1u;
+        }
+    }
     // Shading rows retain their material route. In culling rows the same word carries
     // the regional coverage and stable pattern used by both triangle and voxel visibility.
     uint coverage = 0u;
@@ -188,7 +198,7 @@ void main(
     instances[i] = cullObj;
 
     obj.routing.y = 0u;
-    if ((obj.tex.w & (PLANT | SKELETAL_POSE)) != 0u) obj.routing.z = asset.flags.y;
+    if ((obj.tex.w & SKELETAL_POSE) != 0u) obj.routing.z = asset.flags.y;
     applyAppearance(obj.color, obj.tex.w, now.appearance);
     Item item;
     item.obj = obj;
@@ -207,10 +217,11 @@ void main(
     motion.info = uint4(token, priorToken, 4u, 0u);
     if (priorToken != 0u) {
         if ((obj.tex.w & SKELETAL_POSE) != 0u) {
-            motion.info.zw = uint2(5u, asset.flags.z);
-        } else if (p.oldWind != 0u && (obj.tex.w & PLANT) != 0u) {
-            motion.transform = old.model;
-            motion.info.zw = uint2(3u, p.motionPalette);
+            bool hasPrevPose = ((obj.tex.w & PLANT) == 0u) || (p.prevWindValid != 0u);
+            if (hasPrevPose && asset.flags.z != 0xffffffffu) {
+                motion.transform = old.model;
+                motion.info.zw = uint2(5u, asset.flags.z);
+            }
         } else if (mat4Equal(now.model, old.model)) {
             motion.info.z = 0u;
         } else if (abs(determinant(now.model)) > 0.0) {
@@ -219,10 +230,4 @@ void main(
         }
     }
     motions[i] = motion;
-    if (p.oldWind != 0u) {
-        Previous prevPlant;
-        prevPlant.transform = old.model;
-        prevPlant.info = old.data;
-        oldPlants[i] = prevPlant;
-    }
 }

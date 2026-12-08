@@ -27,20 +27,15 @@ inline uint4 projectBrick(
     PlantBrick brick,
     Instance obj,
     View view,
-    StructuredBuffer<float4x4> jointPalette,
+    StructuredBuffer<BonePose> jointPalette,
     out float4x4 clip,
     out float3x3 toLocal,
     out float3 eyeGrid,
     out float nearest
 ) {
-    float4x4 pose = (obj.tex.w & WIND_DEFORM) != 0u
+    BonePose pose = (obj.tex.w & SKELETAL_POSE) != 0u
         ? jointPalette[obj.routing.w + brick.joint]
-        : float4x4(
-            1.0, 0.0, 0.0, 0.0,
-            0.0, 1.0, 0.0, 0.0,
-            0.0, 0.0, 1.0, 0.0,
-            0.0, 0.0, 0.0, 1.0
-        );
+        : identityBonePose();
     float s = brick.originSize.w;
     float4x4 grid = mat4FromCols(
         float4(s, 0.0, 0.0, 0.0),
@@ -48,7 +43,7 @@ inline uint4 projectBrick(
         float4(0.0, 0.0, s, 0.0),
         float4(brick.originSize.xyz, 1.0)
     );
-    float4x4 model = mul(obj.model, pose);
+    float4x4 model = mul(obj.model, bonePoseToMat4(pose));
     clip = mul(mul(view.vp, model), grid);
     toLocal = inverse3x3(mat3FromMat4(model));
     eyeGrid = (mul(toLocal, view.eyeFocal.xyz - matCol(model, 3).xyz) - brick.originSize.xyz) / brick.originSize.w;

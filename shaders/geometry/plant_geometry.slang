@@ -66,16 +66,6 @@ inline float3 cellNormal(PlantCell cell, uint face) {
     return fallback;
 }
 
-inline float4x4 plantMatrix(WeightedVertex vertex, float4x4* palette, uint base) {
-    float4x4 matrix = float4x4(0.0);
-    for (uint i = 0u; i < 4u; ++i) {
-        if (vertex.weights[i] != 0.0) {
-            matrix = matrix + palette[base + vertex.joints[i]] * vertex.weights[i];
-        }
-    }
-    return matrix;
-}
-
 inline float3 voxelCorner(float4 cell, uint corner) {
     return cell.xyz + (float3(uint3(corner, corner >> 1u, corner >> 2u) & 1u) * 2.0 - 1.0) * cell.w;
 }

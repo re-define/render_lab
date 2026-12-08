@@ -322,7 +322,7 @@ pub(super) fn publish(
     let palette = s.palette.unwrap_or_else(|| {
         g.input(
             "Static CLAS identity palette",
-            bytemuck::bytes_of(&Mat4::IDENTITY.to_cols_array()).to_vec(),
+            bytemuck::bytes_of(&skeleton::IDENTITY_BONE_POSE).to_vec(),
         )
     });
     let pose_push = [

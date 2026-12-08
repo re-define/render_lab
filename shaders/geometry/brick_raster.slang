@@ -7,7 +7,7 @@
 
 [[vk::binding(2, 0)]] StructuredBuffer<View> camera;
 [[vk::binding(3, 0)]] StructuredBuffer<uint4> jobsBuffer;
-[[vk::binding(4, 0)]] StructuredBuffer<float4x4> jointPalette;
+[[vk::binding(4, 0)]] StructuredBuffer<BonePose> jointPalette;
 [[vk::binding(5, 0)]] StructuredBuffer<uint4> ranges;
 [[vk::binding(6, 0)]] RWStructuredBuffer<uint64_t> winners;
 #ifdef MEASURE

@@ -230,6 +230,7 @@ fn source_shadow_roots_split_at_native_vertex_and_triangle_limits() -> Result<()
             &mesh,
             &faces,
             [0, NONE, 0, 0],
+            None,
             0.,
             &mut indices,
             &mut clusters,
@@ -242,6 +243,77 @@ fn source_shadow_roots_split_at_native_vertex_and_triangle_limits() -> Result<()
             expected
         );
     }
+    Ok(())
+}
+
+#[test]
+fn per_cluster_bone_bounds_stay_tight_near_root_and_expand_at_tips() -> Result<()> {
+    let bones = [
+        PlantBone {
+            parent: None,
+            pivot: [0., 0., 0.],
+            bend: 0.05,
+        },
+        PlantBone {
+            parent: Some(0),
+            pivot: [0., 2., 0.],
+            bend: 0.25,
+        },
+    ];
+    let mesh = Mesh {
+        positions: vec![
+            // Root triangle near pivot 0
+            [0., 0.1, 0.],
+            [0.2, 0.1, 0.],
+            [0.1, 0.3, 0.],
+            // Tip triangle high up on flexible branch bone 1
+            [0., 5.0, 0.],
+            [0.2, 5.0, 0.],
+            [0.1, 5.2, 0.],
+        ],
+        indices: vec![0, 1, 2, 3, 4, 5],
+        normals: vec![[0., 0., 1.]; 6],
+        uv: vec![[0., 0.]; 6],
+        joints: vec![
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+            [1, 0, 0, 0],
+            [1, 0, 0, 0],
+            [1, 0, 0, 0],
+        ],
+        weights: vec![[1., 0., 0., 0.]; 6],
+    };
+    let (mut root_clusters, mut tip_clusters, mut indices) = (vec![], vec![], vec![]);
+    pack_triangles(
+        &mesh,
+        &[0],
+        [0, NONE, 0, 0],
+        Some(&bones),
+        0.,
+        &mut indices,
+        &mut root_clusters,
+    )?;
+    pack_triangles(
+        &mesh,
+        &[1],
+        [0, NONE, 0, 0],
+        Some(&bones),
+        0.,
+        &mut indices,
+        &mut tip_clusters,
+    )?;
+    assert!(
+        root_clusters[0].sphere[3] < 0.3,
+        "root cluster sphere should stay tight, got {}",
+        root_clusters[0].sphere[3]
+    );
+    assert!(
+        tip_clusters[0].sphere[3] > 1.5
+            && tip_clusters[0].sphere[3] > root_clusters[0].sphere[3] * 5.,
+        "tip cluster sphere should expand for kinematic sway, got {}",
+        tip_clusters[0].sphere[3]
+    );
     Ok(())
 }
 

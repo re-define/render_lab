@@ -159,12 +159,38 @@ fn append_vertex(words: &mut Vec<u32>, mesh: &Mesh, i: usize, weighted: bool) ->
     Ok(())
 }
 
-/// Emit complete triangles in native 64-vertex, 64-triangle pages.
+/// Tight conservative wind displacement reach for one rest-pose vertex from its referenced bones.
+fn vertex_bone_displacement(mesh: &Mesh, v: usize, p: Vec3, bones: &[PlantBone]) -> f32 {
+    let (Some(joints), Some(weights)) = (mesh.joints.get(v), mesh.weights.get(v)) else {
+        return 0.;
+    };
+    let mut disp = 0f32;
+    for (&j, &w) in joints.iter().zip(weights) {
+        if w == 0. {
+            continue;
+        }
+        let mut d = 0f32;
+        let mut next = Some(usize::from(j));
+        while let Some(id) = next {
+            let Some(&b) = bones.get(id) else {
+                break;
+            };
+            // Max chord displacement of this bone at peak wind (wind = 2.0 -> |angle| <= 2*bend).
+            d += 2. * b.bend.sin() * p.distance(Vec3::from(b.pivot));
+            next = b.parent.map(usize::from);
+        }
+        disp = disp.max(d);
+    }
+    disp
+}
+
+/// Emit complete triangles in native 64-vertex, 64-triangle pages with tight per-cluster bone bounds.
 fn pack_triangles(
     mesh: &Mesh,
     faces: &[u32],
     meta: [u32; 4],
-    padding: f32,
+    bones: Option<&[PlantBone]>,
+    extra_padding: f32,
     indices: &mut Vec<u32>,
     packed: &mut Vec<Cluster>,
 ) -> Result<()> {
@@ -195,8 +221,11 @@ fn pack_triangles(
                         .context("cluster vertex out of range")?,
                 );
                 let ix = *local.entry(v).or_insert_with(|| {
-                    lo = lo.min(p);
-                    hi = hi.max(p);
+                    let pad = bones
+                        .map_or(0., |b| vertex_bone_displacement(mesh, v as usize, p, b))
+                        + extra_padding;
+                    lo = lo.min(p - pad);
+                    hi = hi.max(p + pad);
                     verts.push(v);
                     verts.len() as u32 - 1
                 });
@@ -210,8 +239,7 @@ fn pack_triangles(
         let nt = tris.len() as u32;
         indices.extend(verts);
         indices.extend(tris);
-        let mut bounds = sphere(lo, hi);
-        bounds[3] += padding;
+        let bounds = sphere(lo, hi);
         packed.push(Cluster {
             span: [
                 start,
@@ -518,10 +546,13 @@ impl Packed {
         for i in 0..mesh.positions.len() {
             append_vertex(&mut vertices, mesh, i, weighted)?;
         }
-        let padding = e
+        let plant_bones = e.plant.as_ref().map(|plant| plant.bones.as_slice());
+        // Preserve any extra non-bone expansion (e.g., foliage area preservation) above raw bone reach.
+        let extra_padding = e
             .plant
             .as_ref()
-            .map_or(0., |plant| plant.displacement_bound);
+            .filter(|plant| plant.voxel_cell_size.is_some())
+            .map_or(0., |_| 0.0002);
         let mut indices = vec![];
         let mut packed = vec![];
         let mut voxel_pages = vec![];
@@ -554,7 +585,8 @@ impl Packed {
                     mesh,
                     &c.triangles,
                     [owner as u32, c.refined_group.unwrap_or(NONE), level, 0],
-                    padding,
+                    plant_bones,
+                    extra_padding,
                     &mut indices,
                     &mut packed,
                 )?;

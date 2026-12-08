@@ -7,6 +7,7 @@ use Access::{ComputeRead as R, ComputeReadWrite as RW, ComputeWrite as W, Mesh a
 use anyhow::Context;
 use bytemuck::{Pod, Zeroable};
 use std::collections::BTreeMap;
+use std::hash::Hasher;
 mod bricks;
 mod hiz;
 mod mega;
@@ -52,7 +53,9 @@ const WIND_LABELS: &[&str] = &["Wind-animated plant parts", "Active wind bones"]
 const PLANT: u32 = 64;
 const HAS_VOXEL: u32 = 256;
 const GEOMETRY_VIEW: u32 = 512;
-const WIND_DEFORM: u32 = 4096;
+const WEIGHTED_VERTICES: u32 = 1 << 14;
+const SKELETAL_POSE: u32 = 1 << 15;
+const WIND_BANK_PHASES: u32 = 32;
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct View {
@@ -103,7 +106,7 @@ struct ClusterView {
     min_error_per_meter: f32,
     visualize_lod: bool,
     plants: Option<PlantSettings>,
-    previous_wind: Option<Resource>,
+    origin_wind_phase: f32,
     skip_proxies: bool,
     mega: bool,
 }
@@ -126,6 +129,7 @@ struct ClusterScene {
     shadow_templates: mega::TemplateLayout,
     level_widths: Vec<u32>,
     palette: Option<Resource>,
+    mesh_wind_bank: Resource,
 }
 
 fn upload_streams(
@@ -175,6 +179,8 @@ impl ClusterScene {
         cache: &mut BTreeMap<MeshId, Arc<bvh::Packed>>,
         pager: &mut super::paging::ScenePagePool,
         regional: &RegionTables,
+        wind_bank_state: &WindBankHistory,
+        history_id: u64,
     ) -> Result<(Self, super::paging::FramePaging)> {
         let mut addresses = Vec::new();
         let mut level_widths = Vec::<u32>::new();
@@ -248,47 +254,132 @@ impl ClusterScene {
             regions::cull_to_view(region_objects, cache, s);
         }
 
-        fn count_palettes(
-            s: &Snapshot,
-            counts: impl IntoIterator<Item = (MeshId, usize)>,
-        ) -> Result<u32> {
-            counts.into_iter().try_fold(0u32, |total, (id, n)| {
-                let bones = s.scene.meshes[&id]
-                    .plant
-                    .as_ref()
-                    .map_or(0, |p| p.bones.len());
-                let added = bones
-                    .checked_mul(n)
-                    .context("plant palette capacity overflow")?;
-                total
-                    .checked_add(added.try_into()?)
-                    .context("plant palette capacity overflow")
-            })
+        // UE5-style Shared Species Cyclic Wind Pose Bank (compact 48 B/bone BonePose).
+        // Deduplicates plant bone rigs across all prototypes so trunk & canopy assemblies
+        // share 1 cyclic pose bank slice and memory scales O(species) instead of O(instances).
+        struct WindSpeciesRig {
+            bones: Resource,
+            bank_base: u32,
+            bone_count: u32,
         }
-        let persistent_palette_matrices =
-            count_palettes(s, objects.iter().map(|(&id, v)| (id, v.len())))?;
-        let region_palette_matrices =
-            count_palettes(s, region_objects.iter().map(|(&id, v)| (id, v.count)))?;
-        let palette_matrices = persistent_palette_matrices
-            .checked_add(region_palette_matrices)
-            .context("plant palette capacity overflow")?;
-        let create_palette =
-            |g: &mut FrameGraph, name| g.local_buffer(name, 64 * palette_matrices as usize);
-        let palette = (palette_matrices != 0).then(|| {
-            if settings.wind > 0. {
-                create_palette(g, "Wind joint palettes")
+        let mut rig_by_bytes: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
+        let mut species_rigs: Vec<WindSpeciesRig> = Vec::new();
+        let mut asset_rig_map: BTreeMap<MeshId, (u32, u32)> = BTreeMap::new();
+        let mut bank_bones = 0u32;
+        let mut bank_hasher = std::hash::DefaultHasher::new();
+        for id in &all_cluster_ids {
+            let e = &s.scene.meshes[id];
+            let Some(plant) = &e.plant else {
+                continue;
+            };
+            let Some(bones_bytes) = &cache[id].bones else {
+                continue;
+            };
+            let bone_count = u32::try_from(plant.bones.len())?;
+            if bone_count == 0 {
+                continue;
+            }
+            let rig_idx = if let Some(&existing) = rig_by_bytes.get(bones_bytes.as_ref()) {
+                existing
             } else {
-                g.input(
-                    "Rest-pose identity",
-                    bytemuck::bytes_of(&Mat4::IDENTITY.to_cols_array()).to_vec(),
+                let idx = species_rigs.len();
+                let bank_base = bank_bones;
+                let slice_bones = bone_count
+                    .checked_mul(WIND_BANK_PHASES)
+                    .context("wind pose bank capacity overflow")?;
+                bank_bones = bank_bones
+                    .checked_add(slice_bones)
+                    .context("wind pose bank capacity overflow")?;
+                let bones_res = g.resident_input("Plant rest skeleton", bones_bytes.clone());
+                species_rigs.push(WindSpeciesRig {
+                    bones: bones_res,
+                    bank_base,
+                    bone_count,
+                });
+                rig_by_bytes.insert(bones_bytes.to_vec(), idx);
+                std::hash::Hash::hash(bones_bytes.as_ref(), &mut bank_hasher);
+                idx
+            };
+            let rig = &species_rigs[rig_idx];
+            asset_rig_map.insert(*id, (rig.bank_base, rig.bone_count));
+        }
+
+        let (palette, prev_palette) = if bank_bones != 0 {
+            if settings.wind > 0. {
+                let mut key_hasher = std::hash::DefaultHasher::new();
+                std::hash::Hash::hash(
+                    &(history_id, s.view_id, bank_hasher.finish(), bank_bones),
+                    &mut key_hasher,
+                );
+                let bank_key = key_hasher.finish();
+                let temporal = s.temporal.as_ref();
+                let gen_key = temporal.map_or(0, |f| f.generation_key());
+                let has_prior_scene = temporal.and_then(|f| f.previous_scene.as_ref()).is_some();
+                let mut state_map = wind_bank_state.lock().unwrap();
+                let prev_entry = state_map.get(&s.view_id).copied();
+                let (curr_parity, prev_valid) = if has_prior_scene
+                    && let Some((last_key, last_gen, last_parity)) = prev_entry
+                    && last_key == bank_key
+                    && last_gen == gen_key
+                {
+                    (last_parity ^ 1, true)
+                } else {
+                    (0u8, false)
+                };
+                state_map.insert(s.view_id, (bank_key, gen_key, curr_parity));
+                drop(state_map);
+
+                let bank_bytes = bank_bones as usize * 48;
+                let slot_key = |slot: u8| {
+                    let mut h = std::hash::DefaultHasher::new();
+                    std::hash::Hash::hash(&(bank_key, slot), &mut h);
+                    h.finish()
+                };
+                let curr_bank = g.history_buffer(
+                    if curr_parity == 0 {
+                        "Wind pose bank A"
+                    } else {
+                        "Wind pose bank B"
+                    },
+                    slot_key(curr_parity),
+                    bank_bytes,
+                );
+                let prev_bank = prev_valid.then(|| {
+                    g.history_buffer(
+                        if curr_parity == 0 {
+                            "Wind pose bank B"
+                        } else {
+                            "Wind pose bank A"
+                        },
+                        slot_key(curr_parity ^ 1),
+                        bank_bytes,
+                    )
+                });
+                (Some(curr_bank), prev_bank)
+            } else {
+                wind_bank_state.lock().unwrap().remove(&s.view_id);
+                (
+                    Some(g.input(
+                        "Rest-pose identity",
+                        bytemuck::bytes_of(&skeleton::IDENTITY_BONE_POSE).to_vec(),
+                    )),
+                    None,
                 )
             }
+        } else {
+            wind_bank_state.lock().unwrap().remove(&s.view_id);
+            (None, None)
+        };
+        let mesh_wind_bank = palette.unwrap_or_else(|| {
+            g.input(
+                "Empty wind pose bank",
+                bytemuck::bytes_of(&skeleton::IDENTITY_BONE_POSE).to_vec(),
+            )
         });
-        let previous_palette = view
-            .previous_wind
-            .zip(palette)
-            .map(|(camera, _)| (camera, create_palette(g, "Previous wind joint palettes")));
         let palette_address = palette.map(|r| t.records.address(r)).transpose()?;
+        let prev_palette_address = prev_palette
+            .map(|r| t.records.motion_address(r))
+            .transpose()?;
         let mut resolve_assets = Vec::new();
         let mut proxies = Vec::new();
         let persistent_count: u32 = objects.values().map(Vec::len).sum::<usize>().try_into()?;
@@ -315,7 +406,7 @@ impl ClusterScene {
                     .map(|(id, rows)| (id, Placements::Regional(rows))),
             );
         let stage = FrameGraph::profile_start();
-        let mut draws = regions::Draws::new(persistent_count, persistent_palette_matrices);
+        let mut draws = regions::Draws::new(persistent_count, 0);
         for (id, group) in groups {
             let e = &s.scene.meshes[id];
             let packed = &cache[id];
@@ -426,18 +517,26 @@ impl ClusterScene {
                     .context("global BVH frontier exceeds 32-bit indexing")?;
             }
             let asset_index = u32::try_from(resolve_assets.len())?;
-            let mut binding = view.asset(t, s, e, geometry, palette_address)?;
+            let mut binding = view.asset(
+                t,
+                s,
+                e,
+                geometry,
+                palette_address,
+                prev_palette_address,
+                asset_rig_map.get(id).copied(),
+            )?;
             if e.plant.is_none() && !e.mesh.weights.is_empty() {
-                binding[4] |= 1 << 14; // WEIGHTED_VERTICES
+                binding[4] |= WEIGHTED_VERTICES;
                 if let Some(pose) = &skeleton {
-                    binding[4] |= 1 << 15; // SKELETAL_POSE
+                    binding[4] |= SKELETAL_POSE;
                     binding[5] = t.records.address(pose.current)?;
                     binding[6] = pose
                         .previous
                         .map(|p| t.records.motion_address(p))
                         .transpose()?
-                        .unwrap_or(0);
-                    binding[7] = pose.stride;
+                        .unwrap_or(u32::MAX);
+                    binding[8] = pose.stride;
                 }
             }
             resolve_assets.push(binding);
@@ -486,14 +585,15 @@ impl ClusterScene {
             brick_jobs: brick_draw_capacity,
         } = work;
         g.profile_end("cluster_draw_bindings", stage);
-        let (instances, gpu_previous) = tables::prepare(
+        let instances = tables::prepare(
             g,
             t,
             s,
             &resolve_assets,
             persistent_count,
             region_count,
-            previous_palette.map(|(_, p)| p),
+            prev_palette.is_some(),
+            view.origin_wind_phase,
             history_layout,
             &draws,
             regional,
@@ -515,9 +615,21 @@ impl ClusterScene {
         if let Some(palette) = palette {
             let wind_stats = g.input("Vegetation wind counters", vec![0; 8]);
             g.prefer_local_buffer(wind_stats);
-            if settings.wind > 0. {
-                let groups = instance_count.div_ceil(64);
-                let animate_shadows = u32::from(g.accel.request_ray_proxies);
+            if settings.wind > 0. && !species_rigs.is_empty() {
+                let rig_addrs = g.address_table(species_rigs.iter().map(|r| r.bones).collect());
+                let rig_desc_rows: Vec<[u32; 4]> = species_rigs
+                    .iter()
+                    .map(|r| [r.bank_base, r.bone_count, 0, 0])
+                    .collect();
+                let rig_descs = g.input(
+                    "Wind species rig descriptors",
+                    bytemuck::cast_slice(&rig_desc_rows).to_vec(),
+                );
+                let rig_count = u32::try_from(species_rigs.len())?;
+                let total_slices = rig_count
+                    .checked_mul(WIND_BANK_PHASES)
+                    .context("wind pose bank dispatch overflow")?;
+                let groups = total_slices.div_ceil(64);
                 g.pass_in(
                     PassPhase::Animation,
                     "Vegetation wind palettes",
@@ -525,13 +637,13 @@ impl ClusterScene {
                         program: compute(
                             spirv!("plants.comp"),
                             &[
-                                (assets, R),
-                                (instances, R),
+                                (rig_addrs, R),
+                                (rig_descs, R),
                                 (view.uniform, R),
                                 (palette, Access::ComputeWriteThenRead),
                                 (wind_stats, RW),
                             ],
-                            bytemuck::bytes_of(&[instance_count, animate_shadows]).to_vec(),
+                            rig_count.to_ne_bytes().to_vec(),
                         ),
                         groups: [groups.min(32768), groups.div_ceil(32768), 1],
                     },
@@ -552,27 +664,6 @@ impl ClusterScene {
             for (mesh, batch) in proxies {
                 batch.publish(g, mesh, instances, layout, palette)?;
             }
-        }
-        if let Some(((camera, palette), models)) = previous_palette.zip(gpu_previous) {
-            let groups = instance_count.div_ceil(64);
-            g.pass_in(
-                PassPhase::Animation,
-                "Previous vegetation wind palettes",
-                Op::Compute {
-                    program: compute(
-                        spirv!("plants_previous.comp"),
-                        &[
-                            (assets, R),
-                            (instances, R),
-                            (camera, R),
-                            (palette, Access::ComputeWriteThenRead),
-                            (models, R),
-                        ],
-                        instance_count.to_ne_bytes().to_vec(),
-                    ),
-                    groups: [groups.min(32768), groups.div_ceil(32768), 1],
-                },
-            );
         }
         let voxel_hit_ranges =
             (!hit_ranges.is_empty() && (1..u64::from(u32::MAX)).contains(&hit_slots)).then(|| {
@@ -613,6 +704,7 @@ impl ClusterScene {
                 level_widths,
                 view: view.uniform,
                 palette,
+                mesh_wind_bank,
             },
             frame_paging,
         ))
@@ -775,24 +867,15 @@ impl ClusterScene {
         name: &str,
     ) {
         for page in 0..(self.capacity - self.voxel_capacity).div_ceil(DRAW_PAGE_SIZE) {
-            let mut bindings = vec![
+            let bindings = vec![
                 (self.assets, M),
                 (self.instances, M),
                 (self.view, M),
                 (out.items, M),
+                (self.mesh_wind_bank, M),
             ];
-            let (mesh, fragment): (&'static [u8], &'static [u8]) =
-                if let Some(palette) = self.palette {
-                    bindings.push((palette, M));
-                    (
-                        spirv!("cluster_plant.mesh"),
-                        spirv!("visibility_plant.frag"),
-                    )
-                } else {
-                    (spirv!("cluster.mesh"), spirv!("visibility_plant.frag"))
-                };
             let program = Dispatch {
-                shader: Shader::Mesh(mesh, fragment),
+                shader: Shader::Mesh(spirv!("cluster.mesh"), spirv!("visibility_plant.frag")),
                 bindings,
                 push: (page * DRAW_PAGE_SIZE).to_ne_bytes().to_vec(),
             };
@@ -814,6 +897,7 @@ impl ClusterScene {
     }
 }
 impl ClusterView {
+    #[allow(clippy::too_many_arguments)]
     fn asset(
         &self,
         t: &mut DrawContext,
@@ -821,13 +905,25 @@ impl ClusterView {
         e: &MeshAsset,
         geometry: Geometry,
         palette: Option<u32>,
-    ) -> Result<[u32; 8]> {
+        prev_palette: Option<u32>,
+        rig: Option<(u32, u32)>,
+    ) -> Result<[u32; 12]> {
         let mut flags = u32::from(self.visualize_lod) << 5;
+        let mut curr_addr = 0u32;
+        let mut prev_addr = u32::MAX;
+        let mut bone_count = 0u32;
+        let mut bank_base = 0u32;
         if let Some(plant) = &e.plant {
-            flags |= PLANT;
+            flags |= PLANT | WEIGHTED_VERTICES;
             let wind = self.plants.unwrap_or_default().wind;
-            if wind > 0. {
-                flags |= WIND_DEFORM;
+            if wind > 0.
+                && let Some((base, count)) = rig
+            {
+                flags |= SKELETAL_POSE;
+                curr_addr = palette.unwrap_or(0);
+                prev_addr = prev_palette.unwrap_or(u32::MAX);
+                bone_count = count;
+                bank_base = base;
             }
             if self.plants.is_some_and(|p| p.visualize) {
                 flags |= GEOMETRY_VIEW;
@@ -841,7 +937,9 @@ impl ClusterView {
         }
 
         let [v, i, c, p] = t.records.geometry_addresses(geometry)?;
-        Ok([v, i, c, p, flags, palette.unwrap_or(0), 0, 0])
+        Ok([
+            v, i, c, p, flags, curr_addr, prev_addr, 0, bone_count, bank_base, 0, 0,
+        ])
     }
 }
 impl ClusterLod {
@@ -944,23 +1042,6 @@ impl ClusterLod {
             ],
         };
         let view = g.input("Cluster camera", bytemuck::bytes_of(&camera).to_vec());
-        let previous_wind = s.temporal.as_ref().and_then(|frame| {
-            let previous = frame.previous_scene.as_ref()?.setting(PLANT_SETTING)?;
-            PlantSettings::decode(previous)
-                .ok()
-                .filter(|old| old.wind > 0. || plants.is_some_and(|now| now.wind > 0.))
-                .map(|old| {
-                    let mut wind_view = camera;
-                    wind_view.eye = frame.previous_camera.eye().extend(camera.eye[3]).into();
-                    wind_view.settings[1] = frame.previous_camera.near_plane();
-                    wind_view.settings[2] = old.time;
-                    wind_view.settings[3] = old.wind;
-                    g.input(
-                        "Previous wind settings",
-                        bytemuck::bytes_of(&wind_view).to_vec(),
-                    )
-                })
-        });
         let proxy_start = g.ray_surfaces().len();
         let mut pager = self.pager.lock().unwrap();
         let (scene, frame_paging) = ClusterScene::upload(
@@ -975,7 +1056,7 @@ impl ClusterLod {
                     / camera.eye[3],
                 visualize_lod: debug,
                 plants,
-                previous_wind,
+                origin_wind_phase,
                 skip_proxies: mega,
                 mega,
             },
@@ -985,6 +1066,8 @@ impl ClusterLod {
             &mut self.cache.lock().unwrap(),
             &mut pager,
             regional,
+            &self.wind_bank_state,
+            self.history,
         )?;
         let selected = scene.cull(g, frame_paging.feedback)?;
         frame_paging.finish(&mut pager, g, s.view_id);
@@ -1128,10 +1211,6 @@ impl Technique for ClusterLod {
             Shader::Compute(spirv!("brick_bin_scatter.comp")),
             Shader::Compute(spirv!("hiz.comp")),
             Shader::Mesh(spirv!("cluster.mesh"), spirv!("visibility_plant.frag")),
-            Shader::Mesh(
-                spirv!("cluster_plant.mesh"),
-                spirv!("visibility_plant.frag"),
-            ),
             Shader::Mesh(spirv!("brick.mesh"), spirv!("brick.frag")),
             Shader::Compute(spirv!("brick_seed.comp")),
             Shader::Compute(spirv!("brick_seed_merge.comp")),
@@ -1143,7 +1222,6 @@ impl Technique for ClusterLod {
             Shader::Compute(spirv!("brick_resolve_job_direct.comp")),
             Shader::Compute(spirv!("brick_compare.comp")),
             Shader::Compute(spirv!("plants.comp")),
-            Shader::Compute(spirv!("plants_previous.comp")),
             Shader::Compute(spirv!("vegetation_sky.comp")),
             Shader::Compute(spirv!("shadow_cut_cost.comp")),
             Shader::Compute(spirv!("shadow_cut_priority.comp")),

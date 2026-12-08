@@ -53,9 +53,9 @@ static const uint SKELETAL_POSE = 32768u;
 static const uint HAS_VOXEL = 256u;
 static const uint GEOMETRY_VIEW = 512u;
 static const uint TEMPORAL_REACTIVE = 1024u;
-static const uint WIND_DEFORM = 4096u;
 static const uint VOXEL_CLUSTER = 1u;
 static const uint GROUP_RESIDENT = 256u;
+static const uint WIND_BANK_PHASES = 32u;
 
 inline uint2 cameraCoverage(Instance obj, uint2 transition) {
     uint regional = obj.routing.x;

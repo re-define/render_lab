@@ -23,7 +23,6 @@ struct PreviousSurface {
 
 static const uint RIGID = 1u;
 static const uint SKINNED = 2u;
-static const uint WIND = 3u;
 static const uint UNAVAILABLE = 4u;
 static const uint CLUSTER_SKIN = 5u;
 
@@ -62,7 +61,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
             samples[i] = sampleValue;
             return;
         }
-        if (kind == CLUSTER_SKIN && matCol(((float4x4*)packU64(previousAddr[prior.info.w]))[item.obj.routing.w], 3).w == 0.0) {
+        if (kind == CLUSTER_SKIN
+            && (item.obj.tex.w & PLANT) == 0u
+            && ((BonePose*)packU64(previousAddr[prior.info.w]))[item.obj.routing.w - 1u].r1.z == 0.0) {
             samples[i] = sampleValue;
             return;
         }
@@ -75,18 +76,15 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
         } else if (kind == RIGID) {
             world = mul(prior.transform, world);
             sampleValue.flags |= MOTION_TRACKED;
-        } else if (kind == SKINNED || kind == WIND || kind == CLUSTER_SKIN) {
+        } else if (kind == SKINNED || kind == CLUSTER_SKIN) {
             float4 clip[3];
             float3 positions[3];
             surfaceTrianglePositions(item, id.y, clip, positions);
             float3 b = barycentric(clip, ndc);
             if (kind == CLUSTER_SKIN) {
-                surfaceTrianglePositionsWithPalette(item, id.y, previousAddr[prior.info.w], clip, positions);
-            } else if (kind == WIND) {
                 item.obj.model = prior.transform;
-                item.obj.tex.w |= WIND_DEFORM;
                 surfaceTrianglePositionsWithPalette(item, id.y, previousAddr[prior.info.w], clip, positions);
-                sampleValue.flags |= MOTION_WIND;
+                if ((item.obj.tex.w & PLANT) != 0u) sampleValue.flags |= MOTION_WIND;
             } else {
                 uint* indices = (uint*)packU64(surfaceAddrs[item.refs.y]);
                 float4* previous = (float4*)packU64(previousAddr[prior.info.w]);
