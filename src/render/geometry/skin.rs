@@ -1,8 +1,24 @@
 //! One dispatch poses many instances of a mesh into two scene-wide pooled RDG buffers
 //! (current-frame vertices and previous-frame positions), sliced by `(vertex_offset, vertex_count)`.
+//!
+//! Shares the canonical 48-byte row-major affine [`BonePose`] ABI with Nanite foliage and
+//! cluster skeletons (`shaders/common/weighted_geometry.slang`).
 use super::*;
 use crate::rdg::Graph;
 use anyhow::Context;
+
+/// Canonical 48-byte row-major 3x4 affine bone transform (`[r0, r1, r2]`) shared across
+/// ordinary pre-skinning, Nanite cluster actor skeletons, and UE5-style foliage wind banks.
+pub(crate) type BonePose = [f32; 12];
+
+/// Identity 48-byte row-major 3x4 affine `BonePose`.
+pub(crate) const IDENTITY_BONE_POSE: BonePose = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.];
+
+/// Encode an affine `Mat4` into the canonical 48-byte row-major `BonePose` ABI.
+pub(crate) fn encode_bone_pose(m: Mat4) -> BonePose {
+    let t = m.transpose().to_cols_array();
+    t[..12].try_into().unwrap()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct SkinSlice {
@@ -17,17 +33,10 @@ impl SkinSlice {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Source {
-    Page(usize),
-    Gpu(Resource),
-}
-
 #[derive(Clone, Copy)]
 struct PaletteSlot {
-    source: Source,
+    page: usize,
     offset: u32,
-    stride: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -36,17 +45,17 @@ struct ReservedSlice {
     end: u32,
 }
 
-/// Counts total vertices per `(mesh_vertices, previous, pose_source)` batch before drawing so
+/// Counts total vertices per `(mesh_vertices, previous, palette_page)` batch before drawing so
 /// [`SkinBatches::commit_reservation`] can assign one contiguous vertex span per batch in exact
 /// first-seen pass creation order (keeping normalized RDG range indices invariant across frames).
 #[derive(Default)]
 pub(super) struct SkinReservation {
-    order: Vec<(Resource, bool, Source)>,
-    counts: BTreeMap<(Resource, bool, Source), u32>,
+    order: Vec<(Resource, bool, usize)>,
+    counts: BTreeMap<(Resource, bool, usize), u32>,
 }
 
 impl SkinReservation {
-    fn add(&mut self, key: (Resource, bool, Source), vertices: u32) -> Result<()> {
+    fn add(&mut self, key: (Resource, bool, usize), vertices: u32) -> Result<()> {
         let entry = self.counts.entry(key).or_insert_with(|| {
             self.order.push(key);
             0
@@ -60,11 +69,11 @@ impl SkinReservation {
 
 #[derive(Default)]
 pub(in crate::render) struct SkinBatches {
-    active: BTreeMap<(Resource, bool, Source), usize>,
-    reserved: BTreeMap<(Resource, bool, Source), ReservedSlice>,
+    active: BTreeMap<(Resource, bool, usize), usize>,
+    reserved: BTreeMap<(Resource, bool, usize), ReservedSlice>,
     // Hold each palette until the graph is finalized so its Arc address cannot be recycled.
     palettes: BTreeMap<usize, (Arc<[Mat4]>, PaletteSlot)>,
-    pages: Vec<Vec<[f32; 4]>>,
+    pages: Vec<Vec<BonePose>>,
     batches: Vec<Batch>,
     current_pool: Option<Resource>,
     current_vertices: u32,
@@ -76,7 +85,7 @@ pub(in crate::render) struct SkinBatches {
 
 struct Batch {
     pass: usize,
-    page: Source,
+    page: usize,
     previous: bool,
     first_in_pool: bool,
     vertex_count: u32,
@@ -88,7 +97,7 @@ struct Batch {
 struct SkinJob {
     model: [f32; 16],
     root: [f32; 16],
-    // offset.x = matrix palette offset, offset.y = pooled destination vertex offset.
+    // offset.x = BonePose palette base index, offset.y = pooled destination vertex offset.
     offset: [u32; 4],
 }
 
@@ -98,33 +107,22 @@ impl SkinBatches {
         if let Some((_, slot)) = self.palettes.get(&key) {
             return Ok(*slot);
         }
-        let affine = palette.iter().all(|m| m.row(3) == glam::Vec4::W);
-        let stride = if affine { 3 } else { 4 };
-        const MAX_ROWS: usize = (16 << 20) / size_of::<[f32; 4]>();
+        const MAX_POSES: usize = (16 << 20) / size_of::<BonePose>();
         if self
             .pages
             .last()
-            .is_none_or(|p| p.len() + palette.len() * stride > MAX_ROWS)
+            .is_none_or(|p| p.len() + palette.len() > MAX_POSES)
         {
             self.pages.push(Vec::new());
         }
         let page = self.pages.len() - 1;
         let offset = self.pages[page].len().try_into()?;
-        for matrix in palette.iter() {
-            if affine {
-                self.pages[page].extend((0..3).map(|row| matrix.row(row).to_array()));
-            } else {
-                self.pages[page].extend(matrix.to_cols_array_2d());
-            }
-        }
-        let slot = PaletteSlot {
-            source: Source::Page(page),
-            offset,
-            stride: stride as u32,
-        };
+        self.pages[page].extend(palette.iter().copied().map(encode_bone_pose));
+        let slot = PaletteSlot { page, offset };
         self.palettes.insert(key, (palette.clone(), slot));
         Ok(slot)
     }
+
     pub(super) fn plan_cpu(
         &mut self,
         resv: &mut SkinReservation,
@@ -137,21 +135,7 @@ impl SkinBatches {
             return Ok(());
         }
         let slot = self.palette_slot(palette)?;
-        resv.add((input.vertices, previous, slot.source), vertices)
-    }
-
-    pub(super) fn plan_gpu(
-        &mut self,
-        resv: &mut SkinReservation,
-        input: MeshInputs,
-        vertices: u32,
-        pose: Resource,
-        previous: bool,
-    ) -> Result<()> {
-        if vertices == 0 {
-            return Ok(());
-        }
-        resv.add((input.vertices, previous, Source::Gpu(pose)), vertices)
+        resv.add((input.vertices, previous, slot.page), vertices)
     }
 
     /// Reserve one contiguous vertex span in the current/previous pool for each planned batch
@@ -210,46 +194,7 @@ impl SkinBatches {
         palette: &Arc<[Mat4]>,
         previous: bool,
     ) -> Result<SkinSlice> {
-        let slot = self.palette_slot(palette)?;
-        self.add_source(g, input, vertices, [model, root], slot, previous)
-    }
-
-    pub(super) fn add_gpu(
-        &mut self,
-        g: &mut Graph,
-        input: MeshInputs,
-        vertices: u32,
-        transforms: [Mat4; 2],
-        pose: Resource,
-        previous: bool,
-    ) -> Result<SkinSlice> {
-        self.add_source(
-            g,
-            input,
-            vertices,
-            transforms,
-            PaletteSlot {
-                source: Source::Gpu(pose),
-                offset: 0,
-                stride: 4,
-            },
-            previous,
-        )
-    }
-
-    fn add_source(
-        &mut self,
-        g: &mut Graph,
-        input: MeshInputs,
-        vertices: u32,
-        [model, root]: [Mat4; 2],
-        PaletteSlot {
-            source: page,
-            offset,
-            stride,
-        }: PaletteSlot,
-        previous: bool,
-    ) -> Result<SkinSlice> {
+        let PaletteSlot { page, offset } = self.palette_slot(palette)?;
         let influences = input
             .influences
             .context("skinned mesh lacks joint influences")?;
@@ -340,7 +285,7 @@ impl SkinBatches {
         batch.jobs.push(SkinJob {
             model: model.to_cols_array(),
             root: root.to_cols_array(),
-            offset: [offset, vertex_offset, stride, 0],
+            offset: [offset, vertex_offset, 0, 0],
         });
         Ok(SkinSlice {
             buffer: pool,
@@ -402,13 +347,7 @@ impl SkinBatches {
             };
             groups[2] = instances;
             program.bindings.extend([
-                (
-                    match batch.page {
-                        Source::Page(i) => pages[i],
-                        Source::Gpu(r) => r,
-                    },
-                    Access::ComputeRead,
-                ),
+                (pages[batch.page], Access::ComputeRead),
                 (pool, access),
                 (jobs, Access::ComputeRead),
             ]);
@@ -538,7 +477,8 @@ mod tests {
         }
         assert_eq!(pools[0], pools[1]);
         assert_eq!(skins.pages.len(), 1);
-        assert_eq!(skins.pages[0].len(), 6);
+        assert_eq!(size_of::<BonePose>(), 48);
+        assert_eq!(skins.pages[0].len(), 2);
         assert_eq!(skins.batches.len(), 2);
         assert_eq!(
             skins.batches[0].jobs[0].offset[0],

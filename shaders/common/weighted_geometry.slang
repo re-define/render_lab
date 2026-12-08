@@ -75,18 +75,28 @@ inline BonePose blendBonePose(WeightedVertex v, BonePose* palette, uint base) {
 }
 
 // Unified object-space linear blend skinning from a descriptor-bound StructuredBuffer<BonePose>.
-inline BonePose blendBonePoseBuf(WeightedVertex v, StructuredBuffer<BonePose> palette, uint base) {
-    float total = dot(v.weights, float4(1.0));
-    if (total <= 0.0) return identityBonePose();
+// Returns false when total weight <= 0 so callers can fall back to their unweighted model matrix.
+inline bool blendBonePoseRaw(
+    uint4 joints,
+    float4 weights,
+    StructuredBuffer<BonePose> palette,
+    uint base,
+    out BonePose outPose
+) {
+    float total = dot(weights, float4(1.0));
+    if (total <= 0.0) {
+        outPose = identityBonePose();
+        return false;
+    }
     BonePose b;
     b.r0 = float4(0.0);
     b.r1 = float4(0.0);
     b.r2 = float4(0.0);
     [unroll]
     for (uint j = 0u; j < 4u; ++j) {
-        float w = v.weights[j];
+        float w = weights[j];
         if (w != 0.0) {
-            BonePose m = palette[base + v.joints[j]];
+            BonePose m = palette[base + joints[j]];
             b.r0 += m.r0 * w;
             b.r1 += m.r1 * w;
             b.r2 += m.r2 * w;
@@ -96,5 +106,12 @@ inline BonePose blendBonePoseBuf(WeightedVertex v, StructuredBuffer<BonePose> pa
     b.r0 *= inv;
     b.r1 *= inv;
     b.r2 *= inv;
-    return b;
+    outPose = b;
+    return true;
+}
+
+inline BonePose blendBonePoseBuf(WeightedVertex v, StructuredBuffer<BonePose> palette, uint base) {
+    BonePose outPose;
+    blendBonePoseRaw(v.joints, v.weights, palette, base, outPose);
+    return outPose;
 }

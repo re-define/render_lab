@@ -187,7 +187,6 @@ enum ResolvedSkin {
 }
 
 pub(crate) struct SurfaceGeometry<'a> {
-    instance_id: Id,
     mesh_id: MeshId,
     pub(crate) mesh: &'a Arc<Mesh>,
     model: Mat4,
@@ -248,7 +247,6 @@ pub(super) fn shadow_surface(
         .entry((id, 0))
         .or_insert_with(|| s.scene.mesh_cache.import((id, 0), mesh, &mut g.graph));
     let geometry = SurfaceGeometry {
-        instance_id: inst.id,
         mesh_id: id,
         mesh,
         model: inst.model,
@@ -310,7 +308,6 @@ impl VisibilityRenderer {
                 Ok(PosedSurface {
                     instance,
                     geometry: SurfaceGeometry {
-                        instance_id: instance.id,
                         mesh_id: instance.mesh,
                         mesh,
                         model,
@@ -405,16 +402,14 @@ impl<'a> SurfaceGeometry<'a> {
         instance: &RenderInstance,
     ) -> Result<ResolvedSkin> {
         let asset = &s.scene.meshes[&self.mesh_id];
-        let lods = (self.palette.is_some()
-            && self.selected.is_none()
-            && !g.geometry.gpu_poses.contains_key(&instance.id))
-        .then(|| {
-            asset
-                .skinned_lods
-                .get_or_init(|| SkinnedLods::new(&asset.mesh))
-                .as_ref()
-        })
-        .flatten();
+        let lods = (self.palette.is_some() && self.selected.is_none())
+            .then(|| {
+                asset
+                    .skinned_lods
+                    .get_or_init(|| SkinnedLods::new(&asset.mesh))
+                    .as_ref()
+            })
+            .flatten();
         let settings = SkinnedLodSettings::get(&s.scene);
         let view = lods.map_or(skinned_lod::View::FULL, |l| {
             l.view(
@@ -478,10 +473,6 @@ impl<'a> SurfaceGeometry<'a> {
             });
         let previous_skinned = if self.palette.is_some()
             && view.visible
-            && g.geometry
-                .gpu_poses
-                .get(&instance.id)
-                .is_none_or(|poses| poses[1].is_some())
             && let Some(history) = s.surface_history(instance)?
             && let Some(prior) = history.previous
         {
@@ -798,21 +789,6 @@ impl<'a> SurfaceGeometry<'a> {
         previous: bool,
     ) -> Result<skin::SkinSlice> {
         let count = self.mesh.positions.len().try_into()?;
-        if let Some(pose) = g
-            .geometry
-            .gpu_poses
-            .get(&self.instance_id)
-            .and_then(|poses| poses[usize::from(previous)])
-        {
-            return g.geometry.skins.add_gpu(
-                &mut g.graph,
-                input,
-                count,
-                transforms,
-                pose,
-                previous,
-            );
-        }
         g.geometry
             .skins
             .add(&mut g.graph, input, count, transforms, palette, previous)
@@ -1079,7 +1055,6 @@ pub(crate) struct GeometryFrame {
 
     pub(in crate::render) meshes: BTreeMap<(MeshId, u8), MeshInputs>,
     pub(in crate::render) skins: SkinBatches,
-    pub(crate) gpu_poses: BTreeMap<Id, [Option<Resource>; 2]>,
     /// Already-posed GPU-skinned `SurfaceBuffers` keyed by `RenderInstance::id` for GPU VSM shadow casters.
     pub(crate) skinned_surfaces: std::collections::BTreeMap<crate::scene::Id, SurfaceBuffers>,
     /// None preserves current poses for callers that have not declared shadow coverage.
@@ -1118,39 +1093,18 @@ pub(crate) fn reserve_skinned_batches(
                 surface.geometry.mesh
             };
             let count: u32 = mesh.positions.len().try_into()?;
-            if let Some(pose) = g
-                .geometry
-                .gpu_poses
-                .get(&surface.geometry.instance_id)
-                .and_then(|poses| poses[0])
-            {
-                g.geometry
-                    .skins
-                    .plan_gpu(&mut resv, inputs, count, pose, false)?;
-            } else {
-                g.geometry
-                    .skins
-                    .plan_cpu(&mut resv, inputs, count, palette, false)?;
-            }
-            if previous_skinned {
-                if let Some(pose) = g
-                    .geometry
-                    .gpu_poses
-                    .get(&surface.geometry.instance_id)
-                    .and_then(|poses| poses[1])
-                {
-                    g.geometry
-                        .skins
-                        .plan_gpu(&mut resv, inputs, count, pose, true)?;
-                } else if let Some(prior) = s
+            g.geometry
+                .skins
+                .plan_cpu(&mut resv, inputs, count, palette, false)?;
+            if previous_skinned
+                && let Some(prior) = s
                     .surface_history(surface.instance)?
                     .and_then(|h| h.previous)
-                {
-                    let prev_palette = prior.palette.as_ref().unwrap();
-                    g.geometry
-                        .skins
-                        .plan_cpu(&mut resv, inputs, count, prev_palette, true)?;
-                }
+            {
+                let prev_palette = prior.palette.as_ref().unwrap();
+                g.geometry
+                    .skins
+                    .plan_cpu(&mut resv, inputs, count, prev_palette, true)?;
             }
         }
         surface.geometry.resolved = Some(resolved);

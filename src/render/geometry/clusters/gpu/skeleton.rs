@@ -1,15 +1,15 @@
 //! Tier 2 per-instance dynamic skeletons in compact 48-byte object-space `BonePose` (`float3x4`)
 //! format matching UE5 Nanite Skeletons (`shaders/common/weighted_geometry.slang`).
 use super::*;
-use crate::render::{RenderInstance, geometry::SkinnedLods};
+use crate::render::{
+    RenderInstance,
+    geometry::{
+        SkinnedLods,
+        skin::{BonePose, IDENTITY_BONE_POSE as SHARED_IDENTITY_BONE_POSE, encode_bone_pose},
+    },
+};
 
-/// Identity 48-byte row-major 3x4 affine `BonePose` (`[r0, r1, r2]`).
-pub(super) const IDENTITY_BONE_POSE: [f32; 12] = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.];
-
-pub(super) fn encode_bone_pose(m: Mat4) -> [f32; 12] {
-    let t = m.transpose().to_cols_array();
-    t[..12].try_into().unwrap()
-}
+pub(super) const IDENTITY_BONE_POSE: BonePose = SHARED_IDENTITY_BONE_POSE;
 
 pub(super) struct Palettes {
     pub current: Resource,
