@@ -9,6 +9,7 @@ pub mod inspect;
 mod landmarks;
 pub mod mistwood;
 pub mod shared_assets;
+pub mod solstice;
 mod worker_rig;
 use assembly::SceneConfiguration;
 pub mod motion;
@@ -34,6 +35,7 @@ pub const PRESETS: &[(&str, SceneBuilder)] = &[
     ("highlands", highlands::scene),
     ("windward-reach", windward::scene),
     ("mistwood", mistwood::scene),
+    ("solstice", solstice::scene),
 ];
 
 pub fn load_target(target: &str) -> Result<World> {

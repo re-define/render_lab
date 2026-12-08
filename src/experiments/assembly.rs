@@ -39,6 +39,7 @@ const MODULES: &[Registration] = &[
     super::citadel::MODULE,
     super::highlands::MODULE,
     super::mistwood::MODULE,
+    super::solstice::MODULE,
     super::windward::MODULE,
 ];
 
