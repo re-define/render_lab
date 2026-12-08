@@ -9,8 +9,8 @@
 //!    with variance-normalized Fast-vs-Main Anti-Lag and curvature-aware specular capping.
 //! 3. **History fix**: Multi-radius (`round(4 / age)`) sparse bilateral reconstruction on
 //!    disoccluded / young pixels (`age < 4`) to prevent disocclusion popping and crawl.
-//! 4. **À-trous wavelet**: Variance-guided edge-stopping spatial filtering (`[1, 2, 4, 8, 16]`
-//!    for Direct, `[1, 2, 4, 8]` for Indirect) with roughness-adaptive specular footprint.
+//! 4. **À-trous wavelet**: Variance-guided 3×3 edge-stopping spatial filtering (`[1, 2, 4, 8]`
+//!    for Direct, `[1, 2, 4]` for Indirect) with roughness-adaptive specular footprint.
 //! 5. **History clamping & commit**: Post-À-trous 3×3 neighborhood variance clamping against
 //!    previous stabilized history, controlled young-pixel feedback, ping-pong history commit,
 //!    and output packing.
@@ -32,8 +32,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 const DIRECT_HISTORY_STRIDE: usize = 64; // 4 x uint4 cache-line record
 const INDIRECT_HISTORY_STRIDE: usize = 48; // 3 x uint4 record
-const DIRECT_ATROUS_STEPS: [i32; 5] = [1, 2, 4, 8, 16];
-const INDIRECT_ATROUS_STEPS: [i32; 4] = [1, 2, 4, 8];
+const DIRECT_ATROUS_STEPS: [i32; 4] = [1, 2, 4, 8];
+const INDIRECT_ATROUS_STEPS: [i32; 3] = [1, 2, 4];
 
 /// Native NVIDIA NRD ReLAX spatiotemporal denoiser for both Direct (Diffuse + Specular)
 /// and Indirect (GI-1.2 Diffuse) illumination.
@@ -209,7 +209,7 @@ fn denoise_direct_relax(
         vec![],
     );
 
-    // Stage 4: 5-step variance-guided À-trous wavelet filter [1, 2, 4, 8, 16].
+    // Stage 4: 4-step 3x3 variance-guided À-trous wavelet filter [1, 2, 4, 8].
     let ping_diff = rgba16f_image(g, "ReLAX Direct À-trous diffuse A (RGBA16F)");
     let ping_spec = rgba16f_image(g, "ReLAX Direct À-trous specular A (RGBA16F)");
     let pong_diff = rgba16f_image(g, "ReLAX Direct À-trous diffuse B (RGBA16F)");

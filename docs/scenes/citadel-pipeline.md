@@ -56,10 +56,10 @@ flowchart TD
         R1 --> R2["ReSTIR DI 2-ray：restir_reproject → restir_initial → 初始可见性射线 → restir_temporal + Boiling Filter → restir_spatial"]
         M5 --> R3["Trace Mega Geometry shadow rays\nmega_shadow.rgen + mega_shadow.rahit（去 TAA 抖动过渡掩码）"]
         R2 --> R3
-        R3 --> R4["独立 NRD ReLAX（Direct）：pre-pass → Fast/Main 时域 + Anti-Lag → History Fix → 5 步 À-trous → History Clamping"]
+        R3 --> R4["独立 NRD ReLAX（Direct）：pre-pass → Fast/Main 时域 + Anti-Lag → History Fix → 4 步 3×3 À-trous → History Clamping"]
         R1 --> GI1["GI-1.2：8×8 屏幕探针（每探针 8 路径）\ngi12_clear → 屏幕空间预追踪 + 硬件光追 → gi12_cache → gi12_probe → gi12_store → gi12_resolve"]
         M5 --> GI1
-        GI1 --> GI2["独立 NRD ReLAX（Indirect）：pre-pass → Fast/Main 时域 → History Fix → 4 步 À-trous → History Clamping"]
+        GI1 --> GI2["独立 NRD ReLAX（Indirect）：pre-pass → Fast/Main 时域 → History Fix → 3 步 3×3 À-trous → History Clamping"]
     end
 
     subgraph G4["阶段 5：统一 ABI v2 材质分箱并行着色（含 Pre-shade ShadowMaskSlot）"]
@@ -117,7 +117,7 @@ flowchart TD
    - `primary_directional_sun` 自动选出主导平行光（太阳/月光）并从 Vose Alias Table 中剔除，令剩余 21 盏本地/天顶灯独占 100% 水库采样预算；`restir_reproject.comp`（含同实体紧深度曲率凹槽回退 `nd ≥ 0.60`）→ `restir_initial.comp`（每像素 6 候选）→ 第 1 条初始可见性射线丢弃遮挡样本 → `restir_temporal.comp` + 8×8 Boiling Filter → `restir_spatial.comp` 自适应 Pairwise MIS 空间复用。
    - `Trace Mega Geometry shadow rays`（`mega_shadow.rgen` + `mega_shadow.rahit` + `mega_shadow.rmiss`）：每像素对局部光水库发射最终着色射线，并对拆分出的主太阳/月光独立以低差异 Cranley-Patterson R2 盘面序列确定性追踪 1 条软影射线（背光面 0 射线，按视图深度缩放 `rayBias = 0.012 + 0.0005 * depth` 避免远距粗 LOD 自交），总直接光严格无偏（`E[Sun] + E[ReSTIR(Lights \ {Sun})] == E[All Lights]`）。
 3. **独立 NRD ReLAX 时空降噪（Direct + Indirect）**（[denoise.rs](../../src/render/denoise.rs) · [relax.rs](../../src/render/denoise/relax.rs)）：
-   - 先经 `restir_commit_reservoir.comp` 写回空间前 `R_temp` 水库历史，再对直接光（漫反射 + GGX 高光）与 GI-1.2 解析输出分别执行原生 5 阶段 NRD ReLAX（Pre-pass → Fast/Main 双历史时域与 Anti-Lag → History Fix → 5/4 步 À-trous → History Clamping & Ping-Pong Commit），产出稳定的 `Signal::Direct` 与 `Signal::IndirectDiffuse`（仍可通过 `restir denoise svgf/spatial/off` 切换对照）。
+   - 先经 `restir_commit_reservoir.comp` 写回空间前 `R_temp` 水库历史，再对直接光（漫反射 + GGX 高光）与 GI-1.2 解析输出分别执行原生 5 阶段 NRD ReLAX（Pre-pass → Fast/Main 双历史时域与 Anti-Lag → History Fix → 4/3 步 3×3 À-trous → History Clamping & Ping-Pong Commit），产出稳定的 `Signal::Direct` 与 `Signal::IndirectDiffuse`（仍可通过 `restir denoise svgf/spatial/off` 切换对照）。
 4. **GI-1.2 多反弹漫反射全局光**（[diffuse_gi.rs](../../src/render/lighting/diffuse_gi.rs#L216-L330)）：
    - 每 8×8 像素生成一个屏幕探针，每探针追踪 8 条路径（核心算法保持不变）。
    - `gi12_clear.comp` 清理采样并淘汰过期世界体素格 → 屏幕空间预追踪 + 硬件光追补全首命中并采样世界哈希缓存 → `gi12_cache.comp` 解析首命中直接光与延迟二次反弹 → `gi12_probe.comp` 积分探针并传递二次命中 → `gi12_store.comp` 存探针历史 → `gi12_resolve.comp` 上采样解析为 `Signal::RawIndirectDiffuse`，再由独立降噪模块完成全分辨率时域/空域降噪。

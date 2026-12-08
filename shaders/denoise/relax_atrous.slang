@@ -69,7 +69,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
         return;
     }
 
-    static const float kernel[3] = { 0.375, 0.25, 0.0625 };
+    static const float kernel[2] = { 0.5, 0.25 };
     SurfaceMaterial matA = surfaceMaterials[i];
     bool leaf = relaxIsLeaf(a, matA);
     float3 na = surfaceNormal(a);
@@ -78,7 +78,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
 
     float diffAge = inFastDiffAge.Load(int3(int2(xy), 0)).a;
     float centerDL = luma(centerD.rgb);
-    float varD = prefilterVariance(xy, inDiffVar);
+    // Stride 1 runs a 3x3 Gaussian variance pre-filter; wider strides reuse the already-smoothed variance.
+    float varD = stride == 1 ? prefilterVariance(xy, inDiffVar) : max(centerD.a, 0.0);
     float phiD =
 #ifdef RELAX_INDIRECT
         2.6;
@@ -99,7 +100,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
 #ifndef RELAX_INDIRECT
     float specAge = inFastSpecAge.Load(int3(int2(xy), 0)).a;
     float centerSL = luma(centerS.rgb);
-    float varS = prefilterVariance(xy, inSpecVar);
+    float varS = stride == 1 ? prefilterVariance(xy, inSpecVar) : max(centerS.a, 0.0);
     float sigmaSpec = max(sqrt(varS) * 3.0, centerSL * 0.28 + 0.04);
     if (specAge < 3.5) sigmaSpec = max(sigmaSpec, 0.38);
     // Adaptive specular footprint: mirror surfaces skip wide strides so highlights stay razor sharp.
@@ -110,8 +111,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
     float sumVarS = w0 * w0 * max(centerS.a, 0.0);
 #endif
 
-    for (int y = -2; y <= 2; ++y) {
-        for (int x = -2; x <= 2; ++x) {
+    // Authentic NVIDIA NRD ReLAX 3x3 (9-tap) À-trous kernel: cuts scattered L2 memory bandwidth
+    // by ~2.8x vs 5x5 while spanning the full multi-scale footprint across strides [1, 2, 4, 8, 16].
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
             if (x == 0 && y == 0) continue;
             int2 p = int2(xy) + int2(x, y) * stride;
             if (!inScreen(p)) continue;

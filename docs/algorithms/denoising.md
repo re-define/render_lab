@@ -29,7 +29,7 @@ flowchart LR
     P1 --> P2["2. Temporal Accumulation\nrelax_temporal.slang\n2x2 双线性重投影 + Fast/Main 双历史 + Anti-Lag"]
     HIST_IN["Ping-Pong 历史缓冲 (上帧)\nDirect 64 B/px · Indirect 48 B/px"] --> P2
     P2 --> P3["3. History Fix\nrelax_history_fix.slang\nage < 4 像素多半径稀疏双边重建 (stride 4→2→1)"]
-    P3 --> P4["4. Variance-Guided À-trous\nrelax_atrous.slang\nDirect [1,2,4,8,16] · Indirect [1,2,4,8]"]
+    P3 --> P4["4. Variance-Guided À-trous\nrelax_atrous.slang\n3x3 核 · Direct [1,2,4,8] · Indirect [1,2,4]"]
     P4 --> P5["5. History Clamping & Commit\nrelax_history_clamping.slang\n3x3 方差包络稳态锁定 + Ping-Pong 零拷贝写回"]
     HIST_IN --> P5
     P3 --> P5
@@ -48,7 +48,7 @@ flowchart LR
 3. **遮挡暴露修复 History Fix（[relax_history_fix.slang](../../shaders/denoise/relax_history_fix.slang)）**：
    - `age >= 4` 的收敛像素零开销直通；`age < 4` 的新暴露/首帧像素按自适应步长 `round(4 / age)`（`4 → 2 → 1`）做稀疏双边重建并补充紧邻 `±1` 回退，消除镜头移动与动态遮挡边缘的闪烁弹跳。
 4. **方差引导 À-trous 小波滤波（[relax_atrous.slang](../../shaders/denoise/relax_atrous.slang)）**：
-   - Direct 执行 5 步 `[1, 2, 4, 8, 16]`，Indirect GI-1.2 执行 4 步 `[1, 2, 4, 8]`；先对中心方差做 `3×3` 高斯预滤波防孔洞，再按法线幂次、平面距离、世界半径、粗糙度（含低粗糙度镜面步长裁剪）与方差引导亮度权重滤波；双面薄树叶（`sky < 0`）启用对称法线权重。
+   - 采用原生 NRD ReLAX 的 `3×3`（9-tap）小波核，Direct 执行 4 步 `[1, 2, 4, 8]`，Indirect GI-1.2 执行 3 步 `[1, 2, 4]`；仅在 `stride == 1` 对中心方差做 `3×3` 高斯预滤波（更宽步长直接复用已平滑方差），按法线幂次、平面距离、世界半径、粗糙度（含低粗糙度镜面步长裁剪）与方差引导亮度权重滤波；双面薄树叶（`sky < 0`）启用对称法线权重。
 5. **邻域方差钳位稳态化与零拷贝提交（[relax_history_clamping.slang](../../shaders/denoise/relax_history_clamping.slang)）**：
    - 对 À-trous 输出计算 `3×3` 几何一致局部均值/标准差包络，将重投影的上一帧稳态结果软钳位至 `[mean ± γ·std]`（静止收敛时更宽以压制残余微闪，Anti-Lag 激活时收紧防拖影）并做最终混合。
    - 同时向 Ping-Pong 目标缓冲写回**未模糊的 Main 历史**（仅在 `age < 8` 时混入小比例滤波结果加速冷启动，防止 30 帧累积软化锐利阴影）与新的稳态历史，省去额外全屏拷贝 Pass。

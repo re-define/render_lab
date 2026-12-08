@@ -121,7 +121,12 @@ pub fn snapshot_registry() -> crate::render::SnapshotRegistry {
     static REGISTRY: std::sync::LazyLock<crate::render::SnapshotRegistry> =
         std::sync::LazyLock::new(|| {
             crate::render::SnapshotRegistry::with_extensions(
-                VISIBILITY_OVERLAYS.iter().map(|overlay| overlay.component),
+                VISIBILITY_OVERLAYS
+                    .iter()
+                    .map(|overlay| overlay.component)
+                    .chain(std::iter::once(SnapshotComponent::setting(
+                        citadel::day_night::SETTING,
+                    ))),
             )
             .expect("unique experiment snapshot keys")
         });
