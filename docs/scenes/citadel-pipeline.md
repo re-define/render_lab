@@ -13,7 +13,7 @@
 
 | 组件 / 配置项 | 默认值 | 触发安装的渲染模块 |
 | --- | --- | --- |
-| `lab.citadel` + `engine.vsm.skinned` | `npcs: 160`（支持 `0..=320`），`actor_vsm_base_metres: 1.4`，`receiver_height_m: [-3.0, 18.0]` | 核心 `SkinnedVsmFeature` 自动安装 `SkinnedVsmShadowAlgorithm`（动态角色着色前太阳 VSM）；`citadel::MODULE` 提供巡游相机路线（30 s） |
+| `lab.citadel` + `lab.citadel.day_cycle` + `engine.vsm.skinned` | `npcs: 160`（支持 `0..=320`），`day_cycle` 默认 `enabled: true`、`start_hour: 15.8`、`cycle_seconds: 72.0`，`actor_vsm_base_metres: 1.4`，`receiver_height_m: [-3.0, 18.0]` | 核心 `SkinnedVsmFeature` 自动安装 `SkinnedVsmShadowAlgorithm`（动态角色着色前太阳/月光 VSM）；`citadel::MODULE` 注册 `DayNightSystem`（24 小时连续昼夜循环）并提供巡游相机路线（30 s） |
 | `engine.clusters.pixel_error` + `WorldIndex` | `0.35 px`；`640 m × 640 m` 区域，`visual_radius: 280.0 m`，`prefetch_margin: 48.0 m`；页池 `1024` 页（64 MiB），每帧上传上限 `48` 页 | 核心 `ClusterLodFeature`（统一虚拟几何分页 + 两阶段 Hi-Z 光栅 + 区域代理展开） |
 | `lab.vegetation` | `preset: "citadel"`，`mode: "auto"`，`raster: "auto"`，`wind: 1.15`，`pixels: 0.55`，`prefer_mega_shadows: true` | 核心 `VegetationFeature`（`WindSystem` 帧率风相位更新 + `AerialPerspectiveEffect` + 植被/石材 ABI v2 材质 + Mega Geometry 阴影簇） |
 | `lab.surface-effects` | `kind: "water"` | 核心 `SurfaceEffectsFeature`（`Effects` 自定义几何贡献者：2 处阶梯瀑布 GPU 粒子求解与网格重建 + `Playback` 时钟） |
@@ -21,9 +21,9 @@
 | `lab.restir` + `lab.ibl`（或独立 `engine.lighting.*`） | ReSTIR `candidates: 6`、`sampling: "restir"`、`denoise: "relax"`、`gi: "multi"`、`rays: "auto"`；IBL `exposure: -0.35`、`yaw: 26°`、`sky: false` | `PipelineModules` 5 个光照/光追槽（`SceneRayAccel`、`SceneDirectLighting`、`SceneDenoiser`、`SceneDiffuseGi`、`SceneLayerEnvironment`），全部材质统一走 ABI v2 `lighting_abi.slang` |
 | `engine.post_mode` | `"taa"` | `TaaPostAlgorithm`（Ping-Pong 双历史缓冲） |
 
-**场景光源清单**（[terrain.rs](../../src/experiments/citadel/terrain.rs#L57-L83)、[monuments.rs](../../src/experiments/citadel/monuments.rs#L233-L255)）：
-- 2 盏平行光：金黄主太阳光（方向 `[-0.52, 0.76, 0.39]` 朝向天空，强度 `2.15`，太阳盘角半径 `0.30°`）+ 天顶冷蓝补光（强度 `0.44`，`sky_fraction: 0.80`）。
-- 20 盏点光源：中央星塔底座 4 盏暖光上射灯（`range: 26.0 m`，强度 `34.0`）+ 内外两圈共 16 盏方尖碑琥珀/青色信标灯（`range: 22.0 m`，强度 `26.0 / 24.0`，并配有自发光水晶球 `EMITTER`）。
+**场景光源与 24 小时昼夜循环**（[day_night.rs](../../src/experiments/citadel/day_night.rs)、[terrain.rs](../../src/experiments/citadel/terrain.rs#L57-L83)、[monuments.rs](../../src/experiments/citadel/monuments.rs#L233-L255)）：
+- 2 盏平行光：金黄主太阳/银蓝月光主方向光（槽位稳定保持第 0 盏，昼间按 26° 倾角黄道运行，入夜后平滑过渡为对跖银蓝月光且仰角维持 `y ≥ 0.08`，确保 ReSTIR 主太阳拆分、NRD ReLAX 历史、GI-1.2 哈希缓存与角色 VSM 跨日出日落零历史重置）+ 天顶补光（`sky_fraction: 0.80`，随昼夜/暮光动态调制色温与强度）。
+- 20 盏点光源：中央星塔底座 4 盏暖光上射灯（`range: 26.0 m`）+ 内外两圈共 16 盏方尖碑琥珀/青色信标灯（`range: 22.0 m`，配自发光水晶球 `EMITTER`）；正午柔化至 `0.45×`，入夜增强至 `1.95×` 照亮遗迹与林冠，并同步平滑调制 `lab.ibl` 曝光与 `vegetation_sky.comp` 24 小时动态天空（日出/日落霞光与太阳盘、对跖月盘光晕、三维星空与地平线雾色）。
 
 ---
 
@@ -80,7 +80,7 @@ flowchart TD
 ## 3. 逐阶段详细执行拆解
 
 ### 阶段 0：主线程模拟与快照提取
-1. **多时钟模拟**：主线程在 `Engine::tick` 中执行帧系统（`Vegetation wind` 推进连续风时 `time`、`Effect playback` 推进瀑布时间）与固定子步系统（160 NPC 的 UAF 姿态图、跑酷 Hand-IK、RVO 人群避让、CharacterMover；40 动态刚体 + 72 弹簧板 + 6 转台物理求解；区域 `Residency` 异步流送推进）。
+1. **多时钟模拟**：主线程在 `Engine::tick` 中执行帧系统（`Vegetation wind` 推进连续风时 `time`、`Effect playback` 推进瀑布时间、`Citadel day-night cycle` 按 `cycle_seconds` 推进 24 小时天体轨道与全灯组/IBL/动态天空）与固定子步系统（160 NPC 的 UAF 姿态图、跑酷 Hand-IK、RVO 人群避让、CharacterMover；40 动态刚体 + 72 弹簧板 + 6 转台物理求解；区域 `Residency` 异步流送推进）。
 2. **增量场景提取**：[RenderScene](../../src/render/scene.rs) 将变更的实体变换、骨骼调色板（160 NPC 姿态矩阵）、材质与光源表打包为不可变 `Snapshot`，交由构建线程建图。
 
 ### 阶段 1：帧前变形与统一几何可见性
@@ -112,10 +112,10 @@ flowchart TD
 [visibility::resolve](../../src/render/visibility.rs) 打包本帧统一 `ShadeItem[]` 与设备地址表，并在需要时运行 `surface_motion.comp`（结合当前帧与上一帧模型矩阵/骨骼调色板/风动调色板/瀑布历史顶点）输出全屏运动向量供 ReSTIR 时域重投影、SVGF、GI-1.2 与 TAA 消费。
 
 ### 阶段 4：LightStack 光照管线（ReSTIR DI + GI-1.2 + NRD ReLAX + IBL）
-1. **接收面重建**：`restir_surface.comp` 从可见性 ID 与深度重建 32 字节 `Surface`（世界坐标、八面体法线、`sky` 编码：薄双面树叶存为负值 `-(1 + sky)` 以便后续放宽滤波阈值与双面透射响应）。
-2. **ReSTIR DI 2-ray 直接光采样**（[restir/graph.rs](../../src/render/lighting/restir/graph.rs)）：
-   - `restir_reproject.comp` 沿运动向量校验上帧对应 → `restir_initial.comp` 从场景 22 盏灯中每像素采样 6 个候选 → 第 1 条初始可见性射线丢弃遮挡样本 → `restir_temporal.comp` 时域复用 + 8×8 Boiling Filter → `restir_spatial.comp` 自适应 Pairwise MIS 空间复用。
-   - `Trace Mega Geometry shadow rays`（`mega_shadow.rgen` + `mega_shadow.rahit` + `mega_shadow.rmiss`）：每像素发射第 2 条最终着色射线（太阳盘面按 `0.30°` 角半径做软影采样）；仅带 LOD 过渡掩码的簇触发 `mega_shadow.rahit`，并在 [cluster_hit.slang](../../shaders/geometry/cluster_hit.slang#L9-L12) 减去每帧 TAA 亚像素抖动稳定覆盖掩码。
+1. **接收面重建与远景防闪烁**：`restir_surface.comp` 与 `resolve.slang` 共用 [pbr_diffuse.slang](../../shaders/common/pbr_diffuse.slang) 的重心预滤波 `samplePbrPaletteBary`（消除粗 Cluster LOD 跨材质三角形的幽灵材质与亚像素跳变）以及 [surface.slang](../../shaders/materials/surface.slang) 的解析重心导数 Geometric Specular AA（`geometricSpecularAaRoughness`），同时重建 32 字节 `Surface`（薄双面树叶存为负值 `-(1 + sky)`）。
+2. **ReSTIR DI 2-ray + 主太阳确定性拆分**（[restir/graph.rs](../../src/render/lighting/restir/graph.rs) · [restir/math.rs](../../src/render/lighting/restir/math.rs)）：
+   - `primary_directional_sun` 自动选出主导平行光（太阳/月光）并从 Vose Alias Table 中剔除，令剩余 21 盏本地/天顶灯独占 100% 水库采样预算；`restir_reproject.comp`（含同实体紧深度曲率凹槽回退 `nd ≥ 0.60`）→ `restir_initial.comp`（每像素 6 候选）→ 第 1 条初始可见性射线丢弃遮挡样本 → `restir_temporal.comp` + 8×8 Boiling Filter → `restir_spatial.comp` 自适应 Pairwise MIS 空间复用。
+   - `Trace Mega Geometry shadow rays`（`mega_shadow.rgen` + `mega_shadow.rahit` + `mega_shadow.rmiss`）：每像素对局部光水库发射最终着色射线，并对拆分出的主太阳/月光独立以低差异 Cranley-Patterson R2 盘面序列确定性追踪 1 条软影射线（背光面 0 射线，按视图深度缩放 `rayBias = 0.012 + 0.0005 * depth` 避免远距粗 LOD 自交），总直接光严格无偏（`E[Sun] + E[ReSTIR(Lights \ {Sun})] == E[All Lights]`）。
 3. **独立 NRD ReLAX 时空降噪（Direct + Indirect）**（[denoise.rs](../../src/render/denoise.rs) · [relax.rs](../../src/render/denoise/relax.rs)）：
    - 先经 `restir_commit_reservoir.comp` 写回空间前 `R_temp` 水库历史，再对直接光（漫反射 + GGX 高光）与 GI-1.2 解析输出分别执行原生 5 阶段 NRD ReLAX（Pre-pass → Fast/Main 双历史时域与 Anti-Lag → History Fix → 5/4 步 À-trous → History Clamping & Ping-Pong Commit），产出稳定的 `Signal::Direct` 与 `Signal::IndirectDiffuse`（仍可通过 `restir denoise svgf/spatial/off` 切换对照）。
 4. **GI-1.2 多反弹漫反射全局光**（[diffuse_gi.rs](../../src/render/lighting/diffuse_gi.rs#L216-L330)）：
@@ -137,7 +137,7 @@ flowchart TD
 
 ### 阶段 6：场景阶段、TAA 与显示输出
 在材质着色前，`SkinnedVsmShadowAlgorithm::build_shadow_mask` 已完成角色太阳 VSM（`vsm_mark` → `vsm_skin_bounds` → `vsm_allocate/clear` → `vsm_skin_jobs` → `vsm_raster_skinned` → `skinned_vsm_mask.comp`，`npcs == 0` 时跳过）并写入 `ShadowMaskSlot`（高度范围 `[-3.0, 18.0] m`），仅在着色阶段调制直接太阳光而不压暗 GI/IBL/自发光。材质着色后按 [pipeline.rs](../../src/render/pipeline.rs#L368-L450) 执行：
-1. **圣城大气天空**（`AerialPerspectiveEffect`）：`vegetation_sky.comp`（`Preset::Citadel`，`haze: None` 无远景雾遮挡）为背景像素绘制圣城天空渐变与太阳光晕。
+1. **圣城 24 小时动态天空**（`AerialPerspectiveEffect`）：`vegetation_sky.comp`（由 `PlantSettings.sky_sun_dir` 驱动动态分支）为背景像素绘制昼夜/黎明/黄昏渐变天空、太阳盘与 Mie 霞光、对跖月盘与月晕、三维星空及与实时地平线色匹配的远景大气透视。
 2. **透明合成**：`transparency::composite`（当存在 `AlphaMode::Blend` 表面时执行 16×16 像素块排序合成；默认 Citadel 全为不透明表面，快速跳过）。
 3. **时域抗锯齿（TAA）**：[TaaPostAlgorithm](../../src/render/post/taa.rs) 运行 `taa.comp` 使用按 `ViewId` 隔离的 A/B Ping-Pong 双历史缓冲完成重投影、邻域夹紧与历史写回（零额外全屏拷贝 Pass）。
 4. **色调映射与叠加**：`tone_map.comp` 执行一次 ACES Filmic 曲线 + sRGB 编码输出 BGRA8；因默认关闭角色 `Outline::Image`，仅在控制台/UI 选中某实体时执行 `Selection outline`（`outline_image.comp`）。
@@ -157,4 +157,4 @@ flowchart TD
 
 **常用复现与运行时开关**：
 - 离线性能剖析：`cargo run --release --locked --example citadel_showcase -- OUTPUT --npcs 160 --profile-only`
-- 控制台切换阴影/光照/后处理：`vegetation shadows mega/adaptive/coarse`、`restir gi direct/single/multi/uncached`、`feature forest/water/actor/ibl/restir on/off`、`post off/taa/dlss/dlaa`。
+- 控制台切换阴影/光照/昼夜/后处理：`citadel time [0..24]`、`citadel day-cycle [on|off|speed SECONDS]`、`vegetation shadows mega/adaptive/coarse`、`restir gi direct/single/multi/uncached`、`restir denoise relax/svgf/spatial/off`、`feature forest/water/actor/ibl/restir on/off`、`post off/taa/dlss/dlaa`。

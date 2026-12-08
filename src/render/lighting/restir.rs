@@ -300,7 +300,7 @@ pub fn validate_device(world: &World, caps: crate::rhi::RayCapabilities) -> Resu
     Ok(())
 }
 
-type AliasTableCache = std::sync::Mutex<Option<((bool, u64, u32), Arc<[u8]>)>>;
+type AliasTableCache = std::sync::Mutex<Option<((bool, u64, u32, Option<u32>), Arc<[u8]>)>>;
 
 /// Core ReSTIR direct-illumination runtime with optional synthetic fallback light bank.
 pub struct Restir {
@@ -342,15 +342,17 @@ impl Restir {
         signature: u64,
         bytes: &[u8],
         active_count: u32,
+        exclude: Option<u32>,
     ) -> Arc<[u8]> {
-        let key = (authored, signature, active_count);
+        let key = (authored, signature, active_count, exclude);
         let mut cache = self.alias_cache.lock().unwrap();
         if let Some((cached_key, cached_bytes)) = cache.as_ref()
             && *cached_key == key
         {
             return cached_bytes.clone();
         }
-        let table = math::AliasTable::from_gpu_light_bytes(bytes, active_count).gpu_bytes();
+        let table = math::AliasTable::from_gpu_light_bytes_excluding(bytes, active_count, exclude)
+            .gpu_bytes();
         *cache = Some((key, table.clone()));
         table
     }

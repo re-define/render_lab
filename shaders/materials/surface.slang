@@ -44,7 +44,32 @@ inline float3 barycentric(float4 clip[3], float2 ndc) {
         y[j] = clip[j].y - ndc.y * clip[j].w;
     }
     float3 b = cross(x, y);
-    return b / dot(b, float3(1.0));
+    float denom = dot(b, float3(1.0));
+    return abs(denom) > 1e-20 ? (b / denom) : float3(1.0 / 3.0);
+}
+
+// Analytic Visibility-Buffer Geometric Specular Anti-Aliasing (Kaplanyan & Hill 2016 / Filament):
+// Computes exact screen-space normal variance from barycentric derivatives across a pixel footprint
+// to widen GGX & IBL roughness on distant sub-pixel curved/fluted geometry while leaving close-ups
+// and flat polygons untouched.
+inline float geometricSpecularAaRoughness(
+    float roughness,
+    float4 clip[3],
+    float3 norms[3],
+    float2 ndc,
+    float2 stepNdc,
+    float3 b
+) {
+    float3 n0 = interp3(norms, b);
+    float3 bx = barycentric(clip, ndc + float2(stepNdc.x, 0.0));
+    float3 by = barycentric(clip, ndc + float2(0.0, stepNdc.y));
+    float3 dndx = interp3(norms, bx) - n0;
+    float3 dndy = interp3(norms, by) - n0;
+    float sigma2 = min(dot(dndx, dndx) + dot(dndy, dndy), 4.0);
+    if (!isfinite(sigma2)) return max(roughness, 0.55);
+    float kernelRoughness2 = min(0.35 * sigma2, 0.32);
+    float alpha = clamp(roughness, 0.06, 1.0);
+    return sqrt(saturate(alpha * alpha + kernelRoughness2));
 }
 
 inline void surfaceTriangleWithPalette(

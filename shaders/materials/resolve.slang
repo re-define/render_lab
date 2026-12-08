@@ -98,14 +98,6 @@ void main(uint3 groupID : SV_GroupID, uint3 localID : SV_GroupThreadID) {
     float3 b = barycentric(clip, ndc);
     float2 surfaceUv = interp2(uv, b);
     float3 n = interp3(norms, b);
-    if (pbrPalette(obj.mr.xyz)) {
-        int dom = (b.x >= b.y && b.x >= b.z) ? 0 : (b.y >= b.z ? 1 : 2);
-        surfaceUv = uv[dom];
-        int t0 = int(round(uv[0].x));
-        int t1 = int(round(uv[1].x));
-        int t2 = int(round(uv[2].x));
-        if (t0 != t1 || t1 != t2) n = norms[dom];
-    }
     if (dot(n, n) < 1e-12) n = cross(pos[1] - pos[0], pos[2] - pos[0]);
     float3 N = normalize(n);
     float3 worldPos = interp3(pos, b);
@@ -137,8 +129,18 @@ void main(uint3 groupID : SV_GroupID, uint3 localID : SV_GroupThreadID) {
     float2 physicalUv = surfaceUv;
     float2 secondaryUv;
     float3 emission = surfaceResponse(item, vis.y, pos, uv, b, N, physicalUv, secondaryUv);
-    obj.params.xy = pbrFactors(obj.params.xy, obj.mr.xyz, physicalUv);
-    float3 albedo = obj.color.rgb * (pbrPalette(obj.mr.xyz) ? pbrPaletteColor(obj.mr.xyz, surfaceUv) : linearBase);
+    float3 albedo;
+    if (pbrPalette(obj.mr.xyz)) {
+        float3 paletteColor;
+        float2 paletteMr;
+        samplePbrPaletteBary(obj.mr.xyz, obj.params.xy, uv, b, paletteColor, paletteMr);
+        albedo = obj.color.rgb * paletteColor;
+        obj.params.xy = paletteMr;
+    } else {
+        obj.params.xy = pbrFactors(obj.params.xy, obj.mr.xyz, physicalUv);
+        albedo = obj.color.rgb * linearBase;
+    }
+    obj.params.y = geometricSpecularAaRoughness(obj.params.y, clip, norms, ndc, stepNdc, b);
 #ifdef PIXEL_POSITION_MATERIAL
     float3 light = shadePosition(pixel, albedo, worldPos, N, V, surfaceUv, obj);
 #elif defined(SURFACE_MATERIAL)

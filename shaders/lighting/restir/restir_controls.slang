@@ -7,7 +7,7 @@ struct RestirConfigData {
     float4 controls;         // exposure, denoiser, light normalization, indirect estimator
     float4 canopySky;        // summed diffuse sky irradiance of active scene lights, linear RGB
     float4x4 viewProjection; // current camera view-projection for short-range screen-space ray march
-    int4 worldVoxelOrigin;   // wrapped (region_origin * 200) for rebase-invariant 0.16m GI-1.2 world cells
+    int4 worldVoxelOrigin;   // .xyz: wrapped (region_origin * 200) for GI-1.2 cells; .w: split primary sun index (-1 = disabled)
     float4 rebaseShift;      // floating-origin offset added to prior-frame world anchors on rebase frames
     float4 cameraEye;        // current camera world position for view-dependent GGX ReSTIR DI
 };
@@ -16,6 +16,10 @@ struct RestirConfigData {
 
 #define restirCfg (restirConfigBuf[0])
 #define screenSize (restirConfigBuf[0].viewport.xy)
+
+inline int restirPrimarySunIndex() {
+    return restirCfg.worldVoxelOrigin.w;
+}
 
 inline uint indexAt(uint2 xy) {
     return xy.y * screenSize.x + xy.x;

@@ -81,6 +81,10 @@ pub struct PlantSettings {
     pub preset: AtmospherePreset,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub haze: Option<DistanceHaze>,
+    /// Optional explicit true 3D sun direction (pointing toward the sun, may have `y < 0` at night)
+    /// driving continuous 24-hour day/twilight/night sky, moon, stars, and dynamic horizon haze.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sky_sun_dir: Option<[f32; 3]>,
 }
 
 impl Default for PlantSettings {
@@ -98,6 +102,7 @@ impl Default for PlantSettings {
             rebuild_clusters: false,
             preset: AtmospherePreset::Meadow,
             haze: None,
+            sky_sun_dir: None,
         }
     }
 }
@@ -173,39 +178,48 @@ pub(crate) fn render_atmosphere(
         haze: [f32; 4],
     }
     let [width, height] = snapshot.extent;
-    let sun = snapshot
-        .scene
-        .lights()
-        .iter()
-        .filter(|light| light.kind == LightKind::Directional)
-        .map(|light| {
-            (
-                -light.direction,
-                light.radiance.iter().sum::<f32>() * (1. - light.sky_fraction),
-            )
-        })
-        .max_by(|a, b| a.1.total_cmp(&b.1));
-    let (sun_direction, strength) = sun.unwrap_or((
-        -DEFAULT_SUN_DIRECTION.normalize(),
-        if snapshot.scene.lights.present {
-            0.
-        } else {
-            3.
-        },
-    ));
+    let dynamic_sky = settings.sky_sun_dir.is_some();
+    let (sun_direction, strength) = if let Some(explicit) = settings.sky_sun_dir {
+        let dir = Vec3::from_array(explicit).normalize_or_zero();
+        let elev = ((dir.y + 0.08) / 0.36).clamp(0.0, 1.0);
+        (dir, elev * elev * (3.0 - 2.0 * elev))
+    } else {
+        let sun = snapshot
+            .scene
+            .lights()
+            .iter()
+            .filter(|light| light.kind == LightKind::Directional)
+            .map(|light| {
+                (
+                    -light.direction,
+                    light.radiance.iter().sum::<f32>() * (1. - light.sky_fraction),
+                )
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1));
+        let (dir, s) = sun.unwrap_or((
+            -DEFAULT_SUN_DIRECTION.normalize(),
+            if snapshot.scene.lights.present {
+                0.
+            } else {
+                3.
+            },
+        ));
+        (dir, (s / 3.).min(1.))
+    };
     let deferred_lighting = snapshot.scene.setting("lab.restir").is_some()
         || snapshot.scene.setting("engine.lighting.direct").is_some()
         || snapshot.scene.setting("engine.lighting.gi").is_some();
     let view = Atmosphere {
         inverse_vp: snapshot.view_projection().inverse().to_cols_array(),
         eye: snapshot.camera.eye().extend(0.).into(),
-        sun: sun_direction.extend((strength / 3.).min(1.)).into(),
+        sun: sun_direction.extend(strength).into(),
         params: [
             width,
             height,
             u32::from(debug)
                 | (u32::from(inputs.has_backdrop) << 1)
-                | (u32::from(deferred_lighting) << 2),
+                | (u32::from(deferred_lighting) << 2)
+                | (u32::from(dynamic_sky) << 3),
             match settings.preset {
                 AtmospherePreset::River => 1,
                 AtmospherePreset::Citadel => 2,

@@ -172,6 +172,12 @@ pub(super) fn receivers(
             rigid_bvh: packed(rigid.occlusion),
         },
     )?;
+    // Split the dominant authored directional sun out of ReSTIR DI into dedicated deterministic
+    // 1-ray soft-shadow evaluation so local lights receive 100% of ReSTIR's reservoir budget.
+    let primary_sun = (authored && matches!(cfg.sampling, Sampling::Ris | Sampling::Restir))
+        .then(|| math::primary_directional_sun(s.scene.lights.bytes(), amount))
+        .flatten();
+    let primary_sun_i32 = primary_sun.map_or(-1i32, |idx| idx as i32);
     let config = Uniform {
         reprojection: [jitter[0], jitter[1], 1.2, 0.],
         options: [
@@ -205,7 +211,7 @@ pub(super) fn receivers(
             (s.region_origin[0].rem_euclid(1 << 20) as i32) * 200,
             0,
             (s.region_origin[1].rem_euclid(1 << 20) as i32) * 200,
-            0,
+            primary_sun_i32,
         ],
         rebase_shift: technique.region_rebase_shift(s.view_id, s.region_origin),
         camera_eye: s.camera.eye().extend(1.0).to_array(),
@@ -217,6 +223,7 @@ pub(super) fn receivers(
             s.scene.lights.signature,
             s.scene.lights.bytes(),
             amount,
+            primary_sun,
         );
         (s.scene.lights.bind(g), bytes)
     } else {
@@ -225,6 +232,7 @@ pub(super) fn receivers(
             technique.generation,
             technique.lights.bytes(),
             amount,
+            None,
         );
         (technique.lights.bind(g), bytes)
     };
@@ -267,6 +275,7 @@ pub(super) fn receivers(
         backend,
         authored,
         amount,
+        primary_sun,
         s.scene
             .setting(VEGETATION_SETTING)
             .and_then(|v| v.get("coarse_shadows"))

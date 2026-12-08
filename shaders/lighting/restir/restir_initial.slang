@@ -42,6 +42,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
             if (!rtxdiSampleAliasTable(aliasTable, lightCount, u1, u2, lightIdx, sourcePdf)) {
                 continue;
             }
+            if (int(lightIdx) == restirPrimarySunIndex()) {
+                continue;
+            }
             float2 sampleUv = rtxdiRand2(seed);
             RtxdiLightEval eval = rtxdiEvaluateSample(surface, mat, lightIdx, sampleUv, camEye, 0.012);
             float risWeight = (eval.valid && sourcePdf > 0.0) ? (eval.targetPdf / sourcePdf) : 0.0;

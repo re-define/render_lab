@@ -39,7 +39,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
     float2 uv[3];
     uint mask;
     surfaceTriangle(item, vis.y, clip, positions, normals, uv, mask);
-    float2 ndc = (float2(xy) + 0.5) * 2.0 / float2(cam.screen) - 1.0;
+    float2 stepNdc = 2.0 / float2(cam.screen);
+    float2 ndc = (float2(xy) + 0.5) * stepNdc - 1.0;
     float3 b = barycentric(clip, ndc);
     float3 p = interp3(positions, b);
     float3 n = interp3(normals, b);
@@ -55,13 +56,23 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
 
     // Unpack compact PBR material parameters once into SurfaceMaterial Thin-GBuffer
     // so ReSTIR DI evaluates full dual-lobe Diffuse + GGX Specular target PDFs without re-decoding.
-    uint2 tex = min(uint2(frac(interpUv) * float2(obj.tex.yz)), max(obj.tex.yz, uint2(1u, 1u)) - 1u);
-    float3 texRgb = float3(1.0);
-    if (obj.tex.y > 0u && obj.tex.z > 0u) {
-        texRgb = surfaceLinear(unpackUnorm4x8(texels[obj.tex.x + tex.y * obj.tex.y + tex.x]).rgb);
+    // Match `resolve.slang` identically for SurfacePalette prefiltering and Geometric Specular AA.
+    float3 albedo;
+    float2 mr;
+    if (pbrPalette(obj.mr.xyz)) {
+        float3 paletteColor;
+        samplePbrPaletteBary(obj.mr.xyz, obj.params.xy, uv, b, paletteColor, mr);
+        albedo = obj.color.rgb * paletteColor;
+    } else {
+        uint2 tex = min(uint2(frac(interpUv) * float2(obj.tex.yz)), max(obj.tex.yz, uint2(1u, 1u)) - 1u);
+        float3 texRgb = float3(1.0);
+        if (obj.tex.y > 0u && obj.tex.z > 0u) {
+            texRgb = surfaceLinear(unpackUnorm4x8(texels[obj.tex.x + tex.y * obj.tex.y + tex.x]).rgb);
+        }
+        albedo = obj.color.rgb * texRgb;
+        mr = pbrFactors(obj.params.xy, obj.mr.xyz, mrUv);
     }
-    float3 albedo = obj.color.rgb * (pbrPalette(obj.mr.xyz) ? pbrPaletteColor(obj.mr.xyz, mrUv) : texRgb);
-    float2 mr = pbrFactors(obj.params.xy, obj.mr.xyz, mrUv);
+    mr.y = geometricSpecularAaRoughness(mr.y, clip, normals, ndc, stepNdc, b);
     float transmission = (obj.routing.x == 0u) ? obj.params.w : 0.0;
 
     surfaces[pixel] = makeReceiver(point, n, vis.x, leaf, receiverSky(n, leaf, interpUv.x));

@@ -1,5 +1,5 @@
 //! Scene-specific diagnostics registered by the experiment package.
-use super::{cartoon, composition, effects, motion, vegetation};
+use super::{cartoon, citadel, composition, effects, motion, vegetation};
 use crate::{
     console::{CommandExtension, CommandOutcome},
     engine::Engine,
@@ -27,6 +27,7 @@ const HELP: &[&str] = &[
     "toon outline/width/light/threshold/sdf/view",
     "effect restart/time SECONDS",
     "feature forest/water/actor/ibl/restir on/off",
+    "citadel time [0..24] · citadel day-cycle [on|off|speed SECONDS]",
 ];
 
 const COMMANDS: &[Command] = &[
@@ -65,6 +66,10 @@ const COMMANDS: &[Command] = &[
     Command {
         usage: HELP[8],
         handler: Handler::Query(composition::command),
+    },
+    Command {
+        usage: HELP[9],
+        handler: Handler::Query(citadel::day_night::command),
     },
 ];
 

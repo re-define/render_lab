@@ -11,7 +11,7 @@
 | [engine.json](../config/engine.json) | 自动选择 worker 数的上下限、RHI 等待帧与空闲流送轮询时间（毫秒）。显式的 `RENDER_LAB_WORKERS` 可覆盖自动选择。 |
 | [rhi.json](../config/rhi.json) | 持久缓冲和最优布局图像使用独立 TLSF 池，标准块 `persistent_heap_mib` 默认 128 MiB，小资源可以使用较小的块。跨帧槽缓冲堆每块默认 128 MiB，图像堆每块默认 16 MiB，由 `transient_heap_mib` 和 `transient_image_heap_mib` 指定。空块保留 `standby_submissions` 次提交，默认 120；达到内存压力水位时提前回收。 |
 | [silver-motion.json](../config/silver-motion.json) | Silver 角色实验的运动参数。 |
-| [citadel.json](../config/citadel.json) | 新建 Citadel 的人口、巡游时长、层开关、灯光、GI、植被、VSM 基础尺度、区域视距与簇页预算。`--npcs` 可单次覆盖人口。 |
+| [citadel.json](../config/citadel.json) | 新建 Citadel 的人口、巡游时长、24 小时昼夜循环（`day_cycle.{enabled,start_hour,cycle_seconds}`）、层开关、灯光、GI、植被、VSM 基础尺度、区域视距与簇页预算。`--npcs` 可单次覆盖人口，运行期支持 `citadel time` / `citadel day-cycle` 控制台命令。 |
 | [outline.json](../config/outline.json) | 普通物体描边与视图选择的宽度、相对深度阈值及几何偏置。角色场景还可提供自己的风格设置。 |
 | [streaming.json](../config/streaming.json) | `regions` 管理视距、接触预取、区域任务并发和 CPU 暂存额度。`rows_per_tick` 和 `row_budget_ms` 限制单次驻留更新的实体切换工作。`shared` 与场景页设置共同限制 GPU 页读取、复制、阴影更新和常驻量。`texture_pages` 单独限制照片瓦片的请求、上传、在途和物理页数，每页 64 KiB。 |
 | [mistwood.json](../config/mistwood.json) | 雾溪森林的世界范围、密度、人口、视觉与预取距离。`visual_sector_size_m` 选择 256 或 512 米的视觉加载包。默认 `native_canopy_only` 让全视距树冠使用原型簇和体素；区域代理对照模式使用交接带宽 `handoff_m`。`foliage_error_px` 控制叶冠像素误差，`leaf_transmission` 控制叶片漫透射（0–1）。可用 `scan_tree_model` 指向已处理的三部件树木 GLB。另可设置风和巡游时长。 |

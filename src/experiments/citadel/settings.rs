@@ -52,6 +52,8 @@ pub(crate) struct Settings {
     pub ibl: ibl::Settings,
     pub restir: restir::Settings,
     pub lighting: Lights,
+    #[serde(default)]
+    pub day_cycle: super::day_night::DayCycleConfig,
 }
 
 /// Stored alongside the NPC and inventory metadata so imported scenes reproduce the authored camera and shadow scale.
@@ -150,6 +152,7 @@ impl Settings {
         PlantSettings::decode(&serde_json::to_value(self.vegetation)?)?;
         ibl::decode(&serde_json::to_value(&self.ibl)?)?;
         self.restir.validate()?;
+        self.day_cycle.validate()?;
         let lights = self.lighting;
         for (light, direction) in [
             (lights.sun, -lights.sun_toward_sky),

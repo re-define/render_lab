@@ -17,7 +17,8 @@ inline void evaluateInitialVisibility(uint2 xy) {
         if (light < lightCount) {
             SurfaceMaterial mat = surfaceMaterials[i];
             float3 camEye = restirCfg.cameraEye.xyz;
-            RtxdiLightEval ev = rtxdiEvaluateSample(s, mat, light, rtxdiSampleUv(r), camEye, 0.012);
+            float rayBias = 0.012 + 0.0005 * max(s.point.w, 0.0);
+            RtxdiLightEval ev = rtxdiEvaluateSample(s, mat, light, rtxdiSampleUv(r), camEye, rayBias);
             if (ev.valid) {
                 keep = ev.rayDist < 0.003 || !rayOccluded(ev.rayOrigin, ev.rayDir, ev.rayDist);
             }
@@ -54,12 +55,13 @@ inline void evaluateShadow(uint2 xy) {
     if (s.id != 0u && lightCount != 0u) {
         SurfaceMaterial mat = surfaceMaterials[i];
         float3 camEye = restirCfg.cameraEye.xyz;
+        float rayBias = 0.012 + 0.0005 * max(s.point.w, 0.0);
 
         if (restirCfg.options.x == 0u) {
             // Unbiased 1-spp uniform baseline (for variance / convergence benchmarking).
             uint light = min(uint(rtxdiRand(seed) * float(lightCount)), lightCount - 1u);
             float2 uv = rtxdiRand2(seed);
-            RtxdiLightEval ev = rtxdiEvaluateSample(s, mat, light, uv, camEye, 0.012);
+            RtxdiLightEval ev = rtxdiEvaluateSample(s, mat, light, uv, camEye, rayBias);
             if (ev.valid) {
                 bool vis = ev.rayDist < 0.003 || !rayOccluded(ev.rayOrigin, ev.rayDir, ev.rayDist);
                 if (vis) {
@@ -84,7 +86,7 @@ inline void evaluateShadow(uint2 xy) {
                         frac(offU + (float(sub) + 0.5) / float(areaSubsamples)),
                         frac(offV + float(sub) * 0.61803399)
                     );
-                    RtxdiLightEval ev = rtxdiEvaluateSample(s, mat, light, uv, camEye, 0.012);
+                    RtxdiLightEval ev = rtxdiEvaluateSample(s, mat, light, uv, camEye, rayBias);
                     if (ev.valid && (ev.rayDist < 0.003 || !rayOccluded(ev.rayOrigin, ev.rayDir, ev.rayDist))) {
                         diffuse += ev.diffuse * weight;
                         specular += ev.specular * weight;
@@ -92,12 +94,17 @@ inline void evaluateShadow(uint2 xy) {
                 }
             }
         } else {
-            // RIS (mode 1) or NVIDIA RTXDI ReSTIR DI (mode 2): trace 1 ray to exact reservoir (light, uv).
+            // RIS (mode 1) or NVIDIA RTXDI ReSTIR DI (mode 2):
+            //   1. Trace 1 ray to the spatially resampled local/secondary reservoir (light, uv).
+            //   2. When a dominant directional sun is split out (`restirPrimarySunIndex() >= 0`),
+            //      evaluate it deterministically with 1 low-discrepancy R2 solar-disk ray (0 rays on
+            //      sun-backfacing pixels) so sun-vs-local-light competition never adds variance.
+            int sunIdx = restirPrimarySunIndex();
             DiReservoir r = selected[i];
             if (rtxdiIsValid(r)) {
                 uint light = rtxdiLightIndex(r);
-                if (light < lightCount) {
-                    RtxdiLightEval ev = rtxdiEvaluateSample(s, mat, light, rtxdiSampleUv(r), camEye, 0.012);
+                if (light < lightCount && int(light) != sunIdx) {
+                    RtxdiLightEval ev = rtxdiEvaluateSample(s, mat, light, rtxdiSampleUv(r), camEye, rayBias);
                     if (ev.valid) {
                         bool vis = ev.rayDist < 0.003 || !rayOccluded(ev.rayOrigin, ev.rayDir, ev.rayDist);
                         if (vis) {
@@ -110,6 +117,21 @@ inline void evaluateShadow(uint2 xy) {
                             occludedCanonical = (r.flags & RTXDI_RESERVOIR_FROM_CANONICAL) != 0u;
                         }
                     }
+                }
+            }
+            if (sunIdx >= 0 && uint(sunIdx) < lightCount) {
+                // Cranley-Patterson scrambled R2 quasi-random sequence across frames for fast
+                // solar-disk penumbra convergence in NRD ReLAX / TAA with zero light-selection variance.
+                uint sunSeed = rtxdiHash(i ^ 0x9e3779b9u);
+                float fFrame = float(restirHistoryFrame().x & 1023u);
+                float2 sunUv = frac(
+                    float2(rtxdiRand(sunSeed), rtxdiRand(sunSeed))
+                    + fFrame * float2(0.7548776662, 0.5698402910)
+                );
+                RtxdiLightEval sunEv = rtxdiEvaluateSample(s, mat, uint(sunIdx), sunUv, camEye, rayBias);
+                if (sunEv.valid && (sunEv.rayDist < 0.003 || !rayOccluded(sunEv.rayOrigin, sunEv.rayDir, sunEv.rayDist))) {
+                    diffuse += sunEv.diffuse;
+                    specular += sunEv.specular;
                 }
             }
         }

@@ -105,7 +105,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
         float neighborAtCanon = 0.0;
         if (rtxdiIsValid(nRes)) {
             uint nLight = rtxdiLightIndex(nRes);
-            if (nLight < lightCount) {
+            if (nLight < lightCount && int(nLight) != restirPrimarySunIndex()) {
                 RtxdiLightEval evalN = rtxdiEvaluateSample(
                     surface, matC, nLight, rtxdiSampleUv(nRes), camEye, 0.012
                 );

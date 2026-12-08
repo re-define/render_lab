@@ -8,6 +8,7 @@
 //! - 6 simultaneous shading models lit by ReSTIR DI + SVGF + GI-1.2 radiance hash cache + Studio HDR IBL + GPU Skinned VSM
 pub mod assets;
 mod crowd;
+pub mod day_night;
 mod groves;
 mod materials;
 mod monuments;
@@ -60,6 +61,10 @@ pub(super) const MODULE: Registration = Registration {
             a.visibility
                 .install_skinned_vsm(shadows, view.receiver_height_m)?;
         }
+        a.schedule.add_frame_system(
+            "citadel_day_night",
+            std::sync::Arc::new(day_night::DayNightSystem),
+        )?;
         a.camera = Some(camera(0.0));
         a.custom_camera = true;
         a.camera_route = Some(CameraRoute {
@@ -101,6 +106,11 @@ fn build(npcs: usize, cfg: Settings) -> Result<World> {
     });
 
     let view = cfg.view();
+    let mut vegetation = cfg.vegetation;
+    if vegetation.sky_sun_dir.is_none() {
+        vegetation.sky_sun_dir = Some(cfg.lighting.sun_toward_sky.normalize().to_array());
+    }
+    let day_state = day_night::DayCycleState::from_settings(&cfg);
     w.spawn(Entity {
         name: "Citadel composition & atmosphere".into(),
         components: [
@@ -110,11 +120,12 @@ fn build(npcs: usize, cfg: Settings) -> Result<World> {
             ),
             (
                 vegetation::SETTING.into(),
-                serde_json::to_value(cfg.vegetation)?,
+                serde_json::to_value(vegetation)?,
             ),
             (clusters::SETTING.into(), cfg.cluster_pixel_error.into()),
             (post::POST_MODE.into(), "taa".into()),
             (ibl::SETTING.into(), serde_json::to_value(&cfg.ibl)?),
+            (day_night::SETTING.into(), serde_json::to_value(day_state)?),
             (
                 crate::render::lighting::shadows::SKINNED_VSM.into(),
                 serde_json::to_value(view.skinned_vsm())?,

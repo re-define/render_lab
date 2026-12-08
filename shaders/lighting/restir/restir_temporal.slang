@@ -49,7 +49,7 @@ void main(
                     float targetPrevAtCurr = 0.0;
                     if (rtxdiIsValid(prev)) {
                         uint prevLight = rtxdiLightIndex(prev);
-                        if (prevLight < lightCount) {
+                        if (prevLight < lightCount && int(prevLight) != restirPrimarySunIndex()) {
                             RtxdiLightEval prevEval = rtxdiEvaluateSample(
                                 surface, mat, prevLight, rtxdiSampleUv(prev), camEye, 0.012
                             );

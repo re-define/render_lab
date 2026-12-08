@@ -20,9 +20,12 @@ inline uint historyPixel(uint2 xy, Surface surface, MotionSample sampleValue) {
     float2 old = float2(xy) + sampleValue.offset + restirCfg.reprojection.xy;
     if (any(old < float2(-0.5)) || any(old >= float2(screenSize) - 0.5)) return 0xffffffffu;
     int2 base = int2(floor(old));
-    float best = 2.5;
-    uint result = 0xffffffffu;
+    float bestStrict = 2.5;
+    uint strictResult = 0xffffffffu;
+    float bestCurved = 2.5;
+    uint curvedResult = 0xffffffffu;
     bool leaf = surface.sky < 0.0;
+    float3 curN = surfaceNormal(surface);
     float minNormalDot = leaf ? 0.50 : 0.93;
     float depthTol = max(2e-6, (leaf ? 0.08 : 0.03) * sampleValue.previousDepth);
     for (int y = 0; y < 2; ++y) {
@@ -31,16 +34,26 @@ inline uint historyPixel(uint2 xy, Surface surface, MotionSample sampleValue) {
             if (!inScreen(p)) continue;
             float2 delta = float2(p) - old;
             float distance2 = dot(delta, delta);
-            if (distance2 >= best) continue;
+            if (distance2 >= bestStrict && distance2 >= bestCurved) continue;
             uint i = indexAt(uint2(p));
             PreviousHistory prev = loadPrevious(i);
-            if (prev.tag != sampleValue.previousTag || dot(prev.normal, surfaceNormal(surface)) < minNormalDot) continue;
+            if (prev.tag != sampleValue.previousTag) continue;
             if (abs(prev.depth - sampleValue.previousDepth) > depthTol) continue;
-            best = distance2;
-            result = i;
+            float nd = dot(prev.normal, curN);
+            if (nd >= minNormalDot) {
+                if (distance2 < bestStrict) {
+                    bestStrict = distance2;
+                    strictResult = i;
+                }
+            } else if (!leaf && nd >= 0.60 && distance2 < bestCurved) {
+                // Curved / fluted hard-surface fallback (same entity + tight depth, excludes 90 deg corners):
+                // preserves unbiased Pairwise-MIS temporal reservoir reuse across sub-pixel jittered flutes.
+                bestCurved = distance2;
+                curvedResult = i;
+            }
         }
     }
-    return result;
+    return strictResult != 0xffffffffu ? strictResult : curvedResult;
 }
 
 [shader("compute")]

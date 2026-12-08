@@ -174,7 +174,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
                             sRough += prev.roughness * bw;
 #endif
                             wStrict += bw;
-                        } else if (leaf && dErr <= max(4e-6, 0.14 * ms.previousDepth) && nd >= 0.35) {
+                        } else if (
+                            (leaf && dErr <= max(4e-6, 0.14 * ms.previousDepth) && nd >= 0.35)
+                            || (!leaf && prev.tag == ms.previousTag && dErr <= strictDepthTol && nd >= 0.55)
+                        ) {
                             fDiffMain += prev.diffMain * bw;
                             fDiffFast += prev.diffFast * bw;
                             fDiffAge += prev.diffAge * bw;
