@@ -1,4 +1,4 @@
-use crate::rdg::PassPhase;
+use crate::rdg::{ImageDesc, ImageFormat, ImageViewDimension, PassPhase, Storage};
 use crate::render::FrameGraph;
 use crate::render::lighting::{
     AddLight, COMPOSITION_SETTING, Contribution, Signal, enabled_in_world, layer_enabled,
@@ -9,15 +9,20 @@ mod bake;
 use crate::{
     rdg::{Access, Dispatch, Op, Resource, Shader},
     render::{Camera, Snapshot},
-    scene::World,
+    scene::{LightKind, World},
 };
 use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, OnceLock};
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{Arc, Mutex, OnceLock},
+};
 
 pub const SETTING: &str = "lab.ibl";
+pub const CONTROLS_BYTES: usize = std::mem::size_of::<Uniform>();
 pub const CAMERA: Camera = Camera {
     target: Vec3::ZERO,
     distance: 8.1,
@@ -26,7 +31,7 @@ pub const CAMERA: Camera = Camera {
     near_floor: 0.,
 };
 
-#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u32)]
 #[serde(rename_all = "lowercase")]
 pub enum View {
@@ -36,12 +41,45 @@ pub enum View {
     Specular,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    /// Embedded studio HDR equirectangular image baked to a hardware Cubemap + L2 SH.
+    #[default]
+    Studio,
+    /// Physically-inspired Rayleigh + Mie + Ground-Bounce atmospheric sky Cubemap + L2 SH.
+    Sky,
+}
+
+fn default_turbidity() -> f32 {
+    2.5
+}
+
+fn default_ground_albedo() -> [f32; 3] {
+    [0.18, 0.17, 0.15]
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Settings {
     pub exposure: f32,
     pub yaw: f32,
     pub sky: bool,
     pub view: View,
+    #[serde(default)]
+    pub source: Source,
+    /// Optional external `.hdr` equirectangular asset path (overrides `source` when present).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdr_path: Option<String>,
+    /// Optional explicit direction *toward* the sun for `Source::Sky` (auto-inherited from
+    /// the scene's primary directional light when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sun_direction: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sun_color: Option<[f32; 3]>,
+    #[serde(default = "default_turbidity")]
+    pub turbidity: f32,
+    #[serde(default = "default_ground_albedo")]
+    pub ground_albedo: [f32; 3],
 }
 
 impl Default for Settings {
@@ -51,6 +89,12 @@ impl Default for Settings {
             yaw: 0.,
             sky: false,
             view: View::Combined,
+            source: Source::Studio,
+            hdr_path: None,
+            sun_direction: None,
+            sun_color: None,
+            turbidity: default_turbidity(),
+            ground_albedo: default_ground_albedo(),
         }
     }
 }
@@ -65,8 +109,10 @@ pub fn read(world: &World) -> Result<(crate::scene::Id, Settings)> {
 pub fn decode(raw: &serde_json::Value) -> Result<Settings> {
     let settings = Settings::deserialize(raw)?;
     ensure!(
-        (-8. ..=8.).contains(&settings.exposure) && settings.yaw.is_finite(),
-        "invalid IBL exposure or rotation"
+        (-8. ..=8.).contains(&settings.exposure)
+            && settings.yaw.is_finite()
+            && (1.0..=10.0).contains(&settings.turbidity),
+        "invalid IBL exposure, rotation, or turbidity"
     );
     Ok(settings)
 }
@@ -76,43 +122,177 @@ pub fn decode(raw: &serde_json::Value) -> Result<Settings> {
 struct Uniform {
     inverse_vp: [f32; 16],
     eye: [f32; 4],
-    controls: [f32; 4],
+    controls: [f32; 4], // exposure, yaw, display channel, maxMip
     screen: [u32; 4],
+    sh: [[f32; 4]; 9], // cosine-convolved L2 spherical harmonics / PI
 }
 
-pub(super) struct Ibl(Arc<[u8]>);
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum BakeKey {
+    HdrFile(String),
+    Sky {
+        sun_dir: [i32; 3],
+        sun_color: [i32; 3],
+        turbidity: i32,
+        ground: [i32; 3],
+    },
+}
+
+fn quantize3(v: Vec3) -> [i32; 3] {
+    [
+        (v.x * 1000.0).round() as i32,
+        (v.y * 1000.0).round() as i32,
+        (v.z * 1000.0).round() as i32,
+    ]
+}
+
+/// Allocate a neutral 1x1x6 black hardware cubemap + zeroed controls for scenes without active IBL.
+pub(in crate::render) fn disabled_environment_resources(
+    g: &mut FrameGraph,
+) -> (Resource, Resource) {
+    let staging = g.input("Disabled environment cube staging", vec![0u8; 6 * 8]);
+    let cube = g.resource(
+        "Disabled environment cubemap",
+        Storage::Image(
+            ImageDesc::new([1, 1], ImageFormat::Rgba16Float)
+                .with_dimension(ImageViewDimension::Cube),
+        ),
+    );
+    g.pass_in(
+        PassPhase::Lighting,
+        "Upload disabled environment cubemap",
+        Op::WritePixels {
+            buffer: staging,
+            image: cube,
+        },
+    );
+    let controls = g.input("Disabled environment controls", vec![0u8; CONTROLS_BYTES]);
+    (cube, controls)
+}
+
+pub(super) struct Ibl {
+    studio: Arc<bake::BakedCube>,
+    cache: Mutex<HashMap<BakeKey, Arc<bake::BakedCube>>>,
+}
+
 impl Ibl {
     pub(super) fn new(tasks: &rayon::ThreadPool) -> Result<Self> {
-        Ok(Self(crate::assets::cooked_bytes(
-            "ibl-studio",
-            1,
-            bake::HDR,
-            || tasks.install(bake::tables),
-        )?))
+        let packed = crate::assets::cooked_bytes("ibl-studio-cube", 2, bake::HDR, || {
+            tasks.install(bake::bake_studio)
+        })?;
+        let studio = Arc::new(bake::BakedCube::from_packed(&packed)?);
+        Ok(Self {
+            studio,
+            cache: Mutex::default(),
+        })
+    }
+
+    fn resolve_cube(&self, s: &Snapshot, cfg: &Settings) -> Result<Arc<bake::BakedCube>> {
+        if let Some(path) = cfg.hdr_path.as_deref().filter(|p| !p.is_empty()) {
+            let key = BakeKey::HdrFile(path.to_owned());
+            if let Some(hit) = self.cache.lock().unwrap().get(&key).cloned() {
+                return Ok(hit);
+            }
+            let packed = bake::bake_hdr_file(Path::new(path))?;
+            let baked = Arc::new(bake::BakedCube::from_packed(&packed)?);
+            self.cache.lock().unwrap().insert(key, baked.clone());
+            return Ok(baked);
+        }
+        match cfg.source {
+            Source::Studio => Ok(self.studio.clone()),
+            Source::Sky => {
+                let primary_sun = s
+                    .scene
+                    .lights()
+                    .iter()
+                    .filter(|l| l.kind == LightKind::Directional && l.sky_fraction < 0.5)
+                    .max_by(|a, b| {
+                        a.radiance
+                            .iter()
+                            .sum::<f32>()
+                            .total_cmp(&b.radiance.iter().sum::<f32>())
+                    });
+                let sun_dir = cfg
+                    .sun_direction
+                    .map(Vec3::from)
+                    .or_else(|| primary_sun.map(|l| -l.direction))
+                    .unwrap_or_else(|| Vec3::new(-0.42, 0.55, 0.72))
+                    .normalize_or_zero();
+                let sun_color = cfg
+                    .sun_color
+                    .map(Vec3::from)
+                    .or_else(|| {
+                        primary_sun.map(|l| {
+                            let c = Vec3::from(l.radiance);
+                            let peak = c.max_element().max(1e-3);
+                            (c / peak).max(Vec3::splat(0.1))
+                        })
+                    })
+                    .unwrap_or_else(|| Vec3::new(1.0, 0.92, 0.80));
+                let ground = Vec3::from(cfg.ground_albedo);
+                let key = BakeKey::Sky {
+                    sun_dir: quantize3(sun_dir),
+                    sun_color: quantize3(sun_color),
+                    turbidity: (cfg.turbidity * 100.0).round() as i32,
+                    ground: quantize3(ground),
+                };
+                if let Some(hit) = self.cache.lock().unwrap().get(&key).cloned() {
+                    return Ok(hit);
+                }
+                let packed = bake::bake_procedural_sky(sun_dir, sun_color, cfg.turbidity, ground);
+                let baked = Arc::new(bake::BakedCube::from_packed(&packed)?);
+                let mut cache = self.cache.lock().unwrap();
+                if cache.len() > 8 {
+                    cache.clear();
+                }
+                cache.insert(key, baked.clone());
+                Ok(baked)
+            }
+        }
     }
 
     pub(super) fn resources(
         &self,
         g: &mut FrameGraph,
         s: &Snapshot,
-        cfg: Settings,
-    ) -> (Resource, Resource) {
-        let tables = g.resident_input(
-            "HDR environment, diffuse irradiance, GGX prefilter and BRDF LUT",
-            self.0.clone(),
+        cfg: &Settings,
+    ) -> Result<(Resource, Resource)> {
+        let baked = self.resolve_cube(s, cfg)?;
+        let staging = g.resident_input("HDR environment cubemap mip chain", baked.texels.clone());
+        let cube = g.resource(
+            "HDR environment cubemap",
+            Storage::Image(
+                ImageDesc::new([bake::CUBE_SIZE, bake::CUBE_SIZE], ImageFormat::Rgba16Float)
+                    .with_dimension(ImageViewDimension::Cube)
+                    .with_mip_levels(bake::CUBE_MIPS),
+            ),
+        );
+        g.pass_in(
+            PassPhase::Lighting,
+            "Upload HDR environment cubemap",
+            Op::WritePixels {
+                buffer: staging,
+                image: cube,
+            },
         );
         let [w, h] = s.extent;
         let uniform = Uniform {
             inverse_vp: s.view_projection().inverse().to_cols_array(),
             eye: s.camera.eye().extend(1.).to_array(),
-            controls: [cfg.exposure.exp2(), cfg.yaw, cfg.view as u32 as f32, 0.],
+            controls: [
+                cfg.exposure.exp2(),
+                cfg.yaw,
+                cfg.view as u32 as f32,
+                (bake::CUBE_MIPS - 1) as f32,
+            ],
             screen: [w, h, 0, 0],
+            sh: baked.sh,
         };
         let uniform = g.input(
             "IBL camera, exposure and rotation",
             bytemuck::bytes_of(&uniform).to_vec(),
         );
-        (tables, uniform)
+        Ok((cube, uniform))
     }
 }
 
@@ -120,9 +300,9 @@ fn backdrop(
     g: &mut FrameGraph,
     ids: Resource,
     color: Resource,
-    (tables, uniform): (Resource, Resource),
+    (cube, uniform): (Resource, Resource),
 ) {
-    use Access::{ComputeRead as R, ComputeReadWrite as RW};
+    use Access::{ComputeRead as R, ComputeReadWrite as RW, ComputeSample as S};
     let [w, h] = g.extent;
     g.pass_in(
         PassPhase::Lighting,
@@ -130,12 +310,7 @@ fn backdrop(
         Op::Compute {
             program: Dispatch {
                 shader: Shader::Compute(crate::render::spirv!("ibl_sky.comp")),
-                bindings: vec![
-                    (ids, Access::ComputeSample),
-                    (color, RW),
-                    (tables, R),
-                    (uniform, R),
-                ],
+                bindings: vec![(ids, S), (color, RW), (cube, S), (uniform, R)],
                 push: vec![],
             },
             groups: [w.div_ceil(8), h.div_ceil(8), 1],
@@ -151,7 +326,7 @@ pub trait EnvironmentAlgorithm: RenderAlgorithm {
     }
 }
 
-/// Cooked HDR cubemap diffuse irradiance + GGX prefilter + BRDF LUT environment.
+/// Cooked hardware cubemap (GGX specular mip chain + L2 spherical harmonics) environment.
 pub struct BakedIblEnvironment(Ibl);
 
 impl BakedIblEnvironment {
@@ -164,7 +339,7 @@ impl RenderAlgorithm for BakedIblEnvironment {
     fn meta(&self) -> AlgorithmMeta {
         AlgorithmMeta {
             id: "environment.baked_ibl",
-            label: "Baked Split-Sum HDR IBL",
+            label: "Hardware Cubemap IBL (Multi-Scattering GGX + L2 SH)",
             module: RenderModuleKind::Environment,
         }
     }
@@ -181,14 +356,15 @@ impl EnvironmentAlgorithm for BakedIblEnvironment {
                 .setting(SETTING)
                 .context("scene has no IBL settings")?,
         )?;
+        let draw_sky = cfg.sky;
         Ok(AddLight::new(
             "IBL",
             &[],
             Signal::Environment,
             move |g, _, _| {
                 Ok(Contribution::Environment(
-                    self.0.resources(g, s, cfg),
-                    cfg.sky.then_some(backdrop),
+                    self.0.resources(g, s, &cfg)?,
+                    draw_sky.then_some(backdrop),
                 ))
             },
         ))
@@ -217,10 +393,7 @@ impl EnvironmentAlgorithm for DisabledEnvironment {
             Signal::Environment,
             |g, _, _| {
                 Ok(Contribution::Environment(
-                    (
-                        g.input("Disabled environment tables", vec![0; 16]),
-                        g.input("Disabled environment controls", vec![0; 144]),
-                    ),
+                    disabled_environment_resources(g),
                     None,
                 ))
             },
@@ -250,7 +423,7 @@ impl RenderAlgorithm for SceneLayerEnvironment {
     fn meta(&self) -> AlgorithmMeta {
         AlgorithmMeta {
             id: "environment.scene_ibl",
-            label: "Scene Split-Sum HDR IBL",
+            label: "Scene Hardware Cubemap IBL",
             module: RenderModuleKind::Environment,
         }
     }
@@ -337,7 +510,7 @@ mod tests {
         world.validate()?;
         let materials = MaterialPrograms::default();
         let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build()?;
-        let ibl = Arc::new(BakedIblEnvironment(Ibl(pool.install(bake::tables)?)));
+        let ibl = Arc::new(BakedIblEnvironment::new(&pool)?);
         let renderer = crate::render::Forward::default().with_modules(
             crate::render::pipeline::PipelineModules::default().with_environment(ibl),
         );
@@ -345,7 +518,7 @@ mod tests {
         let camera = CAMERA;
         let extent = [320, 200];
         let mut settings = Settings::default();
-        let mut frame = |cfg: Settings| {
+        let mut frame = |cfg: &Settings| {
             world
                 .entities
                 .get_mut(&id)
@@ -367,15 +540,26 @@ mod tests {
         let dielectric = center(Vec3::new(-4.15, 1.69, 0.));
         let metal = center(Vec3::new(-4.15, -1.69, 0.));
         settings.view = View::Diffuse;
-        let diffuse = frame(settings)?;
+        let diffuse = frame(&settings)?;
         assert_ne!(&diffuse.pixels[dielectric..dielectric + 3], &[0; 3]);
         assert_eq!(&diffuse.pixels[metal..metal + 3], &[0; 3]);
         settings.view = View::Specular;
-        let specular = frame(settings)?;
+        let specular = frame(&settings)?;
         assert_ne!(&specular.pixels[metal..metal + 3], &[0; 3]);
         settings.yaw = std::f32::consts::FRAC_PI_2;
-        let rotated = frame(settings)?;
+        let rotated = frame(&settings)?;
         assert_ne!(specular.pixels, rotated.pixels);
+        // Also verify procedural atmospheric sky cubemap + backdrop on the RTX GPU.
+        settings.source = Source::Sky;
+        settings.view = View::Combined;
+        settings.sky = true;
+        settings.yaw = 0.0;
+        let sky_frame = frame(&settings)?;
+        assert_ne!(
+            &sky_frame.pixels[metal..metal + 3],
+            &[0; 3],
+            "procedural sky cubemap must reflect on metal sphere"
+        );
         Ok(())
     }
 }

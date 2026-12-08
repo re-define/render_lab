@@ -20,7 +20,25 @@ inline float faceDistance(uint base, uint size, uint tile, float2 uv) {
 }
 
 inline float3 shadeSurface(uint pixel, float3 albedo, float3 normal, float3 V, float2 uv, Instance obj) {
-    float lit = step(obj.params.w, dot(normal, normalize(float3(sin(obj.params.z), 0.45, cos(obj.params.z)))));
+    float3 keyDir = normalize(float3(sin(obj.params.z), 0.45, cos(obj.params.z)));
+    float3 keyColor = float3(1.0);
+    if (hasSceneLights()) {
+        uint count = sceneLightHeader().x;
+        float bestPower = 0.0;
+        for (uint i = 0u; i < count; ++i) {
+            SceneLight light = sceneLightAt(i);
+            if (sceneLightKind(light) == LIGHT_KIND_DIRECTIONAL && light.radiance.w < 0.5) {
+                float power = luma(light.radiance.rgb);
+                if (power > bestPower) {
+                    bestPower = power;
+                    keyDir = normalize(light.directionRange.xyz);
+                    float peak = max(max(light.radiance.r, light.radiance.g), max(light.radiance.b, 1e-3));
+                    keyColor = lerp(float3(1.0), light.radiance.rgb / peak, 0.45);
+                }
+            }
+        }
+    }
+    float lit = step(obj.params.w, dot(normal, keyDir));
     // The head material also contains eye and mouth islands outside the face chart.
     if (obj.routing.w != 0u && uv.y > 0.235 && uv.y < 0.89 && uv.x > 0.025 && uv.x < 0.975) {
         float angle = asfloat(obj.routing.z);
@@ -32,6 +50,11 @@ inline float3 shadeSurface(uint pixel, float3 albedo, float3 normal, float3 V, f
         lit = smoothstep(-0.009, 0.009, lerp(a, b, frac(phase)));
     }
     lit *= sampleSunShadowMask(pixel);
-    float3 cel = albedo * lerp(float3(0.54, 0.43, 0.55), float3(1.0), lit);
-    return cel + pbrDiffuse(albedo, obj.params.xy, dot(normal, V)) * diffuseIrradiance(pixel);
+    float3 cel = albedo * lerp(float3(0.54, 0.43, 0.55), keyColor, lit);
+    float3 bounce = pbrDiffuse(albedo, obj.params.xy, dot(normal, V)) * diffuseIrradiance(pixel);
+    float iblExposure = hasEnvSignal() ? iblControlsBuf[0].controls.x : 0.0;
+    float3 env = iblExposure > 0.0
+        ? environmentLighting(albedo, normal, V, obj.params.xy, 0.0, !hasIndirectSignal()) * (iblExposure * 0.35)
+        : float3(0.0);
+    return cel + bounce + env;
 }

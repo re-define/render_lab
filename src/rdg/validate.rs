@@ -487,9 +487,15 @@ impl Graph {
             let image = self
                 .image_desc(image)
                 .context("pixel copy needs an image")?;
-            let pixels = u64::from(image.extent[0]) * u64::from(image.extent[1]);
+            let required = if matches!(p.op, Op::WritePixels { .. }) {
+                image.packed_bytes()
+            } else {
+                u64::from(image.extent[0])
+                    * u64::from(image.extent[1])
+                    * image.format.bytes_per_pixel()
+            };
             ensure!(
-                matches!(self.resources.get(buffer.0),Some((_,Storage::Buffer{bytes:n,..})) if *n as u64 / image.format.bytes_per_pixel() >= pixels),
+                matches!(self.resources.get(buffer.0),Some((_,Storage::Buffer{bytes:n,..})) if *n as u64 >= required),
                 "undersized pixel copy buffer"
             );
         }

@@ -104,19 +104,32 @@ float3 shadePosition(
     }
 #endif
     float sunVis = sampleSunShadowMask(pixel);
+    float iblExposure = hasEnvSignal() ? iblControlsBuf[0].controls.x : 0.0;
     if (hasDirectSignal()) {
         float directScale = restirCfg.controls.x;
-        float3 direct = albedo * directLight[pixel].color.rgb;
-        float3 bounce = pbrDiffuse(albedo, obj.params.xy, dot(normal, V)) * diffuseIrradiance(pixel);
-        return (direct + bounce) * (directScale > 0.0 ? directScale : 1.0);
+        float scale = directScale > 0.0 ? directScale : 1.0;
+        float3 direct = albedo * directLight[pixel].color.rgb * scale;
+        float3 bounce = pbrDiffuse(albedo, obj.params.xy, dot(normal, V)) * diffuseIrradiance(pixel) * scale;
+        float3 env = float3(0.0);
+        if (iblExposure > 0.0) {
+            if (!hasIndirectSignal()) {
+                env += albedo * iblIrradiance(normal) * (iblExposure * skyWeight);
+            }
+            float3 R = reflect(-V, normal);
+            env += iblPrefilter(R, 0.72 * max(iblControlsBuf[0].controls.w, 1.0)) * (0.04 * iblExposure * skyWeight);
+        }
+        return direct + bounce + env;
     }
-    float3 illumination = lerp(float3(0.20, 0.24, 0.26), float3(0.38, 0.41, 0.43), max(normal.y, 0.0)) * skyWeight;
+    float3 illumination = float3(0.0);
+    bool hasSkyFill = false;
     if (hasSceneLights()) {
         uint count = sceneLightHeader().x;
         for (uint i = 0u; i < count; ++i) {
             SceneLight light = sceneLightAt(i);
             uint kind = sceneLightKind(light);
-            illumination += (skyEnergy(light) + hemisphereFill(light, normal)) * skyWeight;
+            float3 sky = (skyEnergy(light) + hemisphereFill(light, normal)) * skyWeight;
+            if (any(sky > float3(1e-5))) hasSkyFill = true;
+            illumination += sky;
             if (kind == LIGHT_KIND_HEMISPHERE) continue;
             float3 L;
             float distanceToLight;
@@ -124,9 +137,20 @@ float3 shadePosition(
             float vis = kind == LIGHT_KIND_DIRECTIONAL ? sunVis : 1.0;
             illumination += energy * vis * lightFoliage(normal, L);
         }
-    } else {
+    } else if (!hasEnvSignal()) {
         illumination += float3(1.35, 1.16, 0.87) * sunVis * lightFoliage(normal, normalize(float3(-0.42, 0.73, 0.55)));
     }
+    float3 envSpec = float3(0.0);
+    if (iblExposure > 0.0) {
+        if (!hasIndirectSignal()) {
+            illumination += iblIrradiance(normal) * (iblExposure * skyWeight);
+        }
+        float3 R = reflect(-V, normal);
+        envSpec = iblPrefilter(R, 0.72 * max(iblControlsBuf[0].controls.w, 1.0)) * (0.04 * iblExposure * skyWeight);
+    } else if (!hasIndirectSignal() && !hasSkyFill) {
+        // Minimal atmospheric sky fill only when no IBL, GI, or hemisphere/sky scene light exists.
+        illumination += lerp(float3(0.18, 0.22, 0.24), float3(0.34, 0.37, 0.40), max(normal.y, 0.0)) * skyWeight;
+    }
     float3 bounce = pbrDiffuse(albedo, obj.params.xy, dot(normal, V)) * diffuseIrradiance(pixel);
-    return albedo * illumination + bounce;
+    return albedo * illumination + bounce + envSpec;
 }

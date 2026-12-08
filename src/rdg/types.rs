@@ -293,6 +293,18 @@ impl ImageDesc {
         }
         self
     }
+
+    pub fn packed_bytes(self) -> u64 {
+        let bpp = self.format.bytes_per_pixel();
+        let layers = u64::from(self.array_layers.max(1));
+        let mut total = 0u64;
+        for mip in 0..self.mip_levels.max(1) {
+            let w = u64::from((self.extent[0] >> mip).max(1));
+            let h = u64::from((self.extent[1] >> mip).max(1));
+            total += w * h * layers * bpp;
+        }
+        total
+    }
 }
 
 impl Storage {

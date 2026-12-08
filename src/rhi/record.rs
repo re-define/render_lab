@@ -933,38 +933,66 @@ impl Recorder {
                 }
             }
             Op::ReadPixels { image, buffer } | Op::WritePixels { image, buffer } => {
-                let [width, height] = plan.graph.image_desc(image).unwrap().extent;
+                let desc = plan.graph.image_desc(image).unwrap();
+                let [width, height] = desc.extent;
                 let (raw_image, sub_range) = res[image.0].image_copy_target();
-                let layers = vk::ImageSubresourceLayers::builder()
-                    .aspect_mask(sub_range.aspect_mask)
-                    .mip_level(sub_range.base_mip_level)
-                    .base_array_layer(sub_range.base_array_layer)
-                    .layer_count(1);
-                let region = vk::BufferImageCopy::builder()
-                    .buffer_offset(res[buffer.0].buffer_offset())
-                    .image_subresource(*layers)
-                    .image_extent(vk::Extent3D {
-                        width,
-                        height,
-                        depth: 1,
-                    })
-                    .build();
-                let buffer = res[buffer.0].buffer().raw;
+                let base_offset = res[buffer.0].buffer_offset();
+                let raw_buffer = res[buffer.0].buffer().raw;
                 if matches!(op, Op::ReadPixels { .. }) {
+                    let layers = vk::ImageSubresourceLayers::builder()
+                        .aspect_mask(sub_range.aspect_mask)
+                        .mip_level(sub_range.base_mip_level)
+                        .base_array_layer(sub_range.base_array_layer)
+                        .layer_count(1);
+                    let region = vk::BufferImageCopy::builder()
+                        .buffer_offset(base_offset)
+                        .image_subresource(*layers)
+                        .image_extent(vk::Extent3D {
+                            width,
+                            height,
+                            depth: 1,
+                        })
+                        .build();
                     d.cmd_copy_image_to_buffer(
                         cmd,
                         raw_image,
                         L::TRANSFER_SRC_OPTIMAL,
-                        buffer,
+                        raw_buffer,
                         &[region],
                     );
                 } else {
+                    let bpp = desc.format.bytes_per_pixel();
+                    let layer_count = desc.array_layers.max(1);
+                    let mip_levels = desc.mip_levels.max(1);
+                    let mut regions = Vec::with_capacity(mip_levels as usize);
+                    let mut offset = base_offset;
+                    for mip in 0..mip_levels {
+                        let w = (width >> mip).max(1);
+                        let h = (height >> mip).max(1);
+                        let layers = vk::ImageSubresourceLayers::builder()
+                            .aspect_mask(sub_range.aspect_mask)
+                            .mip_level(sub_range.base_mip_level + mip)
+                            .base_array_layer(sub_range.base_array_layer)
+                            .layer_count(layer_count);
+                        regions.push(
+                            vk::BufferImageCopy::builder()
+                                .buffer_offset(offset)
+                                .image_subresource(*layers)
+                                .image_extent(vk::Extent3D {
+                                    width: w,
+                                    height: h,
+                                    depth: 1,
+                                })
+                                .build(),
+                        );
+                        offset += u64::from(w) * u64::from(h) * u64::from(layer_count) * bpp;
+                    }
                     d.cmd_copy_buffer_to_image(
                         cmd,
-                        buffer,
+                        raw_buffer,
                         raw_image,
                         L::TRANSFER_DST_OPTIMAL,
-                        &[region],
+                        &regions,
                     );
                 }
             }

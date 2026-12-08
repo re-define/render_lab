@@ -60,7 +60,11 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
         if ((v.params.z & 2u) == 0u) storeSceneColor(index, authoredColor(sky));
     } else if ((v.params.z & 1u) == 0u) {
         float3 color = loadSceneColor(index);
-        color *= lerp(float3(1.0), float3(0.67, 0.74, 0.82), contact(v, p.xyz / p.w, length(delta)));
+        // Never apply post-shade contact darkening when deferred lighting/GI is active (bit 2),
+        // because multiplying post-shade HDR radiance falsely darkens GI, point lights, and emissives.
+        if ((v.params.z & 4u) == 0u) {
+            color *= lerp(float3(1.0), float3(0.67, 0.74, 0.82), contact(v, p.xyz / p.w, length(delta)));
+        }
         float distanceM = length(delta);
         float mist = v.haze.w > 0.0
             ? v.haze.z * smoothstep(v.haze.x, v.haze.y, distanceM)

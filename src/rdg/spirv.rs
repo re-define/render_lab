@@ -75,6 +75,7 @@ enum SpvType {
         sampled: u32,
         format: u32,
     },
+    Sampler,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -223,6 +224,10 @@ pub fn reflect_spirv(bytes: &[u8]) -> Result<StageReflection> {
                         format: args[7],
                     },
                 );
+            }
+            // OpTypeSampler
+            26 if !args.is_empty() => {
+                types.insert(args[0], SpvType::Sampler);
             }
             // OpTypeVector
             23 if args.len() >= 3 => {
@@ -384,6 +389,14 @@ pub fn reflect_spirv(bytes: &[u8]) -> Result<StageReflection> {
             let Some(SpvType::Pointer { pointee, .. }) = types.get(&ptr_type) else {
                 bail!("invalid SPIR-V descriptor pointer at binding {binding}");
             };
+            if set == 1
+                && binding == 0
+                && storage_class == STORAGE_UNIFORM_CONSTANT
+                && matches!(types.get(pointee), Some(SpvType::Sampler))
+            {
+                // Pipeline-embedded immutable trilinear clamp-to-edge sampler (zero RDG slot).
+                continue;
+            }
             if storage_class == STORAGE_STORAGE_BUFFER
                 && let Some(SpvType::Struct { members }) = types.get(pointee)
                 && let [array] = members.as_slice()
@@ -548,7 +561,9 @@ fn type_size(ty_id: u32, tables: &LayoutTables<'_>) -> Result<u32> {
             end
         }
         SpvType::Pointer { .. } => 8,
-        SpvType::Image { .. } => bail!("image in push constant layout"),
+        SpvType::Image { .. } | SpvType::Sampler => {
+            bail!("image or sampler in push constant layout")
+        }
     })
 }
 
@@ -776,6 +791,13 @@ mod tests {
         let mut graph = Graph::new([1, 1]);
         let buffer = graph.input("buffer", vec![0; 32]);
         let ids = graph.resource("visibility", Storage::Color);
+        let cube = graph.resource(
+            "env_cube",
+            Storage::Image(
+                ImageDesc::new([1, 1], ImageFormat::Rgba16Float)
+                    .with_dimension(ImageViewDimension::Cube),
+            ),
+        );
         let mut ok = Dispatch {
             shader: Shader::Compute(pbr),
             bindings: vec![(buffer, Access::ComputeRead); 15],
@@ -783,6 +805,7 @@ mod tests {
         };
         ok.bindings[0] = (ids, Access::ComputeSample);
         ok.bindings[6].1 = Access::ComputeReadWrite;
+        ok.bindings[8] = (cube, Access::ComputeSample);
         assert_eq!(ok.shader.reflected_binding_count().unwrap(), 15);
         validate_bindings(&ok, 0, &graph).expect("matching layout validates");
 

@@ -209,7 +209,16 @@ impl Pipeline {
         );
         unsafe {
             let d = &g.dev;
-            let mapping = (0..binding_count)
+            let linear_sampler = vk::SamplerCreateInfo::builder()
+                .mag_filter(vk::Filter::LINEAR)
+                .min_filter(vk::Filter::LINEAR)
+                .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
+                .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                .max_lod(vk::LOD_CLAMP_NONE)
+                .build();
+            let mut mapping = (0..binding_count)
                 .map(|i| vk::DescriptorSetAndBindingMappingEXT {
                     first_binding: i as u32,
                     binding_count: 1,
@@ -226,6 +235,22 @@ impl Pipeline {
                     ..Default::default()
                 })
                 .collect::<Vec<_>>();
+            // Embedded immutable trilinear clamp-to-edge sampler at (set = 1, binding = 0)
+            // so TextureCube/Texture2D shaders use hardware filtering without a sampler heap.
+            mapping.push(vk::DescriptorSetAndBindingMappingEXT {
+                descriptor_set: 1,
+                first_binding: 0,
+                binding_count: 1,
+                resource_mask: vk::SpirvResourceTypeFlagsEXT::SAMPLER,
+                source: vk::DescriptorMappingSourceEXT::HEAP_WITH_CONSTANT_OFFSET,
+                source_data: vk::DescriptorMappingSourceDataEXT {
+                    constant_offset: vk::DescriptorMappingSourceConstantOffsetEXT {
+                        embedded_sampler: &linear_sampler,
+                        ..Default::default()
+                    },
+                },
+                ..Default::default()
+            });
             let map = vk::ShaderDescriptorSetAndBindingMappingInfoEXT {
                 mapping_count: mapping.len() as u32,
                 mappings: mapping.as_ptr(),

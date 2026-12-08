@@ -17,6 +17,6 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
     float2 ndc = (float2(p) + 0.5) * 2.0 / float2(size) - 1.0;
     float4 world = mul(cfg.inverseVP, float4(ndc, 0.01, 1.0));
     float3 direction = normalize(world.xyz / world.w - cfg.cameraEye.xyz);
-    float3 hdr = iblSample(4u, direction);
+    float3 hdr = iblPrefilter(direction, 0.0);
     pixels[index] = float4(hdr * cfg.controls.x, 1.0);
 }

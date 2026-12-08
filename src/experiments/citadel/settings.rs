@@ -36,7 +36,7 @@ pub(crate) struct Lights {
     pub beacon_cyan: Light,
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Settings {
     pub default_npcs: usize,
@@ -127,7 +127,7 @@ impl Settings {
         value.validate().context("citadel.json")?;
         Ok(value)
     }
-    pub fn view(self) -> View {
+    pub fn view(&self) -> View {
         View {
             tour_seconds: self.tour_seconds,
             sun_toward_sky: self.lighting.sun_toward_sky,
@@ -148,7 +148,7 @@ impl Settings {
         crate::streaming::settings::view_range(self.visual_radius, self.prefetch_margin)?;
         self.cluster_pages.validate()?;
         PlantSettings::decode(&serde_json::to_value(self.vegetation)?)?;
-        ibl::decode(&serde_json::to_value(self.ibl)?)?;
+        ibl::decode(&serde_json::to_value(&self.ibl)?)?;
         self.restir.validate()?;
         let lights = self.lighting;
         for (light, direction) in [

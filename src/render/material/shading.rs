@@ -105,13 +105,7 @@ pub(in crate::render) fn shade(
 
     let (env_tables, env_controls) = match lighting.environment {
         Some(pair) => pair,
-        None => (
-            g.input("Disabled environment tables", vec![0; 16]),
-            g.input(
-                "Disabled environment controls",
-                vec![0; NEUTRAL_CONTROLS_BYTES],
-            ),
-        ),
+        None => crate::render::lighting::ibl::disabled_environment_resources(g),
     };
     let (direct_radiance, direct_controls) = match lighting.direct {
         Some(pair) => pair,
@@ -169,7 +163,7 @@ pub(in crate::render) fn shade(
                 (output, DW),
                 (bins, R),
                 // Canonical Material Lighting ABI v2 slots 8..14
-                (env_tables, R),
+                (env_tables, S),
                 (env_controls, R),
                 (direct_radiance, R),
                 (direct_controls, R),

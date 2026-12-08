@@ -2,10 +2,10 @@
 #include "lighting/restir/restir_types.slang"
 
 // Canonical Material Lighting ABI v2 (fixed bindings 8..14 after visibility-resolve 0..7):
-//   8: Environment (IBL tables)
-//   9: EnvironmentControls (IblControlsData, 144 B)
+//   8: Environment (Hardware TextureCube<float4> prefiltered specular + sky mip chain)
+//   9: EnvironmentControls (IblControlsData, 256 B including L2 spherical harmonics)
 //  10: Direct (Radiance[])
-//  11: DirectControls (RestirConfigData, 144 B)
+//  11: DirectControls (RestirConfigData, 176 B)
 //  12: IndirectDiffuse (float4[])
 //  13: SceneLights (packed scene light table)
 //  14: ShadowMask (per-pixel directional visibility float[])

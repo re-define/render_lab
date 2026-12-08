@@ -114,7 +114,7 @@ fn build(npcs: usize, cfg: Settings) -> Result<World> {
             ),
             (clusters::SETTING.into(), cfg.cluster_pixel_error.into()),
             (post::POST_MODE.into(), "taa".into()),
-            (ibl::SETTING.into(), serde_json::to_value(cfg.ibl)?),
+            (ibl::SETTING.into(), serde_json::to_value(&cfg.ibl)?),
             (
                 crate::render::lighting::shadows::SKINNED_VSM.into(),
                 serde_json::to_value(view.skinned_vsm())?,
@@ -221,7 +221,7 @@ mod tests {
         cfg.tour_seconds = 17.;
         cfg.cluster_pages.pool_pages = 256;
         cfg.lighting.sun.intensity = 0.66;
-        let w = build(0, cfg)?;
+        let w = build(0, cfg.clone())?;
         let component = |key| w.first_raw_component(key).unwrap().1;
         assert_eq!(
             component(clusters::SETTING),

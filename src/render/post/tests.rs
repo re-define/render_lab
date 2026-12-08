@@ -442,13 +442,13 @@ fn dlss_graph_separates_render_and_output_extents() -> Result<()> {
     );
     // DLSS input images are written directly via STORAGE_IMAGE (no WritePixels staging copies).
     assert!(eval.parents.contains(&prepare.index));
-    assert!(
-        !plan
-            .graph()
-            .passes
-            .iter()
-            .any(|p| matches!(p.op, crate::rdg::Op::WritePixels { .. }))
-    );
+    assert!(!plan.graph().passes.iter().any(|p| {
+        matches!(
+            p.op,
+            crate::rdg::Op::WritePixels { image, .. }
+                if plan.graph().resources[image.0].0.starts_with("DLSS ")
+        )
+    }));
     // DLSS output image is read directly by tone_map_image.comp (no ReadPixels staging copy).
     assert!(
         !plan

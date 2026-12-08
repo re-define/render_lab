@@ -30,9 +30,6 @@ float3 shadeLighting(uint pixel, float3 albedo, float3 position, float3 N, float
             direct = albedo * lighting;
         } else if (hasSceneLights()) {
             direct = shadeScenePbrDirect(albedo, position, N, V, obj.params.xy, transmission, sunVis);
-            if (!hasDeferredStack() && !hasEnvSignal() && !hasIndirectSignal()) {
-                direct += albedo * (1.0 - obj.params.x) * 0.14;
-            }
         }
         float3 bounce = hasIndirectSignal()
             ? pbrDiffuse(albedo, obj.params.xy, dot(N, V))
@@ -40,8 +37,9 @@ float3 shadeLighting(uint pixel, float3 albedo, float3 position, float3 N, float
                 * (directScale > 0.0 ? directScale : 1.0)
             : float3(0.0);
         float iblExposure = hasEnvSignal() ? iblControlsBuf[0].controls.x : 0.0;
+        // When GI-1.2 provides indirect diffuse, IBL supplies specular only (no diffuse double-counting).
         float3 environment = iblExposure > 0.0
-            ? environmentLighting(albedo, N, V, obj.params.xy, transmission) * iblExposure
+            ? environmentLighting(albedo, N, V, obj.params.xy, transmission, !hasIndirectSignal()) * iblExposure
             : float3(0.0);
         return direct + bounce + environment;
     }

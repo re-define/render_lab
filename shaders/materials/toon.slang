@@ -18,9 +18,6 @@ float3 shadeLighting(uint pixel, float3 albedo, float3 position, float3 N, float
             direct = albedo * lighting;
         } else if (hasSceneLights()) {
             direct = shadeSceneToonDirect(albedo, position, N, sunVis);
-            if (!hasDeferredStack() && !hasEnvSignal() && !hasIndirectSignal()) {
-                direct += albedo * 0.16;
-            }
         }
         float3 bounce = hasIndirectSignal()
             ? pbrDiffuse(albedo, obj.params.xy, dot(N, V))
@@ -29,7 +26,7 @@ float3 shadeLighting(uint pixel, float3 albedo, float3 position, float3 N, float
             : float3(0.0);
         float iblExposure = hasEnvSignal() ? iblControlsBuf[0].controls.x : 0.0;
         float3 environment = iblExposure > 0.0
-            ? environmentLighting(albedo, N, V, obj.params.xy, 0.0) * iblExposure
+            ? environmentLighting(albedo, N, V, obj.params.xy, 0.0, !hasIndirectSignal()) * iblExposure
             : float3(0.0);
         return direct + bounce + environment;
     }

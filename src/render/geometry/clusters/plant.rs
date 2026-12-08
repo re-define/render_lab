@@ -193,6 +193,9 @@ pub(crate) fn render_atmosphere(
             3.
         },
     ));
+    let deferred_lighting = snapshot.scene.setting("lab.restir").is_some()
+        || snapshot.scene.setting("engine.lighting.direct").is_some()
+        || snapshot.scene.setting("engine.lighting.gi").is_some();
     let view = Atmosphere {
         inverse_vp: snapshot.view_projection().inverse().to_cols_array(),
         eye: snapshot.camera.eye().extend(0.).into(),
@@ -200,7 +203,9 @@ pub(crate) fn render_atmosphere(
         params: [
             width,
             height,
-            u32::from(debug) | (u32::from(inputs.has_backdrop) << 1),
+            u32::from(debug)
+                | (u32::from(inputs.has_backdrop) << 1)
+                | (u32::from(deferred_lighting) << 2),
             match settings.preset {
                 AtmospherePreset::River => 1,
                 AtmospherePreset::Citadel => 2,
