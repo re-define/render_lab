@@ -18,7 +18,16 @@ glTF 导入器按材质选取主 UV，允许法线、金属粗糙度和自发光
 
 ## 光源与光照算法的交接
 
-场景侧的 `Light` 保存可编辑参数。提取后，`RenderLight` 提供世界空间的数据，`lights` 负责灯表的 GPU 布局。ReSTIR 也可以生成自己的程序化点光源，提交位置、辐射和范围，沿用同一套编码和绑定。材质请求直接光或环境光时，由光照模块将对应生产者的输出接到声明的槽位。[光源](../../src/render/lights.rs) · [程序化点光源](../../src/experiments/restir/scene.rs) · [光照绑定](../../src/render/lighting.rs)
+场景侧的 `Light`（[src/scene/light.rs](../../src/scene/light.rs)）现支持 **7 类物理光源**（由 `LightKind` 声明并经 `Light::validate` 校验）：
+- **平行光（`Directional`）**：无限远方向光，支持 `angular_radius_degrees` 太阳盘角半径软影与 `sky_fraction` 漫反射天光占比；
+- **点光源 / 球形光源（`Point { range, radius }`）**：`radius == 0` 为经典点光源，`radius > 0`（`Light::sphere`）为带地平线裁剪漫反射、Karis 代表点高光与 ReSTIR 立体角软影的球形光源；
+- **聚光灯（`Spot { range, inner_cone_degrees, outer_cone_degrees, radius }`）**：沿 `-Z` 轴平滑内外锥角衰减，支持可选发射孔径半径软影；
+- **矩形面光源（`RectArea { width, height, range, two_sided }`）**：解析光栅路径采用 Arvo/Baum 地平线裁剪多边形精确漫反射积分 + Karis 代表点 GGX 高光，ReSTIR DI / GI-1.2 路径采用分层蒙特卡洛面采样光追软影，支持单/双面发射；
+- **圆形面光源（`DiskArea { radius, range, two_sided }`）**：解析地平线感知盘面积分 + Karis 代表点高光，ReSTIR/GI 采用同心圆盘分层采样软影；
+- **线 / 管状面光源（`TubeArea { length, radius, range }`）**：Picott 闭式线段漫反射积分 + Karis 线段最近点高光，ReSTIR/GI 沿管长与截面半径分层采样软影；
+- **半球天光（`Hemisphere { ground_color }`）**：沿 `+Y` 轴的天空-地面双色渐变填充，在 ReSTIR DI / GI-1.2 中以余弦加权半球光线采样产出真实天空/地面遮蔽。
+
+提取后，`RenderLight` 提供世界空间位置、方向与正交切线，`lights` 将每盏灯打包为单缓存行对齐的 **64 字节 `GpuLight`**（`4 × float4`），并在浮动原点平移时自动仅平移局部有限距离光源（保持平行光与半球天光不变）。ReSTIR 也可生成程序化点光源沿用同一套编码与绑定，控制台支持通过 `light point/sphere/sun/spot/rect/disk/tube/hemi` 与 `aim/radius/two-sided` 实时增改。[光源数据](../../src/scene/light.rs) · [GPU 灯表](../../src/render/lights.rs) · [通用光源着色器](../../shaders/common/scene_lights.slang) · [控制台命令](../../src/console/lights.rs)
 
 ## 角色描边在哪一步
 

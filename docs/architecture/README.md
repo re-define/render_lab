@@ -51,7 +51,7 @@
 | `geometry` | 选择网格与簇的 LOD，准备蒙皮、变形顶点、本帧可复用的网格输入和绘制批次。向可见性目标提交表面，向阴影和光追提供变形表面或代理。簇 BVH 的叶子对应簇组，随几何分页处理。[几何](../../src/render/geometry.rs) · [簇 BVH](../../src/render/geometry/clusters/bvh.rs) |
 | `material` | `MaterialPrograms` 注册着色程序及其光照输入，快照持有分配 bin 的注册表。材质绑定管理槽位、贴图图集与 GPU 记录。着色阶段对可见像素分类、散布，再按 bin 间接派发。场景文件保存材质标识。[注册](../../src/render/material.rs) · [绑定](../../src/render/material/bindings.rs) · [着色](../../src/render/material/shading.rs) |
 | `visibility` | 持有可见性 ID、深度和表面登记表，将普通绘制与簇绘制的实例、几何地址和前帧引用整理为 `ResolveInputs`。需要时生成表面运动矢量。只写轮廓或不透明批次的绘制函数可以单独取得可见性附件。[可见性](../../src/render/visibility.rs) · [表面记录](../../src/render/visibility/tables.rs) |
-| `lights` | 按世界实体 ID 提取活动点光源和方向光，发布只读灯表、辐射值与直接光算法需要的签名。普通着色、透明合成和 ReSTIR 通过同一入口绑定灯表。同一张表在一个帧图中只登记一次。[光源与绑定](../../src/render/lights.rs) |
+| `lights` | 按世界实体 ID 提取全部 7 类物理光源（平行光、点光源/球形光源、聚光灯、矩形/圆形/管状面光源与半球天光），打包为单缓存行 64 字节只读 GPU 灯表与哈希签名，并在浮动原点平移时按有限/无限属性自动保活。普通/透明 PBR、Toon、植被、ReSTIR DI 与 GI-1.2 通过同一入口消费灯表。[光源数据](../../src/scene/light.rs) · [光源与绑定](../../src/render/lights.rs) |
 | `accel` | 收集当前几何和遮挡代理，准备软件光追 BVH 或硬件 BLAS/TLAS，并在同一帧复用索引与 BLAS。向 GI、阴影等查询方提供遍历资源。设备端分配、实际构建命令与退役归 RHI。[光追几何](../../src/render/accel.rs) · [查询场景](../../src/render/accel/scene.rs) · [设备执行](../../src/rhi/ray.rs) |
 | `lighting` | 按声明的依赖运行直接光（含核心 ReSTIR DI）、间接漫反射及环境光贡献，输出材质需要的光照资源。`lighting::shadows` 管虚拟阴影页、预算与缓存，并向几何发布需要保留投影体的空间范围。算法历史由各自的生产者维护。[光照信号](../../src/render/lighting/stages.rs) · [ReSTIR DI](../../src/render/lighting/restir.rs) · [虚拟阴影](../../src/render/lighting/shadows.rs) |
 | `post` | 管理视图的时序状态，消费场景颜色、深度和运动矢量，按配置完成 TAA、DLSS 或 DLAA，线性 HDR 路径另做色调映射。[时序重建](../../src/render/post.rs) · [色调映射](../../src/render/post/tone_map.rs) |

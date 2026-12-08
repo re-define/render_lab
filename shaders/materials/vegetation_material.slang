@@ -115,11 +115,13 @@ float3 shadePosition(
         uint count = sceneLightHeader().x;
         for (uint i = 0u; i < count; ++i) {
             SceneLight light = sceneLightAt(i);
+            uint kind = sceneLightKind(light);
+            illumination += (skyEnergy(light) + hemisphereFill(light, normal)) * skyWeight;
+            if (kind == LIGHT_KIND_HEMISPHERE) continue;
             float3 L;
             float distanceToLight;
             float3 energy = lightAt(light, position, L, distanceToLight);
-            illumination += skyEnergy(light) * skyWeight;
-            float vis = light.positionKind.w < 0.5 ? sunVis : 1.0;
+            float vis = kind == LIGHT_KIND_DIRECTIONAL ? sunVis : 1.0;
             illumination += energy * vis * lightFoliage(normal, L);
         }
     } else {

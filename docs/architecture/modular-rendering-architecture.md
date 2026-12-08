@@ -28,7 +28,7 @@
 | | 动态蒙皮角色 VSM（`SkinnedVsmShadowAlgorithm`，按需 `SkinnedJobs` + 世界高度带） | [shadows/skinned.rs](../../src/render/lighting/shadows/skinned.rs) | `citadel` |
 | | VSM 着色前多掩码合成 `ShadowMaskSlot`（`shadow_mask_combine.comp` 按 `min()` 合并，无一票否决降级） | [shadows/interface.rs](../../src/render/lighting/shadows/interface.rs) · [shadow_mask_combine.slang](../../shaders/lighting/shadows/shadow_mask_combine.slang) | 全场景（含 `citadel` / `mistwood` / `highlands` / `windward-reach` 全部着色前） |
 | | 光追软阴影（方向光太阳盘角半径采样 + 点光源遮挡射线） | [restir_visibility.slang](../../shaders/lighting/restir/restir_visibility.slang) | `citadel` |
-| **4. 光照、GI 与降噪** | 稳定实体 ID GPU 场景灯表（平行光 + 点光源 + `sky_fraction`） | [lights.rs](../../src/render/lights.rs) | 全场景 |
+| **4. 光照、GI 与降噪** | 稳定实体 ID 64 字节 GPU 场景灯表（平行光 + 点/球形光源 + 聚光灯 + 矩形/圆形/管状面光源 + 半球天光，解析面积分 + ReSTIR/GI 蒙特卡洛软影） | [scene/light.rs](../../src/scene/light.rs) · [lights.rs](../../src/render/lights.rs) · [scene_lights.slang](../../shaders/common/scene_lights.slang) | 全场景 |
 | | ReSTIR DI（时域重投影 + RIS 候选 + 空间复用 + 可见性追踪） | [restir.rs](../../src/render/lighting/restir.rs) · [restir/graph.rs](../../src/render/lighting/restir/graph.rs) | `citadel` |
 | | SVGF 时空方差引导降噪（时域矩 + 3 步 À-trous，含双面薄树叶放宽阈值）与纯空域 À-trous | [denoise.rs](../../src/render/lighting/denoise.rs) | `citadel` |
 | | GI-1.2 多反弹漫反射全局光（8×8 屏幕探针 × 8 路径 + 屏幕空间预追踪 + 世界辐射哈希缓存延迟二次反弹） | [diffuse_gi.rs](../../src/render/lighting/diffuse_gi.rs) | `citadel` |

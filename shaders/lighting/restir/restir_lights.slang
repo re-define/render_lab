@@ -7,20 +7,53 @@
 
 inline float3 surfaceResponse(Surface s, float cosine, float radius) {
     if (s.sky < 0.0) return leafResponse(cosine);
-    float c = radius > 0.0 && abs(cosine) < radius
-        ? (cosine + radius) * (cosine + radius) / (4.0 * radius)
-        : max(cosine, 0.0);
-    return float3(c);
+    return float3(horizonWrap(cosine, radius));
 }
 
 inline float3 incident(Surface surface, uint light) {
     SceneLight lamp = sceneLightAt(light);
+    uint kind = sceneLightKind(lamp);
+    float3 normal = surfaceNormal(surface);
+    bool leaf = surface.sky < 0.0;
+    if (kind == LIGHT_KIND_HEMISPHERE) {
+        return hemisphereFill(lamp, normal) * restirCfg.controls.z;
+    }
+    if (kind == LIGHT_KIND_RECT) {
+        float3 front = rectAreaDiffuse(lamp, surface.point.xyz, normal);
+        if (leaf) {
+            float3 back = rectAreaDiffuse(lamp, surface.point.xyz, -normal);
+            return (front + back * 0.48) * restirCfg.controls.z;
+        }
+        return front * restirCfg.controls.z;
+    }
+    if (kind == LIGHT_KIND_DISK) {
+        float3 front = diskAreaDiffuse(lamp, surface.point.xyz, normal);
+        if (leaf) {
+            float3 back = diskAreaDiffuse(lamp, surface.point.xyz, -normal);
+            return (front + back * 0.48) * restirCfg.controls.z;
+        }
+        return front * restirCfg.controls.z;
+    }
+    if (kind == LIGHT_KIND_TUBE) {
+        float3 front = tubeAreaDiffuse(lamp, surface.point.xyz, normal);
+        if (leaf) {
+            float3 back = tubeAreaDiffuse(lamp, surface.point.xyz, -normal);
+            return (front + back * 0.48) * restirCfg.controls.z;
+        }
+        return front * restirCfg.controls.z;
+    }
     float3 direction;
     float distanceToLight;
     float3 energy = lightAt(lamp, surface.point.xyz, direction, distanceToLight);
     // The sampling target must have support even when only the rim is above the horizon.
-    float radius = lamp.positionKind.w == 0.0 ? lamp.directionRange.w : 0.0;
-    float cosine = dot(direction, surfaceNormal(surface));
+    float radius = 0.0;
+    if (kind == LIGHT_KIND_DIRECTIONAL) {
+        radius = lamp.directionRange.w;
+    } else if (kind == LIGHT_KIND_POINT || kind == LIGHT_KIND_SPOT) {
+        float r = lamp.radiance.w;
+        if (r > 0.0) radius = clamp(r / max(distanceToLight, r + 1e-3), 0.0, 0.999);
+    }
+    float cosine = dot(direction, normal);
     return energy * surfaceResponse(surface, cosine, radius) * restirCfg.controls.z;
 }
 

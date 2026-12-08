@@ -17,8 +17,8 @@ use crate::{
     movement::linear::{CLOCK as LINEAR_CLOCK, LINEAR_BODY, LinearBody},
     physics::{ANGULAR_BODY, AngularBody, BoxCollider, Capsule, Spring},
     scene::{
-        Entity, Id, Instance, Interpolation, Light, LightKind, MotionPolicy, ORDINARY, Shading,
-        Track, TrackValues, World,
+        Entity, Id, Instance, Interpolation, Light, MotionPolicy, ORDINARY, Shading, Track,
+        TrackValues, World,
         regions::{CELL, LOCAL_SIMULATION},
     },
 };
@@ -383,12 +383,7 @@ pub(super) fn spawn_all(
                     terrain::TEMPLE_HEIGHT + 5.5,
                     site.y + 8.,
                 )),
-                light: Some(Box::new(Light {
-                    kind: LightKind::Point { range: 28. },
-                    color: [1.0, 0.68, 0.28],
-                    intensity: 32.0,
-                    ..Light::directional([1., 1., 1.], 1.)
-                })),
+                light: Some(Box::new(Light::point([1.0, 0.68, 0.28], 32.0, 28.))),
                 ..Default::default()
             });
         }

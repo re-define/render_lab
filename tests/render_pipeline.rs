@@ -725,3 +725,292 @@ fn fixed_step_recording_exports_both_formats() -> Result<()> {
     assert_eq!(fs::read(mp4)?.get(4..8), Some(b"ftyp".as_slice()));
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Vulkan 1.4 and VK_EXT_descriptor_heap"]
+fn all_light_kinds_render_analytically_and_with_restir_ray_traced_shadows() -> Result<()> {
+    use render_lab::scene::{Instance, Light, Material, Mesh};
+
+    let quad = |half_x: f32, half_z: f32| Mesh {
+        positions: vec![
+            [-half_x, 0., -half_z],
+            [half_x, 0., -half_z],
+            [half_x, 0., half_z],
+            [-half_x, 0., half_z],
+        ],
+        normals: vec![[0., 1., 0.]; 4],
+        uv: vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.]],
+        indices: vec![0, 2, 1, 0, 3, 2],
+        ..Default::default()
+    };
+    let base_world = |with_blocker: bool| -> Result<World> {
+        let mut world = World::default();
+        let floor_mesh = world.spawn(Entity {
+            name: "Floor mesh".into(),
+            mesh: Some(Arc::new(quad(12., 12.))),
+            ..Default::default()
+        });
+        let mat = world.spawn(Entity {
+            name: "Matte floor".into(),
+            material: Some(Box::new(Material {
+                shading: Shading::Pbr,
+                base_color: [0.8, 0.8, 0.8, 1.0],
+                metallic: 0.0,
+                roughness: 0.55,
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        world.spawn(Entity {
+            name: "Floor".into(),
+            instance: Some(Instance::new(floor_mesh, Some(mat))),
+            ..Default::default()
+        });
+        if with_blocker {
+            let blocker_mesh = world.spawn(Entity {
+                name: "Blocker mesh".into(),
+                mesh: Some(Arc::new(quad(1.1, 2.0))),
+                ..Default::default()
+            });
+            world.spawn(Entity {
+                name: "Blocker".into(),
+                local: Mat4::from_translation(Vec3::new(1.5, 1.2, 0.)),
+                instance: Some(Instance::new(blocker_mesh, Some(mat))),
+                ..Default::default()
+            });
+        }
+        Ok(world)
+    };
+    let cam = Camera {
+        target: Vec3::ZERO,
+        yaw: 0.,
+        pitch: 1.56,
+        distance: 8.5,
+        ..Camera::default()
+    };
+    let mut gpu = Backend::open()?;
+    let tasks = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
+    let pixel_rgb = |pixels: &[u8], x: u32, y: u32| -> [u32; 3] {
+        let i = ((y * SIZE[0] + x) * 4) as usize;
+        // Display surface is BGRA8.
+        [
+            u32::from(pixels[i + 2]),
+            u32::from(pixels[i + 1]),
+            u32::from(pixels[i]),
+        ]
+    };
+    let luma = |rgb: [u32; 3]| rgb[0] + rgb[1] + rgb[2];
+    let render_forward = |gpu: &mut Backend, light: Light, local: Mat4| -> Result<Vec<u8>> {
+        let mut world = base_world(false)?;
+        world.spawn(Entity {
+            name: "Test light".into(),
+            local,
+            light: Some(Box::new(light)),
+            ..Default::default()
+        });
+        world.validate()?;
+        let snap = Snapshot::new(&world, cam, SIZE, Default::default())?;
+        let frame = gpu.execute(Forward::default().build(&snap)?.compile()?, &tasks)?;
+        Ok(frame.pixels)
+    };
+
+    // 1. Spot light: bright inside cone center, near ambient outside outer cone.
+    let spot_px = render_forward(
+        &mut gpu,
+        Light::spot([1., 1., 1.], 45., 15., 8., 16.).with_radius(0.1),
+        Light::placed(Vec3::new(0., 3.0, 0.), Vec3::NEG_Y)?,
+    )?;
+    let spot_center = luma(pixel_rgb(&spot_px, 80, 50));
+    let spot_outer = luma(pixel_rgb(&spot_px, 12, 50));
+    ensure!(
+        spot_center > spot_outer + 150,
+        "spot center {spot_center} should be much brighter than outside-cone {spot_outer}"
+    );
+
+    // 2. RectArea light: one-sided facing away stays dark, facing down & two-sided facing away illuminate.
+    let rect_away = luma(pixel_rgb(
+        &render_forward(
+            &mut gpu,
+            Light::rect_area([1., 1., 1.], 10., 2.5, 2.0, 15.),
+            Light::placed(Vec3::new(0., 2.5, 0.), Vec3::Y)?,
+        )?,
+        80,
+        50,
+    ));
+    let rect_down = luma(pixel_rgb(
+        &render_forward(
+            &mut gpu,
+            Light::rect_area([1., 1., 1.], 10., 2.5, 2.0, 15.),
+            Light::placed(Vec3::new(0., 2.5, 0.), Vec3::NEG_Y)?,
+        )?,
+        80,
+        50,
+    ));
+    let rect_two_sided = luma(pixel_rgb(
+        &render_forward(
+            &mut gpu,
+            Light::rect_area([1., 1., 1.], 10., 2.5, 2.0, 15.).with_two_sided(true),
+            Light::placed(Vec3::new(0., 2.5, 0.), Vec3::Y)?,
+        )?,
+        80,
+        50,
+    ));
+    ensure!(
+        rect_down > rect_away + 150 && rect_two_sided > rect_away + 150,
+        "rect one-sided away={rect_away}, down={rect_down}, two_sided={rect_two_sided}"
+    );
+
+    // 3. DiskArea, TubeArea, and Sphere lights all illuminate brightly above ambient.
+    let disk_center = luma(pixel_rgb(
+        &render_forward(
+            &mut gpu,
+            Light::disk_area([1., 0.95, 0.9], 14., 1.0, 15.),
+            Light::placed(Vec3::new(0., 2.5, 0.), Vec3::NEG_Y)?,
+        )?,
+        80,
+        50,
+    ));
+    ensure!(
+        disk_center > rect_away + 150,
+        "disk center {disk_center} vs ambient {rect_away}"
+    );
+
+    let tube_px = render_forward(
+        &mut gpu,
+        Light::tube_area([1., 1., 1.], 8., 6.0, 0.08, 16.),
+        Mat4::from_translation(Vec3::new(0., 2.0, 0.)) * Light::aiming_axis(Vec3::X)?,
+    )?;
+    let tube_center = luma(pixel_rgb(&tube_px, 80, 50));
+    let tube_along_x = luma(pixel_rgb(&tube_px, 35, 50));
+    let tube_off_z = luma(pixel_rgb(&tube_px, 80, 6));
+    ensure!(
+        tube_center > rect_away + 150 && tube_along_x > tube_off_z + 20,
+        "tube center={tube_center}, along_x={tube_along_x}, off_z={tube_off_z}"
+    );
+
+    let sphere_center = luma(pixel_rgb(
+        &render_forward(
+            &mut gpu,
+            Light::sphere([1., 0.95, 0.9], 35., 16., 0.5),
+            Mat4::from_translation(Vec3::new(0., 2.5, 0.)),
+        )?,
+        80,
+        50,
+    ));
+    ensure!(
+        sphere_center > rect_away + 150,
+        "sphere center {sphere_center} vs ambient {rect_away}"
+    );
+
+    // 4. Hemisphere light: sky=blue, ground=red; flipping up axis swaps dominant channel.
+    let hemi_up = pixel_rgb(
+        &render_forward(
+            &mut gpu,
+            Light::hemisphere([0.1, 0.2, 1.0], [1.0, 0.1, 0.1], 1.5),
+            Light::aiming_up(Vec3::Y)?,
+        )?,
+        80,
+        50,
+    );
+    let hemi_down = pixel_rgb(
+        &render_forward(
+            &mut gpu,
+            Light::hemisphere([0.1, 0.2, 1.0], [1.0, 0.1, 0.1], 1.5),
+            Light::aiming_up(Vec3::NEG_Y)?,
+        )?,
+        80,
+        50,
+    );
+    ensure!(
+        hemi_up[2] > hemi_up[0] + 60 && hemi_down[0] > hemi_down[2] + 60,
+        "hemisphere up={hemi_up:?}, down={hemi_down:?}"
+    );
+
+    // 5. ReSTIR DI ray-traced soft shadows for RectArea, DiskArea, TubeArea, Sphere, Spot, and Hemisphere.
+    let restir_cfg = render_lab::render::lighting::restir::Settings {
+        light_source: render_lab::render::lighting::restir::LightSource::Scene,
+        sampling: render_lab::render::lighting::restir::Sampling::Reference,
+        denoise: render_lab::render::lighting::denoise::Denoise::Off,
+        reference_samples: 32,
+        ..Default::default()
+    };
+    let restir_world = |light: Light, xf: Mat4| -> Result<World> {
+        let mut world = base_world(true)?;
+        world.spawn(Entity {
+            name: "ReSTIR".into(),
+            components: [(
+                render_lab::render::lighting::restir::SETTING.into(),
+                serde_json::to_value(restir_cfg)?,
+            )]
+            .into(),
+            ..Default::default()
+        });
+        world.spawn(Entity {
+            name: "Ray light".into(),
+            local: xf,
+            light: Some(Box::new(light)),
+            ..Default::default()
+        });
+        world.validate()?;
+        Ok(world)
+    };
+
+    let offset_pos = Vec3::new(3.0, 2.4, 0.);
+    let restir_cases = [
+        (
+            "rect",
+            Light::rect_area([1., 1., 1.], 16., 1.4, 1.4, 20.),
+            Light::placed(offset_pos, Vec3::NEG_Y)?,
+        ),
+        (
+            "disk",
+            Light::disk_area([1., 1., 1.], 20., 0.8, 20.),
+            Light::placed(offset_pos, Vec3::NEG_Y)?,
+        ),
+        (
+            "tube",
+            Light::tube_area([1., 1., 1.], 14., 2.2, 0.1, 20.),
+            Mat4::from_translation(offset_pos) * Light::aiming_axis(Vec3::Z)?,
+        ),
+        (
+            "sphere",
+            Light::sphere([1., 1., 1.], 45., 20., 0.35),
+            Mat4::from_translation(offset_pos),
+        ),
+        (
+            "spot",
+            Light::spot([1., 1., 1.], 55., 20., 35., 65.).with_radius(0.15),
+            Light::placed(offset_pos, Vec3::new(-0.5, -1.0, 0.))?,
+        ),
+    ];
+    let mut engine = Engine::open(restir_world(restir_cases[0].1, restir_cases[0].2)?)?;
+    for (idx, (label, light, xf)) in restir_cases.into_iter().enumerate() {
+        if idx > 0 {
+            engine.replace_world(restir_world(light, xf)?)?;
+        }
+        let mut extractor = SceneExtractor::default();
+        let snap = extractor.snapshot(&engine.world, cam, SIZE, engine.materials.clone())?;
+        let frame = gpu.execute(engine.technique.build(&snap)?.compile()?, &tasks)?;
+        let shadowed = luma(pixel_rgb(&frame.pixels, 80, 50));
+        let lit = luma(pixel_rgb(&frame.pixels, 132, 50));
+        ensure!(
+            lit > shadowed + 30,
+            "ReSTIR {label} expected unoccluded ({lit}) brighter than shadowed ({shadowed})"
+        );
+    }
+
+    // Hemisphere ray-traced occlusion under ReSTIR.
+    engine.replace_world(restir_world(
+        Light::hemisphere([0.2, 0.4, 1.0], [0.3, 0.2, 0.1], 1.5),
+        Mat4::IDENTITY,
+    )?)?;
+    let mut extractor = SceneExtractor::default();
+    let snap = extractor.snapshot(&engine.world, cam, SIZE, engine.materials.clone())?;
+    let hemi_rt = gpu.execute(engine.technique.build(&snap)?.compile()?, &tasks)?;
+    let sky_open = pixel_rgb(&hemi_rt.pixels, 25, 50);
+    ensure!(
+        sky_open[2] > sky_open[0] + 20,
+        "ReSTIR hemisphere open sky pixel should be blue-tinted: {sky_open:?}"
+    );
+    Ok(())
+}

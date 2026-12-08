@@ -46,7 +46,7 @@ const CORE_HELP: &[&str] = &[
     "interp [on/off/status]",
     "simlod [status/off/on [FULL_M MEDIUM_M]]",
     "memory idle/alloc/driver [NAME or #OWNER]",
-    "light list/point/sun/move/aim/power/color/sky/enable/angular-radius",
+    "light list/point/sphere/sun/spot/rect/disk/tube/hemi/move/aim/power/color/enable/angular-radius/radius/two-sided",
     "import/save/load PATH",
     "lod PIXELS",
     "lodview on/off",
@@ -924,6 +924,66 @@ mod tests {
             memory::describe(None, "")?,
             "Waiting for first frame memory statistics"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn light_commands_spawn_edit_and_list_all_light_kinds() -> Result<()> {
+        let mut engine = Engine::open_headless(World::demo())?;
+        let mut console = Console::default();
+        let created = [
+            console.execute(&mut engine, &[], "light point 1 2 3 10 15 1 0.8 0.5")?,
+            console.execute(&mut engine, &[], "light sphere 2 3 4 12 18 0.4 0.9 0.9 1")?,
+            console.execute(&mut engine, &[], "light sun -0.3 -1 0.2 2.5 1 0.95 0.9")?,
+            console.execute(
+                &mut engine,
+                &[],
+                "light spot 0 5 0 0 -1 0 25 20 12 30 1 1 0.8",
+            )?,
+            console.execute(&mut engine, &[], "light rect 0 4 0 0 -1 0 3 1.5 8 16 1 1 1")?,
+            console.execute(
+                &mut engine,
+                &[],
+                "light disk 1 4 0 0 -1 0 0.8 10 14 0.8 1 0.9",
+            )?,
+            console.execute(
+                &mut engine,
+                &[],
+                "light tube 0 3 0 1 0 0 4 0.08 6 12 0.7 0.9 1",
+            )?,
+            console.execute(&mut engine, &[], "light hemi 0.8 0.4 0.6 1 0.2 0.15 0.1")?,
+        ];
+        let ids: Vec<u64> = created
+            .iter()
+            .map(|msg| msg.rsplit_once('#').unwrap().1.parse().unwrap())
+            .collect();
+        // Edit spot radius & aim, rect two-sided, tube aim, hemi aim.
+        console.execute(&mut engine, &[], &format!("light radius {} 0.2", ids[3]))?;
+        console.execute(&mut engine, &[], &format!("light aim {} 0 -1 0.5", ids[3]))?;
+        console.execute(&mut engine, &[], &format!("light two-sided {} on", ids[4]))?;
+        console.execute(&mut engine, &[], &format!("light aim {} 0 0 1", ids[6]))?;
+        console.execute(&mut engine, &[], &format!("light aim {} 0 1 0", ids[7]))?;
+        // Point lights cannot be aimed; directional lights cannot take two-sided.
+        assert!(
+            console
+                .execute(&mut engine, &[], &format!("light aim {} 0 -1 0", ids[0]))
+                .is_err()
+        );
+        assert!(
+            console
+                .execute(&mut engine, &[], &format!("light two-sided {} on", ids[2]))
+                .is_err()
+        );
+        let listing = console.execute(&mut engine, &[], "light list")?;
+        for tag in [
+            "point", "sphere", "sun", "spot", "rect", "disk", "tube", "hemi",
+        ] {
+            assert!(
+                listing.contains(tag),
+                "expected '{tag}' in light list: {listing}"
+            );
+        }
+        assert!(listing.contains("2s"));
         Ok(())
     }
 }
