@@ -13,10 +13,11 @@ use crate::{
     render::{
         FrameGraph, SceneLayers, Snapshot,
         accel::interface::AccelAlgorithm,
+        denoise::DenoiserAlgorithm,
         geometry::interface::{GeometryAlgorithm, GeometryAlgorithmAdapter, GeometryContributor},
         lighting::{
-            denoise::DenoiserAlgorithm, diffuse_gi::GlobalIlluminationAlgorithm,
-            direct::DirectLightAlgorithm, ibl::EnvironmentAlgorithm, shadows::ShadowAlgorithm,
+            diffuse_gi::GlobalIlluminationAlgorithm, direct::DirectLightAlgorithm,
+            ibl::EnvironmentAlgorithm, shadows::ShadowAlgorithm,
         },
         material::interface::{MaterialAlgorithm, VisibilityBinMaterialShading},
         post::{AcesToneMapAlgorithm, PostProcessAlgorithm, ToneMapAlgorithm},
@@ -510,9 +511,9 @@ mod tests {
     use super::*;
     use crate::render::{
         accel::{Traversal, interface::accel_algorithm},
+        denoise::{self, Denoise},
         geometry::interface::{GeometryAlgorithm, OrdinaryMeshGeometry},
         lighting::{
-            denoise::{self, Denoise},
             diffuse_gi::{self, DiffuseGi},
             direct::{DirectLightAlgorithm, DisabledDirectAlgorithm},
             ibl::{DisabledEnvironment, EnvironmentAlgorithm},
@@ -541,6 +542,10 @@ mod tests {
         assert_eq!(
             diffuse_gi::algorithm(DiffuseGi::Direct).meta().id,
             "gi.disabled"
+        );
+        assert_eq!(
+            denoise::algorithm(Denoise::Relax).meta().id,
+            "denoise.nrd_relax"
         );
         assert_eq!(denoise::algorithm(Denoise::Svgf).meta().id, "denoise.svgf");
         assert_eq!(
@@ -590,9 +595,9 @@ mod tests {
         use crate::render::{
             Camera, DrawContext, Forward, MaterialPrograms, SceneExtractor, Technique,
             accel::{RayScene, RaySceneRequest, SoftwareBvhAccel},
+            denoise::{Denoise, DenoiseSurface, DenoiserAlgorithm, DirectDenoiseInput},
             lighting::{
-                AddLight, Contribution, LightStack, Samples, Signal, SurfaceLighting,
-                denoise::DenoiserAlgorithm,
+                AddLight, Contribution, LightStack, Samples, Signal,
                 diffuse_gi::{DiffuseGi, Gi12ScreenProbeGi, GlobalIlluminationAlgorithm},
                 ibl, restir,
             },
@@ -705,11 +710,14 @@ mod tests {
             }
         }
         impl DenoiserAlgorithm for CountingDenoiser {
-            fn denoise(
+            fn mode(&self) -> Denoise {
+                Denoise::Off
+            }
+            fn denoise_direct(
                 &self,
                 g: &mut FrameGraph,
-                _scene: &SurfaceLighting,
-                _samples: Samples,
+                _surface: &DenoiseSurface,
+                _input: DirectDenoiseInput,
             ) -> Resource {
                 self.0.fetch_add(1, Ordering::Relaxed);
                 g.input("Test denoised direct", vec![0; 32])

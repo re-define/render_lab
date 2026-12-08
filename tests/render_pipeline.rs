@@ -930,7 +930,7 @@ fn all_light_kinds_render_analytically_and_with_restir_ray_traced_shadows() -> R
     let restir_cfg = render_lab::render::lighting::restir::Settings {
         light_source: render_lab::render::lighting::restir::LightSource::Scene,
         sampling: render_lab::render::lighting::restir::Sampling::Reference,
-        denoise: render_lab::render::lighting::denoise::Denoise::Off,
+        denoise: render_lab::render::denoise::Denoise::Off,
         reference_samples: 32,
         ..Default::default()
     };

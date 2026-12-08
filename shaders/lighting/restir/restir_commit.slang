@@ -11,9 +11,11 @@
 [[vk::binding(3, 0)]] StructuredBuffer<Radiance> raw;
 [[vk::binding(5, 0)]] StructuredBuffer<MotionSample> motion;
 [[vk::binding(6, 0)]] Texture2D<float> depthImage;
+#ifndef RESERVOIR_ONLY
 [[vk::binding(7, 0)]] Texture2D<float4> accumDiffVar;
 [[vk::binding(8, 0)]] Texture2D<float4> accumSpecAge;
 [[vk::binding(9, 0)]] StructuredBuffer<float4> accumMoments;
+#endif
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
@@ -38,9 +40,15 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
             r.flags |= RTXDI_RESERVOIR_VIS_VERIFIED;
         }
         Surface s = surfaces[i];
+#ifdef RESERVOIR_ONLY
+        float3 diff = float3(0.0);
+        float3 spec = float3(0.0);
+        float4 mom = float4(0.0);
+#else
         float3 diff = accumDiffVar.Load(int3(int2(xy), 0)).rgb;
         float3 spec = accumSpecAge.Load(int3(int2(xy), 0)).rgb;
         float4 mom = accumMoments[i];
+#endif
 
         PreviousHistory prev;
         prev.normal = surfaceNormal(s);

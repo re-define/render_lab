@@ -69,7 +69,7 @@ flowchart TD
      - `lab.cartoon`（[features/cartoon.rs](../../src/render/features/cartoon.rs)）：启用角色面部 SDF 提取、`character.comp` 与多模式轮廓描边；
      - `engine.post_mode`（[post.rs](../../src/render/post.rs)）与 `PARTICLE_EMITTER`（[scene/keys.rs](../../src/scene/keys.rs)）：启用默认时域后处理与纯数据驱动 GPU 计算粒子。
    - **独立光照 / 光追组件键（兼容传统 `lab.restir`）**：
-     - `engine.lighting.accel`（[accel/interface.rs](../../src/render/accel/interface.rs)）、`engine.lighting.direct`（[direct.rs](../../src/render/lighting/direct.rs)）、`engine.lighting.denoiser`（[denoise.rs](../../src/render/lighting/denoise.rs)）、`engine.lighting.gi`（[diffuse_gi.rs](../../src/render/lighting/diffuse_gi.rs)）：可独立配置并激活单个光追/GI/降噪槽位（例如单独启用 `engine.lighting.gi` 而无需声明 `lab.restir`）；
+     - `engine.lighting.accel`（[accel/interface.rs](../../src/render/accel/interface.rs)）、`engine.lighting.direct`（[direct.rs](../../src/render/lighting/direct.rs)）、`engine.lighting.denoiser`（[denoise.rs](../../src/render/denoise.rs)）、`engine.lighting.gi`（[diffuse_gi.rs](../../src/render/lighting/diffuse_gi.rs)）：可独立配置并激活单个光追/GI/降噪槽位（例如单独启用 `engine.lighting.gi` 而无需声明 `lab.restir`）；
      - `lab.restir`（[restir.rs](../../src/render/lighting/restir.rs)）与 `lab.ibl`（[ibl.rs](../../src/render/lighting/ibl.rs)）：100% 向后兼容旧场景存档，作为上述 4 槽与 Studio HDR IBL 的统一回退配置；
      - `lab.composition`（[lighting.rs](../../src/render/lighting.rs)）：支持按槽位独立热切开关（`ibl`、`restir`、`direct`、`denoiser`、`gi`、`accel`、`forest`、`water`、`actor`）。
 2. **自动聚合快照提取（`SnapshotRegistry`）**：

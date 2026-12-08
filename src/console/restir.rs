@@ -3,8 +3,8 @@ use crate::{
     engine::Engine,
     render::{
         accel::Traversal,
+        denoise::Denoise,
         lighting::{
-            denoise::Denoise,
             diffuse_gi::DiffuseGi,
             restir::{self, LightSource, RayBackend, SETTING, Sampling, VEGETATION_SETTING},
         },
@@ -61,6 +61,7 @@ pub(super) fn command(engine: &mut Engine, args: &str) -> Result<String> {
         ["denoise", "off"] => cfg.denoise = Denoise::Off,
         ["denoise", "spatial"] => cfg.denoise = Denoise::Spatial,
         ["denoise", "svgf"] => cfg.denoise = Denoise::Svgf,
+        ["denoise", "relax"] => cfg.denoise = Denoise::Relax,
         ["lights", count] => cfg.lights = count.parse()?,
         ["source", "auto"] => cfg.light_source = LightSource::Auto,
         ["source", "scene"] => cfg.light_source = LightSource::Scene,
@@ -75,7 +76,7 @@ pub(super) fn command(engine: &mut Engine, args: &str) -> Result<String> {
             return Ok(format!("restir {selected}"));
         }
         _ => bail!(
-            "restir gi direct/single/multi/uncached · restir rays auto/hardware/inline/software/toggle · restir uniform/ris/reuse/reference · restir denoise off/spatial/svgf · restir source auto/scene/bank · restir lights N · restir candidates N · restir samples N · restir ev EV · restir camera overview/contact · restir history-stats on/off"
+            "restir gi direct/single/multi/uncached · restir rays auto/hardware/inline/software/toggle · restir uniform/ris/reuse/reference · restir denoise off/spatial/svgf/relax · restir source auto/scene/bank · restir lights N · restir candidates N · restir samples N · restir ev EV · restir camera overview/contact · restir history-stats on/off"
         ),
     }
     cfg.validate()?;

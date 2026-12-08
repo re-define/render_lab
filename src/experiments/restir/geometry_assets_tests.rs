@@ -1,9 +1,6 @@
 use super::*;
 use crate::{
-    render::{
-        MaterialPrograms,
-        lighting::{denoise::Denoise, diffuse_gi::DiffuseGi},
-    },
+    render::{MaterialPrograms, denoise::Denoise, lighting::diffuse_gi::DiffuseGi},
     rhi::Backend,
 };
 use anyhow::ensure;
@@ -93,12 +90,14 @@ fn rigid_derived_assets_change_shadows_but_preserve_visual_and_gi_geometry() -> 
                 assert_eq!(s.occluder().geometry.count, 48);
             }
             if rays != RayBackend::Software {
+                // Unified hardware RayScene packs both shadow-proxy (mask 0x02) and visual-GI
+                // (mask 0x01) instances into a single masked TLAS (zero duplicate Op::BuildTlas).
                 let tls = g
                     .passes
                     .iter()
                     .filter(|p| matches!(p.op, Op::BuildTlas { .. }))
                     .count();
-                assert_eq!(tls, if proxy.is_some() { 2 } else { 1 });
+                assert_eq!(tls, 1);
                 let counts: Vec<_> = g
                     .resources
                     .iter()

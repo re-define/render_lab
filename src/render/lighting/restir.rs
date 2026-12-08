@@ -14,9 +14,9 @@ use crate::{
     render::{
         Camera, PosedSurface, Snapshot,
         accel::Traversal,
+        denoise::{self, Denoise},
         lighting::{
             AddLight, Contribution, Signal,
-            denoise::{self, Denoise},
             diffuse_gi::{self, DiffuseGi, Gi12ScreenProbeGi},
             direct::DirectLightAlgorithm,
         },
@@ -98,7 +98,7 @@ impl Default for Settings {
             reference_samples: 256,
             ev: 0.,
             sampling: Sampling::Restir,
-            denoise: Denoise::Svgf,
+            denoise: Denoise::Relax,
             light_source: LightSource::Auto,
             history_stats: false,
             rays: RayBackend::Auto,
@@ -172,7 +172,7 @@ impl Settings {
 
     pub fn uses_history(self) -> bool {
         self.sampling == Sampling::Restir
-            || self.denoise == Denoise::Svgf
+            || self.denoise.uses_temporal_history()
             || matches!(self.gi, DiffuseGi::Single | DiffuseGi::Multi)
     }
 
@@ -808,35 +808,78 @@ impl RenderAlgorithm for SceneDenoiser {
     fn meta(&self) -> AlgorithmMeta {
         AlgorithmMeta {
             id: "denoise.scene_restir",
-            label: "Scene Direct-Light Denoiser",
+            label: "Scene Lighting Denoiser",
             module: RenderModuleKind::Denoiser,
         }
     }
 
     fn prewarm_shaders(&self, shaders: &mut Vec<Shader>) {
+        denoise::RelaxDenoiser.prewarm_shaders(shaders);
         denoise::SvgfDenoiser.prewarm_shaders(shaders);
     }
 }
 
 impl denoise::DenoiserAlgorithm for SceneDenoiser {
+    fn mode(&self) -> Denoise {
+        Denoise::Relax
+    }
+
     fn needs_motion(&self, s: &Snapshot) -> bool {
         resolve_denoise_mode(s)
             .ok()
             .flatten()
-            .is_some_and(|mode| mode == Denoise::Svgf)
+            .is_some_and(Denoise::uses_temporal_history)
     }
 
-    fn denoise(
+    fn filters_indirect(&self, s: &Snapshot) -> bool {
+        resolve_denoise_mode(s)
+            .ok()
+            .flatten()
+            .is_some_and(Denoise::filters_indirect)
+    }
+
+    fn mode_for(&self, s: &Snapshot) -> Result<Option<Denoise>> {
+        resolve_denoise_mode(s)
+    }
+
+    fn denoise_direct(
         &self,
         g: &mut crate::render::FrameGraph,
-        scene: &super::SurfaceLighting,
-        samples: super::Samples,
+        surface: &denoise::DenoiseSurface,
+        input: denoise::DirectDenoiseInput,
     ) -> crate::rdg::Resource {
-        denoise::SvgfDenoiser.denoise(g, scene, samples)
+        denoise::RelaxDenoiser.denoise_direct(g, surface, input)
     }
 
-    fn stage_for<'a>(&'a self, s: &'a Snapshot) -> Result<Option<AddLight<'a>>> {
-        Ok(resolve_denoise_mode(s)?.map(denoise::stage))
+    fn denoise_direct_for(
+        &self,
+        s: &Snapshot,
+        g: &mut crate::render::FrameGraph,
+        surface: &denoise::DenoiseSurface,
+        input: denoise::DirectDenoiseInput,
+    ) -> Result<crate::rdg::Resource> {
+        let mode = resolve_denoise_mode(s)?.unwrap_or(Denoise::Off);
+        Ok(denoise::algorithm(mode).denoise_direct(g, surface, input))
+    }
+
+    fn denoise_indirect(
+        &self,
+        g: &mut crate::render::FrameGraph,
+        surface: &denoise::DenoiseSurface,
+        raw_indirect: crate::rdg::Resource,
+    ) -> crate::rdg::Resource {
+        denoise::RelaxDenoiser.denoise_indirect(g, surface, raw_indirect)
+    }
+
+    fn denoise_indirect_for(
+        &self,
+        s: &Snapshot,
+        g: &mut crate::render::FrameGraph,
+        surface: &denoise::DenoiseSurface,
+        raw_indirect: crate::rdg::Resource,
+    ) -> Result<crate::rdg::Resource> {
+        let mode = resolve_denoise_mode(s)?.unwrap_or(Denoise::Off);
+        Ok(denoise::algorithm(mode).denoise_indirect(g, surface, raw_indirect))
     }
 }
 

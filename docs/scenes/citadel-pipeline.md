@@ -1,6 +1,6 @@
 # Citadel（星界植物圣城）完整渲染流程详解
 
-`citadel`（Astral Botanical Citadel）是 Render Lab 功能覆盖最全的旗舰实验场景，在一帧内同时组合了**高模硬表面 Cluster LOD 遗迹、混合三角/稀疏体素风动植被、160 名 GPU 池化蒙皮 NPC、物理竞技场刚体/弹簧/转台、GPU 瀑布粒子流体、原生 5 操作 RTX Mega Geometry、ReSTIR DI + SVGF + GI-1.2 双反弹全局光照 + Studio HDR IBL、动态角色 VSM 与 Ping-Pong TAA**。
+`citadel`（Astral Botanical Citadel）是 Render Lab 功能覆盖最全的旗舰实验场景，在一帧内同时组合了**高模硬表面 Cluster LOD 遗迹、混合三角/稀疏体素风动植被、160 名 GPU 池化蒙皮 NPC、物理竞技场刚体/弹簧/转台、GPU 瀑布粒子流体、原生 5 操作 RTX Mega Geometry、NVIDIA RTXDI 2-ray ReSTIR DI + GI-1.2 双反弹全局光照 + 独立 NRD ReLAX 降噪 + Studio HDR IBL、动态角色 VSM 与 Ping-Pong TAA**。
 
 - **入口与配置**：[citadel.rs](../../src/experiments/citadel.rs) · [config/citadel.json](../../config/citadel.json) · [config/skinned_lod.json](../../config/skinned_lod.json)
 - **实测性能数据**：[Citadel 性能与复现](../citadel-benchmark.md)（RTX 5070 160-NPC 稳态 `gpu_span_ms` P50/P95 **15.39 / 16.24 ms**）
@@ -18,7 +18,7 @@
 | `lab.vegetation` | `preset: "citadel"`，`mode: "auto"`，`raster: "auto"`，`wind: 1.15`，`pixels: 0.55`，`prefer_mega_shadows: true` | 核心 `VegetationFeature`（`WindSystem` 帧率风相位更新 + `AerialPerspectiveEffect` + 植被/石材 ABI v2 材质 + Mega Geometry 阴影簇） |
 | `lab.surface-effects` | `kind: "water"` | 核心 `SurfaceEffectsFeature`（`Effects` 自定义几何贡献者：2 处阶梯瀑布 GPU 粒子求解与网格重建 + `Playback` 时钟） |
 | `lab.cartoon`（`npcs > 0`） | 建场时调用 `cartoon::disable_image_outline` 将默认屏幕描边切为 `Outline::Off`，保留面部 SDF 阴影与卡通着装参数 | 核心 `CartoonFeature`（160 NPC 池化蒙皮与普通物理体 + 注册统一 `character.comp`） |
-| `lab.restir` + `lab.ibl`（或独立 `engine.lighting.*`） | ReSTIR `candidates: 6`、`sampling: "restir"`、`denoise: "svgf"`、`gi: "multi"`、`rays: "auto"`；IBL `exposure: -0.35`、`yaw: 26°`、`sky: false` | `PipelineModules` 5 个光照/光追槽（`SceneRayAccel`、`SceneDirectLighting`、`SceneDenoiser`、`SceneDiffuseGi`、`SceneLayerEnvironment`），全部材质统一走 ABI v2 `lighting_abi.slang` |
+| `lab.restir` + `lab.ibl`（或独立 `engine.lighting.*`） | ReSTIR `candidates: 6`、`sampling: "restir"`、`denoise: "relax"`、`gi: "multi"`、`rays: "auto"`；IBL `exposure: -0.35`、`yaw: 26°`、`sky: false` | `PipelineModules` 5 个光照/光追槽（`SceneRayAccel`、`SceneDirectLighting`、`SceneDenoiser`、`SceneDiffuseGi`、`SceneLayerEnvironment`），全部材质统一走 ABI v2 `lighting_abi.slang` |
 | `engine.post_mode` | `"taa"` | `TaaPostAlgorithm`（Ping-Pong 双历史缓冲） |
 
 **场景光源清单**（[terrain.rs](../../src/experiments/citadel/terrain.rs#L57-L83)、[monuments.rs](../../src/experiments/citadel/monuments.rs#L233-L255)）：
@@ -51,19 +51,20 @@ flowchart TD
 
     F --> V["阶段 3：可见性解析、运动向量与 Pre-shade 角色 VSM\nvisibility::resolve（ShadeItem / 地址表 / surface_motion.comp）\nSkinnedVsmShadowAlgorithm::build_shadow_mask → ShadowMaskSlot（高度 [-3, 18] m）"]
 
-    subgraph G3["阶段 4：PipelineModules 光照 DAG（ReSTIR DI + SVGF + GI-1.2 + IBL）"]
+    subgraph G3["阶段 4：PipelineModules 光照 DAG（ReSTIR DI + GI-1.2 + NRD ReLAX + IBL）"]
         V --> R1["restir_surface.comp 重建 32B 接收面（区分双面薄树叶 sky < 0）"]
-        R1 --> R2["ReSTIR DI：restir_reproject → restir_initial（6 候选）→ restir_spatial"]
+        R1 --> R2["ReSTIR DI 2-ray：restir_reproject → restir_initial → 初始可见性射线 → restir_temporal + Boiling Filter → restir_spatial"]
         M5 --> R3["Trace Mega Geometry shadow rays\nmega_shadow.rgen + mega_shadow.rahit（去 TAA 抖动过渡掩码）"]
         R2 --> R3
-        R3 --> R4["SVGF：restir_temporal_filter → restir_atrous（步长 1, 2, 4）→ restir_commit"]
+        R3 --> R4["独立 NRD ReLAX（Direct）：pre-pass → Fast/Main 时域 + Anti-Lag → History Fix → 5 步 À-trous → History Clamping"]
         R1 --> GI1["GI-1.2：8×8 屏幕探针（每探针 8 路径）\ngi12_clear → 屏幕空间预追踪 + 硬件光追 → gi12_cache → gi12_probe → gi12_store → gi12_resolve"]
         M5 --> GI1
+        GI1 --> GI2["独立 NRD ReLAX（Indirect）：pre-pass → Fast/Main 时域 → History Fix → 4 步 À-trous → History Clamping"]
     end
 
     subgraph G4["阶段 5：统一 ABI v2 材质分箱并行着色（含 Pre-shade ShadowMaskSlot）"]
         R4 --> SH["classify.comp（groupshared 直方图）→ allocate.comp → scatter.comp\n全部 Bin 绑定固定 Binding 0..14（lighting_abi.slang）并行写线性 RGBA32F 场景色"]
-        GI1 --> SH
+        GI2 --> SH
     end
 
     subgraph G5["阶段 6：场景阶段与时域显示"]
@@ -110,15 +111,16 @@ flowchart TD
 ### 阶段 3：可见性解析与表面运动向量
 [visibility::resolve](../../src/render/visibility.rs) 打包本帧统一 `ShadeItem[]` 与设备地址表，并在需要时运行 `surface_motion.comp`（结合当前帧与上一帧模型矩阵/骨骼调色板/风动调色板/瀑布历史顶点）输出全屏运动向量供 ReSTIR 时域重投影、SVGF、GI-1.2 与 TAA 消费。
 
-### 阶段 4：LightStack 光照管线（ReSTIR DI + SVGF + GI-1.2 + IBL）
+### 阶段 4：LightStack 光照管线（ReSTIR DI + GI-1.2 + NRD ReLAX + IBL）
 1. **接收面重建**：`restir_surface.comp` 从可见性 ID 与深度重建 32 字节 `Surface`（世界坐标、八面体法线、`sky` 编码：薄双面树叶存为负值 `-(1 + sky)` 以便后续放宽滤波阈值与双面透射响应）。
-2. **ReSTIR DI 直接光采样**（[restir/graph.rs](../../src/render/lighting/restir/graph.rs)）：
-   - `restir_reproject.comp` 沿运动向量重投影上帧水库 → `restir_initial.comp` 从场景 22 盏灯中每像素采样 6 个候选并结合历史 → `restir_spatial.comp` 邻域空间复用。
-   - `Trace Mega Geometry shadow rays`（`mega_shadow.rgen` + `mega_shadow.rahit` + `mega_shadow.rmiss`）：每像素发射 1 条可见性射线（太阳盘面按 `0.30°` 角半径做软影采样）；仅带 LOD 过渡掩码的簇触发 `mega_shadow.rahit`，并在 [cluster_hit.slang](../../shaders/geometry/cluster_hit.slang#L9-L12) 减去每帧 TAA 亚像素抖动稳定覆盖掩码。
-3. **SVGF 时空降噪**（[denoise.rs](../../src/render/lighting/denoise.rs)）：`restir_temporal_filter.comp` 累积时域一/二阶矩 → 3 步 `restir_atrous.comp`（步长 `1, 2, 4`，对 `sky < 0` 树叶放宽法线与深度边界停止阈值）→ `restir_commit.comp` 写回历史，产出 `Signal::Direct`。
-4. **GI-1.2 多反弹漫反射全局光**（[diffuse_gi.rs](../../src/render/lighting/diffuse_gi.rs#L212-L292)）：
-   - 每 8×8 像素生成一个屏幕探针，每探针追踪 8 条路径。
-   - `gi12_clear.comp` 清理采样并淘汰过期世界体素格 → 屏幕空间预追踪 + 硬件光追补全首命中并采样世界哈希缓存 → `gi12_cache.comp` 解析首命中直接光与延迟二次反弹 → `gi12_probe.comp` 积分探针并传递二次命中 → `gi12_store.comp` 存探针历史 → `gi12_resolve.comp` 上采样解析至全屏像素，产出 `Signal::IndirectDiffuse`。
+2. **ReSTIR DI 2-ray 直接光采样**（[restir/graph.rs](../../src/render/lighting/restir/graph.rs)）：
+   - `restir_reproject.comp` 沿运动向量校验上帧对应 → `restir_initial.comp` 从场景 22 盏灯中每像素采样 6 个候选 → 第 1 条初始可见性射线丢弃遮挡样本 → `restir_temporal.comp` 时域复用 + 8×8 Boiling Filter → `restir_spatial.comp` 自适应 Pairwise MIS 空间复用。
+   - `Trace Mega Geometry shadow rays`（`mega_shadow.rgen` + `mega_shadow.rahit` + `mega_shadow.rmiss`）：每像素发射第 2 条最终着色射线（太阳盘面按 `0.30°` 角半径做软影采样）；仅带 LOD 过渡掩码的簇触发 `mega_shadow.rahit`，并在 [cluster_hit.slang](../../shaders/geometry/cluster_hit.slang#L9-L12) 减去每帧 TAA 亚像素抖动稳定覆盖掩码。
+3. **独立 NRD ReLAX 时空降噪（Direct + Indirect）**（[denoise.rs](../../src/render/denoise.rs) · [relax.rs](../../src/render/denoise/relax.rs)）：
+   - 先经 `restir_commit_reservoir.comp` 写回空间前 `R_temp` 水库历史，再对直接光（漫反射 + GGX 高光）与 GI-1.2 解析输出分别执行原生 5 阶段 NRD ReLAX（Pre-pass → Fast/Main 双历史时域与 Anti-Lag → History Fix → 5/4 步 À-trous → History Clamping & Ping-Pong Commit），产出稳定的 `Signal::Direct` 与 `Signal::IndirectDiffuse`（仍可通过 `restir denoise svgf/spatial/off` 切换对照）。
+4. **GI-1.2 多反弹漫反射全局光**（[diffuse_gi.rs](../../src/render/lighting/diffuse_gi.rs#L216-L330)）：
+   - 每 8×8 像素生成一个屏幕探针，每探针追踪 8 条路径（核心算法保持不变）。
+   - `gi12_clear.comp` 清理采样并淘汰过期世界体素格 → 屏幕空间预追踪 + 硬件光追补全首命中并采样世界哈希缓存 → `gi12_cache.comp` 解析首命中直接光与延迟二次反弹 → `gi12_probe.comp` 积分探针并传递二次命中 → `gi12_store.comp` 存探针历史 → `gi12_resolve.comp` 上采样解析为 `Signal::RawIndirectDiffuse`，再由独立降噪模块完成全分辨率时域/空域降噪。
 5. **Studio HDR IBL**：提供环境辐照度贴图与曝光/旋转控制（`-0.35 EV`、`26°`、`sky: false` 不直接覆写天空背景，交由后续 `vegetation_sky.comp` 绘制圣城天空）。
 
 ### 阶段 5：统一 ABI v2 材质分箱并行着色

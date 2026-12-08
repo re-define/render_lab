@@ -275,14 +275,16 @@ pub(super) fn receivers(
         cfg.reference_samples,
     )
         .hash(&mut key);
+    let frame_clock = technique.next_clock(s.view_id);
     let clock = g.input(
         "Lighting frame clock",
-        bytemuck::bytes_of(&[technique.next_clock(s.view_id), 0u32, 0, 0]).to_vec(),
+        bytemuck::bytes_of(&[frame_clock, 0u32, 0, 0]).to_vec(),
     );
+    let direct_history_key = key.finish();
     // std430 PreviousHistory occupies 96 bytes (6 x uint4). Stateless sampling only needs the seed counter.
     let history = g.history_buffer(
         "Previous reservoirs and radiance moments",
-        key.finish(),
+        direct_history_key,
         16 + if motion.is_some() {
             w as usize * h as usize * 96
         } else {
@@ -371,6 +373,8 @@ pub(super) fn receivers(
         lights,
         alias_table,
         clock,
+        frame_clock,
+        view_id: s.view_id,
         history,
         indices,
         motion: motion.unwrap_or(camera),
@@ -378,6 +382,7 @@ pub(super) fn receivers(
         raster: [objects, addresses, camera],
         occluders: scene,
         material_hits,
+        direct_history_key,
         history_key: gi_key.finish(),
     })
 }

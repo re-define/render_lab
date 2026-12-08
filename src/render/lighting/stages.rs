@@ -13,6 +13,7 @@ pub enum Signal {
     ShadowMask,
     RawDirect,
     Direct,
+    RawIndirectDiffuse,
     IndirectDiffuse,
     Environment,
 }
@@ -49,6 +50,8 @@ pub struct SurfaceLighting {
     pub lights: Resource,
     pub alias_table: Resource,
     pub clock: Resource,
+    pub frame_clock: u32,
+    pub view_id: crate::rdg::ViewId,
     pub history: Resource,
     pub indices: Resource,
     pub motion: Resource,
@@ -56,6 +59,7 @@ pub struct SurfaceLighting {
     pub raster: [Resource; 3],
     pub occluders: RayScene,
     pub material_hits: Option<RayScene>,
+    pub direct_history_key: u64,
     pub history_key: u64,
 }
 impl SurfaceLighting {
@@ -66,6 +70,21 @@ impl SurfaceLighting {
             motion: self.motion,
             depth: self.depth,
             raster: self.raster,
+        }
+    }
+
+    pub fn denoise_surface(&self) -> crate::render::denoise::DenoiseSurface {
+        crate::render::denoise::DenoiseSurface {
+            current: self.current,
+            materials: self.materials,
+            config: self.config,
+            motion: self.motion,
+            depth: self.depth,
+            clock: self.clock,
+            frame_clock: self.frame_clock,
+            view_id: self.view_id,
+            direct_history_key: self.direct_history_key,
+            indirect_history_key: self.history_key,
         }
     }
 }
@@ -81,6 +100,7 @@ pub enum Contribution {
     ShadowMask(Resource),
     RawDirect(Samples),
     Direct(Resource, Resource),
+    RawIndirectDiffuse(Resource),
     IndirectDiffuse(Resource),
     Environment((Resource, Resource), Option<Backdrop>),
 }
@@ -176,6 +196,7 @@ pub struct Products {
     pub(super) shadow_mask: Option<Resource>,
     raw: Option<Samples>,
     pub(super) direct: Option<(Resource, Resource)>,
+    raw_indirect: Option<Resource>,
     pub(super) indirect: Option<Resource>,
     pub(super) environment: Option<super::Environment>,
 }
@@ -212,6 +233,15 @@ impl Reads<'_> {
         self.products
             .shadow_mask
             .context("missing pre-shading shadow mask")
+    }
+    pub fn raw_indirect(&self) -> Result<Resource> {
+        ensure!(
+            self.declared.contains(&Signal::RawIndirectDiffuse),
+            "undeclared lighting input RawIndirectDiffuse"
+        );
+        self.products
+            .raw_indirect
+            .context("missing raw indirect diffuse irradiance")
     }
 }
 impl Products {
@@ -266,6 +296,9 @@ impl Products {
             }
             (Signal::RawDirect, Contribution::RawDirect(samples)) => self.raw = Some(samples),
             (Signal::Direct, Contribution::Direct(r, c)) => self.direct = Some((r, c)),
+            (Signal::RawIndirectDiffuse, Contribution::RawIndirectDiffuse(r)) => {
+                self.raw_indirect = Some(r)
+            }
             (Signal::IndirectDiffuse, Contribution::IndirectDiffuse(r)) => self.indirect = Some(r),
             (Signal::Environment, Contribution::Environment(r, b)) => {
                 self.environment = Some((r, b))

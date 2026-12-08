@@ -21,9 +21,8 @@ mod tests {
     use super::*;
     use crate::{
         render::{
-            FrameGraph, MaterialPrograms, Snapshot,
-            accel::Traversal,
-            lighting::{denoise::Denoise, diffuse_gi::DiffuseGi},
+            FrameGraph, MaterialPrograms, Snapshot, accel::Traversal, denoise::Denoise,
+            lighting::diffuse_gi::DiffuseGi,
         },
         rhi::Backend,
     };
@@ -87,28 +86,50 @@ mod tests {
         let active = temporal_technique()?;
         crate::render::post::Sequence::default().assign(Default::default(), &active, &mut snapshot);
         assert_eq!(snapshot.temporal.as_ref().unwrap().jitter, [0.; 2]);
-        let plan = graph::build(&snapshot, &technique, Settings::default())?.compile()?;
+        // 1. Default NRD ReLAX direct + indirect denoising dependency graph.
+        let relax_cfg = Settings {
+            gi: DiffuseGi::Multi,
+            ..Settings::default()
+        };
+        let plan = graph::build(&snapshot, &technique, relax_cfg)?.compile()?;
         let step = |prefix| {
             plan.steps()
                 .iter()
                 .find(|step| plan.graph().passes[step.index].name.starts_with(prefix))
-                .unwrap()
+                .unwrap_or_else(|| panic!("missing pass prefix '{prefix}'"))
         };
         let initial = step("ReSTIR: initial candidate");
         let initial_vis = step("ReSTIR: trace initial visibility");
         let temporal = step("ReSTIR: temporal resampling");
         let spatial = step("ReSTIR: spatial");
         let shadow = step("Trace one");
-        let moments = step("SVGF:");
         let commit = step("Store results");
-        let last_filter = step("À-trous denoise step 16");
+        let relax_pre = step("ReLAX Direct: pre-pass");
+        let relax_temp = step("ReLAX Direct: temporal accumulation");
+        let relax_fix = step("ReLAX Direct: history fix");
+        let relax_a16 = step("ReLAX Direct: À-trous step 16");
+        let relax_clamp = step("ReLAX Direct: history clamping");
+        let gi_resolve = step("GI-1.2 interpolate");
+        let relax_ind_pre = step("ReLAX Indirect: pre-pass");
+        let relax_ind_clamp = step("ReLAX Indirect: history clamping");
         let lookup = step("Validate ReSTIR surface");
         let motion = step("Resolve visibility motion");
         assert!(lookup.parents.contains(&motion.index));
         assert!(initial_vis.parents.contains(&initial.index));
         assert!(temporal.parents.contains(&initial_vis.index));
         assert!(temporal.parents.contains(&lookup.index));
-        assert!(moments.parents.contains(&motion.index));
+        assert!(spatial.parents.contains(&temporal.index));
+        assert!(shadow.parents.contains(&spatial.index));
+        assert!(commit.parents.contains(&shadow.index));
+        assert!(commit.parents.contains(&temporal.index));
+        assert!(relax_pre.parents.contains(&shadow.index));
+        assert!(relax_temp.parents.contains(&relax_pre.index));
+        assert!(relax_temp.parents.contains(&motion.index));
+        assert!(relax_fix.parents.contains(&relax_temp.index));
+        assert!(relax_clamp.parents.contains(&relax_a16.index));
+        assert!(relax_ind_pre.parents.contains(&gi_resolve.index));
+        assert!(step("Shade PBR").parents.contains(&relax_clamp.index));
+        assert!(step("Shade PBR").parents.contains(&relax_ind_clamp.index));
         assert!(
             !plan
                 .graph()
@@ -116,12 +137,30 @@ mod tests {
                 .iter()
                 .any(|p| p.name == "Temporal AA resolve")
         );
-        assert!(spatial.parents.contains(&temporal.index));
-        assert!(shadow.parents.contains(&spatial.index));
-        assert!(moments.parents.contains(&shadow.index));
-        assert!(commit.parents.contains(&moments.index));
-        assert!(commit.parents.contains(&temporal.index));
-        assert!(step("Shade PBR").parents.contains(&last_filter.index));
+
+        // 2. Legacy SVGF 2.0 dependency graph remains intact when selected.
+        let svgf_cfg = Settings {
+            denoise: Denoise::Svgf,
+            ..Settings::default()
+        };
+        let svgf_plan = graph::build(&snapshot, &technique, svgf_cfg)?.compile()?;
+        let svgf_step = |prefix| {
+            svgf_plan
+                .steps()
+                .iter()
+                .find(|step| {
+                    svgf_plan.graph().passes[step.index]
+                        .name
+                        .starts_with(prefix)
+                })
+                .unwrap_or_else(|| panic!("missing SVGF pass prefix '{prefix}'"))
+        };
+        let moments = svgf_step("SVGF:");
+        let svgf_commit = svgf_step("Store results");
+        let last_filter = svgf_step("À-trous denoise step 16");
+        assert!(moments.parents.contains(&svgf_step("Trace one").index));
+        assert!(svgf_commit.parents.contains(&moments.index));
+        assert!(svgf_step("Shade PBR").parents.contains(&last_filter.index));
         Ok(())
     }
 
@@ -152,8 +191,10 @@ mod tests {
             (Sampling::Ris, Denoise::Spatial, false, false),
             (Sampling::Restir, Denoise::Off, false, false),
             (Sampling::Ris, Denoise::Svgf, false, false),
+            (Sampling::Ris, Denoise::Relax, false, false),
             (Sampling::Restir, Denoise::Svgf, true, false),
-            (Sampling::Restir, Denoise::Svgf, true, true),
+            (Sampling::Restir, Denoise::Relax, true, false),
+            (Sampling::Restir, Denoise::Relax, true, true),
         ] {
             cfg.sampling = sampling;
             cfg.denoise = denoise;
@@ -375,7 +416,6 @@ mod tests {
         let mut snapshot = snapshot()?;
         let bank = scene::lights();
         let technique = Restir::with_generation(bank.clone(), 1);
-        let restarted = Restir::with_generation(bank, 2);
         let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build()?;
         let mut gpu = Backend::open()?;
         let active = temporal_technique()?;
@@ -393,14 +433,6 @@ mod tests {
         let reference = draw(&technique, cfg)?;
         cfg.sampling = Sampling::Uniform;
         let uniform = draw(&technique, cfg)?;
-        cfg.sampling = Sampling::Restir;
-        cfg.denoise = Denoise::Svgf;
-        let cold = draw(&technique, cfg)?;
-        let mut warm = None;
-        for _ in 0..10 {
-            warm = Some(draw(&technique, cfg)?);
-        }
-        let warm = warm.unwrap();
         let error = |pixels: &[u8]| {
             pixels
                 .iter()
@@ -411,31 +443,48 @@ mod tests {
                 })
                 .sum::<i64>()
         };
-        assert!(error(&warm.pixels) < error(&uniform.pixels) / 3);
-        assert_ne!(cold.pixels, warm.pixels);
-        // Verify steady-state temporal stability (no 21x black-popping or 1-spp history-chopping flicker).
-        let next = draw(&technique, cfg)?;
-        let mean_abs_delta: f64 = warm
-            .pixels
-            .chunks_exact(4)
-            .zip(next.pixels.chunks_exact(4))
-            .map(|(a, b)| {
-                let da = (f64::from(a[2]) - f64::from(b[2])).abs();
-                let dg = (f64::from(a[1]) - f64::from(b[1])).abs();
-                let db = (f64::from(a[0]) - f64::from(b[0])).abs();
-                (da + dg + db) / 3.0
-            })
-            .sum::<f64>()
-            / (warm.pixels.len() / 4) as f64;
-        assert!(
-            mean_abs_delta < 4.5,
-            "excessive ReSTIR+SVGF steady-state frame flicker: mean_abs_delta={mean_abs_delta:.3}/255"
-        );
-        let reset = draw(&restarted, cfg)?;
-        assert_eq!(
-            cold.pixels, reset.pixels,
-            "scene setup must reset the GPU history"
-        );
+        for mode in [Denoise::Svgf, Denoise::Relax] {
+            let technique = Restir::with_generation(bank.clone(), 10 + mode as u64);
+            let restarted = Restir::with_generation(bank.clone(), 20 + mode as u64);
+            cfg.sampling = Sampling::Restir;
+            cfg.denoise = mode;
+            let cold = draw(&technique, cfg)?;
+            let mut warm = None;
+            for _ in 0..10 {
+                warm = Some(draw(&technique, cfg)?);
+            }
+            let warm = warm.unwrap();
+            assert!(
+                error(&warm.pixels) < error(&uniform.pixels) / 3,
+                "mode={mode:?} warm error {} not < uniform/3 {}",
+                error(&warm.pixels),
+                error(&uniform.pixels) / 3
+            );
+            assert_ne!(cold.pixels, warm.pixels);
+            // Verify steady-state temporal stability (no 21x black-popping or 1-spp history-chopping flicker).
+            let next = draw(&technique, cfg)?;
+            let mean_abs_delta: f64 = warm
+                .pixels
+                .chunks_exact(4)
+                .zip(next.pixels.chunks_exact(4))
+                .map(|(a, b)| {
+                    let da = (f64::from(a[2]) - f64::from(b[2])).abs();
+                    let dg = (f64::from(a[1]) - f64::from(b[1])).abs();
+                    let db = (f64::from(a[0]) - f64::from(b[0])).abs();
+                    (da + dg + db) / 3.0
+                })
+                .sum::<f64>()
+                / (warm.pixels.len() / 4) as f64;
+            assert!(
+                mean_abs_delta < 4.5,
+                "excessive ReSTIR+{mode:?} steady-state frame flicker: mean_abs_delta={mean_abs_delta:.3}/255"
+            );
+            let reset = draw(&restarted, cfg)?;
+            assert_eq!(
+                cold.pixels, reset.pixels,
+                "scene setup must reset the GPU history for {mode:?}"
+            );
+        }
         Ok(())
     }
 

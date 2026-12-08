@@ -221,7 +221,7 @@ pub fn stage(s: &Snapshot, mode: DiffuseGi) -> super::AddLight<'_> {
             AddLight::new(
                 "Diffuse GI",
                 &[Signal::Surfaces],
-                Signal::IndirectDiffuse,
+                Signal::RawIndirectDiffuse,
                 move |g, _, products| {
                     let scene = products.surfaces()?;
                     let inputs = Inputs {
@@ -234,7 +234,7 @@ pub fn stage(s: &Snapshot, mode: DiffuseGi) -> super::AddLight<'_> {
                         history: scene.clock,
                         old_pixels: scene.indices,
                     };
-                    Ok(Contribution::IndirectDiffuse(build(
+                    Ok(Contribution::RawIndirectDiffuse(build(
                         g,
                         s,
                         other,

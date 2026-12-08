@@ -787,25 +787,86 @@ source = "lighting/restir/restir_light.slang"
 stage = "compute"
 
 [[shader]]
-out = "restir_temporal_filter.comp"
-source = "lighting/restir/restir_temporal_filter.slang"
+out = "restir_commit.comp"
+source = "lighting/restir/restir_commit.slang"
 stage = "compute"
 
 [[shader]]
-out = "restir_atrous.comp"
-source = "lighting/restir/restir_atrous.slang"
+out = "restir_commit_reservoir.comp"
+source = "lighting/restir/restir_commit.slang"
+stage = "compute"
+defines = ["-DRESERVOIR_ONLY"]
+
+[[shader]]
+out = "svgf_temporal.comp"
+source = "denoise/svgf_temporal.slang"
 stage = "compute"
 
 [[shader]]
-out = "restir_atrous_final.comp"
-source = "lighting/restir/restir_atrous.slang"
+out = "svgf_atrous.comp"
+source = "denoise/svgf_atrous.slang"
+stage = "compute"
+
+[[shader]]
+out = "svgf_atrous_final.comp"
+source = "denoise/svgf_atrous.slang"
 stage = "compute"
 defines = ["-DFINAL_PACK"]
 
 [[shader]]
-out = "restir_commit.comp"
-source = "lighting/restir/restir_commit.slang"
+out = "relax_direct_prepass.comp"
+source = "denoise/relax_prepass.slang"
 stage = "compute"
+
+[[shader]]
+out = "relax_indirect_prepass.comp"
+source = "denoise/relax_prepass.slang"
+stage = "compute"
+defines = ["-DRELAX_INDIRECT"]
+
+[[shader]]
+out = "relax_direct_temporal.comp"
+source = "denoise/relax_temporal.slang"
+stage = "compute"
+
+[[shader]]
+out = "relax_indirect_temporal.comp"
+source = "denoise/relax_temporal.slang"
+stage = "compute"
+defines = ["-DRELAX_INDIRECT"]
+
+[[shader]]
+out = "relax_direct_history_fix.comp"
+source = "denoise/relax_history_fix.slang"
+stage = "compute"
+
+[[shader]]
+out = "relax_indirect_history_fix.comp"
+source = "denoise/relax_history_fix.slang"
+stage = "compute"
+defines = ["-DRELAX_INDIRECT"]
+
+[[shader]]
+out = "relax_direct_atrous.comp"
+source = "denoise/relax_atrous.slang"
+stage = "compute"
+
+[[shader]]
+out = "relax_indirect_atrous.comp"
+source = "denoise/relax_atrous.slang"
+stage = "compute"
+defines = ["-DRELAX_INDIRECT"]
+
+[[shader]]
+out = "relax_direct_clamp.comp"
+source = "denoise/relax_history_clamping.slang"
+stage = "compute"
+
+[[shader]]
+out = "relax_indirect_clamp.comp"
+source = "denoise/relax_history_clamping.slang"
+stage = "compute"
+defines = ["-DRELAX_INDIRECT"]
 
 [[shader]]
 out = "gi12_trace.comp"

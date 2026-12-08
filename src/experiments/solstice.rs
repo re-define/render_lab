@@ -1,7 +1,7 @@
 //! Solstice Atrium: built-from-scratch showcase combining all 7 physical light kinds,
-//! hardware Cubemap IBL (procedural atmospheric sky), NVIDIA RTXDI-style ReSTIR DI + SVGF 2.0,
-//! GI-1.2 two-bounce indirect diffuse, unified 48B BonePose UE5-style Nanite foliage skeletons,
-//! and GPU compute particles via decoupled core engine components.
+//! hardware Cubemap IBL (procedural atmospheric sky), NVIDIA RTXDI-style ReSTIR DI + NRD ReLAX,
+//! GI-1.2 two-bounce indirect diffuse (denoised post-resolve by NRD ReLAX), unified 48B BonePose
+//! UE5-style Nanite foliage skeletons, and GPU compute particles via decoupled core engine components.
 use super::assembly::Registration;
 use crate::{
     assets::{
@@ -17,9 +17,9 @@ use crate::{
             self,
             plant::{AtmospherePreset, FoliageMode, PLANT_SETTING, PlantSettings},
         },
+        denoise::{Denoise, DenoiserSettings, SETTING as DENOISER_SETTING},
         features::vegetation::{BARK, PROGRAM as FOLIAGE_PROGRAM},
         lighting::{
-            denoise::{Denoise, DenoiserSettings, SETTING as DENOISER_SETTING},
             diffuse_gi::{DiffuseGi, DiffuseGiSettings, SETTING as GI_SETTING},
             direct::{DirectSettings, SETTING as DIRECT_SETTING},
             ibl::{self, SETTING as IBL_SETTING},
@@ -829,7 +829,7 @@ pub fn scene() -> Result<World> {
     cfg.components.insert(
         DENOISER_SETTING.into(),
         serde_json::to_value(DenoiserSettings {
-            mode: Denoise::Svgf,
+            mode: Denoise::Relax,
         })?,
     );
     cfg.components.insert(
@@ -934,9 +934,17 @@ mod tests {
             "ReSTIR: trace",
             "ReSTIR: temporal resampling",
             "ReSTIR: spatial",
-            "SVGF: temporal",
-            "À-trous denoise step 16",
+            "ReLAX Direct: pre-pass",
+            "ReLAX Direct: temporal accumulation",
+            "ReLAX Direct: history fix",
+            "ReLAX Direct: À-trous step 16",
+            "ReLAX Direct: history clamping",
             "GI-1.2",
+            "ReLAX Indirect: pre-pass",
+            "ReLAX Indirect: temporal accumulation",
+            "ReLAX Indirect: history fix",
+            "ReLAX Indirect: À-trous step 8",
+            "ReLAX Indirect: history clamping",
             "Temporal AA resolve",
         ] {
             assert!(

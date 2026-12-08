@@ -1,5 +1,4 @@
 //! Single-track lighting orchestration directly backed by [`PipelineModules`].
-pub mod denoise;
 pub mod diffuse_gi;
 pub mod direct;
 pub mod ibl;
@@ -12,7 +11,7 @@ use crate::{
     rdg::Resource,
     render::{
         Camera, Forward, MaterialPrograms, PosedSurface, RenderScene, ResolveInputs, Snapshot,
-        Technique, accel, lights::LightTable, pipeline::PipelineModules,
+        Technique, accel, denoise, lights::LightTable, pipeline::PipelineModules,
     },
     rhi::RayCapabilities,
     scene::World,
@@ -370,6 +369,59 @@ impl Technique for LightStack {
     }
 }
 
+fn direct_denoise_stage<'a>(
+    s: &'a Snapshot,
+    denoiser: Arc<dyn denoise::DenoiserAlgorithm>,
+) -> AddLight<'a> {
+    AddLight::new(
+        denoiser.meta().label,
+        &[Signal::Surfaces, Signal::RawDirect],
+        Signal::Direct,
+        move |g, _, products| {
+            let samples = products.samples()?;
+            let scene = products.surfaces()?;
+            let output = denoiser.denoise_direct_for(
+                s,
+                g,
+                &scene.denoise_surface(),
+                denoise::DirectDenoiseInput {
+                    raw: samples.raw,
+                    initial_reservoirs: samples.initial,
+                    restir_history: scene.history,
+                },
+            )?;
+            Ok(Contribution::Direct(output, scene.config))
+        },
+    )
+}
+
+fn indirect_denoise_stage<'a>(
+    s: &'a Snapshot,
+    denoiser: Arc<dyn denoise::DenoiserAlgorithm>,
+) -> AddLight<'a> {
+    AddLight::new(
+        "Denoise indirect diffuse",
+        &[Signal::Surfaces, Signal::RawIndirectDiffuse],
+        Signal::IndirectDiffuse,
+        move |g, _, products| {
+            let raw_indirect = products.raw_indirect()?;
+            let scene = products.surfaces()?;
+            let output =
+                denoiser.denoise_indirect_for(s, g, &scene.denoise_surface(), raw_indirect)?;
+            Ok(Contribution::IndirectDiffuse(output))
+        },
+    )
+}
+
+fn passthrough_indirect_stage<'a>() -> AddLight<'a> {
+    AddLight::new(
+        "Indirect diffuse passthrough",
+        &[Signal::RawIndirectDiffuse],
+        Signal::IndirectDiffuse,
+        |_, _, products| Ok(Contribution::IndirectDiffuse(products.raw_indirect()?)),
+    )
+}
+
 /// Populate lighting DAG stages directly from [`PipelineModules`] (`environment`,
 /// `direct_lighting`, `denoiser`, `global_illumination`) and auto-provision or prune
 /// `Signal::Surfaces` via `modules.accel` based on declared stage inputs.
@@ -396,19 +448,30 @@ pub(in crate::render) fn collect_module_stages<'a>(
         layers.push(stage);
     }
     if has_output(layers, Signal::RawDirect) && !has_output(layers, Signal::Direct) {
-        if let Some(denoiser) = &modules.denoiser
-            && let Some(stage) = denoiser.stage_for(s)?
-        {
-            layers.push(stage);
-        } else {
-            layers.push(denoise::stage_with(Arc::new(denoise::PassthroughDenoiser)));
-        }
+        let active_denoiser = match &modules.denoiser {
+            Some(denoiser) if denoiser.mode_for(s)?.is_some() => denoiser.clone(),
+            _ => Arc::new(denoise::PassthroughDenoiser),
+        };
+        layers.push(direct_denoise_stage(s, active_denoiser));
     }
     if let Some(gi) = &modules.global_illumination
+        && !has_output(layers, Signal::RawIndirectDiffuse)
         && !has_output(layers, Signal::IndirectDiffuse)
         && let Some(stage) = gi.stage_for(s)?
     {
         layers.push(stage);
+    }
+    if has_output(layers, Signal::RawIndirectDiffuse)
+        && !has_output(layers, Signal::IndirectDiffuse)
+    {
+        if let Some(denoiser) = &modules.denoiser
+            && denoiser.mode_for(s)?.is_some()
+            && denoiser.filters_indirect(s)
+        {
+            layers.push(indirect_denoise_stage(s, denoiser.clone()));
+        } else {
+            layers.push(passthrough_indirect_stage());
+        }
     }
 
     let needs_surfaces = layers

@@ -6,7 +6,7 @@
 
 ## 1. 统一 Slang 着色器目录与构建管线
 
-所有着色器（Compute、Mesh、Fragment、RayGeneration、ClosestHit、AnyHit、Miss）均已从 GLSL 迁移至纯 **Slang (`.slang`)**，按职责统一存放在 `shaders/` 下（共 168 个 `.slang` 源文件，零遗留 GLSL 文件，零孤立源文件）：
+所有着色器（Compute、Mesh、Fragment、RayGeneration、ClosestHit、AnyHit、Miss）均已从 GLSL 迁移至纯 **Slang (`.slang`)**，按职责统一存放在 `shaders/` 下（共 179 个 `.slang` 源文件，零遗留 GLSL 文件，零孤立源文件）：
 
 ```text
 shaders/
@@ -15,10 +15,11 @@ shaders/
 ├── materials/          # 可见性分箱、统一光照 ABI v2（lighting_abi.slang）、材质解析与着色核（PBR、Toon、角色、植被、水/河道、透明合成）
 ├── lighting/
 │   ├── accel/          # 软件 BVH 构建/Refit、光追索引与射线查询抽象、硬件光追预览
-│   ├── restir/         # ReSTIR DI 表面重构、时空重采样、SVGF 时域积累与 À-Trous 滤波
+│   ├── restir/         # NVIDIA RTXDI 2-ray ReSTIR DI 表面重构、初始可见性、Boiling Filter 与时空重采样
 │   ├── gi/             # GI-1.2 屏幕探针、世界辐射度哈希缓存、硬件/内联/软件光线追踪与命中着色
 │   ├── shadows/        # Virtual Shadow Map (VSM) 剪裁图、Shadow Cut、MegaGeometry CLAS 光追阴影
 │   └── ibl/            # 烘焙 HDR 环境光（漫反射辐照度、GGX 预过滤、BRDF LUT）与天空背景
+├── denoise/            # 独立时空降噪着色器（原生 NVIDIA NRD ReLAX Direct+Indirect 5 阶段管线、SVGF 2.0）
 ├── post/               # TAA、DLSS 输入准备、ACES 色调映射、运动矢量/轨迹调试视图
 ├── effects/            # 程序化水瀑积分/表面、河道表面与屏幕空间反射
 ├── particles/          # GPU 计算粒子（simulate、emit、project & tile bin、soft HDR shade）
@@ -27,9 +28,9 @@ shaders/
 
 ### 构建与 ABI 约束（[build.rs](../../build.rs)）
 
-- **编译器**：统一使用 `slangc`（可通过环境变量 `SLANGC` 覆盖），以 `-target spirv -profile spirv_1_5 -entry main -stage <stage> -fvk-use-entrypoint-name -matrix-layout-column-major -I shaders -O3 -depfile <d>` 并行编译全部 159 个 SPIR-V 目标（见 [shaders/manifest.toml](../../shaders/manifest.toml)，ABI v2 将材质解析目标由 23 个收敛至 12 个），并通过 SHA-256 依赖摘要缓存跳过未变更目标。
+- **编译器**：统一使用 `slangc`（可通过环境变量 `SLANGC` 覆盖），以 `-target spirv -profile spirv_1_5 -entry main -stage <stage> -fvk-use-entrypoint-name -matrix-layout-column-major -I shaders -O3 -depfile <d>` 并行编译全部 174 个 SPIR-V 目标（见 [shaders/manifest.toml](../../shaders/manifest.toml)，ABI v2 将材质解析目标由 23 个收敛至 12 个），并通过 SHA-256 依赖摘要缓存跳过未变更目标。
 - **矩阵约定**：统一开启 `-matrix-layout-column-major`，与 CPU 侧 `glam::Mat4`/`Mat3` 及 `std430` 列主序内存布局字节对齐；`mul(M, v)` 等价于列向量右乘，列提取统一通过 [common/math.slang](../../shaders/common/math.slang) 的 `matCol` / `mat3FromCols` 完成。
-- **描述符堆与统一材质光照 ABI v2**：所有绑定均位于 `[[vk::binding(N, 0)]]`，Push Constant 首字段通过 `[[vk::offset(4 * bindings)]]` 避让 `VK_EXT_descriptor_heap` 索引区间；全部材质解析着色器共享 [lighting_abi.slang](../../shaders/materials/lighting_abi.slang) 的固定 Binding `0..14`（`8..9` IBL、`10..11` Direct、`12` Indirect、`13` SceneLights、`14` ShadowMask）与 8 字节 Push Constant `[materialBin, lightingFlags]`（offset 60..68），未启用通道自动绑定独立中性哑缓冲。全部 159 个编译产物均通过 `spirv-val --target-env vulkan1.2` 与 [src/rdg/spirv.rs](../../src/rdg/spirv.rs) 反射校验。
+- **描述符堆与统一材质光照 ABI v2**：所有绑定均位于 `[[vk::binding(N, 0)]]`，Push Constant 首字段通过 `[[vk::offset(4 * bindings)]]` 避让 `VK_EXT_descriptor_heap` 索引区间；全部材质解析着色器共享 [lighting_abi.slang](../../shaders/materials/lighting_abi.slang) 的固定 Binding `0..14`（`8..9` IBL、`10..11` Direct、`12` Indirect、`13` SceneLights、`14` ShadowMask）与 8 字节 Push Constant `[materialBin, lightingFlags]`（offset 60..68），未启用通道自动绑定独立中性哑缓冲。全部 174 个编译产物均通过 `spirv-val --target-env vulkan1.2` 与 [src/rdg/spirv.rs](../../src/rdg/spirv.rs) 反射校验。
 - **`PerPrimitiveEXT` 片元输入修补**：对于与 Mesh Shader 配对的 4 个片元变体（`visibility.frag`、`visibility_plant.frag`、`alpha_mask.frag`、`brick.frag`），`build.rs` 的纯 Rust SPIR-V 修补器自动为声明的按图元输入 Location 注入 `OpCapability MeshShadingEXT`、`OpExtension "SPV_EXT_mesh_shader"` 与 `OpDecorate PerPrimitiveEXT`。
 
 ---
@@ -61,7 +62,7 @@ flowchart LR
 | 阴影（多掩码合并） | `ShadowAlgorithm`（`build_shadow_mask` + `shadow_mask_combine.comp`） | `RegionalVsmShadowAlgorithm`, `SkinnedVsmShadowAlgorithm`, `NullShadowAlgorithm` | [shadows/interface.rs](../../src/render/lighting/shadows/interface.rs) |
 | 直接光 | `DirectLightAlgorithm` | `SceneDirectLighting`（响应 `engine.lighting.direct` / `lab.restir`）、`RestirDirectAlgorithm`、`DisabledDirectAlgorithm` | [lighting/direct.rs](../../src/render/lighting/direct.rs) · [lighting/restir.rs](../../src/render/lighting/restir.rs) |
 | 全局光照 (GI) | `GlobalIlluminationAlgorithm` | `SceneDiffuseGi`（响应 `engine.lighting.gi` / `lab.restir`，可无 `lab.restir` 独立运行）、`Gi12ScreenProbeGi`、`DisabledGi` | [lighting/diffuse_gi.rs](../../src/render/lighting/diffuse_gi.rs) · [lighting/restir.rs](../../src/render/lighting/restir.rs) |
-| 降噪 | `DenoiserAlgorithm` | `SceneDenoiser`（响应 `engine.lighting.denoiser` / `lab.restir`）、`SvgfDenoiser`、`SpatialAtrousDenoiser`、`PassthroughDenoiser` | [lighting/denoise.rs](../../src/render/lighting/denoise.rs) · [lighting/restir.rs](../../src/render/lighting/restir.rs) |
+| 降噪 | `DenoiserAlgorithm`（同时支持 `denoise_direct` 与 `denoise_indirect`） | `SceneDenoiser`（响应 `engine.lighting.denoiser` / `lab.restir`）、`RelaxDenoiser`（原生 NRD ReLAX）、`SvgfDenoiser`、`SpatialAtrousDenoiser`、`PassthroughDenoiser` | [denoise.rs](../../src/render/denoise.rs) · [denoise/relax.rs](../../src/render/denoise/relax.rs) · [lighting/restir.rs](../../src/render/lighting/restir.rs) |
 | 环境光 / IBL | `EnvironmentAlgorithm` | `SceneLayerEnvironment`（直持 `OnceLock<BakedIblEnvironment>` 并响应 `lab.ibl`）、`BakedIblEnvironment`、`DisabledEnvironment` | [lighting/ibl.rs](../../src/render/lighting/ibl.rs) |
 | 后处理与色调映射 | `PostProcessAlgorithm`（含 `supports_upscaling` 校验）, `ToneMapAlgorithm` | `TaaPostAlgorithm`, `DlssPostAlgorithm`, `PassthroughPostAlgorithm`, `AcesToneMapAlgorithm` | [post.rs](../../src/render/post.rs) |
 | 场景特效与粒子 | `EffectAlgorithm`, `ParticleAlgorithm` | `AerialPerspectiveEffect`, `RiverReflectionsEffect`, `GpuComputeParticleAlgorithm`（按 `(world_epoch, ViewId)` 隔离时钟与 `geometry_history`）, `NullParticleAlgorithm` | [particles.rs](../../src/render/particles.rs) · [features/effects.rs](../../src/render/features/effects.rs) |

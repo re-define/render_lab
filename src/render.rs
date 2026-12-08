@@ -1,5 +1,6 @@
 //! Public render entry points and module ownership.
 pub mod accel;
+pub mod denoise;
 pub mod features;
 pub mod geometry;
 pub mod lighting;

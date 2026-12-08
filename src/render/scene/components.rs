@@ -234,7 +234,7 @@ impl SnapshotRegistry {
                 SnapshotComponent::setting(ibl::SETTING),
                 SnapshotComponent::setting(crate::render::accel::interface::SETTING),
                 SnapshotComponent::setting(crate::render::lighting::direct::SETTING),
-                SnapshotComponent::setting(crate::render::lighting::denoise::SETTING),
+                SnapshotComponent::setting(crate::render::denoise::SETTING),
                 SnapshotComponent::setting(crate::render::lighting::diffuse_gi::SETTING),
                 SnapshotComponent::setting(crate::render::lighting::restir::SETTING),
                 SnapshotComponent::setting(crate::render::lighting::COMPOSITION_SETTING),
