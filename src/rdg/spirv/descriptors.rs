@@ -209,8 +209,10 @@ impl Descriptor {
                     ImageFormat::Visibility => (ScalarKind::Unsigned, 35), // Rg32ui
                     ImageFormat::Depth => (ScalarKind::Float, 0),
                     ImageFormat::Rgba8 => (ScalarKind::Float, 4),
+                    ImageFormat::Rgba16Float => (ScalarKind::Float, 2),
                     ImageFormat::Rgba32Float => (ScalarKind::Float, 1),
                     ImageFormat::Rg16Float => (ScalarKind::Float, 7),
+                    ImageFormat::R8Unorm => (ScalarKind::Float, 15),
                 };
                 ensure!(
                     scalar == image_scalar && (sampled || format == 0 || format == image_format),

@@ -1,5 +1,6 @@
 #include "common/math.slang"
 #include "common/visibility_image.slang"
+#include "common/motion.slang"
 
 [[vk::binding(1, 0)]] Texture2D<float> surfaceDepth;
 
@@ -10,7 +11,7 @@
 //   slots 0..3: mat4 vp
 //   slots 4..7: mat4 invVP
 //   slot  8:    float4 eye
-//   slot  9:    uint4 config
+//   slot  9:    uint4 config (.x = river count, .y = hasMotion)
 //   slots 10 + i*5 .. +4: Reflector rivers[i] = { mat4 inverseModel (4 slots), uint4 info (1 slot) }
 [[vk::binding(3, 0)]] StructuredBuffer<float4> viewRaw;
 
@@ -19,6 +20,7 @@ struct Streams {
     uint2 faces;
 };
 [[vk::binding(4, 0)]] StructuredBuffer<Streams> streams;
+[[vk::binding(5, 0)]] RWStructuredBuffer<MotionSample> motionSamples;
 
 inline float4x4 viewMat4(uint baseSlot) {
     return mat4FromCols(
@@ -110,6 +112,12 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
                 float3 original = loadSceneColor(pixel);
                 float3 reflected = loadSceneColor(uint(hit.y * size.x + hit.x));
                 storeSceneColor(pixel, lerp(original, reflected * float3(0.91, 0.94, 0.91), alpha));
+                // Reflected banks move opposite to surface advection; mark SSR pixels reactive and
+                // drop MOTION_TRACKED so TAA/DLSS will not smear reflected foliage downstream.
+                if (asuint(viewRaw[9]).y != 0u && alpha > 0.02) {
+                    uint mFlags = motionSamples[pixel].flags & ~MOTION_TRACKED;
+                    motionSamples[pixel].flags = packMotionReactive(mFlags, max(0.75, alpha));
+                }
                 return;
             }
         }

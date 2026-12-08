@@ -28,6 +28,7 @@ struct Uniform {
     canopy_sky: [f32; 4],
     view_projection: [f32; 16],
     world_voxel_origin: [i32; 4],
+    rebase_shift: [f32; 4],
 }
 
 #[cfg(test)]
@@ -205,6 +206,7 @@ pub(super) fn receivers(
             (s.region_origin[1].rem_euclid(1 << 20) as i32) * 200,
             0,
         ],
+        rebase_shift: technique.region_rebase_shift(s.view_id, s.region_origin),
     };
     let config = g.input("ReSTIR controls", bytemuck::bytes_of(&config).to_vec());
     let lights = if authored {
@@ -630,6 +632,7 @@ mod tests {
                     canopy_sky: [0.; 4],
                     view_projection: [0.; 16],
                     world_voxel_origin: [0; 4],
+                    rebase_shift: [0.; 4],
                 })
                 .to_vec(),
             );

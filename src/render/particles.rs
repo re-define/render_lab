@@ -394,6 +394,13 @@ impl ParticleAlgorithm for GpuComputeParticleAlgorithm {
         let near_plane = s.camera.near_plane();
         let far_plane = (s.camera.distance * 1000.0).max(near_plane + 1.0);
 
+        let motion_slot = g
+            .blackboard
+            .get::<crate::render::pipeline::modules::MotionSlot>()
+            .copied();
+        let has_motion = motion_slot.is_some();
+        let motion_buf =
+            motion_slot.unwrap_or_else(|| g.input("Dummy particle motion", vec![0u8; 24]));
         let frame_params = GpuFrameParams {
             view_proj: vp.to_cols_array(),
             inv_view_proj: inv_vp.to_cols_array(),
@@ -413,7 +420,7 @@ impl ParticleAlgorithm for GpuComputeParticleAlgorithm {
                 u32::from(needs_reset),
                 MAX_PER_TILE,
                 u32::from(!run_simulation),
-                0,
+                u32::from(has_motion),
             ],
         };
 
@@ -556,6 +563,7 @@ impl ParticleAlgorithm for GpuComputeParticleAlgorithm {
                         (tile_lists_buf, R),
                         (depth, S),
                         (hdr_color, RW),
+                        (motion_buf, RW),
                     ],
                     push: Vec::new(),
                 },

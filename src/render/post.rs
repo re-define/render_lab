@@ -583,7 +583,8 @@ impl Sequence {
                 };
                 if previous.is_none_or(|i| {
                     let last = &prior.scene.instances[i];
-                    last.transform_version != instance.transform_version
+                    (last.transform_version != instance.transform_version
+                        && !last.model.abs_diff_eq(instance.model, 1e-4))
                         || last.mesh != instance.mesh
                 }) {
                     moving.push(instance.id);

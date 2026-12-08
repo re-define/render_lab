@@ -305,6 +305,7 @@ pub struct Restir {
     pub(crate) generation: u64,
     pub(crate) shadow: graph::ShadowCache,
     frame_clock: std::sync::Mutex<std::collections::HashMap<crate::rdg::ViewId, u32>>,
+    last_region_origin: std::sync::Mutex<std::collections::HashMap<crate::rdg::ViewId, [i64; 2]>>,
 }
 
 impl Default for Restir {
@@ -326,6 +327,7 @@ impl Restir {
             generation: GENERATION.fetch_add(1, Ordering::Relaxed),
             shadow: Default::default(),
             frame_clock: Default::default(),
+            last_region_origin: Default::default(),
         }
     }
 
@@ -336,6 +338,19 @@ impl Restir {
         *entry
     }
 
+    pub(crate) fn region_rebase_shift(
+        &self,
+        view: crate::rdg::ViewId,
+        origin: [i64; 2],
+    ) -> [f32; 4] {
+        let mut map = self.last_region_origin.lock().unwrap();
+        let shift = match map.insert(view, origin) {
+            Some(prev) if prev != origin => crate::scene::regions::cell_offset(prev, origin),
+            _ => glam::Vec3::ZERO,
+        };
+        [shift.x, shift.y, shift.z, 0.0]
+    }
+
     /// Construct a ReSTIR producer with an explicit history generation (used in tests).
     #[cfg(test)]
     pub(crate) fn with_generation(lights: LightTable, generation: u64) -> Self {
@@ -344,6 +359,7 @@ impl Restir {
             generation,
             shadow: Default::default(),
             frame_clock: Default::default(),
+            last_region_origin: Default::default(),
         }
     }
 

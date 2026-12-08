@@ -57,8 +57,14 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
             if (pixel != INVALID) {
                 uint2 tile = uint2(pixel % screenSize.x, pixel / screenSize.x) / TILE;
                 Probe old = last[tile.y * ((screenSize.x + TILE - 1u) / TILE) + tile.x];
-                float radius = max(0.06, q.anchor.point.w * 0.035);
-                if (compatible(q.anchor, old.anchor, radius)) previous = old.light;
+                // Translate prior anchor into the rebased world frame; previousPixels[anchor] already
+                // verified stable entity identity, so avoid rejecting on transient draw-slot ID shifts.
+                if (old.anchor.id != 0u) {
+                    old.anchor.point.xyz += restirCfg.rebaseShift.xyz;
+                    old.anchor.id = q.anchor.id;
+                    float radius = max(0.06, q.anchor.point.w * 0.035);
+                    if (compatible(q.anchor, old.anchor, radius)) previous = old.light;
+                }
             }
         }
         q.light = accumulate(previous, sum / float(RAYS), 1.0, 20.0);

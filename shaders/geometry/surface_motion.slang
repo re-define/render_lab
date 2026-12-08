@@ -78,17 +78,14 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
         } else if (kind == SKINNED || kind == WIND || kind == CLUSTER_SKIN) {
             float4 clip[3];
             float3 positions[3];
-            float3 normals[3];
-            float2 uv[3];
-            uint mask;
-            surfaceTriangle(item, id.y, clip, positions, normals, uv, mask);
+            surfaceTrianglePositions(item, id.y, clip, positions);
             float3 b = barycentric(clip, ndc);
             if (kind == CLUSTER_SKIN) {
-                surfaceTriangleWithPalette(item, id.y, previousAddr[prior.info.w], clip, positions, normals, uv, mask);
+                surfaceTrianglePositionsWithPalette(item, id.y, previousAddr[prior.info.w], clip, positions);
             } else if (kind == WIND) {
                 item.obj.model = prior.transform;
                 item.obj.tex.w |= WIND_DEFORM;
-                surfaceTriangleWithPalette(item, id.y, previousAddr[prior.info.w], clip, positions, normals, uv, mask);
+                surfaceTrianglePositionsWithPalette(item, id.y, previousAddr[prior.info.w], clip, positions);
                 sampleValue.flags |= MOTION_WIND;
             } else {
                 uint* indices = (uint*)packU64(surfaceAddrs[item.refs.y]);

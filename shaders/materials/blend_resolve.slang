@@ -169,16 +169,23 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
     if (through == 1.0) return;
     uint destination = pixel.y * cam.screen.x + pixel.x;
 #ifdef MOTION_OUTPUT
-    // The covered pixel combines surfaces at different velocities. Do not reproject
-    // its background velocity onto the composite or reuse this color after disocclusion.
-    // Tag 1 is reserved: entity tokens begin at 4, and sky uses 0.
-    MotionSample ms;
-    ms.offset = float2(0.0);
-    ms.previousDepth = -1.0;
-    ms.previousTag = 0u;
-    ms.currentTag = 1u;
-    ms.flags = MOTION_REACTIVE;
-    samples[destination] = ms;
+    // Preserve background velocity under translucent layers while flagging continuous temporal
+    // reactivity; only invalidate background correspondence once opacity dominates (>= 0.85).
+    float coverage = 1.0 - through;
+    if (coverage >= 0.85) {
+        // Tag 1 is reserved: entity tokens begin at 4, and sky uses 0.
+        MotionSample ms;
+        ms.offset = float2(0.0);
+        ms.previousDepth = -1.0;
+        ms.previousTag = 0u;
+        ms.currentTag = 1u;
+        ms.flags = packMotionReactive(MOTION_REACTIVE, coverage);
+        samples[destination] = ms;
+    } else if (coverage > 0.01) {
+        MotionSample ms = samples[destination];
+        ms.flags = packMotionReactive(ms.flags, coverage);
+        samples[destination] = ms;
+    }
 #endif
     pixels[destination] = float4(radiance + through * pixels[destination].rgb, 1.0);
 }

@@ -110,7 +110,12 @@ impl PostProcessAlgorithm for TaaPostAlgorithm {
                 u32::from(frame.stationary_camera),
                 debug as u32,
             ],
-            jitter: [frame.jitter[0], frame.jitter[1], 0., 0.],
+            jitter: [
+                frame.jitter[0],
+                frame.jitter[1],
+                frame.jitter_delta[0],
+                frame.jitter_delta[1],
+            ],
             history_stamp: [
                 frame.color_generation as u32,
                 (frame.color_generation >> 32) as u32,

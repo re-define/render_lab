@@ -214,7 +214,8 @@ fn compute_identities(graph: &Graph) -> Vec<ResourceIdentity> {
                 record(&mut roles, d.color, false, OP_DLSS, 0);
                 record(&mut roles, d.depth, false, OP_DLSS, 1);
                 record(&mut roles, d.motion, false, OP_DLSS, 2);
-                record(&mut roles, d.output, true, OP_DLSS, 3);
+                record(&mut roles, d.bias_mask, false, OP_DLSS, 3);
+                record(&mut roles, d.output, true, OP_DLSS, 4);
             }
             Op::BuildClusters {
                 records,

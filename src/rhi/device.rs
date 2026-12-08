@@ -1043,10 +1043,14 @@ impl Image {
             ImageFormat::Depth => (DEPTH, vk::ImageAspectFlags::DEPTH),
             ImageFormat::Visibility => (COLOR, vk::ImageAspectFlags::COLOR),
             ImageFormat::Rgba8 => (vk::Format::R8G8B8A8_UNORM, vk::ImageAspectFlags::COLOR),
+            ImageFormat::Rgba16Float => {
+                (vk::Format::R16G16B16A16_SFLOAT, vk::ImageAspectFlags::COLOR)
+            }
             ImageFormat::Rgba32Float => {
                 (vk::Format::R32G32B32A32_SFLOAT, vk::ImageAspectFlags::COLOR)
             }
             ImageFormat::Rg16Float => (vk::Format::R16G16_SFLOAT, vk::ImageAspectFlags::COLOR),
+            ImageFormat::R8Unorm => (vk::Format::R8_UNORM, vk::ImageAspectFlags::COLOR),
         }
     }
 
@@ -1094,9 +1098,11 @@ impl Image {
         let mut flags = match format {
             ImageFormat::Depth => vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
             ImageFormat::Visibility => vk::ImageUsageFlags::COLOR_ATTACHMENT,
-            ImageFormat::Rgba8 | ImageFormat::Rgba32Float | ImageFormat::Rg16Float => {
-                vk::ImageUsageFlags::empty()
-            }
+            ImageFormat::Rgba8
+            | ImageFormat::Rgba16Float
+            | ImageFormat::Rgba32Float
+            | ImageFormat::Rg16Float
+            | ImageFormat::R8Unorm => vk::ImageUsageFlags::empty(),
         };
         flags.set(vk::ImageUsageFlags::SAMPLED, declared.sampled);
         if declared.color_attachment {

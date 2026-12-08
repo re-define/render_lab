@@ -205,15 +205,18 @@ pub enum ImageFormat {
     Visibility,
     Depth,
     Rgba8,
+    Rgba16Float,
     Rgba32Float,
     Rg16Float,
+    R8Unorm,
 }
 
 impl ImageFormat {
     pub(crate) fn bytes_per_pixel(self) -> u64 {
         match self {
+            Self::R8Unorm => 1,
             Self::Depth | Self::Rg16Float | Self::Rgba8 => 4,
-            Self::Visibility => 8,
+            Self::Visibility | Self::Rgba16Float => 8,
             Self::Rgba32Float => 16,
         }
     }
@@ -223,8 +226,10 @@ impl ImageFormat {
             Self::Visibility => "RG32U",
             Self::Depth => "D32F",
             Self::Rgba8 => "RGBA8",
+            Self::Rgba16Float => "RGBA16F",
             Self::Rgba32Float => "RGBA32F",
             Self::Rg16Float => "RG16F",
+            Self::R8Unorm => "R8",
         }
     }
 }
@@ -862,6 +867,7 @@ pub struct Dlss {
     pub color: Resource,
     pub depth: Resource,
     pub motion: Resource,
+    pub bias_mask: Resource,
     pub output: Resource,
     pub jitter: [f32; 2],
     pub hdr: bool,
@@ -974,6 +980,7 @@ impl Op {
                 f(dlss.color, Access::SdkImageRead);
                 f(dlss.depth, Access::SdkImageRead);
                 f(dlss.motion, Access::SdkImageRead);
+                f(dlss.bias_mask, Access::SdkImageRead);
                 f(dlss.output, Access::SdkImageWrite);
             }
             Self::BuildClusters {

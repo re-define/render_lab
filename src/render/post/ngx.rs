@@ -42,7 +42,7 @@ impl PostProcessAlgorithm for DlssPostAlgorithm {
         let color = image(
             graph,
             "DLSS input color",
-            ImageFormat::Rgba32Float,
+            ImageFormat::Rgba16Float,
             input_extent,
         );
         let motion = image(
@@ -51,10 +51,16 @@ impl PostProcessAlgorithm for DlssPostAlgorithm {
             ImageFormat::Rg16Float,
             input_extent,
         );
+        let bias_mask = image(
+            graph,
+            "DLSS bias current color mask",
+            ImageFormat::R8Unorm,
+            input_extent,
+        );
         let output = image(
             graph,
             "DLSS output",
-            ImageFormat::Rgba32Float,
+            ImageFormat::Rgba16Float,
             output_extent,
         );
         let groups = |extent: [u32; 2]| [extent[0].div_ceil(8), extent[1].div_ceil(8), 1];
@@ -72,6 +78,7 @@ impl PostProcessAlgorithm for DlssPostAlgorithm {
                         (inputs.motion, R),
                         (color, IW),
                         (motion, IW),
+                        (bias_mask, IW),
                     ],
                     push: bytemuck::bytes_of(&input_extent).to_vec(),
                 },
@@ -89,13 +96,14 @@ impl PostProcessAlgorithm for DlssPostAlgorithm {
                 color,
                 depth: inputs.depth,
                 motion,
+                bias_mask,
                 output,
                 hdr: true,
                 reset: frame.reset,
                 jitter: frame.jitter,
             }),
         );
-        // Return the DLSS Rgba32Float output image directly so tone_map_image.comp reads it
+        // Return the DLSS Rgba16Float output image directly so tone_map_image.comp reads it
         // without an intermediate full-screen Op::ReadPixels copy.
         Ok(Output::SceneRadiance(output))
     }

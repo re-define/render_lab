@@ -542,6 +542,10 @@ fn floating_origin_rebase_preserves_temporal_generation_key_and_correspondence()
         key_frame1,
         "floating-origin rebase must preserve temporal generation_key so TAA/DLSS/ReSTIR/GI-1.2/Hair never flush"
     );
+    assert!(
+        !temporal.moved(landmark),
+        "floating-origin rebase must not falsely flag stationary entities as moving/TEMPORAL_REACTIVE"
+    );
     let prior_scene = temporal.previous_scene.as_ref().unwrap();
     let idx = prior_scene
         .instances

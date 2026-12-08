@@ -8,6 +8,7 @@ struct RestirConfigData {
     float4 canopySky;        // summed diffuse sky irradiance of active scene lights, linear RGB
     float4x4 viewProjection; // current camera view-projection for short-range screen-space ray march
     int4 worldVoxelOrigin;   // wrapped (region_origin * 200) for rebase-invariant 0.16m GI-1.2 world cells
+    float4 rebaseShift;      // floating-origin offset added to prior-frame world anchors on rebase frames
 };
 
 [[vk::binding(RESTIR_CONFIG, 0)]] StructuredBuffer<RestirConfigData> restirConfigBuf;

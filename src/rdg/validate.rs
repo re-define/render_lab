@@ -398,13 +398,14 @@ impl Graph {
             Op::Dlss(dlss) => {
                 let source = |format| Some(ImageDesc::new(self.extent, format));
                 ensure!(
-                    self.image_desc(dlss.color) == source(ImageFormat::Rgba32Float)
+                    self.image_desc(dlss.color) == source(ImageFormat::Rgba16Float)
                         && self.image_desc(dlss.depth) == source(ImageFormat::Depth)
                         && self.image_desc(dlss.motion) == source(ImageFormat::Rg16Float)
+                        && self.image_desc(dlss.bias_mask) == source(ImageFormat::R8Unorm)
                         && self.image_desc(dlss.output)
                             == Some(ImageDesc::new(
                                 self.output_extent(),
-                                ImageFormat::Rgba32Float
+                                ImageFormat::Rgba16Float
                             )),
                     "incompatible DLSS image inputs"
                 );
@@ -450,9 +451,11 @@ impl Graph {
             {
                 let expected = match color.format {
                     ImageFormat::Visibility => ScalarKind::Unsigned,
-                    ImageFormat::Rgba8 | ImageFormat::Rgba32Float | ImageFormat::Rg16Float => {
-                        ScalarKind::Float
-                    }
+                    ImageFormat::Rgba8
+                    | ImageFormat::Rgba16Float
+                    | ImageFormat::Rgba32Float
+                    | ImageFormat::Rg16Float
+                    | ImageFormat::R8Unorm => ScalarKind::Float,
                     ImageFormat::Depth => unreachable!(),
                 };
                 ensure!(
@@ -528,7 +531,12 @@ impl Storage {
                     | Access::SdkImageRead
             ),
             Storage::Image(ImageDesc {
-                format: ImageFormat::Rgba8 | ImageFormat::Rgba32Float | ImageFormat::Rg16Float,
+                format:
+                    ImageFormat::Rgba8
+                    | ImageFormat::Rgba16Float
+                    | ImageFormat::Rgba32Float
+                    | ImageFormat::Rg16Float
+                    | ImageFormat::R8Unorm,
                 ..
             }) => matches!(
                 a,

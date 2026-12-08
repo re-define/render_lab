@@ -170,11 +170,22 @@ pub fn reflections(g: &mut FrameGraph, s: &Snapshot, inputs: SceneLayers, rivers
     if rivers.is_empty() {
         return;
     }
+    let motion_slot = g
+        .blackboard
+        .get::<crate::render::pipeline::modules::MotionSlot>()
+        .copied();
+    let has_motion = motion_slot.is_some();
+    let motion_buf = motion_slot.unwrap_or_else(|| g.input("Dummy river motion", vec![0u8; 24]));
     let vp = s.view_projection();
     let mut data = bytemuck::bytes_of(&vp.to_cols_array()).to_vec();
     data.extend(bytemuck::bytes_of(&vp.inverse().to_cols_array()));
     data.extend(bytemuck::bytes_of(&s.camera.eye().extend(1.).to_array()));
-    data.extend(bytemuck::bytes_of(&[rivers.len() as u32, 0, 0, 0]));
+    data.extend(bytemuck::bytes_of(&[
+        rivers.len() as u32,
+        u32::from(has_motion),
+        0,
+        0,
+    ]));
     let mut buffers = Vec::new();
     for water in rivers {
         data.extend(bytemuck::bytes_of(
@@ -198,6 +209,7 @@ pub fn reflections(g: &mut FrameGraph, s: &Snapshot, inputs: SceneLayers, rivers
                     (inputs.color, Access::ComputeReadWrite),
                     (params, Access::ComputeRead),
                     (streams, Access::ComputeRead),
+                    (motion_buf, Access::ComputeReadWrite),
                 ],
                 push: vec![],
             },

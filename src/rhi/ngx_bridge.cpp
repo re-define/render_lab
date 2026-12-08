@@ -96,7 +96,7 @@ extern "C" uint32_t lab_ngx_evaluate(
     Ngx* context, NVSDK_NGX_Handle** feature_inout, VkCommandBuffer cmd, const Image* images,
     uint32_t hdr, uint32_t reset, const float* jitter)
 {
-    const auto& [input, depth, motion, output] = *reinterpret_cast<const Image(*)[4]>(images);
+    const auto& [input, depth, motion, bias_mask, output] = *reinterpret_cast<const Image(*)[5]>(images);
     if (!*feature_inout) {
         const auto mode = input.width == output.width && input.height == output.height
             ? NVSDK_NGX_PerfQuality_Value_DLAA : NVSDK_NGX_PerfQuality_Value_MaxQuality;
@@ -113,12 +113,14 @@ extern "C" uint32_t lab_ngx_evaluate(
     auto color_resource = input.resource(false);
     auto depth_resource = depth.resource(false);
     auto motion_resource = motion.resource(false);
+    auto bias_resource = bias_mask.resource(false);
     auto output_resource = output.resource(true);
     NVSDK_NGX_VK_DLSS_Eval_Params eval{};
     eval.Feature.pInColor = &color_resource;
     eval.Feature.pInOutput = &output_resource;
     eval.pInDepth = &depth_resource;
     eval.pInMotionVectors = &motion_resource;
+    eval.pInBiasCurrentColorMask = &bias_resource;
     eval.InRenderSubrectDimensions = {input.width, input.height};
     // Projection translates geometry by (+jitter.x, +jitter.y) pixels, so each pixel center samples
     // the scene at (-jitter.x, -jitter.y) matching NVIDIA NGX's sample-offset convention.

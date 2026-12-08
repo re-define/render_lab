@@ -24,6 +24,8 @@ struct Params {
     float relativeDepthStep;
     uint2 selection;
     uint selectMode;
+    float jitterX;
+    float jitterY;
 };
 [[vk::push_constant]] Params p;
 
@@ -35,7 +37,8 @@ static const int2 offsets[8] = {
 inline int2 renderPixel(int2 xy) {
     uint depthW, depthH;
     sceneDepth.GetDimensions(depthW, depthH);
-    return int2((float2(xy) + 0.5) * float2(depthW, depthH) / float2(p.size));
+    float2 rp = (float2(xy) + 0.5) * float2(depthW, depthH) / float2(p.size) + float2(p.jitterX, p.jitterY);
+    return clamp(int2(floor(rp)), int2(0, 0), int2(int(depthW) - 1, int(depthH) - 1));
 }
 
 inline bool enabled(uint object) {

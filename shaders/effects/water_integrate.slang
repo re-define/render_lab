@@ -63,7 +63,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
     z = lerp(z, ch.bed.x - 0.105 + (ch.timing.w - ch.bed.x + 0.105) * finish / ch.timing.z, pool);
     y = lerp(y, ch.bed.w + 0.07 + 0.009 * sin(emitted * 141.0 + lane * 9.0), pool);
     float3 pos = float3(x, y, z);
+    float validPrevious = age >= ch.timing.y ? 1.0 : 0.0;
     parcels[cell.y * ch.dimensions.x + cell.x] = ch.dimensions.w != 0u
-        ? mul(ch.model, float4(pos, 1.0))
+        ? float4(mul(ch.model, float4(pos, 1.0)).xyz, validPrevious)
         : float4(pos, foam * (0.25 + 0.75 * streak));
 }

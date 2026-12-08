@@ -37,7 +37,7 @@ impl Context {
         &self,
         _: crate::rdg::ViewId,
         _: vk::CommandBuffer,
-        _: [(&Image, ImageDesc); 4],
+        _: [(&Image, ImageDesc); 5],
         _: crate::rdg::Dlss,
     ) -> Result<()> {
         match *self {}
@@ -287,7 +287,7 @@ mod native {
             &self,
             view_id: crate::rdg::ViewId,
             cmd: vk::CommandBuffer,
-            images: [(&Image, ImageDesc); 4],
+            images: [(&Image, ImageDesc); 5],
             pass: crate::rdg::Dlss,
         ) -> Result<()> {
             let mut state = self.state.lock().unwrap();
@@ -300,7 +300,7 @@ mod native {
             let _guard = ApiCall::enter()?;
             let config = Config {
                 input: images[0].1.extent,
-                output: images[3].1.extent,
+                output: images[4].1.extent,
                 hdr: pass.hdr,
             };
             let changed = state.active.get(&view_id).map(|(c, _)| *c) != Some(config);

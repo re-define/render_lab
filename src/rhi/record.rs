@@ -983,8 +983,14 @@ impl Recorder {
                 );
                 self.barriers_count[0] += 1;
                 self.barriers_count[1] += 1;
-                let images = [dlss.color, dlss.depth, dlss.motion, dlss.output]
-                    .map(|r| (res[r.0].image(), plan.graph.image_desc(r).unwrap()));
+                let images = [
+                    dlss.color,
+                    dlss.depth,
+                    dlss.motion,
+                    dlss.bias_mask,
+                    dlss.output,
+                ]
+                .map(|r| (res[r.0].image(), plan.graph.image_desc(r).unwrap()));
                 self.gpu
                     .ngx
                     .as_ref()

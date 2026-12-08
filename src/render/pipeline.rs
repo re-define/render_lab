@@ -172,6 +172,7 @@ pub struct DisplayLayers {
     pub ids: Resource,
     pub depth: Resource,
     pub color: Resource,
+    pub jitter: [f32; 2],
 }
 pub(crate) enum InkFilter {
     Scene,
@@ -210,6 +211,8 @@ impl DisplayLayers {
             id as u32,
             (id >> 32) as u32,
             mode,
+            self.jitter[0].to_bits(),
+            self.jitter[1].to_bits(),
         ];
         g.pass_in(
             PassPhase::Overlay,
@@ -451,6 +454,7 @@ pub(crate) fn build_frame_with_staged_modules(
         objects: inputs.objects,
         depth,
         color,
+        jitter: s.temporal.as_ref().map_or([0.; 2], |f| f.jitter),
     };
     display(&mut g, output)?;
     let object_ink = s.scene.image_inks != 0 || s.region_proxies.iter().any(|b| b.image_ink);

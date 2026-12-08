@@ -1,4 +1,5 @@
 #include "particles/particle_common.slang"
+#include "common/motion.slang"
 
 [[vk::binding(0, 0)]] StructuredBuffer<ParticleFrameParams> frameParams;
 [[vk::binding(1, 0)]] StructuredBuffer<ProjectedParticle> projected;
@@ -6,6 +7,7 @@
 [[vk::binding(3, 0)]] StructuredBuffer<uint> tileLists;
 [[vk::binding(4, 0)]] Texture2D<float> sceneDepth;
 [[vk::binding(5, 0)]] RWStructuredBuffer<float4> hdrColor;
+[[vk::binding(6, 0)]] RWStructuredBuffer<MotionSample> motionSamples;
 
 groupshared uint sIdx[128];
 groupshared float sDepth[128];
@@ -153,5 +155,12 @@ void main(
         float4 base = hdrColor[pixelIdx];
         float3 finalRgb = base.rgb * transmittance + accumAlphaRgb + accumAdd;
         hdrColor[pixelIdx] = float4(finalRgb, base.a);
+        if (fp.flags.w != 0u) {
+            float addLuma = dot(accumAdd, float3(0.2126, 0.7152, 0.0722));
+            float reactive = saturate(max(1.0 - transmittance, addLuma / (addLuma + 0.35)));
+            if (reactive > 0.02) {
+                motionSamples[pixelIdx].flags = packMotionReactive(motionSamples[pixelIdx].flags, reactive);
+            }
+        }
     }
 }
