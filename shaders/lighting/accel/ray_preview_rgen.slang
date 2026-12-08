@@ -1,4 +1,5 @@
 #include "common/math.slang"
+#include "lighting/accel/ray_bindings.slang"
 #include "lighting/accel/ray_preview.slang"
 
 struct PreviewView {
@@ -12,7 +13,7 @@ struct PreviewView {
 
 // Three descriptor indices, followed by a pad word and the TLAS device address.
 struct PreviewParams {
-    [[vk::offset(16)]] uint2 tlas;
+    [[vk::offset(RAY_TLAS_PUSH_OFFSET(RAY_PREVIEW_BINDING_COUNT))]] uint2 tlas;
 };
 [[vk::push_constant]] PreviewParams p;
 

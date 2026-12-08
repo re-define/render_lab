@@ -1,22 +1,23 @@
 #include "lighting/accel/lighting_scene.slang"
+#include "lighting/accel/ray_bindings.slang"
 #include "lighting/restir/restir_types.slang"
-#define RESTIR_CONFIG 2
-#define RESTIR_HISTORY 3
+#define RESTIR_CONFIG RAY_SHADOW_CONFIG_BINDING
+#define RESTIR_HISTORY RAY_SHADOW_HISTORY_BINDING
 #include "lighting/restir/restir_controls.slang"
 #include "lighting/restir/restir_history.slang"
-#define SCENE_LIGHT_BINDING 1
+#define SCENE_LIGHT_BINDING RAY_SHADOW_LIGHTS_BINDING
 #include "common/scene_lights.slang"
 #include "lighting/restir/restir_rtxdi.slang"
-#define LIGHTING_NODES 5
-#define LIGHTING_TRIANGLES 6
+#define LIGHTING_NODES RAY_SHADOW_SW_NODES_BINDING
+#define LIGHTING_TRIANGLES RAY_SHADOW_SW_TRIANGLES_BINDING
 #define SKINNED_SHADOWS
 #define SCENE_HAS_DEFORMED (restirCfg.viewport.z != 0u)
 #include "lighting/accel/scene_ray_query.slang"
 
-[[vk::binding(0, 0)]] StructuredBuffer<Surface> surfaces;
-[[vk::binding(4, 0)]] StructuredBuffer<DiReservoir> selected;
-[[vk::binding(7, 0)]] RWStructuredBuffer<Radiance> raw;
-[[vk::binding(10, 0)]] StructuredBuffer<SurfaceMaterial> surfaceMaterials;
+[[vk::binding(RAY_SHADOW_SURFACES_BINDING, 0)]] StructuredBuffer<Surface> surfaces;
+[[vk::binding(RAY_SHADOW_SELECTED_BINDING, 0)]] StructuredBuffer<DiReservoir> selected;
+[[vk::binding(RAY_SHADOW_SW_RAW_BINDING, 0)]] RWStructuredBuffer<Radiance> raw;
+[[vk::binding(RAY_SHADOW_SW_MATERIALS_BINDING, 0)]] StructuredBuffer<SurfaceMaterial> surfaceMaterials;
 
 #include "lighting/restir/restir_shadow_eval.slang"
 

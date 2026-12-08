@@ -131,6 +131,7 @@ inline bool rayOccluded(float3 origin, float3 direction, float limit) {
 #endif
 
 #else
+#include "lighting/accel/ray_attributes.slang"
 #include "lighting/accel/lighting_rays.slang"
 #if defined(SKINNED_SHADOWS) && !defined(SCENE_HAS_DEFORMED)
 #define SCENE_HAS_DEFORMED (skinnedNodesLength() != 0u)
@@ -170,11 +171,11 @@ inline bool rayClosest(float3 origin, float3 direction, float limit, out SceneRa
     result.normal = triangleNormal(t, h.uv);
     result.distance = h.distance;
     result.uv = triangleUV(t, h.uv);
-    result.material = t.material.x & 0x7fffffffu;
+    result.material = rayDecodeTriangleMaterial(t);
     result.secondaryUv = unpackHalf2x16(t.material.y) * b.x
                        + unpackHalf2x16(t.material.z) * b.y
                        + unpackHalf2x16(t.material.w) * b.z;
-    result.tint = (t.material.x >> 31u) != 0u ? asuint(t.color.w) : 0xffffffffu;
+    result.tint = rayDecodeTriangleTint(t);
     return true;
 }
 #endif

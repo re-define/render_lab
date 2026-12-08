@@ -1,7 +1,8 @@
 #include "common/math.slang"
+#include "lighting/accel/ray_bindings.slang"
 #ifdef GI_CLUSTER_HIT
 #include "materials/surface.slang"
-[[vk::binding(11, 0)]] StructuredBuffer<uint4> clusters;
+[[vk::binding(RAY_GI_HW_CLUSTER_META_BINDING, 0)]] StructuredBuffer<uint4> clusters;
 #endif
 #include "lighting/accel/scene_ray_hit.slang"
 #include "lighting/accel/ray_triangle_hit.slang"

@@ -93,31 +93,7 @@ impl RayScene {
                 cluster.map(|c| c.blas),
                 RayHits::InstanceGeometry,
             )?;
-            let pointers = visual_surfaces
-                .iter()
-                .flat_map(|s| {
-                    [
-                        s.geometry.vertex_address(),
-                        s.geometry.faces.into(),
-                        s.surface_attributes.unwrap_or(s.geometry.faces).into(),
-                    ]
-                })
-                .collect();
-            let mut slots = vec![u32::try_from(visual_surfaces.len())?];
-            slots.extend(visual_surfaces.iter().flat_map(|s| {
-                [
-                    s.material_slot,
-                    u32::from(s.surface_attributes.is_some()),
-                    u32::from_le_bytes([s.tint[0], s.tint[1], s.tint[2], 255]),
-                ]
-            }));
-            let hit_streams = Some([
-                g.address_slice_table(pointers),
-                g.input(
-                    "GI ray instance material slots",
-                    bytemuck::cast_slice(&slots).to_vec(),
-                ),
-            ]);
+            let hit_streams = Some(attributes::build_hit_streams(g, &visual_surfaces)?);
             return Ok(Self::Hardware(NativeScene {
                 inline_queries: traversal == Traversal::Inline,
                 tlas,
@@ -164,31 +140,7 @@ impl RayScene {
                     RayHits::InstanceGeometry,
                 )?;
                 let hit_streams = if hit_attributes {
-                    let pointers = surfaces
-                        .iter()
-                        .flat_map(|s| {
-                            [
-                                s.geometry.vertex_address(),
-                                s.geometry.faces.into(),
-                                s.surface_attributes.unwrap_or(s.geometry.faces).into(),
-                            ]
-                        })
-                        .collect();
-                    let mut slots = vec![u32::try_from(surfaces.len())?];
-                    slots.extend(surfaces.iter().flat_map(|s| {
-                        [
-                            s.material_slot,
-                            u32::from(s.surface_attributes.is_some()),
-                            u32::from_le_bytes([s.tint[0], s.tint[1], s.tint[2], 255]),
-                        ]
-                    }));
-                    Some([
-                        g.address_slice_table(pointers),
-                        g.input(
-                            "GI ray instance material slots",
-                            bytemuck::cast_slice(&slots).to_vec(),
-                        ),
-                    ])
+                    Some(attributes::build_hit_streams(g, &surfaces)?)
                 } else {
                     None
                 };
@@ -212,19 +164,38 @@ impl RayScene {
 }
 
 impl NativeScene {
+    /// Convert compute storage access modes into their ray-tracing pipeline counterparts.
+    pub(crate) fn ray_bindings(bindings: Vec<(Resource, Access)>) -> Vec<(Resource, Access)> {
+        bindings
+            .into_iter()
+            .map(|(r, a)| {
+                (
+                    r,
+                    match a {
+                        Access::ComputeRead => Access::RayRead,
+                        Access::ComputeWrite => Access::RayWrite,
+                        Access::ComputeReadWrite => Access::RayReadWrite,
+                        other => other,
+                    },
+                )
+            })
+            .collect()
+    }
+
     pub(crate) fn inline(
         &self,
         groups: [u32; 3],
         shader: &'static [u8],
         bindings: Vec<(Resource, Access)>,
     ) -> Op {
+        let pad = tlas_push_offset(bindings.len()) - 4 * bindings.len();
         Op::RayQuery {
             groups,
             tlas: self.tlas,
             blases: self.blases.clone(),
             program: Dispatch {
                 shader: Shader::Compute(shader),
-                push: vec![0; 4 * (bindings.len() % 2)],
+                push: vec![0; pad],
                 bindings,
             },
         }
@@ -236,7 +207,7 @@ impl NativeScene {
         bindings: Vec<(Resource, Access)>,
     ) -> Op {
         // The TLAS device address follows the heap indices at an eight-byte boundary.
-        let push = vec![0; 4 * (bindings.len() % 2)];
+        let pad = tlas_push_offset(bindings.len()) - 4 * bindings.len();
         Op::TraceRays {
             extent,
             tlas: self.tlas,
@@ -244,7 +215,7 @@ impl NativeScene {
             program: Dispatch {
                 shader,
                 bindings,
-                push,
+                push: vec![0; pad],
             },
         }
     }

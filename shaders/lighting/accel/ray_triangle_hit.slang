@@ -1,5 +1,7 @@
 #pragma once
 #include "common/math.slang"
+#include "lighting/accel/ray_attributes.slang"
+#include "lighting/accel/ray_bindings.slang"
 #include "lighting/accel/scene_ray_hit.slang"
 
 struct RayVertex {
@@ -7,16 +9,16 @@ struct RayVertex {
     float4 normalV;
 };
 
-[[vk::binding(5, 0)]] StructuredBuffer<uint2> rayGeometryStreams;
-// std430 layout: uint[0] = regularCount, uint[1 + i] = slots[i].
-[[vk::binding(6, 0)]] StructuredBuffer<uint> rayMaterialsRaw;
+[[vk::binding(RAY_GI_HW_GEOMETRY_STREAMS_BINDING, 0)]] StructuredBuffer<uint2> rayGeometryStreams;
+// Element 0 is the 16-byte header (`materialSlot = regularCount`), followed by per-instance attrs.
+[[vk::binding(RAY_GI_HW_INSTANCE_ATTRS_BINDING, 0)]] StructuredBuffer<RayInstanceAttr> rayInstanceAttrs;
 
 inline uint rayRegularCount() {
-    return rayMaterialsRaw[0];
+    return rayInstanceAttrs[0].materialSlot;
 }
 
-inline uint rayMaterialSlot(uint index) {
-    return rayMaterialsRaw[1u + index];
+inline RayInstanceAttr rayInstanceAttr(uint instance) {
+    return rayInstanceAttrs[1u + instance];
 }
 
 inline void triangleHit(
@@ -27,6 +29,8 @@ inline void triangleHit(
     float3x3 toWorld,
     inout SceneRayHit result
 ) {
+    RayInstanceAttr attr = rayInstanceAttr(instance);
+    bool hasSecondaryUv = (attr.flags & RAY_ATTR_HAS_SECONDARY_UV) != 0u;
     uint4 face = ((uint4*)packU64(rayGeometryStreams[3u * instance + 1u]))[primitive];
     RayVertex* source = (RayVertex*)packU64(rayGeometryStreams[3u * instance]);
     float3x3 normalToWorld = transpose(worldToObject);
@@ -35,7 +39,7 @@ inline void triangleHit(
     float2 uv = float2(0.0);
     result.secondaryUv = float2(0.0);
     for (uint j = 0u; j < 3u; ++j) {
-        if (rayMaterialSlot(3u * instance + 1u) != 0u) {
+        if (hasSecondaryUv) {
             float* extra = (float*)packU64(rayGeometryStreams[3u * instance + 2u]);
             uint k = 6u * face[j];
             result.secondaryUv += b[j] * float2(extra[k], extra[k + 1u]);
@@ -51,9 +55,8 @@ inline void triangleHit(
     if (dot(n, n) <= 1e-10) {
         n = cross(mul(toWorld, pos[1] - pos[0]), mul(toWorld, pos[2] - pos[0]));
     }
-    result.tint = rayMaterialSlot(3u * instance + 2u);
+    result.tint = attr.tintRgba;
     result.normal = normalize(n);
     result.uv = uv;
-    uint matSlot = rayMaterialSlot(3u * instance);
-    result.material = matSlot == 0xffffffffu ? face.w : matSlot;
+    result.material = rayResolveMaterialSlot(attr.materialSlot, face.w);
 }

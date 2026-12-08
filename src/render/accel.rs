@@ -3,9 +3,13 @@
 use crate::rdg::PassPhase;
 use crate::render::*;
 use anyhow::Context;
+mod attributes;
 pub mod interface;
 mod scene;
 mod templates;
+pub(crate) use attributes::{
+    pack_tint_rgba, pack_triangle_material_word, pack_triangle_tinted_color, tlas_push_offset,
+};
 pub use interface::{
     AccelAlgorithm, HardwareRayPipelineAccel, InlineRayQueryAccel, RaySceneRequest,
     SoftwareBvhAccel, accel_algorithm,
@@ -187,7 +191,7 @@ fn gather(g: &mut FrameGraph, surfaces: &[Surface], count: u32, name: &str) -> R
             source.material_slot,
             s.vertex_offset,
             u32::from(source.surface_attributes.is_some()),
-            u32::from_le_bytes([source.tint[0], source.tint[1], source.tint[2], 255]),
+            pack_tint_rgba(source.tint),
         ]));
         let pass = dispatch(
             g,

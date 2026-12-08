@@ -358,20 +358,7 @@ fn trace(
                 native.inline(tiles, shader!("inline"), trace_inputs),
             );
         } else {
-            let bindings = trace_inputs
-                .into_iter()
-                .map(|(r, a)| {
-                    (
-                        r,
-                        match a {
-                            R => Access::RayRead,
-                            W => Access::RayWrite,
-                            RW => Access::RayReadWrite,
-                            _ => unreachable!(),
-                        },
-                    )
-                })
-                .collect();
+            let bindings = crate::render::accel::NativeScene::ray_bindings(trace_inputs);
             trace::trace_probes(
                 native,
                 g,

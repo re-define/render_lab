@@ -1,5 +1,6 @@
 #include "common/math.slang"
 #include "lighting/accel/lighting_scene.slang"
+#include "lighting/accel/ray_attributes.slang"
 
 [[vk::binding(0, 0)]] StructuredBuffer<float4> vertices;
 [[vk::binding(1, 0)]] StructuredBuffer<uint4> faces;
@@ -25,7 +26,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
     if (i >= p.count) return;
     Triangle t;
     float3x3 normals = transpose(inverse3x3(mat3FromMat4(p.model)));
-    t.material = uint4(p.materialSlot == 0xffffffffu ? faces[i].w : p.materialSlot, 0u, 0u, 0u);
+    uint slot = rayResolveMaterialSlot(p.materialSlot, faces[i].w);
+    t.material = uint4(slot, 0u, 0u, 0u);
     for (uint j = 0u; j < 3u; ++j) {
         uint index = faces[i][j];
         uint v = p.vertexOffset + index;
@@ -38,10 +40,6 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
         t.normal[j] = float4(dot(n, n) > 1e-16 ? normalize(n) : float3(0.0), vertices[2u * v + 1u].w);
     }
     t.color = p.color;
-    if (p.tint != 0xffffffffu) {
-        t.material.x |= 0x80000000u;
-        t.color.w = asfloat((p.tint & 0xffffffu) | (uint(round(clamp(p.color.w, 0.0, 1.0) * 255.0)) << 24u));
-        t.color.rgb *= unpackUnorm4x8(p.tint).rgb;
-    }
+    rayEncodeTriangleAttributes(t, slot, p.tint);
     triangles[p.first + i] = t;
 }

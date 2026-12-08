@@ -1,12 +1,13 @@
 #include "geometry/cluster.slang"
 #include "geometry/cluster_coverage.slang"
+#include "lighting/accel/ray_bindings.slang"
 #ifdef GI_SHADOW
-#define META_BINDING 11
-#define VIEW_BINDING 12
+#define META_BINDING RAY_GI_HW_CLUSTER_META_BINDING
+#define VIEW_BINDING RAY_GI_HW_CLUSTER_VIEW_BINDING
 #include "lighting/accel/scene_ray_hit.slang"
 #else
-#define META_BINDING 7
-#define VIEW_BINDING 8
+#define META_BINDING RAY_SHADOW_HW_CLUSTER_META_BINDING
+#define VIEW_BINDING RAY_SHADOW_HW_CLUSTER_VIEW_BINDING
 #endif
 
 [[vk::binding(META_BINDING, 0)]] StructuredBuffer<uint4> metadata;

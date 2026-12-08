@@ -1,22 +1,23 @@
 #include "lighting/accel/lighting_scene.slang"
+#include "lighting/accel/ray_bindings.slang"
 #include "lighting/restir/restir_types.slang"
-#define RESTIR_CONFIG 2
-#define RESTIR_HISTORY 3
+#define RESTIR_CONFIG RAY_SHADOW_CONFIG_BINDING
+#define RESTIR_HISTORY RAY_SHADOW_HISTORY_BINDING
 #include "lighting/restir/restir_controls.slang"
 #include "lighting/restir/restir_history.slang"
-#define SCENE_LIGHT_BINDING 1
+#define SCENE_LIGHT_BINDING RAY_SHADOW_LIGHTS_BINDING
 #include "common/scene_lights.slang"
 #include "lighting/restir/restir_rtxdi.slang"
 
-[[vk::binding(0, 0)]] StructuredBuffer<Surface> surfaces;
-[[vk::binding(4, 0)]] StructuredBuffer<DiReservoir> selected;
-[[vk::binding(5, 0)]] RWStructuredBuffer<Radiance> raw;
-[[vk::binding(6, 0)]] StructuredBuffer<SurfaceMaterial> surfaceMaterials;
+[[vk::binding(RAY_SHADOW_SURFACES_BINDING, 0)]] StructuredBuffer<Surface> surfaces;
+[[vk::binding(RAY_SHADOW_SELECTED_BINDING, 0)]] StructuredBuffer<DiReservoir> selected;
+[[vk::binding(RAY_SHADOW_HW_RAW_BINDING, 0)]] RWStructuredBuffer<Radiance> raw;
+[[vk::binding(RAY_SHADOW_HW_MATERIALS_BINDING, 0)]] StructuredBuffer<SurfaceMaterial> surfaceMaterials;
 
 #ifdef PROXY_SHADOWS
-#define TLAS_OFFSET 32
+#define TLAS_OFFSET RAY_TLAS_PUSH_OFFSET(RAY_SHADOW_PROXY_BINDING_COUNT)
 #else
-#define TLAS_OFFSET 40
+#define TLAS_OFFSET RAY_TLAS_PUSH_OFFSET(RAY_SHADOW_MEGA_BINDING_COUNT)
 #endif
 #define SCENE_RAY_HARDWARE
 #include "lighting/accel/scene_ray_query.slang"

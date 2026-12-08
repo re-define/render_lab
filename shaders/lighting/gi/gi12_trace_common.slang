@@ -1,42 +1,43 @@
 #pragma once
 #include "common/math.slang"
 #include "lighting/accel/lighting_scene.slang"
+#include "lighting/accel/ray_bindings.slang"
 #include "lighting/restir/restir_types.slang"
 #include "lighting/gi/gi12_types.slang"
-#define RESTIR_CONFIG 2
+#define RESTIR_CONFIG RAY_GI_CONFIG_BINDING
 #include "lighting/restir/restir_controls.slang"
 #include "lighting/restir/restir_lights.slang"
-#define LIGHTING_NODES 5
-#define LIGHTING_TRIANGLES 6
+#define LIGHTING_NODES RAY_GI_SW_NODES_BINDING
+#define LIGHTING_TRIANGLES RAY_GI_SW_TRIANGLES_BINDING
 #define SKINNED_SHADOWS
 #define SCENE_HAS_DEFORMED (restirCfg.viewport.z != 0u)
 #if defined(GI_SHADOW) || defined(SCENE_RAY_INLINE)
 #define SCENE_RAY_HARDWARE
 #ifdef PROXY_SHADOWS
-#define TLAS_OFFSET 48
-#define SURFACE_HITS_BINDING 11
+#define TLAS_OFFSET RAY_TLAS_PUSH_OFFSET(RAY_GI_PROXY_BINDING_COUNT)
+#define SURFACE_HITS_BINDING RAY_GI_HW_PROXY_SURFACE_HITS_BINDING
 #else
-#define TLAS_OFFSET 72
-#define SURFACE_HITS_BINDING 16
+#define TLAS_OFFSET RAY_TLAS_PUSH_OFFSET(RAY_GI_MEGA_BINDING_COUNT)
+#define SURFACE_HITS_BINDING RAY_GI_HW_MEGA_SURFACE_HITS_BINDING
 #endif
-#define CACHE_BINDING 8
-#define BATCH_BINDING 9
-#define PATH_BINDING 10
+#define CACHE_BINDING RAY_GI_HW_CACHE_BINDING
+#define BATCH_BINDING RAY_GI_HW_BATCH_BINDING
+#define PATH_BINDING RAY_GI_HW_PATH_BINDING
 #else
-#define CACHE_BINDING 10
-#define BATCH_BINDING 11
-#define PATH_BINDING 12
-#define SURFACE_HITS_BINDING 13
+#define CACHE_BINDING RAY_GI_SW_CACHE_BINDING
+#define BATCH_BINDING RAY_GI_SW_BATCH_BINDING
+#define PATH_BINDING RAY_GI_SW_PATH_BINDING
+#define SURFACE_HITS_BINDING RAY_GI_SW_SURFACE_HITS_BINDING
 #endif
 #define SCENE_RAY_CLOSEST
 #include "lighting/accel/scene_ray_query.slang"
 #include "lighting/restir/restir_visibility.slang"
-#define GI_MATERIALS 4
-#define GI_TEXELS 7
+#define GI_MATERIALS RAY_GI_MATERIALS_BINDING
+#define GI_TEXELS RAY_GI_ATLAS_BINDING
 #include "lighting/gi/gi_hit.slang"
 
-[[vk::binding(0, 0)]] StructuredBuffer<Surface> surfaces;
-[[vk::binding(3, 0)]] StructuredBuffer<uint4> clockBuf;
+[[vk::binding(RAY_GI_SURFACES_BINDING, 0)]] StructuredBuffer<Surface> surfaces;
+[[vk::binding(RAY_GI_CLOCK_BINDING, 0)]] StructuredBuffer<uint4> clockBuf;
 [[vk::binding(CACHE_BINDING, 0)]] RWStructuredBuffer<Cell> cells;
 [[vk::binding(BATCH_BINDING, 0)]] RWStructuredBuffer<Samples> batches;
 [[vk::binding(PATH_BINDING, 0)]] RWStructuredBuffer<Path> paths;

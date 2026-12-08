@@ -1,6 +1,7 @@
 #include "common/math.slang"
 #include "lighting/accel/ray_preview.slang"
 #include "lighting/accel/lighting_scene.slang"
+#include "lighting/accel/ray_attributes.slang"
 
 [[vk::binding(0, 0)]] StructuredBuffer<Triangle> triangles;
 
@@ -11,7 +12,5 @@ void main(inout RayHit surface, in BuiltInTriangleIntersectionAttributes attribs
     surface.normal = dot(n, WorldRayDirection()) > 0.0 ? -n : n;
     surface.distance = RayTCurrent();
     surface.material = t.color;
-    if ((t.material.x >> 31u) != 0u) {
-        surface.material.w = unpackUnorm4x8(asuint(t.color.w)).a;
-    }
+    surface.material.w = rayDecodeTrianglePreviewMetallic(t);
 }

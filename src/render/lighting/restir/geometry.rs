@@ -73,28 +73,23 @@ impl Cache {
                     .flatten()
                     .and_then(|a| a.occlusion_override())
                     .map(|id| &scene.meshes[&crate::render::MeshId(id)].mesh);
-                let tinted = packing != Packing::Shadow && instance.appearance.tint != [255; 3];
-                if tinted {
-                    let [r, g, b] = instance.appearance.tint;
-                    for (v, t) in color[..3].iter_mut().zip([r, g, b]) {
-                        *v *= f32::from(t) / 255.;
-                    }
-                    color[3] = f32::from_bits(u32::from_le_bytes([
-                        r,
-                        g,
-                        b,
-                        (color[3] * 255.).round() as u8,
-                    ]));
-                }
+                let (color, tinted) = crate::render::accel::pack_triangle_tinted_color(
+                    color,
+                    instance.appearance.tint,
+                    packing != Packing::Shadow,
+                );
+                let material_slot = crate::render::accel::pack_triangle_material_word(
+                    instance
+                        .material
+                        .map_or(0, |id| scene.routes.material_slots[&id] as u32),
+                    tinted,
+                );
                 Source {
                     extra: proxy
                         .is_none()
                         .then(|| scene.meshes[&instance.mesh].surface_vertices.clone())
                         .flatten(),
-                    material_slot: instance
-                        .material
-                        .map_or(0, |id| scene.routes.material_slots[&id] as u32)
-                        | (u32::from(tinted) << 31),
+                    material_slot,
                     mesh: proxy
                         .cloned()
                         .unwrap_or_else(|| surface.geometry.mesh.clone()),
