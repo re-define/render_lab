@@ -5,8 +5,8 @@
 #define VIEW_BINDING 12
 #include "lighting/accel/scene_ray_hit.slang"
 #else
-#define META_BINDING 6
-#define VIEW_BINDING 7
+#define META_BINDING 7
+#define VIEW_BINDING 8
 #endif
 
 [[vk::binding(META_BINDING, 0)]] StructuredBuffer<uint4> metadata;

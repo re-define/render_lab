@@ -219,7 +219,7 @@ fn check_bounces(hardware: bool, inline: bool) -> Result<()> {
                 "Visible plane",
                 bytemuck::cast_slice(&s.repeat(64)).to_vec(),
             );
-            let mut controls = [0u32; 44];
+            let mut controls = [0u32; 48];
             controls[8] = 8;
             controls[9] = 8;
             controls[15] = (mode as u32 as f32).to_bits();

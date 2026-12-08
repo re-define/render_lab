@@ -1,28 +1,90 @@
 #pragma once
 
+// Evaluates visibility and dual-lobe (demodulated Diffuse + GGX Specular) direct radiance
+// using the exact light sample (u, v) selected by NVIDIA RTXDI ReSTIR DI.
+// Encodes occlusion feedback in raw[i].moments.w < 0.0 so restir_commit zeroes occluded
+// reservoirs before next-frame temporal reuse without requiring extra RT bindings.
 inline void evaluateShadow(uint2 xy) {
     uint i = indexAt(xy);
-    uint seed = hash(i + hash(restirHistoryFrame().x + 70759u));
+    uint seed = rtxdiHash(i ^ rtxdiHash(restirHistoryFrame().x + 70759u));
     Surface s = surfaces[i];
-    float3 color = float3(0.0);
-    if (s.id != 0u && restirCfg.options.y != 0u) {
+    float3 diffuse = float3(0.0);
+    float3 specular = float3(0.0);
+    bool occludedSample = false;
+
+    uint lightCount = restirCfg.options.y;
+    if (s.id != 0u && lightCount != 0u) {
+        SurfaceMaterial mat = surfaceMaterials[i];
+        float3 camEye = restirCfg.cameraEye.xyz;
+
         if (restirCfg.options.x == 0u) {
-            uint light = sampleLight(seed);
-            color = visibleLight(s, light, seed, 1u, 0.012) * float(restirCfg.options.y);
+            // Unbiased 1-spp uniform baseline (for variance / convergence benchmarking).
+            uint light = min(uint(rtxdiRand(seed) * float(lightCount)), lightCount - 1u);
+            float2 uv = rtxdiRand2(seed);
+            RtxdiLightEval ev = rtxdiEvaluateSample(s, mat, light, uv, camEye, 0.012);
+            if (ev.valid) {
+                bool vis = ev.rayDist < 0.003 || !rayOccluded(ev.rayOrigin, ev.rayDir, ev.rayDist);
+                if (vis) {
+                    diffuse = ev.diffuse * float(lightCount);
+                    specular = ev.specular * float(lightCount);
+                }
+            }
         } else if (restirCfg.options.x == 3u) {
-            seed = hash(i + 20947u);
-            uint count = min(restirCfg.options.y, restirCfg.options.w);
-            for (uint j = 0u; j < count; ++j) {
-                uint lo = j * restirCfg.options.y / count;
-                uint hi = (j + 1u) * restirCfg.options.y / count;
-                uint light = lo + min(uint(random(seed) * float(hi - lo)), hi - lo - 1u);
-                color += visibleLight(s, light, seed, 16u, 0.012) * float(hi - lo);
+            // Deterministic stratified ground-truth reference (matches exact same dual-lobe integrator!).
+            seed = rtxdiHash(i + 20947u);
+            uint strata = min(lightCount, restirCfg.options.w);
+            uint areaSubsamples = 8u;
+            for (uint j = 0u; j < strata; ++j) {
+                uint lo = j * lightCount / strata;
+                uint hi = (j + 1u) * lightCount / strata;
+                uint light = lo + min(uint(rtxdiRand(seed) * float(hi - lo)), hi - lo - 1u);
+                float weight = float(hi - lo) / float(areaSubsamples);
+                float offU = rtxdiRand(seed);
+                float offV = rtxdiRand(seed);
+                for (uint sub = 0u; sub < areaSubsamples; ++sub) {
+                    float2 uv = float2(
+                        frac(offU + (float(sub) + 0.5) / float(areaSubsamples)),
+                        frac(offV + float(sub) * 0.61803399)
+                    );
+                    RtxdiLightEval ev = rtxdiEvaluateSample(s, mat, light, uv, camEye, 0.012);
+                    if (ev.valid && (ev.rayDist < 0.003 || !rayOccluded(ev.rayOrigin, ev.rayDir, ev.rayDist))) {
+                        diffuse += ev.diffuse * weight;
+                        specular += ev.specular * weight;
+                    }
+                }
             }
         } else {
-            Reservoir r = selected[i];
-            if (r.target > 0.0) color = visibleLight(s, r.light, seed, 1u, 0.012) * normalization(r);
+            // RIS (mode 1) or NVIDIA RTXDI ReSTIR DI (mode 2): trace 1 ray to exact reservoir (light, uv).
+            DiReservoir r = selected[i];
+            if (rtxdiIsValid(r)) {
+                uint light = rtxdiLightIndex(r);
+                if (light < lightCount) {
+                    RtxdiLightEval ev = rtxdiEvaluateSample(s, mat, light, rtxdiSampleUv(r), camEye, 0.012);
+                    if (ev.valid) {
+                        bool vis = ev.rayDist < 0.003 || !rayOccluded(ev.rayOrigin, ev.rayDir, ev.rayDist);
+                        if (vis) {
+                            // Clamp extreme firefly weights mildly only on unbounded edge cases while preserving unbiased energy.
+                            float w = min(r.weightSum, 1e6);
+                            diffuse = ev.diffuse * w;
+                            specular = ev.specular * w;
+                        } else {
+                            occludedSample = true;
+                        }
+                    }
+                }
+            }
         }
     }
-    if (s.id != 0u) color += restirCfg.canopySky.rgb * skyVisibility(s);
-    raw[i] = measure(color);
+
+    if (s.id != 0u) {
+        bool leaf = (s.sky < 0.0) || ((surfaceMaterials[i].flags & SURFACE_MAT_FLAG_FOLIAGE) != 0u);
+        float skyScale = leaf ? skyVisibility(s) : (skyVisibility(s) * RTXDI_INV_PI);
+        diffuse += restirCfg.canopySky.rgb * skyScale;
+    }
+
+    Radiance outRad;
+    outRad.color = float4(max(diffuse, float3(0.0)), luma(max(diffuse, float3(0.0))));
+    float3 specPos = max(specular, float3(0.0));
+    outRad.moments = float4(specPos, occludedSample ? -1.0 : luma(specPos));
+    raw[i] = outRad;
 }

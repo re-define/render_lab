@@ -227,6 +227,10 @@ impl LightTable {
         self.count
     }
 
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
     pub(crate) fn bind(&self, graph: &mut FrameGraph) -> Resource {
         if let Some((_, resource)) = graph
             .lights
@@ -255,6 +259,10 @@ pub(crate) struct SceneLights {
 impl SceneLights {
     pub(crate) fn bind(&self, graph: &mut FrameGraph) -> Resource {
         self.table.bind(graph)
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        self.table.bytes()
     }
 
     fn hash(light: &RenderLight) -> u64 {

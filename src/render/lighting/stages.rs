@@ -44,8 +44,10 @@ pub struct SurfaceView {
 pub struct SurfaceLighting {
     pub current: Resource,
     pub surface_hits: Resource,
+    pub materials: Resource,
     pub config: Resource,
     pub lights: Resource,
+    pub alias_table: Resource,
     pub clock: Resource,
     pub history: Resource,
     pub indices: Resource,
@@ -67,7 +69,7 @@ impl SurfaceLighting {
         }
     }
 }
-/// Radiance and initial candidate reservoirs produced by the selected direct estimator.
+/// Radiance and selected/initial candidate reservoirs produced by the direct estimator.
 #[derive(Clone, Copy)]
 pub struct Samples {
     pub raw: Resource,

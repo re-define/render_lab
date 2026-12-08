@@ -780,6 +780,12 @@ source = "lighting/restir/restir_atrous.slang"
 stage = "compute"
 
 [[shader]]
+out = "restir_atrous_final.comp"
+source = "lighting/restir/restir_atrous.slang"
+stage = "compute"
+defines = ["-DFINAL_PACK"]
+
+[[shader]]
 out = "restir_commit.comp"
 source = "lighting/restir/restir_commit.slang"
 stage = "compute"

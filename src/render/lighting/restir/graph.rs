@@ -29,6 +29,7 @@ struct Uniform {
     view_projection: [f32; 16],
     world_voxel_origin: [i32; 4],
     rebase_shift: [f32; 4],
+    camera_eye: [f32; 4],
 }
 
 #[cfg(test)]
@@ -207,15 +208,30 @@ pub(super) fn receivers(
             0,
         ],
         rebase_shift: technique.region_rebase_shift(s.view_id, s.region_origin),
+        camera_eye: s.camera.eye().extend(1.0).to_array(),
     };
     let config = g.input("ReSTIR controls", bytemuck::bytes_of(&config).to_vec());
-    let lights = if authored {
-        s.scene.lights.bind(g)
+    let (lights, alias_bytes) = if authored {
+        let bytes = technique.alias_table_bytes(
+            true,
+            s.scene.lights.signature,
+            s.scene.lights.bytes(),
+            amount,
+        );
+        (s.scene.lights.bind(g), bytes)
     } else {
-        technique.lights.bind(g)
+        let bytes = technique.alias_table_bytes(
+            false,
+            technique.generation,
+            technique.lights.bytes(),
+            amount,
+        );
+        (technique.lights.bind(g), bytes)
     };
+    let alias_table = g.resident_input("ReSTIR power alias table", alias_bytes);
     let current = pixel_buffer(g, "World normal, position and instance ID", 32);
     let surface_hits = pixel_buffer(g, "Visible surface UV and GI material", 16);
+    let materials = pixel_buffer(g, "Visible surface PBR materials", 16);
     pass(
         g,
         PassPhase::Lighting,
@@ -234,6 +250,7 @@ pub(super) fn receivers(
                     .context("missing material texels")?,
                 R,
             ),
+            (materials, W),
         ],
         vec![],
     );
@@ -262,12 +279,12 @@ pub(super) fn receivers(
         "Lighting frame clock",
         bytemuck::bytes_of(&[technique.next_clock(s.view_id), 0u32, 0, 0]).to_vec(),
     );
-    // std430 Previous occupies 64 bytes. Stateless sampling only needs the seed counter.
+    // std430 PreviousHistory occupies 96 bytes (6 x uint4). Stateless sampling only needs the seed counter.
     let history = g.history_buffer(
         "Previous reservoirs and radiance moments",
         key.finish(),
         16 + if motion.is_some() {
-            w as usize * h as usize * 64
+            w as usize * h as usize * 96
         } else {
             0
         },
@@ -349,8 +366,10 @@ pub(super) fn receivers(
     Ok(SurfaceLighting {
         current,
         surface_hits,
+        materials,
         config,
         lights,
+        alias_table,
         clock,
         history,
         indices,
@@ -371,14 +390,16 @@ pub(super) fn sample_direct(
     let [w, h] = g.extent;
     let SurfaceLighting {
         current,
+        materials,
         lights,
+        alias_table,
         config,
         history,
         indices,
         ..
     } = *lighting;
     let initial = if matches!(cfg.sampling, Sampling::Ris | Sampling::Restir) {
-        let initial = pixel_buffer(g, "Initial and temporal reservoirs", 16);
+        let initial = pixel_buffer(g, "Initial and temporal reservoirs", 32);
         let name = if cfg.sampling == Sampling::Restir {
             "ReSTIR: initial and temporal resampling"
         } else {
@@ -396,15 +417,17 @@ pub(super) fn sample_direct(
                 (history, R),
                 (initial, W),
                 (indices, R),
+                (alias_table, R),
+                (materials, R),
             ],
             vec![],
         );
         initial
     } else {
-        g.input("Empty reservoir", vec![0; 16])
+        g.input("Empty reservoir", vec![0; 32])
     };
     let selected = if cfg.sampling == Sampling::Restir {
-        let spatial = pixel_buffer(g, "Spatially resampled reservoirs", 16);
+        let spatial = pixel_buffer(g, "Spatially resampled reservoirs", 32);
         pass(
             g,
             PassPhase::Lighting,
@@ -417,6 +440,7 @@ pub(super) fn sample_direct(
                 (history, R),
                 (initial, R),
                 (spatial, W),
+                (materials, R),
             ],
             vec![],
         );
@@ -444,6 +468,7 @@ pub(super) fn sample_direct(
                         (history, R),
                         (selected, R),
                         (raw, W),
+                        (materials, R),
                     ],
                 );
                 g.pass_in(PassPhase::Lighting, "Trace inline proxy shadow rays", op);
@@ -458,6 +483,7 @@ pub(super) fn sample_direct(
                         (history, read),
                         (selected, read),
                         (raw, Access::RayWrite),
+                        (materials, read),
                     ],
                 );
             }
@@ -483,12 +509,16 @@ pub(super) fn sample_direct(
                     (raw, W),
                     (dynamic.nodes, R),
                     (dynamic.triangles, R),
+                    (materials, R),
                 ],
                 vec![],
             );
         }
     }
-    Samples { raw, initial }
+    Samples {
+        raw,
+        initial: selected,
+    }
 }
 
 #[cfg(test)]
@@ -540,12 +570,23 @@ mod tests {
                     options: [Sampling::Reference as u32, 1, 1, 1],
                     viewport: [16, 1, 0, 0],
                     controls: [1., 0., 1., 0.],
+                    camera_eye: [0., 0., 5., 1.],
                     ..Uniform::zeroed()
                 })
                 .to_vec(),
             );
             let clock = g.input("Light sampling clock", vec![0; 16]);
-            let selected = g.input("Inactive reservoirs", vec![0; 256]);
+            let selected = g.input("Inactive reservoirs", vec![0; 16 * 32]);
+            let one_h = half::f16::from_f32(1.0).to_bits() as u32;
+            let rough_h = half::f16::from_f32(0.8).to_bits() as u32;
+            let mut mats = vec![0u32; 16 * 4];
+            for i in 0..2 {
+                mats[i * 4] = one_h | (one_h << 16);
+                mats[i * 4 + 1] = one_h | (rough_h << 16);
+                mats[i * 4 + 2] = 0;
+                mats[i * 4 + 3] = u32::from(i == 1); // pixel 1 is foliage leaf
+            }
+            let materials = g.input("Test materials", bytemuck::cast_slice(&mats).to_vec());
             let triangles = g.input("Rigid triangles", vec![0; 128]);
             let dynamic_triangles = g.input("Deformed triangles", vec![0; 128]);
             let empty_bounds = [1f32, 0., 0., f32::from_bits(1), -1., 0., 0., 0.];
@@ -574,6 +615,7 @@ mod tests {
                     (raw, W),
                     (dynamic_nodes, R),
                     (dynamic_triangles, R),
+                    (materials, R),
                 ],
                 vec![],
             );
@@ -596,19 +638,19 @@ mod tests {
         let mut gpu = crate::rhi::Backend::open()?;
         let draw = |gpu: &mut crate::rhi::Backend, warm: bool| -> Result<Vec<u32>> {
             let mut g = FrameGraph::new([8, 1]);
-            // Mirror std430 Surface, Previous and MotionSample using native 32-bit words.
+            // Mirror std430 Surface, PreviousHistory (96 B = 24 words) and MotionSample.
             let mut surfaces = vec![0u32; 8 * 8];
-            let mut previous = vec![0u32; 4 + 16 * 8];
+            let mut previous = vec![0u32; 4 + 24 * 8];
             let mut samples = Vec::<u32>::new();
             previous[0] = u32::from(warm);
             let tags = [11, 33, 14, 15, 44, 55, 16, 17];
             for (i, &tag) in tags.iter().enumerate() {
                 surfaces[i * 8 + 5] = 1f32.to_bits();
                 surfaces[i * 8 + 7] = u32::from(i != 7);
-                let base = 4 + i * 16;
+                let base = 4 + i * 24;
                 previous[base + 1] = (if i == 0 { -1f32 } else { 1f32 }).to_bits();
                 previous[base + 3] = tag;
-                previous[base + 15] = (if i == 4 { 0.2f32 } else { 0.5f32 }).to_bits();
+                previous[base + 23] = (if i == 4 { 0.2f32 } else { 0.5f32 }).to_bits();
                 let (dx, expected_tag, depth): (f32, u32, f32) = [
                     (0.1, 33, 0.5),
                     (2.4, 44, 0.5),
@@ -633,6 +675,7 @@ mod tests {
                     view_projection: [0.; 16],
                     world_voxel_origin: [0; 4],
                     rebase_shift: [0.; 4],
+                    camera_eye: [0.; 4],
                 })
                 .to_vec(),
             );

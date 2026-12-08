@@ -7,10 +7,13 @@
 #include "common/motion.slang"
 
 [[vk::binding(0, 0)]] StructuredBuffer<Surface> surfaces;
-[[vk::binding(2, 0)]] StructuredBuffer<Reservoir> reservoirs;
-[[vk::binding(3, 0)]] StructuredBuffer<Radiance> radiance;
+[[vk::binding(2, 0)]] StructuredBuffer<DiReservoir> reservoirs;
+[[vk::binding(3, 0)]] StructuredBuffer<Radiance> raw;
 [[vk::binding(5, 0)]] StructuredBuffer<MotionSample> motion;
 [[vk::binding(6, 0)]] Texture2D<float> depthImage;
+[[vk::binding(7, 0)]] Texture2D<float4> accumDiffVar;
+[[vk::binding(8, 0)]] Texture2D<float4> accumSpecAge;
+[[vk::binding(9, 0)]] StructuredBuffer<float4> accumMoments;
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
@@ -23,14 +26,28 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
         storeHistoryFrameX(cur == 0xffffffffu ? 1u : cur + 1u);
     }
     if (restirCfg.viewport.w != 0u) {
-        Reservoir r = restirCfg.options.x == 2u ? reservoirs[i] : emptyReservoir();
+        DiReservoir r = restirCfg.options.x == 2u ? reservoirs[i] : rtxdiEmptyReservoir();
+        // NVIDIA RTXDI Visibility Feedback: if the traced shadow ray found this sample occluded,
+        // kill its weight before committing to history so occluded bright lights never starve future frames!
+        if (raw[i].moments.w < 0.0) {
+            r.weightSum = 0.0;
+            r.targetPdf = 0.0;
+            r.lightData = 0u;
+        } else if (rtxdiIsValid(r)) {
+            r.flags |= RTXDI_RESERVOIR_VIS_VERIFIED;
+        }
         Surface s = surfaces[i];
-        Previous prev;
+        float3 diff = accumDiffVar.Load(int3(int2(xy), 0)).rgb;
+        float3 spec = accumSpecAge.Load(int3(int2(xy), 0)).rgb;
+        float4 mom = accumMoments[i];
+
+        PreviousHistory prev;
         prev.normal = surfaceNormal(s);
         prev.tag = s.id == 0u ? 0u : motion[i].currentTag;
         prev.reservoir = r;
-        prev.color = radiance[i].color;
-        prev.moments = radiance[i].moments.xyz;
+        prev.diffColor = float4(diff, luma(diff));
+        prev.specColor = float4(spec, luma(spec));
+        prev.moments = mom.xyz;
         prev.depth = depthImage.Load(int3(int2(xy), 0));
         storePrevious(i, prev);
     }

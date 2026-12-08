@@ -6,6 +6,7 @@
 //! without depending on experiment scene packages.
 pub(crate) mod geometry;
 pub(crate) mod graph;
+pub mod math;
 mod ray_scene;
 
 use crate::{
@@ -299,6 +300,8 @@ pub fn validate_device(world: &World, caps: crate::rhi::RayCapabilities) -> Resu
     Ok(())
 }
 
+type AliasTableCache = std::sync::Mutex<Option<((bool, u64, u32), Arc<[u8]>)>>;
+
 /// Core ReSTIR direct-illumination runtime with optional synthetic fallback light bank.
 pub struct Restir {
     pub(crate) lights: LightTable,
@@ -306,6 +309,7 @@ pub struct Restir {
     pub(crate) shadow: graph::ShadowCache,
     frame_clock: std::sync::Mutex<std::collections::HashMap<crate::rdg::ViewId, u32>>,
     last_region_origin: std::sync::Mutex<std::collections::HashMap<crate::rdg::ViewId, [i64; 2]>>,
+    alias_cache: AliasTableCache,
 }
 
 impl Default for Restir {
@@ -328,7 +332,27 @@ impl Restir {
             shadow: Default::default(),
             frame_clock: Default::default(),
             last_region_origin: Default::default(),
+            alias_cache: Default::default(),
         }
+    }
+
+    pub(crate) fn alias_table_bytes(
+        &self,
+        authored: bool,
+        signature: u64,
+        bytes: &[u8],
+        active_count: u32,
+    ) -> Arc<[u8]> {
+        let key = (authored, signature, active_count);
+        let mut cache = self.alias_cache.lock().unwrap();
+        if let Some((cached_key, cached_bytes)) = cache.as_ref()
+            && *cached_key == key
+        {
+            return cached_bytes.clone();
+        }
+        let table = math::AliasTable::from_gpu_light_bytes(bytes, active_count).gpu_bytes();
+        *cache = Some((key, table.clone()));
+        table
     }
 
     pub(crate) fn next_clock(&self, view: crate::rdg::ViewId) -> u32 {
@@ -360,6 +384,7 @@ impl Restir {
             shadow: Default::default(),
             frame_clock: Default::default(),
             last_region_origin: Default::default(),
+            alias_cache: Default::default(),
         }
     }
 

@@ -33,7 +33,7 @@ inline uint historyPixel(uint2 xy, Surface surface, MotionSample sampleValue) {
             float distance2 = dot(delta, delta);
             if (distance2 >= best) continue;
             uint i = indexAt(uint2(p));
-            Previous prev = loadPrevious(i);
+            PreviousHistory prev = loadPrevious(i);
             if (prev.tag != sampleValue.previousTag || dot(prev.normal, surfaceNormal(surface)) < minNormalDot) continue;
             if (abs(prev.depth - sampleValue.previousDepth) > depthTol) continue;
             best = distance2;

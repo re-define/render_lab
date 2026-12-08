@@ -1,12 +1,15 @@
 use super::{AddLight, Contribution, Samples, Signal, SurfaceLighting, pass, pixel_buffer};
 use crate::{
-    rdg::{Access, PassPhase, Resource, Shader},
+    rdg::{Access, ImageDesc, ImageFormat, PassPhase, Resource, Shader, Storage},
     render::{
         FrameGraph, Snapshot,
         pipeline::modules::{AlgorithmMeta, RenderAlgorithm, RenderModuleKind},
     },
 };
-use Access::{ComputeRead as R, ComputeReadWrite as RW, ComputeWrite as W};
+use Access::{
+    ComputeImageWrite as IW, ComputeRead as R, ComputeReadWrite as RW, ComputeSample as S,
+    ComputeWrite as W,
+};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -86,6 +89,7 @@ impl RenderAlgorithm for SvgfDenoiser {
             Shader::Compute(spirv!("restir_temporal_filter")),
             Shader::Compute(spirv!("restir_commit")),
             Shader::Compute(spirv!("restir_atrous")),
+            Shader::Compute(spirv!("restir_atrous_final")),
         ]);
     }
 }
@@ -114,8 +118,10 @@ impl RenderAlgorithm for SpatialAtrousDenoiser {
     }
     fn prewarm_shaders(&self, shaders: &mut Vec<Shader>) {
         shaders.extend([
+            Shader::Compute(spirv!("restir_temporal_filter")),
             Shader::Compute(spirv!("restir_commit")),
             Shader::Compute(spirv!("restir_atrous")),
+            Shader::Compute(spirv!("restir_atrous_final")),
         ]);
     }
 }
@@ -139,7 +145,10 @@ impl RenderAlgorithm for PassthroughDenoiser {
         }
     }
     fn prewarm_shaders(&self, shaders: &mut Vec<Shader>) {
-        shaders.push(Shader::Compute(spirv!("restir_commit")));
+        shaders.extend([
+            Shader::Compute(spirv!("restir_temporal_filter")),
+            Shader::Compute(spirv!("restir_commit")),
+        ]);
     }
 }
 
@@ -186,34 +195,41 @@ fn resolve(
 ) -> Resource {
     let SurfaceLighting {
         current,
+        materials,
         config,
         history,
-        indices,
         motion,
         depth,
         ..
     } = *scene;
-    let accumulated = if mode == Denoise::Svgf {
-        let filtered = pixel_buffer(g, "Temporally accumulated radiance and moments", 32);
-        pass(
-            g,
-            PassPhase::Denoise,
-            "SVGF: temporal reprojection and moments",
-            spirv!("restir_temporal_filter"),
-            vec![
-                (current, R),
-                (config, R),
-                (history, R),
-                (raw, R),
-                (filtered, W),
-                (indices, R),
-            ],
-            vec![],
-        );
-        filtered
-    } else {
-        raw
+    let extent = g.extent;
+    let rgba16f = |g: &mut FrameGraph, name: &str| {
+        g.resource(
+            name,
+            Storage::Image(ImageDesc::new(extent, ImageFormat::Rgba16Float)),
+        )
     };
+    let accum_diff = rgba16f(g, "SVGF 2.0 diffuse + variance (RGBA16F)");
+    let accum_spec = rgba16f(g, "SVGF 2.0 specular + age (RGBA16F)");
+    let accum_moments = pixel_buffer(g, "SVGF 2.0 temporal moments", 16);
+    pass(
+        g,
+        PassPhase::Denoise,
+        "SVGF: temporal reprojection and moments",
+        spirv!("restir_temporal_filter"),
+        vec![
+            (current, R),
+            (config, R),
+            (history, R),
+            (raw, R),
+            (motion, R),
+            (materials, R),
+            (accum_diff, IW),
+            (accum_spec, IW),
+            (accum_moments, W),
+        ],
+        vec![],
+    );
     pass(
         g,
         PassPhase::Lighting,
@@ -223,34 +239,71 @@ fn resolve(
             (current, R),
             (config, R),
             (initial, R),
-            (accumulated, R),
+            (raw, R),
             (history, RW),
             (motion, R),
-            (depth, Access::ComputeSample),
+            (depth, S),
+            (accum_diff, S),
+            (accum_spec, S),
+            (accum_moments, R),
         ],
         vec![],
     );
-    let mut output = accumulated;
     let steps = match mode {
-        Denoise::Off => &[][..],
-        Denoise::Spatial => &[1i32, 2][..],
-        Denoise::Svgf => &[1, 2, 4][..],
+        Denoise::Off => return raw,
+        Denoise::Spatial => &[1i32, 2, 4][..],
+        Denoise::Svgf => &[1, 2, 4, 8, 16][..],
     };
-    if !steps.is_empty() {
-        let ping = pixel_buffer(g, "À-trous radiance A", 32);
-        let pong = pixel_buffer(g, "À-trous radiance B", 32);
-        for (i, stride) in steps.iter().enumerate() {
-            let dest = if i % 2 == 0 { ping } else { pong };
+    let ping_diff = rgba16f(g, "À-trous diffuse A (RGBA16F)");
+    let ping_spec = rgba16f(g, "À-trous specular A (RGBA16F)");
+    let pong_diff = rgba16f(g, "À-trous diffuse B (RGBA16F)");
+    let pong_spec = rgba16f(g, "À-trous specular B (RGBA16F)");
+    let final_output = pixel_buffer(g, "Denoised direct diffuse and specular", 32);
+
+    let (mut src_diff, mut src_spec) = (accum_diff, accum_spec);
+    for (i, &stride) in steps.iter().enumerate() {
+        let is_last = i + 1 == steps.len();
+        if is_last {
+            pass(
+                g,
+                PassPhase::Denoise,
+                &format!("À-trous denoise step {stride}"),
+                spirv!("restir_atrous_final"),
+                vec![
+                    (current, R),
+                    (config, R),
+                    (materials, R),
+                    (src_diff, S),
+                    (src_spec, S),
+                    (final_output, W),
+                ],
+                stride.to_ne_bytes().to_vec(),
+            );
+        } else {
+            let (dst_diff, dst_spec) = if i % 2 == 0 {
+                (ping_diff, ping_spec)
+            } else {
+                (pong_diff, pong_spec)
+            };
             pass(
                 g,
                 PassPhase::Denoise,
                 &format!("À-trous denoise step {stride}"),
                 spirv!("restir_atrous"),
-                vec![(current, R), (config, R), (output, R), (dest, W)],
+                vec![
+                    (current, R),
+                    (config, R),
+                    (materials, R),
+                    (src_diff, S),
+                    (src_spec, S),
+                    (dst_diff, IW),
+                    (dst_spec, IW),
+                ],
                 stride.to_ne_bytes().to_vec(),
             );
-            output = dest;
+            src_diff = dst_diff;
+            src_spec = dst_spec;
         }
     }
-    output
+    final_output
 }

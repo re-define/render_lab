@@ -99,15 +99,12 @@ mod tests {
         let shadow = step("Trace one");
         let moments = step("SVGF:");
         let commit = step("Store results");
-        let last_filter = step("À-trous denoise step 4");
+        let last_filter = step("À-trous denoise step 16");
         let lookup = step("Validate ReSTIR surface");
-        assert!(
-            lookup
-                .parents
-                .contains(&step("Resolve visibility motion").index)
-        );
+        let motion = step("Resolve visibility motion");
+        assert!(lookup.parents.contains(&motion.index));
         assert!(temporal.parents.contains(&lookup.index));
-        assert!(moments.parents.contains(&lookup.index));
+        assert!(moments.parents.contains(&motion.index));
         assert!(
             !plan
                 .graph()

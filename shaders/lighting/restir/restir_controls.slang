@@ -9,6 +9,7 @@ struct RestirConfigData {
     float4x4 viewProjection; // current camera view-projection for short-range screen-space ray march
     int4 worldVoxelOrigin;   // wrapped (region_origin * 200) for rebase-invariant 0.16m GI-1.2 world cells
     float4 rebaseShift;      // floating-origin offset added to prior-frame world anchors on rebase frames
+    float4 cameraEye;        // current camera world position for view-dependent GGX ReSTIR DI
 };
 
 [[vk::binding(RESTIR_CONFIG, 0)]] StructuredBuffer<RestirConfigData> restirConfigBuf;

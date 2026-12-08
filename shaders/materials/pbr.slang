@@ -11,23 +11,15 @@ float3 shadeLighting(uint pixel, float3 albedo, float3 position, float3 N, float
         float directScale = hasDirectSignal() ? restirCfg.controls.x : 0.0;
         float3 direct = float3(0.0);
         if (hasDirectSignal()) {
-            // ReSTIR DI already traces shadow rays for all lights; do not double-shadow with VSM sunVis.
-            float3 lighting = directScale > 0.0
+            // ReSTIR DI traces shadow rays for all lights and outputs demodulated diffuse
+            // irradiance (including 1/PI and 1-F) in color.rgb and direct GGX specular in moments.rgb.
+            float3 directDiff = directScale > 0.0
                 ? directLight[pixel].color.rgb * directScale
                 : float3(0.0);
-            lighting *= (1.0 - obj.params.x) * (1.0 - transmission);
-            if (transmission > 0.0 && hasSceneLights()) {
-                float3 scatter = float3(0.0);
-                uint count = sceneLightHeader().x;
-                for (uint i = 0u; i < count; ++i) {
-                    float3 L;
-                    float distanceToLight;
-                    float3 irradiance = lightAt(sceneLightAt(i), position, L, distanceToLight);
-                    scatter += irradiance * max(-dot(N, L), 0.0);
-                }
-                lighting += scatter * (transmission * (1.0 - obj.params.x) / 3.14159265);
-            }
-            direct = albedo * lighting;
+            float3 directSpec = directScale > 0.0
+                ? directLight[pixel].moments.rgb * directScale
+                : float3(0.0);
+            direct = albedo * ((1.0 - obj.params.x) * (1.0 - transmission)) * directDiff + directSpec;
         } else if (hasSceneLights()) {
             direct = shadeScenePbrDirect(albedo, position, N, V, obj.params.xy, transmission, sunVis);
         }

@@ -133,7 +133,7 @@ impl DirectLightAlgorithm for DisabledDirectAlgorithm {
             |g, _, _| {
                 Ok(Contribution::Direct(
                     g.input("Disabled direct radiance", vec![0; 16]),
-                    g.input("Disabled direct controls", vec![0; 176]),
+                    g.input("Disabled direct controls", vec![0; 192]),
                 ))
             },
         )
