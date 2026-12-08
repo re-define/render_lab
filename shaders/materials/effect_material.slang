@@ -1,4 +1,4 @@
-#define POSITION_MATERIAL
+#define PIXEL_POSITION_MATERIAL
 #include "materials/resolve.slang"
 
 inline float mineralHash(float3 p) {
@@ -26,9 +26,10 @@ inline float mineralNoise(float3 p) {
     );
 }
 
-float3 shadePosition(float3 base, float3 position, float3 N, float3 V, float2 uv, Instance obj) {
+float3 shadePosition(uint pixel, float3 base, float3 position, float3 N, float3 V, float2 uv, Instance obj) {
     float3 L = normalize(float3(-0.37, 0.82, 0.44));
-    float diffuse = max(0.0, dot(N, L));
+    float sunVis = sampleSunShadowMask(pixel);
+    float diffuse = max(0.0, dot(N, L)) * sunVis;
 #ifdef WATER
     float fresnel = 0.055 + 0.71 * pow(1.0 - max(dot(N, V), 0.0), 3.0);
     float3 R = reflect(-V, N);
@@ -36,7 +37,7 @@ float3 shadePosition(float3 base, float3 position, float3 N, float3 V, float2 uv
     float ribbons = pow(0.5 + 0.5 * sin(uv.y * 125.0 + position.z * 4.0 + 5.0 * N.x), 7.0);
     float foam = smoothstep(0.14, 0.92, uv.x) * (0.73 + 0.27 * ribbons);
     float3 liquid = lerp(base * (0.54 + 0.73 * diffuse), sky, fresnel);
-    liquid += float3(0.77, 0.90, 0.94) * (0.46 * pow(max(dot(reflect(-L, N), V), 0.0), 42.0) + 0.028 * ribbons);
+    liquid += float3(0.77, 0.90, 0.94) * (0.46 * sunVis * pow(max(dot(reflect(-L, N), V), 0.0), 42.0) + 0.028 * ribbons);
     return lerp(liquid, float3(0.78, 0.93, 0.92), foam);
 #else
     float grain = mineralNoise(position * 17.0);

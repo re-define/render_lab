@@ -1,11 +1,96 @@
 //! Pluggable direct-lighting algorithm interface for RDG lighting stacks.
 
-use super::{AddLight, Contribution, Signal};
+use super::{
+    AddLight, Contribution, Signal,
+    restir::{LIGHT_MAX, LightSource, Sampling},
+};
 use crate::render::{
     Snapshot,
     pipeline::modules::{AlgorithmMeta, RenderAlgorithm, RenderModuleKind},
 };
-use anyhow::Result;
+use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
+
+/// Independent scene component key configuring direct lighting without `lab.restir`.
+pub const SETTING: &str = "engine.lighting.direct";
+
+fn default_true() -> bool {
+    true
+}
+fn default_sampling() -> Sampling {
+    Sampling::Restir
+}
+fn default_lights() -> u32 {
+    16384
+}
+fn default_candidates() -> u32 {
+    16
+}
+fn default_reference_samples() -> u32 {
+    256
+}
+
+/// Independent scene-authored direct lighting settings for `engine.lighting.direct`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectSettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_sampling")]
+    pub sampling: Sampling,
+    #[serde(default)]
+    pub light_source: LightSource,
+    #[serde(default = "default_lights")]
+    pub lights: u32,
+    #[serde(default = "default_candidates")]
+    pub candidates: u32,
+    #[serde(default = "default_reference_samples")]
+    pub reference_samples: u32,
+    #[serde(default)]
+    pub ev: f32,
+    #[serde(default)]
+    pub history_stats: bool,
+}
+
+impl Default for DirectSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            sampling: Sampling::Restir,
+            light_source: LightSource::Auto,
+            lights: 16384,
+            candidates: 16,
+            reference_samples: 256,
+            ev: 0.,
+            history_stats: false,
+        }
+    }
+}
+
+impl DirectSettings {
+    pub fn validate(self) -> Result<()> {
+        ensure!(
+            (1..=LIGHT_MAX).contains(&self.lights),
+            "lights must be in 1..={LIGHT_MAX}"
+        );
+        ensure!(
+            (1..=64).contains(&self.candidates),
+            "candidates must be in 1..=64"
+        );
+        ensure!(
+            (32..=512).contains(&self.reference_samples),
+            "reference samples must be in 32..=512"
+        );
+        ensure!((-6. ..=6.).contains(&self.ev), "EV must be in [-6, 6]");
+        Ok(())
+    }
+}
+
+pub fn decode_settings(raw: &serde_json::Value) -> Result<DirectSettings> {
+    let cfg = DirectSettings::deserialize(raw)?;
+    cfg.validate()?;
+    Ok(cfg)
+}
 
 /// Encapsulates a direct-lighting estimator producing [`Signal::RawDirect`] or
 /// [`Signal::Direct`] inside the RDG lighting DAG.

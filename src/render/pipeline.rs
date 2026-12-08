@@ -92,8 +92,8 @@ impl VisibilityRenderer {
 
     pub(crate) fn build_with_atlas(&self, s: &Snapshot, atlas: Arc<Atlas>) -> Result<FrameGraph> {
         let submit = |g: &mut FrameGraph, t: &mut DrawContext| -> Result<()> {
-            if let Some(geometry) = &self.modules.geometry {
-                geometry.submit(g, t, s)
+            if !self.modules.geometry.is_empty() {
+                geometry::interface::submit_contributors(&self.modules.geometry, g, t, s)
             } else {
                 self.draw_subset(g, t, s, |_| true)
             }
@@ -110,6 +110,7 @@ impl VisibilityRenderer {
                     composition::prepare_core_ray_hints_with_accel(g, s, accel)?;
                     submit(g, t)
                 },
+                &[],
                 Vec::new(),
                 |_, _| Ok(()),
                 |_, _| Ok(()),
@@ -166,7 +167,7 @@ pub struct SceneLayers {
 /// Display-space effects operate on packed output after reconstruction and tone mapping.
 /// Visibility and depth keep their original render resolution.
 #[derive(Clone, Copy)]
-pub(crate) struct DisplayLayers {
+pub struct DisplayLayers {
     pub objects: Resource,
     pub ids: Resource,
     pub depth: Resource,
@@ -289,6 +290,14 @@ pub(crate) fn build_frame_with_staged_modules(
     };
     let ray_view = accel::view(s);
     g.accel.request_ray_proxies = ray_view.is_some();
+    let shadow_views: Vec<_> = modules
+        .shadows
+        .iter()
+        .filter_map(|shadow| shadow.caster_coverage())
+        .collect();
+    if !shadow_views.is_empty() {
+        g.geometry.skinned_shadow_views = Some(shadow_views);
+    }
     build(&mut g, &mut t)?;
     if !t.outlines.is_empty() {
         let defaults = super::outline::Settings::configured()?;
@@ -323,14 +332,19 @@ pub(crate) fn build_frame_with_staged_modules(
     if let Some(motion) = inputs.motion {
         g.blackboard.publish::<MotionSlot>(motion);
     }
-    // Pre-shade directional shadow mask: lets VSM modulate direct sunlight only while
-    // preserving GI, IBL, sky ambient, point lights, and emissive surfaces.
+    // Pre-shade directional shadow mask: compose all pre-shade shadow algorithms into one
+    // per-pixel `[0, 1]` ShadowMaskSlot via `min(existing, local)` so multiple shadow sources
+    // (e.g. regional static VSM + dynamic skinned VSM) coexist cleanly without darkening GI/IBL.
     let mut pre_shaded_shadows = Vec::new();
     for (idx, shadow) in modules.shadows.iter().enumerate() {
-        if g.blackboard.get::<ShadowMaskSlot>().is_none()
-            && let Some(mask) = shadow.build_shadow_mask(&mut g, s, inputs, depth)?
-        {
-            g.blackboard.publish::<ShadowMaskSlot>(mask);
+        if let Some(mask) = shadow.build_shadow_mask(&mut g, s, inputs, depth)? {
+            if let Some(&existing) = g.blackboard.get::<ShadowMaskSlot>() {
+                lighting::shadows::interface::combine_shadow_masks(
+                    &mut g, existing, mask, s.extent,
+                );
+            } else {
+                g.blackboard.publish::<ShadowMaskSlot>(mask);
+            }
             pre_shaded_shadows.push(idx);
         }
     }
@@ -475,19 +489,22 @@ pub(crate) fn build_lit_surfaces_with_pipeline<'a>(
     shadow_rays: bool,
     overlay: OverlayFn,
 ) -> Result<FrameGraph> {
+    let mut layers = layers;
+    lighting::collect_module_stages(s, modules, &surfaces, &mut layers)?;
     build_modules_with_pipeline(
         s,
         modules,
         |g, t| {
             g.accel.request_ray_proxies |= shadow_rays || modules.uses_shadow_rays(s);
             composition::prepare_core_ray_hints_with_accel(g, s, modules.accel.as_deref())?;
-            if let Some(geometry) = &modules.geometry {
-                geometry.submit(g, t, s)
+            if !modules.geometry.is_empty() {
+                geometry::interface::submit_contributors(&modules.geometry, g, t, s)
             } else {
                 g.geometry.instance_visits += surfaces.len();
                 geometry::draw_surfaces(g, t, s, surfaces)
             }
         },
+        &[],
         layers,
         |_, _| Ok(()),
         |g, view| overlay(g, s, view.ids, view.color),
@@ -497,6 +514,7 @@ pub(crate) fn build_modules_with_pipeline<'a>(
     s: &'a Snapshot,
     modules: &'a PipelineModules,
     geometry: impl FnOnce(&mut FrameGraph, &mut crate::render::DrawContext) -> Result<()>,
+    software_surfaces: &[PosedSurface<'_>],
     layers: Vec<AddLight<'a>>,
     scene: impl FnOnce(&mut FrameGraph, crate::render::SceneLayers) -> Result<()>,
     display: impl FnOnce(&mut FrameGraph, crate::render::DisplayLayers) -> Result<()>,
@@ -506,22 +524,35 @@ pub(crate) fn build_modules_with_pipeline<'a>(
         Atlas::cached(&s.scene)?,
         modules,
         geometry,
+        software_surfaces,
         layers,
         scene,
         display,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_modules_with_pipeline_and_atlas<'a>(
     s: &'a Snapshot,
     atlas: Arc<Atlas>,
     modules: &'a PipelineModules,
     geometry: impl FnOnce(&mut FrameGraph, &mut crate::render::DrawContext) -> Result<()>,
+    software_surfaces: &[PosedSurface<'_>],
     mut layers: Vec<AddLight<'a>>,
     scene: impl FnOnce(&mut FrameGraph, crate::render::SceneLayers) -> Result<()>,
     display: impl FnOnce(&mut FrameGraph, crate::render::DisplayLayers) -> Result<()>,
 ) -> Result<FrameGraph> {
-    lighting::collect_module_stages(s, modules, &mut layers)?;
+    lighting::collect_module_stages(s, modules, software_surfaces, &mut layers)?;
+    let deferred_stack = modules.has_lighting()
+        || layers.iter().any(|l| {
+            matches!(
+                l.output(),
+                lighting::Signal::Direct
+                    | lighting::Signal::RawDirect
+                    | lighting::Signal::IndirectDiffuse
+                    | lighting::Signal::Environment
+            )
+        });
     let layers = lighting::order(layers, &s.materials)?;
     let sky: std::rc::Rc<Cell<Option<SkyBackdrop>>> = std::rc::Rc::new(Cell::new(None));
     let sky_read = sky.clone();
@@ -531,7 +562,7 @@ fn build_modules_with_pipeline_and_atlas<'a>(
         modules,
         geometry,
         move |g, inputs| {
-            let (light, environment) = lighting::evaluate(g, inputs, s, layers)?;
+            let (light, environment) = lighting::evaluate(g, inputs, s, layers, deferred_stack)?;
             if let Some((resources, Some(draw))) = environment {
                 sky.set(Some((draw, resources)));
             }

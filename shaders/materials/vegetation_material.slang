@@ -1,25 +1,7 @@
-#ifdef SCENE_LIGHTING
-#define SCENE_LIGHT_BINDING 8
-#include "common/scene_lights.slang"
-[[vk::binding(9, 0)]] StructuredBuffer<float> shadowMask;
-#define RESOLVE_BINDING_BYTES 40
-#endif
 #ifdef RIVER_GROUND
 #define FILTERED_BASE_COLOR
 #endif
-#ifdef GI_STUDY
-#include "lighting/restir/restir_types.slang"
-#define RESTIR_CONFIG 9
-#include "lighting/restir/restir_controls.slang"
-[[vk::binding(8, 0)]] StructuredBuffer<Radiance> directLight;
-[[vk::binding(10, 0)]] StructuredBuffer<float4> indirectLight;
-#define RESOLVE_BINDING_BYTES 44
 #define PIXEL_POSITION_MATERIAL
-#elif defined(SCENE_LIGHTING)
-#define PIXEL_POSITION_MATERIAL
-#else
-#define POSITION_MATERIAL
-#endif
 #include "materials/resolve.slang"
 #include "common/leaf_light.slang"
 
@@ -56,9 +38,7 @@ inline float3 lightFoliage(float3 normal, float3 L) {
 }
 
 float3 shadePosition(
-#if defined(GI_STUDY) || defined(SCENE_LIGHTING)
     uint pixel,
-#endif
     float3 albedo,
     float3 position,
     float3 normal,
@@ -123,32 +103,28 @@ float3 shadePosition(
         albedo *= 0.78 + 0.22 * tip;
     }
 #endif
-#ifdef GI_STUDY
-    float3 direct = albedo * directLight[pixel].color.rgb;
-    float3 bounce = restirCfg.controls.w > 0.0
-        ? pbrDiffuse(albedo, obj.params.xy, dot(normal, V)) * indirectLight[pixel].rgb
-        : float3(0.0);
-    return (direct + bounce) * restirCfg.controls.x;
-#else
-    float3 illumination = lerp(float3(0.20, 0.24, 0.26), float3(0.38, 0.41, 0.43), max(normal.y, 0.0)) * skyWeight;
-#ifdef SCENE_LIGHTING
-    uint maskCount = 0u;
-    uint maskStride = 0u;
-    shadowMask.GetDimensions(maskCount, maskStride);
-    float sunVis = (maskCount > 4u && pixel < maskCount) ? shadowMask[pixel] : shadowMask[0];
-    uint count = sceneLightHeader().x;
-    for (uint i = 0u; i < count; ++i) {
-        SceneLight light = sceneLightAt(i);
-        float3 L;
-        float distanceToLight;
-        float3 energy = lightAt(light, position, L, distanceToLight);
-        illumination += skyEnergy(light) * skyWeight;
-        float vis = light.positionKind.w < 0.5 ? sunVis : 1.0;
-        illumination += energy * vis * lightFoliage(normal, L);
+    float sunVis = sampleSunShadowMask(pixel);
+    if (hasDirectSignal()) {
+        float directScale = restirCfg.controls.x;
+        float3 direct = albedo * directLight[pixel].color.rgb * sunVis;
+        float3 bounce = pbrDiffuse(albedo, obj.params.xy, dot(normal, V)) * diffuseIrradiance(pixel);
+        return (direct + bounce) * (directScale > 0.0 ? directScale : 1.0);
     }
-#else
-    illumination += float3(1.35, 1.16, 0.87) * lightFoliage(normal, normalize(float3(-0.42, 0.73, 0.55)));
-#endif
-    return albedo * illumination;
-#endif
+    float3 illumination = lerp(float3(0.20, 0.24, 0.26), float3(0.38, 0.41, 0.43), max(normal.y, 0.0)) * skyWeight;
+    if (hasSceneLights()) {
+        uint count = sceneLightHeader().x;
+        for (uint i = 0u; i < count; ++i) {
+            SceneLight light = sceneLightAt(i);
+            float3 L;
+            float distanceToLight;
+            float3 energy = lightAt(light, position, L, distanceToLight);
+            illumination += skyEnergy(light) * skyWeight;
+            float vis = light.positionKind.w < 0.5 ? sunVis : 1.0;
+            illumination += energy * vis * lightFoliage(normal, L);
+        }
+    } else {
+        illumination += float3(1.35, 1.16, 0.87) * sunVis * lightFoliage(normal, normalize(float3(-0.42, 0.73, 0.55)));
+    }
+    float3 bounce = pbrDiffuse(albedo, obj.params.xy, dot(normal, V)) * diffuseIrradiance(pixel);
+    return albedo * illumination + bounce;
 }

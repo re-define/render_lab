@@ -45,8 +45,8 @@ flowchart TD
         VSM3 --> VSM4["regional_vsm_mask.comp（sampleContinuousShadow，外圈 192–288 m 渐隐）\n输出逐像素 [0,1] 太阳可见性至 ShadowMaskSlot"]
     end
 
-    subgraph G3["阶段 4：单 Bin 材质分箱着色与可见居民计数"]
-        VSM4 --> SH["classify → allocate → scatter → 仅派发活跃 Bin 0：pbr_scene.comp\n（其余未使用 Bin 直接跳过派发，保留零开销计数器）\n消费晚午太阳平行光 + ShadowMaskSlot → 写入线性 RGBA32F 场景色"]
+    subgraph G3["阶段 4：单 Bin ABI v2 材质分箱着色与可见居民计数"]
+        VSM4 --> SH["classify → allocate → scatter → 仅派发活跃 Bin 0：pbr.comp\n（其余未使用 Bin 直接跳过派发，保留零开销计数器）\n消费晚午太阳平行光 + ShadowMaskSlot → 写入线性 RGBA32F 场景色"]
         SH --> CNT["count_region_visibility.comp 统计屏幕可见居民数与像素覆盖"]
     end
 
@@ -75,14 +75,14 @@ flowchart TD
 因为 Windward Reach 既未开启 ReSTIR/GI，默认又未启用 TAA（`engine.post_mode` 为 `None`），`visibility::resolve` **无需生成全屏表面运动向量缓冲**（[pipeline.rs](../../src/render/pipeline.rs#L298-L300)），直接节省一轮全屏运动向量计算与上一帧蒙皮/风动矩阵求值开销。
 
 ### 阶段 3：Pre-shade 区域太阳 VSM（`RegionalVsmShadowAlgorithm`）
-全场景全部材质均为内置 `Shading::Pbr` 且存在晚午太阳光，`scene_consumes_shadow_mask(s)` 返回 **`true`**，走高效的**着色前太阳掩码路径**：
+在统一 ABI v2 下，`RegionalVsmShadowAlgorithm::build_shadow_mask` 稳定运行高效的**着色前太阳掩码路径**：
 - **更紧凑的轮廓与更高近景精度**：`finest_page_metres: 6.0`、`silhouette_triangles: 120`；最粗层页宽 $6 \times 2^4 = 96\text{ m}$，外圈按 `sampleContinuousShadow` 从 **192 m 到 288 m** 平滑淡出至全亮（正好匹配 320 m 区域流送半径，避免流送边界露出硬影断层）。
 - **零投影冗余**：堤道桥面、海面、海岬基座与海岸地形（`terrain_tag`）及远景 HLOD（`RECEIVER_ONLY`）不进入投影分箱，仅灯塔、拱门、渔屋、帆船、树冠、居民与活动工人投射太阳影。
 - **跨分区与原点平移零闪断**：区域代理切换为活动实体时沿用相同世界坐标与轮廓指纹，浮动原点平移经 `VsmAnchor` 补偿，保持静态阴影页稳定命中复用。
 
 ### 阶段 4：单 Bin PBR 着色与可见居民计数
-- 虽然 `vegetation::MODULE` 注册了 3 个植被自定义材质程序，但 Windward Reach 的全部物体均使用 `Shading::Pbr`，因此 [shading.rs](../../src/render/material/shading.rs#L76-L99) 的 `active_bins` 位图仅点亮 **Bin 0 (`PBR pixels`)**，仅派发 1 次间接着色 `pbr_scene.comp`（跳过其余 0 实例 Bin，消除无效派发与屏障）。
-- `pbr_scene.comp` 读取晚午太阳光与 `ShadowMaskSlot`，直接把太阳阴影仅作用在太阳直射分量上，输出线性 `RGBA32F` 场景色；紧接着 `count_region_visibility.comp` 统计可见居民数与屏幕像素覆盖率。
+- 虽然核心 `VegetationFeature` 注册了植被自定义材质程序，但 Windward Reach 的全部物体均使用 `Shading::Pbr`，因此 [shading.rs](../../src/render/material/shading.rs) 的 `active_bins` 位图仅点亮 **Bin 0 (`PBR pixels`)**，仅派发 1 次间接着色 `pbr.comp`（跳过其余 0 实例 Bin，消除无效派发与屏障）。
+- `pbr.comp` 通过 ABI v2 读取晚午太阳光与 `ShadowMaskSlot`，直接把太阳阴影仅作用在太阳直射分量上，输出线性 `RGBA32F` 场景色；紧接着 `count_region_visibility.comp` 统计可见居民数与屏幕像素覆盖率。
 
 ### 阶段 5：海岸雾与无 TAA 直出显示
 1. **海岸大气与雾效**：`vegetation_sky.comp` 使用 `Preset::River` 海岸色调与 `120–540 m` 距离雾（`max_opacity: 0.86`），柔和过渡 320 m 区域边界与远景海岸 HLOD。

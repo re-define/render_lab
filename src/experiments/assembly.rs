@@ -1,7 +1,6 @@
 //! Scene components select providers for both freshly constructed and restored worlds.
 use super::*;
 use crate::rhi::RayCapabilities;
-use anyhow::ensure;
 
 pub(super) struct Registration {
     pub key: &'static str,
@@ -20,8 +19,9 @@ pub(super) struct Assembly {
     pub visibility: composition::GeometryModules,
 }
 
-pub(super) const LIGHT_REGISTRY: &[crate::render::lighting::Registration] =
-    &[restir::REGISTRATION, crate::render::ibl::REGISTRATION];
+use crate::render::lighting::LightingInstallOptions;
+pub(super) const EXPERIMENT_LIGHTING: LightingInstallOptions =
+    LightingInstallOptions::with_light_bank(restir::scene::lights);
 
 pub(super) static ROOT_PROVIDERS: std::sync::LazyLock<Vec<crate::scene::RootWriter>> =
     std::sync::LazyLock::new(|| {
@@ -34,7 +34,6 @@ const MODULES: &[Registration] = &[
     vegetation::MODULE,
     effects::MODULE,
     cartoon::MODULE,
-    vegetation::WIND_SYSTEM,
     motion::silver::MODULE,
     motion::silver::contact::MODULE,
     super::citadel::MODULE,
@@ -96,20 +95,9 @@ impl SceneConfiguration {
     ) -> Result<Self> {
         let has = |key| world.first_raw_component(key).is_some();
         let active = MODULES.iter().filter(|m| has(m.key));
-        for light in LIGHT_REGISTRY {
-            if let Some(check) = light.validate_device
-                && has(light.key)
-                && composition::enabled(world, light.feature)
-            {
-                check(world, caps)?;
-            }
-        }
-        if let Some((_, view)) = world.first_raw_component(crate::render::accel::VIEW) {
-            ensure!(
-                view.as_str() != Some("hardware") || caps.pipeline,
-                "hardware inspection requires VK_KHR_ray_tracing_pipeline"
-            );
-        }
+        let features = crate::render::features::RenderFeatureRegistry::builtin();
+        features.validate_device(world, caps)?;
+        crate::render::lighting::validate_device(world, caps)?;
         let post_mode = crate::render::post::configured_mode(world)?;
         let mut a = Assembly {
             materials: MaterialPrograms::default(),
@@ -118,13 +106,22 @@ impl SceneConfiguration {
             camera: None,
             custom_camera: false,
             camera_route: None,
-            visibility: composition::GeometryModules::from_world_core(world, pager)?,
+            visibility: composition::GeometryModules::with_pager(pager),
         };
         crate::engine::assembly::install_simulation(
             world,
             &mut a.schedule,
             &mut a.movement,
             has(motion::silver::contact::SETTING),
+        )?;
+        features.install_all(
+            world,
+            &mut crate::render::features::RenderFeatureContext {
+                materials: &mut a.materials,
+                schedule: &mut a.schedule,
+                geometry: &mut a.visibility,
+                ray_caps: caps,
+            },
         )?;
         for m in active {
             (m.install)(world, &mut a)?;
@@ -156,6 +153,7 @@ impl SceneConfiguration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::ensure;
     #[test]
     fn planar_ai_without_a_player_starts_from_live_entities_or_region_templates() -> Result<()> {
         use crate::{

@@ -3,14 +3,35 @@
 use crate::{
     rdg::Shader,
     render::{
-        FrameGraph, Snapshot,
+        FrameGraph, PosedSurface, Snapshot,
         accel::{RayScene, Traversal},
+        lighting::{AddLight, restir::RayBackend},
         pipeline::modules::{AlgorithmMeta, RenderAlgorithm, RenderModuleKind},
         spirv,
     },
 };
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+
+/// Independent scene component key configuring ray acceleration without `lab.restir`.
+pub const SETTING: &str = "engine.lighting.accel";
+
+/// Independent scene-authored acceleration backend settings for `engine.lighting.accel`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccelSettings {
+    #[serde(default)]
+    pub rays: RayBackend,
+    #[serde(default)]
+    pub mega_shadows: bool,
+    #[serde(default)]
+    pub prefer_mega_shadows: bool,
+}
+
+pub fn decode_settings(raw: &serde_json::Value) -> Result<AccelSettings> {
+    Ok(AccelSettings::deserialize(raw)?)
+}
 
 /// Describes what kind of ray scene a lighting or GI algorithm needs from RDG.
 #[derive(Clone, Default)]
@@ -53,6 +74,17 @@ pub trait AccelAlgorithm: RenderAlgorithm {
         request: &RaySceneRequest,
     ) -> Result<RayScene> {
         self.build_material_hits(g, occluders, request)
+    }
+    /// Optionally build the shared `Signal::Surfaces` + ray-acceleration stage for lighting modules
+    /// (allowing cached software rigid BVHs / light banks to live directly inside the `AccelAlgorithm`).
+    fn surface_stage<'a>(
+        &'a self,
+        _s: &'a Snapshot,
+        _surfaces: &[PosedSurface<'_>],
+        _indirect: bool,
+        _uses_history: bool,
+    ) -> Result<Option<AddLight<'a>>> {
+        Ok(None)
     }
 }
 

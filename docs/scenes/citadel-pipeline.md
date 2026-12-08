@@ -13,12 +13,12 @@
 
 | 组件 / 配置项 | 默认值 | 触发安装的渲染模块 |
 | --- | --- | --- |
-| `lab.citadel` | `npcs: 160`（支持 `0..=320`），`actor_vsm_base_metres: 1.4`，`receiver_height_m: [-3.0, 18.0]` | `SkinnedVsmShadowAlgorithm`（动态角色太阳 VSM）与巡游相机路线（30 s） |
-| `engine.clusters.pixel_error` + `WorldIndex` | `0.35 px`；`640 m × 640 m` 区域，`visual_radius: 280.0 m`，`prefetch_margin: 48.0 m`；页池 `1024` 页（64 MiB），每帧上传上限 `48` 页 | `ClusterLod`（统一虚拟几何分页 + 两阶段 Hi-Z 光栅 + 区域代理展开） |
-| `lab.vegetation` | `preset: "citadel"`，`mode: "auto"`，`raster: "auto"`，`wind: 1.15`，`pixels: 0.55`，`prefer_mega_shadows: true` | `WindSystem` 帧率风相位更新 + `AerialPerspectiveEffect` + 4 种 GI 植被/地形材质 + Mega Geometry 阴影簇 |
-| `lab.surface-effects` | `kind: "water"` | `Effects` 自定义几何路由（2 处阶梯瀑布 GPU 粒子求解与网格重建） |
-| `lab.cartoon`（`npcs > 0`） | 建场时调用 `cartoon::disable_image_outline` 将默认屏幕描边切为 `Outline::Off`，保留面部 SDF 阴影与卡通着装参数 | `Cartoon` 接管普通网格绘制（160 NPC 池化蒙皮与普通物理体）+ 注册 `Character cel pixels` |
-| `lab.restir` + `lab.ibl` | ReSTIR `candidates: 6`、`sampling: "restir"`、`denoise: "svgf"`、`gi: "multi"`、`rays: "auto"`；IBL `exposure: -0.35`、`yaw: 26°`、`sky: false` | `LightStack`（`Restir` 生产者 + `Ibl` 生产者），并将内置 `Pbr`/`Toon` 替换为 `mixed_material.comp`/`mixed_toon.comp` |
+| `lab.citadel` + `engine.vsm.skinned` | `npcs: 160`（支持 `0..=320`），`actor_vsm_base_metres: 1.4`，`receiver_height_m: [-3.0, 18.0]` | 核心 `SkinnedVsmFeature` 自动安装 `SkinnedVsmShadowAlgorithm`（动态角色着色前太阳 VSM）；`citadel::MODULE` 提供巡游相机路线（30 s） |
+| `engine.clusters.pixel_error` + `WorldIndex` | `0.35 px`；`640 m × 640 m` 区域，`visual_radius: 280.0 m`，`prefetch_margin: 48.0 m`；页池 `1024` 页（64 MiB），每帧上传上限 `48` 页 | 核心 `ClusterLodFeature`（统一虚拟几何分页 + 两阶段 Hi-Z 光栅 + 区域代理展开） |
+| `lab.vegetation` | `preset: "citadel"`，`mode: "auto"`，`raster: "auto"`，`wind: 1.15`，`pixels: 0.55`，`prefer_mega_shadows: true` | 核心 `VegetationFeature`（`WindSystem` 帧率风相位更新 + `AerialPerspectiveEffect` + 植被/石材 ABI v2 材质 + Mega Geometry 阴影簇） |
+| `lab.surface-effects` | `kind: "water"` | 核心 `SurfaceEffectsFeature`（`Effects` 自定义几何贡献者：2 处阶梯瀑布 GPU 粒子求解与网格重建 + `Playback` 时钟） |
+| `lab.cartoon`（`npcs > 0`） | 建场时调用 `cartoon::disable_image_outline` 将默认屏幕描边切为 `Outline::Off`，保留面部 SDF 阴影与卡通着装参数 | 核心 `CartoonFeature`（160 NPC 池化蒙皮与普通物理体 + 注册统一 `character.comp`） |
+| `lab.restir` + `lab.ibl`（或独立 `engine.lighting.*`） | ReSTIR `candidates: 6`、`sampling: "restir"`、`denoise: "svgf"`、`gi: "multi"`、`rays: "auto"`；IBL `exposure: -0.35`、`yaw: 26°`、`sky: false` | `PipelineModules` 5 个光照/光追槽（`SceneRayAccel`、`SceneDirectLighting`、`SceneDenoiser`、`SceneDiffuseGi`、`SceneLayerEnvironment`），全部材质统一走 ABI v2 `lighting_abi.slang` |
 | `engine.post_mode` | `"taa"` | `TaaPostAlgorithm`（Ping-Pong 双历史缓冲） |
 
 **场景光源清单**（[terrain.rs](../../src/experiments/citadel/terrain.rs#L57-L83)、[monuments.rs](../../src/experiments/citadel/monuments.rs#L233-L255)）：
@@ -49,9 +49,9 @@ flowchart TD
         M4 --> M5
     end
 
-    F --> V["阶段 3：可见性解析与运动向量\nvisibility::resolve（ShadeItem 表 / 地址表 / surface_motion.comp）"]
+    F --> V["阶段 3：可见性解析、运动向量与 Pre-shade 角色 VSM\nvisibility::resolve（ShadeItem / 地址表 / surface_motion.comp）\nSkinnedVsmShadowAlgorithm::build_shadow_mask → ShadowMaskSlot（高度 [-3, 18] m）"]
 
-    subgraph G3["阶段 4：LightStack 光照计算（ReSTIR DI + SVGF + GI-1.2 + IBL）"]
+    subgraph G3["阶段 4：PipelineModules 光照 DAG（ReSTIR DI + SVGF + GI-1.2 + IBL）"]
         V --> R1["restir_surface.comp 重建 32B 接收面（区分双面薄树叶 sky < 0）"]
         R1 --> R2["ReSTIR DI：restir_reproject → restir_initial（6 候选）→ restir_spatial"]
         M5 --> R3["Trace Mega Geometry shadow rays\nmega_shadow.rgen + mega_shadow.rahit（去 TAA 抖动过渡掩码）"]
@@ -61,14 +61,13 @@ flowchart TD
         M5 --> GI1
     end
 
-    subgraph G4["阶段 5：材质分箱并行着色"]
-        R4 --> SH["classify.comp（groupshared 直方图）→ allocate.comp → scatter.comp\n各活跃 Bin 以 ComputeDisjointWrite 并行写线性 RGBA32F 场景色"]
+    subgraph G4["阶段 5：统一 ABI v2 材质分箱并行着色（含 Pre-shade ShadowMaskSlot）"]
+        R4 --> SH["classify.comp（groupshared 直方图）→ allocate.comp → scatter.comp\n全部 Bin 绑定固定 Binding 0..14（lighting_abi.slang）并行写线性 RGBA32F 场景色"]
         GI1 --> SH
     end
 
-    subgraph G5["阶段 6：Post-shade 场景阶段与时域显示"]
-        SH --> VSM["Post-shade 动态角色 VSM（SkinnedVsmShadowAlgorithm::apply）\nvsm_mark → vsm_skin_bounds → vsm_allocate/clear → vsm_skin_jobs → vsm_raster_skinned → skinned_vsm_resolve"]
-        VSM --> ATM["AerialPerspectiveEffect：vegetation_sky.comp（Preset::Citadel 天空背景）"]
+    subgraph G5["阶段 6：场景阶段与时域显示"]
+        SH --> ATM["AerialPerspectiveEffect：vegetation_sky.comp（Preset::Citadel 天空背景）"]
         ATM --> TR["transparency::composite（如有 BLEND 表面）"]
         TR --> TAA["Ping-Pong TAA（taa.comp，A/B 双历史零全屏拷贝）"]
         TAA --> TM["ACES 色调映射（tone_map.comp）→ 选中轮廓（如有）→ 呈现/回读"]
@@ -91,8 +90,8 @@ flowchart TD
    - **GPU 细化与遮挡**：`cluster_tables` 展开区域实例表 → `cluster_traverse` / `cluster_cull` 按屏幕误差（硬表面 `0.35 px`、树叶 `0.55 px`）与虚拟页驻留掩码选择簇集合并回传流送请求（每帧最多请求 64 页、上传 48 页、GPU 细页池 1,024 页）。
    - **首轮 + 补绘两阶段光栅**：首轮使用上帧历史 Hi-Z 暂缓被遮挡簇；可见三角簇经 Mesh Shader 写入 `RG32UI` 可见性与 `D32_SFLOAT` 深度；可见体素簇按相机前向深度分进 256 个对数桶（10–1,000 m）由近到远排序，进入 Compute 体素胜者竞争（`brick_raster.comp`，4×4×4 稀疏砖 DDA）。
 3. **普通几何、160 NPC 池化蒙皮与瀑布流体**：
-   - **160 NPC + 40 刚体 + 信标水晶球**：路由至 `Cartoon::draw`（[cartoon/renderer.rs](../../src/experiments/cartoon/renderer.rs#L23-L108)）。[skin.rs](../../src/render/geometry/skin.rs) 通过 `reserve_skinned_batches` 按批次在全局池中预留连续顶点段，按 `SkinnedLodSettings`（`medium: 140 px`、`coarse: 48 px`）选择 LOD 档位，一次批派发完成当前帧与上一帧 GPU 蒙皮；非自发光且距离相机 `≤ 48 m`（`ray_distance`）的蒙皮表面同时发布给光追子系统。
-   - **两处阶梯瀑布**：被 `Effects` 自定义路由（[effects.rs](../../src/experiments/effects.rs#L250-L310)）接管，运行 `water_integrate.comp`（当前 + 上一帧颗粒积分）与 `water_surface.comp`（49×241 网格顶点重建），写入同一可见性/深度缓冲并发布光线表面。
+   - **160 NPC + 40 刚体 + 信标水晶球**：由核心 `Cartoon::draw` 几何贡献者（[features/cartoon.rs](../../src/render/features/cartoon.rs)）驱动。[skin.rs](../../src/render/geometry/skin.rs) 通过 `reserve_skinned_batches` 按批次在全局池中预留连续顶点段，按 `SkinnedLodSettings`（`medium: 140 px`、`coarse: 48 px`）选择 LOD 档位，一次批派发完成当前帧与上一帧 GPU 蒙皮；非自发光且距离相机 `≤ 48 m`（`ray_distance`）的蒙皮表面同时发布给光追子系统。
+   - **两处阶梯瀑布**：被核心 `Effects` 自定义几何贡献者（[features/effects.rs](../../src/render/features/effects.rs)）接管，运行 `water_integrate.comp`（当前 + 上一帧颗粒积分）与 `water_surface.comp`（49×241 网格顶点重建），写入同一可见性/深度缓冲并发布光线表面。
 4. **中间 Hi-Z 与补绘解析**：用首轮三角 + 体素胜者深度归约生成当帧 Hi-Z，复查首轮暂缓的簇并补绘三角与体素砖；最后经 `brick_seed_merge` 合并补绘三角深度，`brick_resolve` 将胜者发布回主可见性图与最终深度图。
 
 ### 阶段 2：原生 5 操作 RTX Mega Geometry 阴影与光追场景
@@ -122,26 +121,24 @@ flowchart TD
    - `gi12_clear.comp` 清理采样并淘汰过期世界体素格 → 屏幕空间预追踪 + 硬件光追补全首命中并采样世界哈希缓存 → `gi12_cache.comp` 解析首命中直接光与延迟二次反弹 → `gi12_probe.comp` 积分探针并传递二次命中 → `gi12_store.comp` 存探针历史 → `gi12_resolve.comp` 上采样解析至全屏像素，产出 `Signal::IndirectDiffuse`。
 5. **Studio HDR IBL**：提供环境辐照度贴图与曝光/旋转控制（`-0.35 EV`、`26°`、`sky: false` 不直接覆写天空背景，交由后续 `vegetation_sky.comp` 绘制圣城天空）。
 
-### 阶段 5：材质分箱与 6 种着色模型并行着色
-[material/shading.rs](../../src/render/material/shading.rs) 执行 `classify.comp`（工作组 `groupshared` 局部直方图归约）→ `allocate.comp` → `scatter.comp`，随后对所有非零使用的材质 Bin 以 `Access::ComputeDisjointWrite` **无 WAW 屏障并行**间接派发，写入线性 `RGBA32F` 场景色：
+### 阶段 5：统一 ABI v2 材质分箱并行着色
+[material/shading.rs](../../src/render/material/shading.rs) 执行 `classify.comp`（工作组 `groupshared` 局部直方图归约）→ `allocate.comp` → `scatter.comp`，随后对所有非零使用的材质 Bin 绑定统一的 **ABI v2 Binding `0..14`**（[lighting_abi.slang](../../shaders/materials/lighting_abi.slang)）与 8 字节 `[materialBin, lightingFlags]` Push Constant，以 `Access::ComputeDisjointWrite` **无 WAW 屏障并行**间接派发，写入线性 `RGBA32F` 场景色：
 
-| 材质 Bin（注册名） | 对应着色器 | 消费的光照输入 | 覆盖的场景对象 |
+| 材质 Bin（注册名） | 统一 ABI v2 着色器 | 消费的 ABI v2 通道 | 覆盖的场景对象 |
 | --- | --- | --- | --- |
-| `PBR pixels` | `mixed_material.comp` | `MIXED`（IBL + Direct + Indirect + SceneLights + ShadowMask） | 遗迹大理石/镀金青铜、青铜巨龙、物理刚体、信标自发光球 |
-| `Toon pixels` | `mixed_toon.comp` | `MIXED` | 碧玉方尖碑/神龛、碧玉巨龙、卡通物理块 |
-| `GI woodland soil` / `GI limestone` | `gi_woodland_soil.comp` / `gi_limestone.comp` | `DIRECT_DIFFUSE`（Direct + Indirect） | 外围山地丘陵、中央雕刻石广场 |
-| `GI foliage` / `GI bark` | `gi_foliage.comp` / `gi_bark.comp` | `DIRECT_DIFFUSE`（树叶含双面透射） | 榕树、松树、花蕨的叶冠与树干 |
-| `Character cel pixels` | `character_gi.comp` | `INDIRECT`（融合面部 SDF 阴影、角色色阶与 GI 间接光） | 160 名蒙皮 NPC |
-| `Cascade water` | `water_material.comp` | 无（着色器内固定光向、天空渐变、Fresnel 与泡沫） | 两处阶梯瀑布 |
+| `PBR pixels` | `pbr.comp` | IBL + Direct + Indirect + SceneLights + Pre-shade ShadowMask | 遗迹大理石/镀金青铜、青铜巨龙、物理刚体、信标自发光球 |
+| `Toon pixels` | `toon.comp` | IBL + Direct + Indirect + SceneLights + Pre-shade ShadowMask | 碧玉方尖碑/神龛、碧玉巨龙、卡通物理块 |
+| `GI woodland soil` / `GI limestone` | `gi_woodland_soil.comp` / `gi_limestone.comp` | Direct + Indirect + ShadowMask | 外围山地丘陵、中央雕刻石广场 |
+| `GI foliage` / `GI bark` | `vegetation_material.comp` / `vegetation_bark.comp` | Direct + Indirect + ShadowMask（树叶含双面透射） | 榕树、松树、花蕨的叶冠与树干 |
+| `Character cel pixels` | `character.comp` | Indirect + SceneLights + ShadowMask（融合面部 SDF 与色阶） | 160 名蒙皮 NPC |
+| `Cascade water` | `water_material.comp` | 固定光向、天空渐变、Fresnel 与泡沫（兼容 ABI v2 槽位） | 两处阶梯瀑布 |
 
-### 阶段 6：Post-shade 场景阶段、TAA 与显示输出
-按 [pipeline.rs](../../src/render/pipeline.rs#L329-L440) 的固定 7 步序执行：
-1. **Post-shade 角色 VSM 太阳影**（`SkinnedVsmShadowAlgorithm::apply`）：由于场景内存在未声明 `ShadowMask` 的自定义 GI/角色/水体着色器，`scene_consumes_shadow_mask` 返回 `false`，因此 VSM 在着色后执行（`npcs == 0` 时完全跳过）：
-   - `vsm_mark.comp` 标记深度接收面所需页 → `vsm_skin_bounds.comp` 收集蒙皮投影体光空间包围盒 → `vsm_allocate.comp` / `vsm_clear.comp` 分配并清理脏页（5 级 × 8×8 页，128 物理槽，每帧最多更新 80 页）→ `vsm_skin_jobs.comp` → `vsm_raster_skinned.comp` 光栅脏页 → `skinned_vsm_resolve.comp` 对世界高度 `[-3.0, 18.0] m` 内的像素调制阴影因子。
-2. **圣城大气天空**（`AerialPerspectiveEffect`）：`vegetation_sky.comp`（`Preset::Citadel`，`haze: None` 无远景雾遮挡）为背景像素绘制圣城天空渐变与太阳光晕。
-3. **透明合成**：`transparency::composite`（当存在 `AlphaMode::Blend` 表面时执行 16×16 像素块排序合成；默认 Citadel 全为不透明表面，快速跳过）。
-4. **时域抗锯齿（TAA）**：[TaaPostAlgorithm](../../src/render/post/taa.rs) 运行 `taa.comp` 使用按 `ViewId` 隔离的 A/B Ping-Pong 双历史缓冲完成重投影、邻域夹紧与历史写回（零额外全屏拷贝 Pass）。
-5. **色调映射与叠加**：`tone_map.comp` 执行一次 ACES Filmic 曲线 + sRGB 编码输出 BGRA8；因默认关闭角色 `Outline::Image`，仅在控制台/UI 选中某实体时执行 `Selection outline`（`outline_image.comp`）。
+### 阶段 6：场景阶段、TAA 与显示输出
+在材质着色前，`SkinnedVsmShadowAlgorithm::build_shadow_mask` 已完成角色太阳 VSM（`vsm_mark` → `vsm_skin_bounds` → `vsm_allocate/clear` → `vsm_skin_jobs` → `vsm_raster_skinned` → `skinned_vsm_mask.comp`，`npcs == 0` 时跳过）并写入 `ShadowMaskSlot`（高度范围 `[-3.0, 18.0] m`），仅在着色阶段调制直接太阳光而不压暗 GI/IBL/自发光。材质着色后按 [pipeline.rs](../../src/render/pipeline.rs#L368-L450) 执行：
+1. **圣城大气天空**（`AerialPerspectiveEffect`）：`vegetation_sky.comp`（`Preset::Citadel`，`haze: None` 无远景雾遮挡）为背景像素绘制圣城天空渐变与太阳光晕。
+2. **透明合成**：`transparency::composite`（当存在 `AlphaMode::Blend` 表面时执行 16×16 像素块排序合成；默认 Citadel 全为不透明表面，快速跳过）。
+3. **时域抗锯齿（TAA）**：[TaaPostAlgorithm](../../src/render/post/taa.rs) 运行 `taa.comp` 使用按 `ViewId` 隔离的 A/B Ping-Pong 双历史缓冲完成重投影、邻域夹紧与历史写回（零额外全屏拷贝 Pass）。
+4. **色调映射与叠加**：`tone_map.comp` 执行一次 ACES Filmic 曲线 + sRGB 编码输出 BGRA8；因默认关闭角色 `Outline::Image`，仅在控制台/UI 选中某实体时执行 `Selection outline`（`outline_image.comp`）。
 
 ---
 

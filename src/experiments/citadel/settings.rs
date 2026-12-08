@@ -110,6 +110,15 @@ impl View {
             ..Default::default()
         })
     }
+
+    pub fn skinned_vsm(self) -> crate::render::lighting::shadows::SkinnedVsmSettings {
+        crate::render::lighting::shadows::SkinnedVsmSettings {
+            base_metres: self.actor_vsm_base_metres,
+            receiver_height_m: self.receiver_height_m,
+            sun_direction: Some(self.sun_toward_sky.normalize().to_array()),
+            history_seed: Some(0x5653_4d43_4954_4144),
+        }
+    }
 }
 
 impl Settings {

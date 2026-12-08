@@ -22,7 +22,7 @@ glTF 导入器按材质选取主 UV，允许法线、金属粗糙度和自发光
 
 ## 角色描边在哪一步
 
-Citadel 建场时会调用 `cartoon::disable_image_outline` 关闭角色默认的屏幕空间 `image` 描边（将 `Outline::Image` 切换为 `Outline::Off`），同时保留其他角色风格策略。角色材质的 `ink` 指定默认参与资格，每个物体可以继承、启用或关闭，也可以指定 `edges`、`hull`、`quad` 或 `image`。画面选择轮廓独立于这些作者设置，每个渲染视图快照（`Snapshot::selected`）可独立指定选中实体。选中加权 Cluster LOD 角色时，可见性结果已经包含其身份，选中本身不会触发几何换路。显式选择 `edges`、`hull` 或 `quad` 的物体走普通几何路径以取得相应的三角形或边拓扑。[角色装配](../../src/experiments/cartoon.rs) · [Citadel 装配](../../src/experiments/citadel.rs) · [共享几何描边](../../src/render/outline.rs) · [屏幕描边](../../shaders/geometry/outline_image.slang)
+Citadel 建场时会调用 `cartoon::disable_image_outline` 关闭角色默认的屏幕空间 `image` 描边（将 `Outline::Image` 切换为 `Outline::Off`），同时保留其他角色风格策略。角色材质的 `ink` 指定默认参与资格，每个物体可以继承、启用或关闭，也可以指定 `edges`、`hull`、`quad` 或 `image`。画面选择轮廓独立于这些作者设置，每个渲染视图快照（`Snapshot::selected`）可独立指定选中实体。选中加权 Cluster LOD 角色时，可见性结果已经包含其身份，选中本身不会触发几何换路。显式选择 `edges`、`hull` 或 `quad` 的物体走普通几何路径以取得相应的三角形或边拓扑。[核心角色特性](../../src/render/features/cartoon.rs) · [Citadel 装配](../../src/experiments/citadel.rs) · [共享几何描边](../../src/render/outline.rs) · [屏幕描边](../../shaders/geometry/outline_image.slang)
 
 | 模式 | 写入时机与输入 |
 | --- | --- |
@@ -31,7 +31,7 @@ Citadel 建场时会调用 `cartoon::disable_image_outline` 关闭角色默认�
 | `quad` | 复用网格边与邻接面的拓扑，在当前蒙皮姿态下识别边界或朝向翻转的轮廓边，扩成屏幕宽度的四边形，写入同一组可见性与深度附件。 |
 | `image` | 在显示阶段读取可见性 ID 和 Reverse-Z 深度。沿八个方向检查背景与几何的轮廓，以及相对深度台阶，把线色混到最终颜色上。 |
 
-几何描边 pass 使用图中的 `Overlay` 阶段标签，但其颜色目标是可见性缓冲。判断算法发生在哪一步，应跟踪它读写的资源。线宽、深度阈值和偏移可在模块配置调整。[建图](../../src/experiments/cartoon/renderer.rs) · [Hull](../../shaders/geometry/outline_hull_mesh.slang) · [Quad](../../shaders/geometry/outline_quad_mesh.slang) · [图像描边](../../shaders/geometry/outline_image.slang) · [参数](../../config/toon.json)
+几何描边 pass 使用图中的 `Overlay` 阶段标签，但其颜色目标是可见性缓冲。判断算法发生在哪一步，应跟踪它读写的资源。线宽、深度阈值和偏移可在模块配置调整。[建图](../../src/render/features/cartoon.rs) · [Hull](../../shaders/geometry/outline_hull_mesh.slang) · [Quad](../../shaders/geometry/outline_quad_mesh.slang) · [图像描边](../../shaders/geometry/outline_image.slang) · [参数](../../config/toon.json)
 
 ## 直接光与间接光
 
@@ -48,8 +48,8 @@ GI 和 DI 共享接收面数据，GI 不依赖 SVGF 输出。`restir gi direct` 
 
 ## 场景效果和最终合成
 
-- 两处瀑布按程序积分水粒子，重建水面顶点，把当前几何交给可见性与光线表面收集，历史可用时计算前一帧位置。其自定义像素着色使用固定光向、天空渐变、Fresnel 与泡沫。只有河流材质生成河面反射 pass。[流水求解](../../src/experiments/effects/water.rs) · [几何接入](../../src/experiments/effects.rs) · [实际水材质](../../shaders/materials/effect_material.slang)
-- 角色 VSM 从蒙皮投影体生成虚拟页（支持动态同步活动方向光方向与按需 `SkinnedJobs` 容量，无蒙皮实例时跳过）。当场景内全部活跃材质支持 `ShadowMask`（如纯 PBR/Toon 场景）时，在材质着色前经 `skinned_vsm_mask.comp` 输出 `ShadowMaskSlot` 仅调制直接太阳光；而在 Citadel 这类包含未声明 `ShadowMask` 的自定义 GI/角色/水体着色器的场景中，`scene_consumes_shadow_mask` 自动回退至着色后阶段，由 `skinned_vsm_resolve.comp` 在指定高度范围（`[-3, 18] m`）内调制场景色，随后再执行大气、透明合成和时域后处理。[角色阴影装配](../../src/render/pipeline/composition.rs) · [自动分流规则](../../src/render/lighting/shadows/interface.rs) · [虚拟阴影页](virtual-shadow-maps.md)
+- 两处瀑布按程序积分水粒子，重建水面顶点，把当前几何交给可见性与光线表面收集，历史可用时计算前一帧位置。其自定义像素着色使用固定光向、天空渐变、Fresnel 与泡沫。只有河流材质生成河面反射 pass。[流水求解](../../src/render/features/effects/water.rs) · [几何接入](../../src/render/features/effects.rs) · [实际水材质](../../shaders/materials/effect_material.slang)
+- 角色 VSM（`engine.vsm.skinned` / `SkinnedVsmShadowAlgorithm`）与区域 VSM（`engine.vsm.regional` / `RegionalVsmShadowAlgorithm`）在统一材质着色器光照 ABI v2（[lighting_abi.slang](../../shaders/materials/lighting_abi.slang)）下全部稳定走**着色前 `ShadowMaskSlot` 路径**：`skinned_vsm_mask.comp`（高度范围 `[-3, 18] m`，无蒙皮实例时跳过）与 `regional_vsm_mask.comp` 产出逐像素 `[0, 1]` 太阳可见性缓冲，多阴影共存时经 `shadow_mask_combine.comp` 按 `min(dst, src)` 合并，再由所有材质着色器仅调制直接太阳光，不再压暗 GI、IBL 与自发光；随后再执行大气、透明合成和时域后处理。[多阴影合成](../../src/render/lighting/shadows/interface.rs) · [帧编排](../../src/render/pipeline.rs) · [虚拟阴影页](virtual-shadow-maps.md)
 - `citadel`、`highlands` 和 `mistwood` 在场景组件中声明 `"engine.post_mode": "taa"`，无论通过 CLI、showcase 还是库接口 `experiments::open` / `DefaultWorldLoader` 打开都会自动启用 TAA；未声明该组件的场景沿用引擎默认后处理设置。TAA 读取当前 HDR 颜色、深度、运动向量、历史颜色和表面标签，重投影后存回历史，再进行色调映射。同一视口与分辨率下，急转可复用颜色、深度和标签的 GPU 存储。历史头记录上次写入的颜色代次。重置帧或代次不匹配时采用当前帧颜色。DLSS/DLAA 需显式选择并具备可用的 NVIDIA NGX 后端。[CLI](../../src/main.rs) · [场景装配](../../src/experiments/assembly.rs) · [TAA](../../src/render/post/taa.rs) · [后处理接口](../../src/render/post.rs)
 
 场景装配、光源、IBL、ReSTIR、植被与 VSM 的预设在 [citadel.json](../../config/citadel.json)。资产写入场景的实际参数随世界保存。可见性格式、GI 探针数据结构、图像绑定和 shader push 布局与两侧代码共同演进；修改这些约定需要同时更新 Rust 和 Slang。[GPU 探针布局](../../shaders/lighting/gi/gi12_types.slang) · [渲染图校验](../architecture/render-graph.md)

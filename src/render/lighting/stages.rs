@@ -1,5 +1,6 @@
 //! Validate lighting dependencies before emitting geometry, allocation or dispatch work.
-use super::{Backdrop, FrameGraph, LightingInput, MaterialPrograms, ResolveInputs, Resource};
+use super::{Backdrop, FrameGraph, MaterialPrograms, ResolveInputs, Resource};
+use crate::render::LightingInput;
 use crate::{
     rdg::{Access, Dispatch, Op, PassPhase, Shader},
     render::accel::RayScene,
@@ -137,16 +138,14 @@ pub(in crate::render) fn order<'a>(
             );
         }
     }
-    for (_, name, inputs, optional) in materials.lighting() {
-        if !optional {
-            for input in inputs {
-                ensure!(
-                    input
-                        .producer()
-                        .is_none_or(|signal| stages.iter().any(|s| s.output == signal)),
-                    "{name} requires a producer for {input:?}"
-                );
-            }
+    for (_, name, inputs) in materials.lighting() {
+        for input in inputs {
+            ensure!(
+                input
+                    .producer()
+                    .is_none_or(|signal| stages.iter().any(|s| s.output == signal)),
+                "{name} requires a producer for {input:?}"
+            );
         }
     }
     let mut sorted: Vec<AddLight<'a>> = Vec::with_capacity(stages.len());
@@ -171,10 +170,10 @@ pub(in crate::render) fn order<'a>(
 pub struct Products {
     pub(super) scene_lights: Option<Resource>,
     surfaces: Option<Box<SurfaceLighting>>,
-    shadow_mask: Option<Resource>,
+    pub(super) shadow_mask: Option<Resource>,
     raw: Option<Samples>,
-    direct: Option<(Resource, Resource)>,
-    indirect: Option<Resource>,
+    pub(super) direct: Option<(Resource, Resource)>,
+    pub(super) indirect: Option<Resource>,
     pub(super) environment: Option<super::Environment>,
 }
 pub struct Reads<'a> {
@@ -252,10 +251,15 @@ impl Products {
                 self.surfaces = Some(scene);
             }
             (Signal::ShadowMask, Contribution::ShadowMask(mask)) => {
-                graph
-                    .blackboard
-                    .publish::<crate::render::pipeline::ShadowMaskSlot>(mask);
-                self.shadow_mask = Some(mask);
+                if let Some(existing) = self.shadow_mask {
+                    let extent = graph.extent;
+                    super::shadows::interface::combine_shadow_masks(graph, existing, mask, extent);
+                } else {
+                    graph
+                        .blackboard
+                        .publish::<crate::render::pipeline::ShadowMaskSlot>(mask);
+                    self.shadow_mask = Some(mask);
+                }
             }
             (Signal::RawDirect, Contribution::RawDirect(samples)) => self.raw = Some(samples),
             (Signal::Direct, Contribution::Direct(r, c)) => self.direct = Some((r, c)),

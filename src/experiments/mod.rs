@@ -21,9 +21,7 @@ mod windward_acceptance;
 use crate::{
     engine::{ConfiguredWorld, Engine, Schedule, TransitionContext, WorldLoader},
     rdg::Resource,
-    render::{
-        Camera, Forward, FrameGraph, MaterialPrograms, Snapshot, SnapshotComponent, clusters,
-    },
+    render::{Camera, Forward, FrameGraph, MaterialPrograms, Snapshot, SnapshotComponent},
     scene::World,
 };
 use anyhow::Result;
@@ -115,17 +113,13 @@ pub(super) fn draw_visibility_overlays(
 }
 
 /// Extraction supplied by the experiment host, including offline views built outside an engine.
+/// Core feature snapshot components (`clusters`, `cartoon`, `effects`, `vegetation`) are already
+/// registered by [`crate::render::features::RenderFeatureRegistry::builtin`].
 pub fn snapshot_registry() -> crate::render::SnapshotRegistry {
     static REGISTRY: std::sync::LazyLock<crate::render::SnapshotRegistry> =
         std::sync::LazyLock::new(|| {
             crate::render::SnapshotRegistry::with_extensions(
-                [
-                    cartoon::SNAPSHOT,
-                    SnapshotComponent::setting(effects::SETTING),
-                    SnapshotComponent::setting(vegetation::SETTING),
-                ]
-                .into_iter()
-                .chain(VISIBILITY_OVERLAYS.iter().map(|overlay| overlay.component)),
+                VISIBILITY_OVERLAYS.iter().map(|overlay| overlay.component),
             )
             .expect("unique experiment snapshot keys")
         });

@@ -217,7 +217,8 @@ impl SnapshotRegistry {
     pub(in crate::render) fn same_as(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
-    pub fn with_extensions(
+    pub fn from_features(
+        features: &crate::render::features::RenderFeatureRegistry,
         extensions: impl IntoIterator<Item = SnapshotComponent>,
     ) -> Result<Self> {
         use crate::render::{SkinnedLodSettings, accel, clusters, ibl, particles};
@@ -225,18 +226,31 @@ impl SnapshotRegistry {
             [
                 SkinnedLodSettings::COMPONENT,
                 SnapshotComponent::setting(accel::VIEW),
-                clusters::SNAPSHOT,
                 particles::SNAPSHOT,
                 SnapshotComponent::setting(crate::scene::regions::HLOD_HANDOFF),
                 SnapshotComponent::setting(clusters::REGION_BINDINGS_SETTING),
                 SnapshotComponent::setting(clusters::COUNTED_REGION_TAGS),
                 SnapshotComponent::setting(clusters::STREAM_BUDGET_SETTING),
                 SnapshotComponent::setting(ibl::SETTING),
+                SnapshotComponent::setting(crate::render::accel::interface::SETTING),
+                SnapshotComponent::setting(crate::render::lighting::direct::SETTING),
+                SnapshotComponent::setting(crate::render::lighting::denoise::SETTING),
+                SnapshotComponent::setting(crate::render::lighting::diffuse_gi::SETTING),
                 SnapshotComponent::setting(crate::render::lighting::restir::SETTING),
                 SnapshotComponent::setting(crate::render::lighting::COMPOSITION_SETTING),
             ]
             .into_iter()
+            .chain(features.snapshot_components())
             .chain(extensions),
+        )
+    }
+
+    pub fn with_extensions(
+        extensions: impl IntoIterator<Item = SnapshotComponent>,
+    ) -> Result<Self> {
+        Self::from_features(
+            &crate::render::features::RenderFeatureRegistry::builtin(),
+            extensions,
         )
     }
     fn new(components: impl IntoIterator<Item = SnapshotComponent>) -> Result<Self> {

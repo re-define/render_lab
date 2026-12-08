@@ -20,6 +20,7 @@ pub(in crate::render) fn prewarm(shaders: &mut Vec<crate::rdg::Shader>) {
         Shader::Compute(spirv!("skinned_vsm_mask.comp")),
         Shader::Compute(spirv!("regional_vsm_resolve.comp")),
         Shader::Compute(spirv!("regional_vsm_mask.comp")),
+        Shader::Compute(spirv!("shadow_mask_combine.comp")),
     ]);
 }
 
@@ -29,6 +30,7 @@ mod tests;
 
 pub(crate) use regional::receiver_only;
 pub use regional::{REGIONAL_VSM, RegionalVsmSettings, ShadowCasters};
+pub use skinned::{SKINNED_VSM, SkinnedVsmSettings};
 
 use crate::{
     rdg::{Access, Dispatch, Op, PassPhase, Resource, Shader},

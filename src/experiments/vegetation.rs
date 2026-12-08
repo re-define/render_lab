@@ -1,44 +1,32 @@
 //! Seeded foliage, shared plant prototypes and controls for the geometry experiment.
+//!
+//! Core vegetation materials, wind simulation, and aerial perspective live in
+//! [`crate::render::features::vegetation`].
 use crate::experiments::assembly::Registration as SceneModule;
-use crate::render::material_code;
 pub(super) const MODULE: SceneModule = SceneModule {
     root_writers: &[],
     key: SETTING,
     restore: None,
     install: |world, a| {
-        configure(world, &mut a.materials)?;
         a.camera = Some(initial_camera(world)?);
-        if super::composition::enabled(world, "forest") {
-            a.visibility.clustered()?;
-            a.visibility.install_effect(std::sync::Arc::new(
-                crate::render::pipeline::composition::AerialPerspectiveEffect,
-            ));
-        }
-        Ok(())
-    },
-};
-pub(super) const WIND_SYSTEM: SceneModule = SceneModule {
-    root_writers: &[],
-    key: SETTING,
-    restore: None,
-    install: |world, a| {
-        if super::composition::enabled(world, "forest") {
-            a.schedule
-                .add_frame_system("wind", std::sync::Arc::new(Wind))?;
-        }
         Ok(())
     },
 };
 pub(super) use crate::assets::foliage as generate;
 mod landscape;
 pub(in crate::experiments) mod library;
+#[cfg(test)]
+use crate::render::MaterialPrograms;
 pub(crate) use crate::render::clusters::plant::{
     AtmospherePreset as Preset, BrickRaster, DEFAULT_SUN_DIRECTION as SUN_DIRECTION,
-    FoliageMode as Mode, PLANT_SETTING as SETTING, PlantSettings as Settings, WindSystem as Wind,
+    FoliageMode as Mode, PLANT_SETTING as SETTING, PlantSettings as Settings,
 };
+#[cfg(test)]
+use crate::render::features::vegetation::register_materials as configure;
+pub(super) use crate::render::features::vegetation::{BARK, GROUND, PROGRAM};
 use crate::{
     engine::Engine,
-    render::{Camera, MaterialPrograms, clusters},
+    render::{Camera, clusters},
     scene::*,
 };
 use anyhow::{Result, bail};
@@ -47,51 +35,6 @@ use std::sync::Arc;
 
 fn read(world: &World) -> Result<(Id, Settings)> {
     Settings::read(world)
-}
-
-const PROGRAM: &str = "Vegetation pixels";
-const GROUND: &str = "Meadow ground";
-const GI_PROGRAMS: [(&str, crate::render::MaterialCode); 4] = [
-    ("GI woodland soil", material_code!("gi_woodland_soil.comp")),
-    ("GI limestone", material_code!("gi_limestone.comp")),
-    ("GI foliage", material_code!("gi_foliage.comp")),
-    ("GI bark", material_code!("gi_bark.comp")),
-];
-const BARK: &str = "Tree bark";
-pub(super) fn configure(world: &World, registry: &mut MaterialPrograms) -> Result<()> {
-    for (name, code) in GI_PROGRAMS {
-        if world.entities.values().any(|e| {
-            e.material
-                .as_ref()
-                .is_some_and(|m| matches!(&m.shading, Shading::Custom(k) if k == name))
-        }) {
-            registry.register_lighting(name, code, crate::render::LightingInput::DIRECT_DIFFUSE)?;
-        }
-    }
-    registry.register_scene_lit(
-        PROGRAM,
-        material_code!("vegetation_material.comp"),
-        material_code!("vegetation_scene.comp"),
-    )?;
-    registry.register_scene_lit(
-        BARK,
-        material_code!("vegetation_bark.comp"),
-        material_code!("vegetation_bark_scene.comp"),
-    )?;
-    if matches!(read(world)?.1.preset, Preset::River) {
-        registry.register_scene_lit(
-            "Riverbank soil",
-            material_code!("river_ground.comp"),
-            material_code!("river_ground_scene.comp"),
-        )?;
-    } else {
-        registry.register_scene_lit(
-            GROUND,
-            material_code!("vegetation_ground.comp"),
-            material_code!("vegetation_ground_scene.comp"),
-        )?;
-    }
-    Ok(())
 }
 
 pub(super) fn camera(preset: &str) -> Result<Camera> {

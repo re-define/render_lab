@@ -1,7 +1,78 @@
 //! Dynamic surface bounds and jobs contribute to the same directory as static silhouettes.
 use super::*;
-use crate::render::{Id, MeshId, RenderInstance, SurfaceBuffers};
+use crate::{
+    render::{Id, MeshId, RenderInstance, SurfaceBuffers},
+    scene::World,
+};
+use anyhow::ensure;
+use serde::{Deserialize, Serialize};
 const MAX_SKINNED_VSM_JOBS: u32 = 524_288;
+
+/// Core world component key enabling dynamic skinned Virtual Shadow Maps in any loader.
+pub const SKINNED_VSM: &str = "engine.vsm.skinned";
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkinnedVsmSettings {
+    pub base_metres: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receiver_height_m: Option<[f32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sun_direction: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_seed: Option<u64>,
+}
+
+impl SkinnedVsmSettings {
+    pub fn validate(self) -> Result<()> {
+        ensure!(
+            self.base_metres.is_finite() && self.base_metres > 0.,
+            "skinned VSM base_metres must be finite and positive"
+        );
+        if let Some([lo, hi]) = self.receiver_height_m {
+            ensure!(
+                lo.is_finite() && hi.is_finite() && lo <= hi,
+                "skinned VSM receiver_height_m must be finite with min <= max"
+            );
+        }
+        if let Some(dir) = self.sun_direction {
+            let v = Vec3::from_array(dir);
+            ensure!(
+                v.is_finite() && v.length_squared() > 1e-6,
+                "skinned VSM sun_direction must be finite and non-zero"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn to_vsm_config(self, world: &World) -> Result<VsmConfig> {
+        self.validate()?;
+        let sun_direction = if let Some(dir) = self.sun_direction {
+            Vec3::from_array(dir).normalize()
+        } else {
+            world
+                .entities
+                .iter()
+                .find_map(|(&id, entity)| {
+                    let light = entity.light.as_ref()?;
+                    if light.enabled && matches!(light.kind, crate::scene::LightKind::Directional) {
+                        let xf = world.world_transform(id).ok()?;
+                        let dir = xf.transform_vector3(Vec3::Z);
+                        (dir.length_squared() > 1e-6).then(|| dir.normalize())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(VsmConfig::default().sun_direction)
+        };
+        Ok(VsmConfig {
+            base_metres: self.base_metres,
+            sun_direction,
+            max_updates: crate::streaming::settings::Settings::load()?.vsm_updates,
+            history_seed: self.history_seed.unwrap_or(0x5653_4d53_4b49_4e00),
+        })
+    }
+}
 
 fn mix_pose_hash(id: Id, mesh: MeshId, transform_version: u64, triangle_count: u32) -> u32 {
     let mut x = id

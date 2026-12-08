@@ -26,6 +26,23 @@ pub enum DiffuseGi {
     Uncached,
 }
 
+/// Independent scene component key configuring diffuse GI without `lab.restir`.
+pub const SETTING: &str = "engine.lighting.gi";
+
+/// Independent scene-authored diffuse GI settings for `engine.lighting.gi`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiffuseGiSettings {
+    #[serde(default)]
+    pub mode: DiffuseGi,
+    #[serde(default)]
+    pub gi_revision: u64,
+}
+
+pub fn decode_settings(raw: &serde_json::Value) -> Result<DiffuseGiSettings> {
+    Ok(DiffuseGiSettings::deserialize(raw)?)
+}
+
 macro_rules! shader {
     ($name:literal) => {
         include_bytes!(concat!(env!("OUT_DIR"), "/gi12_", $name, ".comp.spv"))

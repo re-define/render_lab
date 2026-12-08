@@ -1,39 +1,42 @@
 //! Pluggable shadow-algorithm interface (VSM clipmaps, ray-traced shadows, or disabled).
 
 use crate::{
-    rdg::{Resource, Shader},
+    rdg::{Access, Dispatch, Op, PassPhase, Resource, Shader},
     render::{
         FrameGraph, SceneLayers, Snapshot,
         geometry::CasterCoverage,
         lighting::shadows::{self, Casters, ShadowCasters, SunReceivers, VsmConfig},
         pipeline::modules::{AlgorithmMeta, RenderAlgorithm, RenderModuleKind},
+        spirv,
         visibility::ResolveInputs,
     },
 };
 use anyhow::Result;
 
-/// True when every active scene material consumes a pre-shading [`LightingInput::ShadowMask`]
-/// (either via `LightingInput::MIXED` / custom `ShadowMask` inputs, or scene-lit built-in PBR/Toon).
-fn scene_consumes_shadow_mask(s: &Snapshot) -> bool {
-    let kernels = &s.materials.kernels;
-    let scene_lit_active = s.scene.lights.present;
-    let mut any_checked = false;
-    for mat in s.scene.materials.values() {
-        if let Ok(bin) = s.materials.bin(&mat.shading)
-            && let Some(kernel) = kernels.get(bin as usize)
-        {
-            any_checked = true;
-            if !kernel.consumes_shadow_mask(scene_lit_active) {
-                return false;
-            }
-        }
+/// Combine two per-pixel `[0, 1]` directional shadow masks in-place (`dst[i] = min(dst[i], src[i])`)
+/// so multiple pre-shading [`ShadowAlgorithm`]s (e.g. regional VSM + skinned VSM) coexist cleanly.
+pub(in crate::render) fn combine_shadow_masks(
+    g: &mut FrameGraph,
+    dst: Resource,
+    src: Resource,
+    extent: [u32; 2],
+) {
+    let count = extent[0].saturating_mul(extent[1]);
+    if count == 0 {
+        return;
     }
-    if !any_checked {
-        return kernels
-            .first()
-            .is_some_and(|k| k.consumes_shadow_mask(scene_lit_active));
-    }
-    true
+    g.pass_in(
+        PassPhase::Lighting,
+        "Combine directional shadow masks",
+        Op::Compute {
+            program: Dispatch {
+                shader: Shader::Compute(spirv!("shadow_mask_combine.comp")),
+                bindings: vec![(dst, Access::ComputeReadWrite), (src, Access::ComputeRead)],
+                push: count.to_ne_bytes().to_vec(),
+            },
+            groups: [count.div_ceil(64), 1, 1],
+        },
+    );
 }
 
 /// Encapsulates a concrete shadow generation & application pipeline over RDG.
@@ -104,9 +107,6 @@ impl ShadowAlgorithm for RegionalVsmShadowAlgorithm {
         inputs: ResolveInputs,
         depth: Resource,
     ) -> Result<Option<Resource>> {
-        if !scene_consumes_shadow_mask(s) {
-            return Ok(None);
-        }
         Ok(Some(self.casters.build_mask(g, s, inputs.ids, depth)?))
     }
 
@@ -159,8 +159,7 @@ impl ShadowAlgorithm for SkinnedVsmShadowAlgorithm {
         inputs: ResolveInputs,
         depth: Resource,
     ) -> Result<Option<Resource>> {
-        if !scene_consumes_shadow_mask(s) || !s.scene.instances.iter().any(|inst| inst.is_skinned())
-        {
+        if !s.scene.instances.iter().any(|inst| inst.is_skinned()) {
             return Ok(None);
         }
         let map = self

@@ -14,7 +14,7 @@ use crate::{
         Camera, PosedSurface, Snapshot,
         accel::Traversal,
         lighting::{
-            AddLight, Contribution, Producer, Registration, Signal,
+            AddLight, Contribution, Signal,
             denoise::{self, Denoise},
             diffuse_gi::{self, DiffuseGi, Gi12ScreenProbeGi},
             direct::DirectLightAlgorithm,
@@ -250,18 +250,53 @@ pub fn check_cluster_mode(
 }
 
 pub fn validate_device(world: &World, caps: crate::rhi::RayCapabilities) -> Result<()> {
-    read(world)?.1.selected_rays(
-        caps,
-        world
-            .first_raw_component(VEGETATION_SETTING)
-            .map(|(_, v)| v),
-    )?;
+    let comp = world
+        .first_raw_component(super::COMPOSITION_SETTING)
+        .map(|(_, v)| v);
+    let veg = world
+        .first_raw_component(VEGETATION_SETTING)
+        .map(|(_, v)| v);
+    let indirect = world
+        .first_raw_component(diffuse_gi::SETTING)
+        .map(|(_, v)| diffuse_gi::decode_settings(v))
+        .transpose()?
+        .filter(|_| super::layer_enabled(comp, "gi"))
+        .map(|g| g.mode != DiffuseGi::Direct);
+    if let Some((_, raw)) = world.first_raw_component(crate::render::accel::interface::SETTING)
+        && super::layer_enabled(comp, "accel")
+    {
+        let accel_cfg = crate::render::accel::interface::decode_settings(raw)?;
+        let cfg = Settings {
+            rays: accel_cfg.rays,
+            gi: if indirect.unwrap_or(false) {
+                DiffuseGi::Multi
+            } else {
+                DiffuseGi::Direct
+            },
+            ..Default::default()
+        };
+        let mega = accel_cfg.mega_shadows
+            || (accel_cfg.prefer_mega_shadows
+                && caps.pipeline
+                && caps.clusters
+                && matches!(accel_cfg.rays, RayBackend::Auto | RayBackend::Hardware));
+        cfg.resolve_rays(caps, mega)?;
+        return Ok(());
+    }
+    if let Some((_, raw)) = world.first_raw_component(SETTING)
+        && super::layer_enabled(comp, "restir")
+    {
+        let mut cfg = decode(raw)?;
+        if let Some(ind) = indirect {
+            cfg.gi = if ind {
+                DiffuseGi::Multi
+            } else {
+                DiffuseGi::Direct
+            };
+        }
+        cfg.selected_rays(caps, veg)?;
+    }
     Ok(())
-}
-
-pub fn open_producer(world: &World, _: &rayon::ThreadPool) -> Result<Box<dyn Producer>> {
-    read(world)?;
-    Ok(Box::new(Restir::new()))
 }
 
 /// Core ReSTIR direct-illumination runtime with optional synthetic fallback light bank.
@@ -418,10 +453,33 @@ impl DirectLightAlgorithm for RestirDirectAlgorithm {
 }
 
 /// Scene-configured [`AccelAlgorithm`] installed in [`PipelineModules::accel`] for live worlds.
-/// Resolves hardware pipeline / inline query / software BVH per snapshot so live ray-mode switches
-/// keep working while respecting explicit [`PipelineModules::with_accel`] overrides.
-#[derive(Default)]
-pub struct SceneRayAccel;
+/// Owns the software rigid-BVH cache and optional fallback synthetic light bank directly inside
+/// `PipelineModules`, eliminating the legacy `LightStack` / `Producer` dual track.
+/// Reads `engine.lighting.accel` independently and falls back to `lab.restir` when absent.
+#[derive(Clone)]
+pub struct SceneRayAccel {
+    state: Arc<Restir>,
+}
+
+impl Default for SceneRayAccel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SceneRayAccel {
+    pub fn new() -> Self {
+        Self {
+            state: Arc::new(Restir::new()),
+        }
+    }
+
+    pub(crate) fn with_light_bank(lights: LightTable) -> Self {
+        Self {
+            state: Arc::new(Restir::with_light_bank(lights)),
+        }
+    }
+}
 
 impl RenderAlgorithm for SceneRayAccel {
     fn meta(&self) -> AlgorithmMeta {
@@ -444,13 +502,7 @@ impl crate::render::accel::AccelAlgorithm for SceneRayAccel {
     }
 
     fn resolve_traversal(&self, s: &Snapshot) -> Result<Traversal> {
-        let cfg = s
-            .scene
-            .setting(SETTING)
-            .map(decode)
-            .transpose()?
-            .unwrap_or_default();
-        cfg.selected_rays(s.ray_caps, s.scene.setting(VEGETATION_SETTING))
+        resolve_accel_traversal(s)
     }
 
     fn build_ray_scene(
@@ -481,16 +533,159 @@ impl crate::render::accel::AccelAlgorithm for SceneRayAccel {
         crate::render::accel::accel_algorithm(self.resolve_traversal(s)?)
             .build_material_hits(g, occluders, request)
     }
+
+    fn surface_stage<'a>(
+        &'a self,
+        s: &'a Snapshot,
+        surfaces: &[PosedSurface<'_>],
+        indirect: bool,
+        uses_history: bool,
+    ) -> Result<Option<AddLight<'a>>> {
+        let cfg = resolve_surface_settings(s, indirect)?;
+        let accel: Arc<dyn crate::render::accel::AccelAlgorithm> = Arc::new(self.clone());
+        Ok(Some(self.state.surfaces_stage_with(
+            s,
+            surfaces,
+            cfg,
+            accel,
+            indirect,
+            uses_history,
+        )?))
+    }
 }
 
-fn active_scene_settings(s: &Snapshot) -> Result<Option<Settings>> {
+fn legacy_restir_settings(s: &Snapshot) -> Result<Option<Settings>> {
     if !super::layer_enabled(s.scene.setting(super::COMPOSITION_SETTING), "restir") {
         return Ok(None);
     }
     s.scene.setting(SETTING).map(decode).transpose()
 }
 
+pub(in crate::render) fn resolve_gi_mode(s: &Snapshot) -> Result<Option<DiffuseGi>> {
+    let comp = s.scene.setting(super::COMPOSITION_SETTING);
+    if let Some(raw) = s.scene.setting(diffuse_gi::SETTING) {
+        if !super::layer_enabled(comp, "gi") {
+            return Ok(None);
+        }
+        return Ok(Some(diffuse_gi::decode_settings(raw)?.mode));
+    }
+    Ok(legacy_restir_settings(s)?.map(|cfg| cfg.gi))
+}
+
+pub(in crate::render) fn resolve_direct_settings(s: &Snapshot) -> Result<Option<Settings>> {
+    let comp = s.scene.setting(super::COMPOSITION_SETTING);
+    if let Some(raw) = s.scene.setting(super::direct::SETTING) {
+        if !super::layer_enabled(comp, "direct") {
+            return Ok(None);
+        }
+        let d = super::direct::decode_settings(raw)?;
+        if !d.enabled {
+            return Ok(None);
+        }
+        return Ok(Some(Settings {
+            lights: d.lights,
+            candidates: d.candidates,
+            reference_samples: d.reference_samples,
+            ev: d.ev,
+            sampling: d.sampling,
+            light_source: d.light_source,
+            history_stats: d.history_stats,
+            ..Default::default()
+        }));
+    }
+    legacy_restir_settings(s)
+}
+
+pub(in crate::render) fn resolve_denoise_mode(s: &Snapshot) -> Result<Option<Denoise>> {
+    let comp = s.scene.setting(super::COMPOSITION_SETTING);
+    if let Some(raw) = s.scene.setting(denoise::SETTING) {
+        if !super::layer_enabled(comp, "denoiser") {
+            return Ok(None);
+        }
+        return Ok(Some(denoise::decode_settings(raw)?.mode));
+    }
+    Ok(legacy_restir_settings(s)?.map(|cfg| cfg.denoise))
+}
+
+pub(in crate::render) fn resolve_accel_traversal(s: &Snapshot) -> Result<Traversal> {
+    let comp = s.scene.setting(super::COMPOSITION_SETTING);
+    let gi_indirect = resolve_gi_mode(s)?.is_some_and(|m| m != DiffuseGi::Direct);
+    if let Some(raw) = s.scene.setting(crate::render::accel::interface::SETTING)
+        && super::layer_enabled(comp, "accel")
+    {
+        let accel_cfg = crate::render::accel::interface::decode_settings(raw)?;
+        let cfg = Settings {
+            rays: accel_cfg.rays,
+            gi: if gi_indirect {
+                DiffuseGi::Multi
+            } else {
+                DiffuseGi::Direct
+            },
+            ..Default::default()
+        };
+        let mega = accel_cfg.mega_shadows
+            || (accel_cfg.prefer_mega_shadows
+                && s.ray_caps.pipeline
+                && s.ray_caps.clusters
+                && matches!(accel_cfg.rays, RayBackend::Auto | RayBackend::Hardware));
+        return cfg.resolve_rays(s.ray_caps, mega);
+    }
+    let mut cfg = s
+        .scene
+        .setting(SETTING)
+        .map(decode)
+        .transpose()?
+        .unwrap_or_default();
+    if s.scene.setting(diffuse_gi::SETTING).is_some() {
+        cfg.gi = if gi_indirect {
+            DiffuseGi::Multi
+        } else {
+            DiffuseGi::Direct
+        };
+    }
+    cfg.selected_rays(s.ray_caps, s.scene.setting(VEGETATION_SETTING))
+}
+
+/// Resolve combined surface/control settings from independent `engine.lighting.*` components
+/// with seamless fallback to legacy `lab.restir`.
+pub(in crate::render) fn resolve_surface_settings(
+    s: &Snapshot,
+    indirect: bool,
+) -> Result<Settings> {
+    let mut cfg = s
+        .scene
+        .setting(SETTING)
+        .map(decode)
+        .transpose()?
+        .unwrap_or_default();
+    if let Some(direct) = resolve_direct_settings(s)? {
+        cfg.sampling = direct.sampling;
+        cfg.lights = direct.lights;
+        cfg.candidates = direct.candidates;
+        cfg.reference_samples = direct.reference_samples;
+        cfg.ev = direct.ev;
+        cfg.light_source = direct.light_source;
+        cfg.history_stats = direct.history_stats;
+    }
+    if let Some(denoise) = resolve_denoise_mode(s)? {
+        cfg.denoise = denoise;
+    }
+    if let Some(gi) = resolve_gi_mode(s)? {
+        cfg.gi = gi;
+    } else if indirect && cfg.gi == DiffuseGi::Direct {
+        cfg.gi = DiffuseGi::Uncached;
+    }
+    if let Some(raw) = s.scene.setting(diffuse_gi::SETTING) {
+        cfg.gi_revision = diffuse_gi::decode_settings(raw)?.gi_revision;
+    }
+    if let Some(raw) = s.scene.setting(crate::render::accel::interface::SETTING) {
+        cfg.rays = crate::render::accel::interface::decode_settings(raw)?.rays;
+    }
+    Ok(cfg)
+}
+
 /// Scene-configured [`DirectLightAlgorithm`] installed in [`PipelineModules::direct_lighting`].
+/// Reads `engine.lighting.direct` independently and falls back to `lab.restir` when absent.
 #[derive(Default)]
 pub struct SceneDirectLighting;
 
@@ -514,11 +709,11 @@ impl DirectLightAlgorithm for SceneDirectLighting {
     }
 
     fn uses_shadow_rays_for(&self, s: &Snapshot) -> bool {
-        active_scene_settings(s).ok().flatten().is_some()
+        resolve_direct_settings(s).ok().flatten().is_some()
     }
 
     fn needs_motion(&self, s: &Snapshot) -> bool {
-        active_scene_settings(s)
+        resolve_direct_settings(s)
             .ok()
             .flatten()
             .is_some_and(|cfg| cfg.sampling == Sampling::Restir)
@@ -529,11 +724,12 @@ impl DirectLightAlgorithm for SceneDirectLighting {
     }
 
     fn stage_for<'a>(&'a self, s: &'a Snapshot) -> Result<Option<AddLight<'a>>> {
-        Ok(active_scene_settings(s)?.map(|cfg| RestirDirectAlgorithm::new(cfg).stage_owned()))
+        Ok(resolve_direct_settings(s)?.map(|cfg| RestirDirectAlgorithm::new(cfg).stage_owned()))
     }
 }
 
 /// Scene-configured [`DenoiserAlgorithm`] installed in [`PipelineModules::denoiser`].
+/// Reads `engine.lighting.denoiser` independently and falls back to `lab.restir` when absent.
 #[derive(Default)]
 pub struct SceneDenoiser;
 
@@ -553,10 +749,10 @@ impl RenderAlgorithm for SceneDenoiser {
 
 impl denoise::DenoiserAlgorithm for SceneDenoiser {
     fn needs_motion(&self, s: &Snapshot) -> bool {
-        active_scene_settings(s)
+        resolve_denoise_mode(s)
             .ok()
             .flatten()
-            .is_some_and(|cfg| cfg.denoise == Denoise::Svgf)
+            .is_some_and(|mode| mode == Denoise::Svgf)
     }
 
     fn denoise(
@@ -569,11 +765,12 @@ impl denoise::DenoiserAlgorithm for SceneDenoiser {
     }
 
     fn stage_for<'a>(&'a self, s: &'a Snapshot) -> Result<Option<AddLight<'a>>> {
-        Ok(active_scene_settings(s)?.map(|cfg| denoise::stage(cfg.denoise)))
+        Ok(resolve_denoise_mode(s)?.map(denoise::stage))
     }
 }
 
 /// Scene-configured [`GlobalIlluminationAlgorithm`] installed in [`PipelineModules::global_illumination`].
+/// Reads `engine.lighting.gi` independently and falls back to `lab.restir` when absent.
 #[derive(Default)]
 pub struct SceneDiffuseGi;
 
@@ -597,17 +794,17 @@ impl diffuse_gi::GlobalIlluminationAlgorithm for SceneDiffuseGi {
     }
 
     fn uses_shadow_rays_for(&self, s: &Snapshot) -> bool {
-        active_scene_settings(s)
+        resolve_gi_mode(s)
             .ok()
             .flatten()
-            .is_some_and(Settings::indirect)
+            .is_some_and(|mode| mode != DiffuseGi::Direct)
     }
 
     fn needs_motion(&self, s: &Snapshot) -> bool {
-        active_scene_settings(s)
+        resolve_gi_mode(s)
             .ok()
             .flatten()
-            .is_some_and(|cfg| matches!(cfg.gi, DiffuseGi::Single | DiffuseGi::Multi))
+            .is_some_and(|mode| matches!(mode, DiffuseGi::Single | DiffuseGi::Multi))
     }
 
     fn stage<'a>(&'a self, s: &'a Snapshot) -> AddLight<'a> {
@@ -615,30 +812,31 @@ impl diffuse_gi::GlobalIlluminationAlgorithm for SceneDiffuseGi {
     }
 
     fn stage_for<'a>(&'a self, s: &'a Snapshot) -> Result<Option<AddLight<'a>>> {
-        Ok(active_scene_settings(s)?.map(|cfg| diffuse_gi::stage(s, cfg.gi)))
+        Ok(resolve_gi_mode(s)?.map(|mode| diffuse_gi::stage(s, mode)))
     }
 }
 
 /// Auto-provisioned `Signal::Surfaces` + ray acceleration stage when a lighting module in
 /// [`PipelineModules`] (e.g. standalone [`Gi12ScreenProbeGi`] or [`RestirDirectAlgorithm`])
-/// requires reconstructed receiver surfaces without a [`Restir`] producer in [`LightStack`].
+/// requires reconstructed receiver surfaces with a custom [`AccelAlgorithm`] that does not
+/// implement [`AccelAlgorithm::surface_stage`].
 pub(in crate::render) fn standalone_surfaces_stage<'a>(
     s: &'a Snapshot,
     accel: Arc<dyn crate::render::accel::AccelAlgorithm>,
+    surfaces: &[PosedSurface<'_>],
     indirect: bool,
     uses_history: bool,
 ) -> Result<AddLight<'a>> {
-    let cfg = s
-        .scene
-        .setting(SETTING)
-        .map(decode)
-        .transpose()?
-        .unwrap_or_default();
+    let cfg = resolve_surface_settings(s, indirect)?;
     let backend = accel.resolve_traversal(s)?;
     let technique = Restir::new();
     let rigid = if backend == Traversal::Software {
-        let surfaces = crate::render::Forward::default().posed_surfaces(s, |_| true)?;
-        technique.shadow.get(&s.scene, &surfaces, indirect)?
+        if surfaces.is_empty() {
+            let owned = crate::render::Forward::default().posed_surfaces(s, |_| true)?;
+            technique.shadow.get(&s.scene, &owned, indirect)?
+        } else {
+            technique.shadow.get(&s.scene, surfaces, indirect)?
+        }
     } else {
         Default::default()
     };
@@ -660,75 +858,4 @@ pub(in crate::render) fn standalone_surfaces_stage<'a>(
             )?)))
         },
     ))
-}
-
-pub const REGISTRATION: Registration = Registration {
-    validate_device: Some(validate_device),
-    key: SETTING,
-    feature: "restir",
-    open: open_producer,
-    camera: || camera("overview"),
-};
-
-impl Producer for Restir {
-    fn uses_shadow_rays(&self) -> bool {
-        true
-    }
-
-    fn needs_motion(&self, s: &Snapshot) -> bool {
-        s.scene
-            .setting(SETTING)
-            .and_then(|v| decode(v).ok())
-            .is_some_and(Settings::uses_history)
-    }
-
-    fn prewarm_shaders(&self, shaders: &mut Vec<Shader>) {
-        RestirDirectAlgorithm::new(Settings::default()).prewarm_shaders(shaders);
-        denoise::SvgfDenoiser.prewarm_shaders(shaders);
-        Gi12ScreenProbeGi::new(DiffuseGi::Multi).prewarm_shaders(shaders);
-    }
-
-    fn prepare_surfaces<'a>(
-        &'a self,
-        s: &'a Snapshot,
-        surfaces: &[PosedSurface<'_>],
-        accel: Arc<dyn crate::render::accel::AccelAlgorithm>,
-        indirect: bool,
-        uses_history: bool,
-    ) -> Result<Option<AddLight<'a>>> {
-        let cfg = decode(
-            s.scene
-                .setting(SETTING)
-                .context("missing ReSTIR settings")?,
-        )?;
-        Ok(Some(self.surfaces_stage_with(
-            s,
-            surfaces,
-            cfg,
-            accel,
-            indirect,
-            uses_history,
-        )?))
-    }
-
-    fn prepare<'a>(
-        &'a self,
-        s: &'a Snapshot,
-        surfaces: &[PosedSurface<'_>],
-    ) -> Result<Vec<AddLight<'a>>> {
-        let cfg = decode(
-            s.scene
-                .setting(SETTING)
-                .context("missing ReSTIR settings")?,
-        )?;
-        let backend = cfg.selected_rays(s.ray_caps, s.scene.setting(VEGETATION_SETTING))?;
-        let accel: Arc<dyn crate::render::accel::AccelAlgorithm> =
-            Arc::from(crate::render::accel::accel_algorithm(backend));
-        Ok(vec![
-            self.surfaces_stage_with(s, surfaces, cfg, accel, cfg.indirect(), cfg.uses_history())?,
-            RestirDirectAlgorithm::new(cfg).stage_owned(),
-            denoise::stage(cfg.denoise),
-            diffuse_gi::stage(s, cfg.gi),
-        ])
-    }
 }

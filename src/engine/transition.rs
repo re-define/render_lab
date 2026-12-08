@@ -112,30 +112,32 @@ impl WorldLoader for DefaultWorldLoader {
     }
 
     fn configure(&self, world: &World, ctx: &TransitionContext) -> Result<ConfiguredWorld> {
+        let features = crate::render::features::RenderFeatureRegistry::builtin();
+        features.validate_device(world, ctx.ray_caps)?;
+        crate::render::lighting::validate_device(world, ctx.ray_caps)?;
         let mut schedule = Schedule::default();
         let mut movement = MovementControls::default();
         super::assembly::install_simulation(world, &mut schedule, &mut movement, false)?;
+        let mut materials = MaterialPrograms::default();
+        let mut geometry =
+            crate::render::pipeline::composition::GeometryModules::with_pager(ctx.pager.clone());
+        features.install_all(
+            world,
+            &mut crate::render::features::RenderFeatureContext {
+                materials: &mut materials,
+                schedule: &mut schedule,
+                geometry: &mut geometry,
+                ray_caps: ctx.ray_caps,
+            },
+        )?;
         movement.validate(world)?;
         schedule.restore_clocks(world)?;
         schedule.bind_transforms(world)?;
-        for light in crate::render::lighting::BUILTIN_LIGHT_REGISTRY {
-            if let Some(check) = light.validate_device
-                && world.first_raw_component(light.key).is_some()
-                && crate::render::lighting::enabled_in_world(world, light.feature)
-            {
-                check(world, ctx.ray_caps)?;
-            }
-        }
-        let mut materials = MaterialPrograms::default();
-        let geometry = crate::render::pipeline::composition::GeometryModules::from_world_core(
-            world,
-            ctx.pager.clone(),
-        )?;
         let lights = crate::render::lighting::LightStack::open_modules(
             world,
-            &mut materials,
+            &materials,
             &ctx.tasks,
-            crate::render::lighting::BUILTIN_LIGHT_REGISTRY,
+            Default::default(),
             crate::render::lighting::default_color_revision,
             |_, _, _, _| Ok(()),
         )?;
@@ -154,7 +156,7 @@ impl WorldLoader for DefaultWorldLoader {
         let materials = Arc::new(materials);
         super::assembly::prewarm(technique.as_ref(), &materials, &ctx.pipelines, &ctx.tasks)?;
         Ok(ConfiguredWorld {
-            snapshot_registry: Default::default(),
+            snapshot_registry: features.snapshot_registry()?,
             camera,
             camera_route: None,
             materials,
@@ -1141,6 +1143,11 @@ mod tests {
             engine.transition_status().is_some(),
             "outer portal radius must start background map preloading"
         );
+        assert_eq!(
+            Arc::as_ptr(&engine.cluster_pager),
+            pager_ptr,
+            "background preload must use an isolated staging pager without mutating the live pool"
+        );
 
         // Walk into the portal trigger volume; background load completes and commits atomically on enter.
         let deadline = std::time::Instant::now();
@@ -1164,10 +1171,10 @@ mod tests {
 
         assert_eq!(engine.world_epoch, 2);
         assert_eq!(engine.world.region_origin, [500, -300]);
-        assert_eq!(
+        assert_ne!(
             Arc::as_ptr(&engine.cluster_pager),
             pager_ptr,
-            "shared GPU page pool Arc must survive map transitions"
+            "committed portal transition must atomically swap in the isolated staged page pool"
         );
         let actor_b = engine.movement.target(&engine.world).unwrap();
         let body_b = engine.world.character_body(actor_b)?.unwrap();
@@ -1223,9 +1230,19 @@ mod tests {
                 silhouette_triangles: 128,
             })?,
         );
-        let materials = MaterialPrograms::default();
-        let geometry =
-            crate::render::pipeline::composition::GeometryModules::from_world_core(&world, None)?;
+        let mut materials = MaterialPrograms::default();
+        let mut schedule = Schedule::default();
+        let mut geometry = crate::render::pipeline::composition::GeometryModules::with_pager(None);
+        let features = crate::render::features::RenderFeatureRegistry::builtin();
+        features.install_all(
+            &world,
+            &mut crate::render::features::RenderFeatureContext {
+                materials: &mut materials,
+                schedule: &mut schedule,
+                geometry: &mut geometry,
+                ray_caps: Default::default(),
+            },
+        )?;
         assert!(
             !geometry.modules.shadows.is_empty(),
             "core loader must install RegionalVsmShadowAlgorithm without experiments"
@@ -1261,6 +1278,129 @@ mod tests {
                 .blackboard
                 .contains::<crate::render::pipeline::DisplayColorSlot>()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn core_default_loader_configures_all_five_core_features_and_multi_shadow_without_experiments()
+    -> Result<()> {
+        use crate::render::features::{cartoon, effects, vegetation};
+        use crate::render::lighting::shadows::{
+            REGIONAL_VSM, RegionalVsmSettings, SKINNED_VSM, SkinnedVsmSettings,
+        };
+        let mut world = World::demo();
+        world.spawn(crate::scene::Entity {
+            name: "Sun".into(),
+            local: crate::scene::Light::aiming(glam::Vec3::new(-0.3, -0.9, -0.2))?,
+            light: Some(Box::new(crate::scene::Light::directional(
+                [1.0, 0.98, 0.94],
+                2.2,
+            ))),
+            ..Default::default()
+        });
+        let head = world.spawn(crate::scene::Entity {
+            name: "Head".into(),
+            ..Default::default()
+        });
+        let sdf = world.spawn(crate::scene::Entity {
+            name: "Face SDF".into(),
+            texture: Some(Arc::new(cartoon::face_sdf())),
+            ..Default::default()
+        });
+        let face_mat = world.spawn(crate::scene::Entity {
+            name: "Face".into(),
+            material: Some(Box::new(crate::scene::Material {
+                shading: crate::scene::Shading::Custom(cartoon::PROGRAM.into()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        effects::river::install(&mut world);
+        let cfg = world.spawn(crate::scene::Entity {
+            name: "Core feature bundle".into(),
+            ..Default::default()
+        });
+        world.set_setting(
+            cfg,
+            vegetation::SETTING,
+            serde_json::to_value(crate::render::clusters::plant::PlantSettings::default())?,
+        );
+        world.set_setting(
+            cfg,
+            cartoon::SETTING,
+            serde_json::to_value(cartoon::Settings {
+                style: cartoon::default_style()?,
+                head,
+                face_material: face_mat,
+                sdf,
+            })?,
+        );
+        world.set_setting(
+            cfg,
+            REGIONAL_VSM,
+            serde_json::to_value(RegionalVsmSettings {
+                finest_page_metres: 4.0,
+                silhouette_triangles: 128,
+            })?,
+        );
+        world.set_setting(
+            cfg,
+            SKINNED_VSM,
+            serde_json::to_value(SkinnedVsmSettings {
+                base_metres: 1.4,
+                receiver_height_m: Some([-3.0, 18.0]),
+                sun_direction: Some([0.3, 0.9, 0.2]),
+                history_seed: None,
+            })?,
+        );
+        world.validate()?;
+
+        let tasks = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(2).build()?);
+        let ctx = TransitionContext {
+            tasks,
+            ray_caps: Default::default(),
+            pager: None,
+            pipelines: Arc::new(crate::rhi::PipelineLibrary::noop()),
+        };
+        let configured = DefaultWorldLoader.configure(&world, &ctx)?;
+        assert!(configured.materials.has_program(cartoon::PROGRAM));
+        assert!(configured.materials.has_program(vegetation::PROGRAM));
+        assert!(configured.materials.has_program(effects::river::WATER));
+        let stages: Vec<String> = configured
+            .schedule
+            .stages()
+            .flat_map(|(sys, _)| sys.iter().map(|s| s.name.to_string()))
+            .collect();
+        assert!(stages.iter().any(|s| s == "Vegetation wind"));
+        assert!(stages.iter().any(|s| s == "Effect playback"));
+
+        let mut extractor =
+            crate::render::SceneExtractor::from_registry(configured.snapshot_registry.clone());
+        let snap = extractor.snapshot(
+            &world,
+            configured.camera,
+            [64, 64],
+            configured.materials.clone(),
+        )?;
+        let graph = configured.technique.build(&snap)?;
+        assert!(
+            graph
+                .passes
+                .iter()
+                .any(|p| p.name == "Advect forest river surface")
+        );
+        assert!(
+            graph
+                .passes
+                .iter()
+                .any(|p| p.name == "Reflect visible banks in river")
+        );
+        assert!(
+            graph
+                .blackboard
+                .contains::<crate::render::pipeline::ShadowMaskSlot>()
+        );
+        assert!(graph.compile().is_ok());
         Ok(())
     }
 }

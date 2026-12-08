@@ -1,8 +1,10 @@
-//! Composition of geometry providers, lighting, effects and display contributions.
+//! Composition of multi-contributor geometry, lighting, effects and display contributions.
 use crate::render::{
     DrawContext, Forward, FrameGraph, PosedSurface, RenderInstance, SceneLayers, Snapshot,
     Technique, clusters,
-    geometry::interface::GeometryAlgorithm,
+    geometry::interface::{
+        ClusterLodGeometry, GeometryContributor, prepare_software_surfaces, submit_contributors,
+    },
     lighting::{self as light_stack, LightStack, shadows::ShadowAlgorithm},
     pipeline::modules::{
         AlgorithmMeta, EffectAlgorithm, EffectStage, PipelineModules, RenderAlgorithm,
@@ -10,7 +12,7 @@ use crate::render::{
     },
 };
 use crate::scene::World;
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use std::sync::Arc;
 
 /// Built-in aerial perspective effect for clustered / landscape scenes.
@@ -39,25 +41,112 @@ impl EffectAlgorithm for AerialPerspectiveEffect {
 
 /// Custom geometry route claiming a subset of instances during visibility rendering.
 /// Routes exchange per-frame auxiliary outputs with downstream effects via [`FrameBlackboard`](crate::render::pipeline::FrameBlackboard).
-pub(crate) struct SurfaceRoute {
+pub struct SurfaceRoute {
     pub name: &'static str,
     pub owns: fn(&Snapshot, &RenderInstance) -> bool,
     pub draw: fn(&mut FrameGraph, &mut DrawContext, &Snapshot, &RenderInstance) -> Result<()>,
 }
-type OrdinaryDraw = dyn Fn(&mut FrameGraph, &mut DrawContext, &Snapshot, Vec<PosedSurface<'_>>) -> Result<()>
+
+pub(crate) type OrdinaryDraw = dyn Fn(&mut FrameGraph, &mut DrawContext, &Snapshot, Vec<PosedSurface<'_>>) -> Result<()>
     + Send
     + Sync;
+pub type DisplayPass = fn(&mut FrameGraph, &Snapshot, crate::render::DisplayLayers) -> Result<()>;
+
+struct SurfaceRouteContributor {
+    technique: Arc<dyn Technique>,
+    route: SurfaceRoute,
+}
+
+impl RenderAlgorithm for SurfaceRouteContributor {
+    fn meta(&self) -> AlgorithmMeta {
+        AlgorithmMeta {
+            id: "geometry.surface_route",
+            label: self.route.name,
+            module: RenderModuleKind::Geometry,
+        }
+    }
+
+    fn prewarm_shaders(&self, shaders: &mut Vec<crate::rdg::Shader>) {
+        self.technique.prewarm_shaders(shaders);
+    }
+}
+
+impl GeometryContributor for SurfaceRouteContributor {
+    fn priority(&self) -> i32 {
+        20
+    }
+
+    fn claims_instance(&self, s: &Snapshot, instance: &RenderInstance) -> bool {
+        (self.route.owns)(s, instance)
+    }
+
+    fn submit_contributor(
+        &self,
+        g: &mut FrameGraph,
+        ctx: &mut DrawContext,
+        s: &Snapshot,
+        instances: &[&Arc<RenderInstance>],
+    ) -> Result<()> {
+        for instance in instances {
+            (self.route.draw)(g, ctx, s, instance)?;
+        }
+        Ok(())
+    }
+}
+
+struct OrdinaryOverrideContributor {
+    technique: Arc<dyn Technique>,
+    draw: Box<OrdinaryDraw>,
+}
+
+impl RenderAlgorithm for OrdinaryOverrideContributor {
+    fn meta(&self) -> AlgorithmMeta {
+        AlgorithmMeta {
+            id: "geometry.ordinary_override",
+            label: "Custom Ordinary Geometry",
+            module: RenderModuleKind::Geometry,
+        }
+    }
+
+    fn prewarm_shaders(&self, shaders: &mut Vec<crate::rdg::Shader>) {
+        self.technique.prewarm_shaders(shaders);
+    }
+}
+
+impl GeometryContributor for OrdinaryOverrideContributor {
+    fn priority(&self) -> i32 {
+        30
+    }
+
+    fn handles_ordinary(&self) -> bool {
+        true
+    }
+
+    fn submit_contributor(
+        &self,
+        g: &mut FrameGraph,
+        ctx: &mut DrawContext,
+        s: &Snapshot,
+        instances: &[&Arc<RenderInstance>],
+    ) -> Result<()> {
+        let ordinary = Forward::default().prepare_surfaces(s, instances.to_vec())?;
+        g.geometry.instance_visits += instances.len();
+        (self.draw)(g, ctx, s, ordinary)
+    }
+}
 
 #[derive(Default)]
-pub(crate) struct GeometryModules {
+pub struct Contributors {
+    pub display: Vec<DisplayPass>,
+}
+
+#[derive(Default)]
+pub struct GeometryModules {
     shared_pager: Option<clusters::SharedPagePool>,
-    cluster: Option<Arc<clusters::ClusterLod>>,
-    routes: Vec<SurfaceRoute>,
-    ordinary: Option<Box<OrdinaryDraw>>,
     providers: Vec<Arc<dyn Technique>>,
+    has_ordinary_override: bool,
     pub modules: PipelineModules,
     pub layers: Contributors,
-    pub scene_shaders: Vec<crate::rdg::Shader>,
 }
 
 impl GeometryModules {
@@ -68,82 +157,58 @@ impl GeometryModules {
         }
     }
 
-    /// Assemble core engine geometry & shadow modules (Cluster LOD + Regional VSM + aerial perspective)
-    /// directly from authored world components without any experiment host.
-    pub(crate) fn from_world_core(
-        world: &World,
-        pager: Option<clusters::SharedPagePool>,
-    ) -> Result<Self> {
-        let mut modules = Self::with_pager(pager);
-        let has_clusters = world.first_raw_component(clusters::SETTING).is_some()
-            || world.entities.values().any(|e| e.hierarchy.is_some());
-        if has_clusters && light_stack::enabled_in_world(world, "forest") {
-            modules.clustered()?;
-            if world
-                .first_raw_component(clusters::plant::PLANT_SETTING)
-                .is_some()
-            {
-                modules.install_effect(Arc::new(AerialPerspectiveEffect));
-            }
-        }
-        if let Some((_, raw)) =
-            world.first_raw_component(crate::render::lighting::shadows::REGIONAL_VSM)
-        {
-            let settings: crate::render::lighting::shadows::RegionalVsmSettings =
-                serde_json::from_value(raw.clone())?;
-            let casters =
-                crate::render::lighting::shadows::ShadowCasters::from_world(world, settings)?;
-            let shadow = crate::render::lighting::shadows::RegionalVsmShadowAlgorithm::new(casters);
-            modules.install_shadow(Arc::new(shadow));
-        }
-        Ok(modules)
-    }
-
     pub fn clustered(&mut self) -> Result<()> {
-        if self.cluster.is_none() {
+        if !self.modules.has_cluster_geometry() {
             let clusters = Arc::new(match &self.shared_pager {
                 Some(pager) => clusters::ClusterLod::configured_with_pager(pager.clone())?,
                 None => clusters::ClusterLod::configured()?,
             });
             self.providers.push(clusters.clone());
-            self.cluster = Some(clusters);
+            self.modules
+                .add_geometry(Arc::new(ClusterLodGeometry(clusters)));
         }
         Ok(())
     }
 
     pub fn route(&mut self, technique: Arc<dyn Technique>, route: SurfaceRoute) {
-        self.providers.push(technique);
-        self.routes.push(route);
+        self.providers.push(technique.clone());
+        self.modules
+            .add_geometry(Arc::new(SurfaceRouteContributor { technique, route }));
     }
 
-    pub fn ordinary(
+    pub(crate) fn ordinary(
         &mut self,
         technique: Arc<dyn Technique>,
         draw: Box<OrdinaryDraw>,
     ) -> Result<()> {
         ensure!(
-            self.ordinary.is_none(),
+            !self.has_ordinary_override,
             "multiple renderers for ordinary surfaces"
         );
-        self.providers.push(technique);
-        self.ordinary = Some(draw);
+        self.has_ordinary_override = true;
+        self.providers.push(technique.clone());
+        self.modules
+            .add_geometry(Arc::new(OrdinaryOverrideContributor { technique, draw }));
         Ok(())
     }
 
-    /// Register any pluggable [`ShadowAlgorithm`] (VSM, ray-traced, etc.) into this pipeline.
-    pub(crate) fn install_shadow(&mut self, shadow: Arc<dyn ShadowAlgorithm>) {
-        if let Some(coverage) = shadow.caster_coverage() {
-            self.layers.skinned_shadow_views.push(coverage);
+    pub fn add_display_overlay(&mut self, draw: DisplayPass) {
+        if !self.layers.display.contains(&draw) {
+            self.layers.display.push(draw);
         }
+    }
+
+    /// Register any pluggable [`ShadowAlgorithm`] (VSM, ray-traced, etc.) into this pipeline.
+    pub fn install_shadow(&mut self, shadow: Arc<dyn ShadowAlgorithm>) {
         self.modules.add_shadow(shadow);
     }
 
     /// Register a staged [`EffectAlgorithm`] executed in deterministic [`EffectStage`] order.
-    pub(crate) fn install_effect(&mut self, effect: Arc<dyn EffectAlgorithm>) {
+    pub fn install_effect(&mut self, effect: Arc<dyn EffectAlgorithm>) {
         self.modules.add_effect(effect);
     }
 
-    pub(crate) fn install_skinned_vsm(
+    pub fn install_skinned_vsm(
         &mut self,
         cfg: crate::render::lighting::shadows::VsmConfig,
         height_range: Option<[f32; 2]>,
@@ -160,20 +225,17 @@ impl GeometryModules {
         hooks: RenderHooks,
     ) -> Arc<dyn Technique> {
         let GeometryModules {
-            cluster,
-            routes,
-            ordinary,
             mut modules,
             layers,
             mut providers,
-            scene_shaders,
             shared_pager: _,
+            has_ordinary_override: _,
         } = self;
-        let has_contributors = !layers.geometry.is_empty()
+        let has_extra_geometry = modules.geometry.len() > providers.len();
+        let has_contributors = has_extra_geometry
             || !layers.display.is_empty()
             || !modules.shadows.is_empty()
             || !modules.effects.is_empty()
-            || modules.geometry.is_some()
             || modules.accel.is_some()
             || modules.has_lighting()
             || modules.post_override.is_some();
@@ -182,52 +244,39 @@ impl GeometryModules {
             (0, None) if !has_contributors => Arc::new(Forward::default().with_modules(modules)),
             (1, None) if !has_contributors => providers.pop().unwrap(),
             (_, lights) => {
-                let has_cluster = cluster.is_some();
-                if let Some(stack) = &lights {
+                if let Some(stack) = lights {
                     modules.merge_defaults_from(stack.modules());
-                }
-                let composed = Arc::new(ComposedGeometry {
-                    cluster,
-                    routes,
-                    ordinary,
-                    supplemental: layers.geometry,
-                    skinned_shadow_views: layers.skinned_shadow_views,
-                    providers,
-                });
-                if modules.geometry.is_none() {
-                    modules.geometry = Some(composed.clone());
                 }
                 Arc::new(SceneRenderer {
                     hooks,
-                    has_cluster,
-                    composed,
                     modules,
-                    lights,
                     display: layers.display,
-                    shaders: scene_shaders,
                 })
             }
         }
     }
 }
 
-/// Populate ray-shadow hints while honoring any explicit [`AccelAlgorithm`] in [`PipelineModules::accel`].
+/// Populate ray-shadow hints while honoring independent `engine.lighting.*` settings,
+/// legacy `lab.restir`, and any explicit [`AccelAlgorithm`] in [`PipelineModules::accel`].
 pub(crate) fn prepare_core_ray_hints_with_accel(
     g: &mut FrameGraph,
     s: &Snapshot,
     accel: Option<&dyn crate::render::accel::AccelAlgorithm>,
 ) -> Result<()> {
-    if let Some(cfg) = s
-        .scene
-        .setting(light_stack::restir::SETTING)
-        .map(light_stack::restir::decode)
-        .transpose()?
-    {
+    let has_lighting_cfg = s.scene.setting(light_stack::restir::SETTING).is_some()
+        || s.scene.setting(light_stack::direct::SETTING).is_some()
+        || s.scene.setting(light_stack::diffuse_gi::SETTING).is_some()
+        || s.scene
+            .setting(crate::render::accel::interface::SETTING)
+            .is_some();
+    if has_lighting_cfg {
+        let indirect = light_stack::restir::resolve_gi_mode(s)?
+            .is_some_and(|m| m != light_stack::diffuse_gi::DiffuseGi::Direct);
+        let cfg = light_stack::restir::resolve_surface_settings(s, indirect)?;
         let traversal = match accel {
             Some(a) => a.resolve_traversal(s)?,
-            None => {
-                cfg.selected_rays(s.ray_caps, s.scene.setting(clusters::plant::PLANT_SETTING))?
-            }
+            None => light_stack::restir::resolve_accel_traversal(s)?,
         };
         g.accel.ray_shadow_hints = Some(crate::render::RayShadowHints {
             indirect: cfg.indirect(),
@@ -247,139 +296,14 @@ pub(crate) fn prepare_core_ray_hints_with_accel(
     Ok(())
 }
 
-type DisplayPass = fn(&mut FrameGraph, &Snapshot, crate::render::DisplayLayers) -> Result<()>;
-type SupplementalGeometry =
-    dyn Fn(&mut FrameGraph, &mut DrawContext, &Snapshot) -> Result<()> + Send + Sync;
-
-#[derive(Default)]
-pub(crate) struct Contributors {
-    pub(crate) skinned_shadow_views: Vec<crate::render::geometry::CasterCoverage>,
-    pub geometry: Vec<Box<SupplementalGeometry>>,
-    pub display: Vec<DisplayPass>,
-}
-
 pub(crate) struct RenderHooks {
     pub color_revision: light_stack::ColorRevisionFn,
     pub overlays: light_stack::OverlayFn,
 }
 
-/// Production [`GeometryAlgorithm`](crate::render::geometry::interface::GeometryAlgorithm)
-/// combining Cluster LOD, ordinary/skinned surfaces, custom [`SurfaceRoute`]s, and supplemental
-/// geometry providers so `PipelineModules::geometry` drives every composed scene.
-struct ComposedGeometry {
-    cluster: Option<Arc<clusters::ClusterLod>>,
-    routes: Vec<SurfaceRoute>,
-    ordinary: Option<Box<OrdinaryDraw>>,
-    supplemental: Vec<Box<SupplementalGeometry>>,
-    skinned_shadow_views: Vec<crate::render::geometry::CasterCoverage>,
-    providers: Vec<Arc<dyn Technique>>,
-}
-
-struct Partitioned<'a> {
-    custom: Vec<(&'a SurfaceRoute, &'a Arc<RenderInstance>)>,
-    ordinary: Vec<&'a Arc<RenderInstance>>,
-}
-
-impl ComposedGeometry {
-    fn partition<'a>(&'a self, s: &'a Snapshot) -> Result<Partitioned<'a>> {
-        use rayon::iter::Either;
-        let candidates = if self.cluster.is_some() {
-            Either::Left(
-                s.scene
-                    .routes
-                    .ordinary
-                    .iter()
-                    .map(|&slot| &s.scene.instances[slot]),
-            )
-        } else {
-            Either::Right(s.scene.instances.iter())
-        };
-        let mut custom = Vec::new();
-        let mut ordinary = Vec::new();
-        for instance in candidates {
-            let mut routes = self.routes.iter().filter(|route| (route.owns)(s, instance));
-            if let Some(route) = routes.next() {
-                if let Some(other) = routes.next() {
-                    bail!(
-                        "both {} and {} claim instance {:?}",
-                        route.name,
-                        other.name,
-                        instance.id
-                    );
-                }
-                custom.push((route, instance));
-            } else {
-                ordinary.push(instance);
-            }
-        }
-        Ok(Partitioned { custom, ordinary })
-    }
-
-    fn prepare_ordinary<'a>(&'a self, s: &'a Snapshot) -> Result<Vec<PosedSurface<'a>>> {
-        let partitioned = self.partition(s)?;
-        Forward::default().prepare_surfaces(s, partitioned.ordinary)
-    }
-}
-
-impl RenderAlgorithm for ComposedGeometry {
-    fn meta(&self) -> AlgorithmMeta {
-        AlgorithmMeta {
-            id: if self.cluster.is_some() {
-                "geometry.composed_clustered"
-            } else {
-                "geometry.composed"
-            },
-            label: "Composed Scene Geometry",
-            module: RenderModuleKind::Geometry,
-        }
-    }
-
-    fn prewarm_shaders(&self, shaders: &mut Vec<crate::rdg::Shader>) {
-        for provider in &self.providers {
-            provider.prewarm_shaders(shaders);
-        }
-    }
-}
-
-impl crate::render::geometry::interface::GeometryAlgorithm for ComposedGeometry {
-    fn submit(&self, g: &mut FrameGraph, t: &mut DrawContext, s: &Snapshot) -> Result<()> {
-        g.geometry.skinned_shadow_views = Some(self.skinned_shadow_views.clone());
-        let Partitioned {
-            custom,
-            ordinary: ordinary_instances,
-        } = self.partition(s)?;
-        let visits = custom.len() + ordinary_instances.len();
-        let ordinary = Forward::default().prepare_surfaces(s, ordinary_instances)?;
-        g.geometry.instance_visits += visits;
-        let draw = |g: &mut FrameGraph, t: &mut crate::render::DrawContext| {
-            if let Some(draw) = &self.ordinary {
-                draw(g, t, s, ordinary)?;
-            } else {
-                crate::render::geometry::draw_surfaces(g, t, s, ordinary)?;
-            }
-            for draw in &self.supplemental {
-                draw(g, t, s)?;
-            }
-            for (route, instance) in custom {
-                (route.draw)(g, t, s, instance)?;
-            }
-            Ok(())
-        };
-        if let Some(clusters) = &self.cluster {
-            clusters.draw_with(g, t, s, draw)
-        } else {
-            draw(g, t)
-        }
-    }
-}
-
 struct SceneRenderer {
     hooks: RenderHooks,
-    shaders: Vec<crate::rdg::Shader>,
-    has_cluster: bool,
-    composed: Arc<ComposedGeometry>,
     modules: PipelineModules,
-    lights: Option<LightStack>,
     display: Vec<DisplayPass>,
 }
 
@@ -395,12 +319,13 @@ impl Technique for SceneRenderer {
             "Sun shadow uncovered interior pixels",
             "Sun shadow deferred pages",
         ];
+        let has_cluster = self.modules.has_cluster_geometry();
         let has_vsm_shadow = self
             .modules
             .shadows
             .iter()
-            .any(|s| s.meta().id.starts_with("shadow.vsm"));
-        match (self.has_cluster, has_vsm_shadow) {
+            .any(|s| s.meta().id.contains("vsm"));
+        match (has_cluster, has_vsm_shadow) {
             (true, true) => CLUSTER_AND_SHADOW,
             (true, false) => &[
                 "Virtual cluster deferred units",
@@ -412,7 +337,7 @@ impl Technique for SceneRenderer {
     }
     fn residency_views(&self, camera: crate::render::Camera, sources: &mut Vec<glam::Vec3>) {
         sources.push(camera.eye());
-        if self.has_cluster
+        if self.modules.has_cluster_geometry()
             || self
                 .modules
                 .shadows
@@ -427,11 +352,7 @@ impl Technique for SceneRenderer {
     }
     fn prewarm_shaders(&self, shaders: &mut Vec<crate::rdg::Shader>) {
         Forward::prewarm_base_shaders(shaders);
-        shaders.extend_from_slice(&self.shaders);
         self.modules.prewarm_shaders(shaders);
-        if let Some(stack) = &self.lights {
-            stack.prewarm_custom_producers(shaders);
-        }
     }
     fn color_revision(&self, scene: &crate::render::RenderScene) -> u64 {
         (self.hooks.color_revision)(scene)
@@ -442,51 +363,34 @@ impl Technique for SceneRenderer {
         world: &World,
         tasks: &rayon::ThreadPool,
     ) -> Result<()> {
-        if let Some(stack) = &self.lights {
-            stack.prepare_feature(feature, world, tasks)?;
-        }
-        Ok(())
+        self.modules.prepare_feature(feature, world, tasks)
     }
     fn accepts_temporal_inputs(&self, _: &Snapshot) -> bool {
         true
     }
     fn needs_surface_motion(&self, s: &Snapshot) -> bool {
         self.modules.needs_surface_motion(s)
-            || self
-                .lights
-                .as_ref()
-                .is_some_and(|l| l.needs_surface_motion(s))
     }
     fn build(&self, s: &Snapshot) -> Result<FrameGraph> {
-        let need_software_rigid = self.lights.is_some()
+        let need_software_rigid = self.modules.has_lighting()
             && self.modules.accel.as_ref().is_some_and(|a| {
                 a.resolve_traversal(s).ok() == Some(crate::render::accel::Traversal::Software)
             });
         let software_surfaces = if need_software_rigid {
-            self.composed.prepare_ordinary(s)?
+            prepare_software_surfaces(&self.modules.geometry, s)?
         } else {
             Vec::new()
         };
-        let layers = self
-            .lights
-            .as_ref()
-            .map(|l| l.layers_for_modules(s, &software_surfaces, &self.modules))
-            .transpose()?
-            .unwrap_or_default();
         super::build_modules_with_pipeline(
             s,
             &self.modules,
             |g, t| {
-                g.accel.request_ray_proxies |= self.modules.uses_shadow_rays(s)
-                    || self.lights.as_ref().is_some_and(|l| l.uses_shadow_rays(s));
+                g.accel.request_ray_proxies |= self.modules.uses_shadow_rays(s);
                 prepare_core_ray_hints_with_accel(g, s, self.modules.accel.as_deref())?;
-                if let Some(geometry) = &self.modules.geometry {
-                    geometry.submit(g, t, s)
-                } else {
-                    self.composed.submit(g, t, s)
-                }
+                submit_contributors(&self.modules.geometry, g, t, s)
             },
-            layers,
+            &software_surfaces,
+            Vec::new(),
             |_, _| Ok(()),
             |g, inputs| {
                 for draw in &self.display {

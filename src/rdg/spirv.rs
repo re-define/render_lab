@@ -771,19 +771,19 @@ mod tests {
     fn detects_binding_and_push_constant_mismatches() {
         let pbr = include_bytes!(concat!(env!("OUT_DIR"), "/pbr.comp.spv"));
         let info = reflect_spirv(pbr).expect("valid pbr SPIR-V");
-        assert_eq!(info.push_constant_range, Some((32, 36)));
+        assert_eq!(info.push_constant_range, Some((60, 68)));
 
         let mut graph = Graph::new([1, 1]);
         let buffer = graph.input("buffer", vec![0; 32]);
         let ids = graph.resource("visibility", Storage::Color);
         let mut ok = Dispatch {
             shader: Shader::Compute(pbr),
-            bindings: vec![(buffer, Access::ComputeRead); 8],
-            push: vec![0u8; 4],
+            bindings: vec![(buffer, Access::ComputeRead); 15],
+            push: vec![0u8; 8],
         };
         ok.bindings[0] = (ids, Access::ComputeSample);
         ok.bindings[6].1 = Access::ComputeReadWrite;
-        assert_eq!(ok.shader.reflected_binding_count().unwrap(), 8);
+        assert_eq!(ok.shader.reflected_binding_count().unwrap(), 15);
         validate_bindings(&ok, 0, &graph).expect("matching layout validates");
 
         let mut too_few_bindings = ok.clone();
@@ -796,7 +796,7 @@ mod tests {
         assert!(validate_bindings(&overlap, 0, &graph).is_err());
 
         let mut wrong_push_size = ok;
-        wrong_push_size.push.resize(8, 0);
+        wrong_push_size.push.resize(12, 0);
         assert!(validate_bindings(&wrong_push_size, 0, &graph).is_err());
     }
 

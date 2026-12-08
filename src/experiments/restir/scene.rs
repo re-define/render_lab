@@ -15,7 +15,7 @@ fn random(seed: &mut u32) -> f32 {
     (*seed >> 8) as f32 * (1. / 16777216.)
 }
 
-pub(super) fn lights() -> LightTable {
+pub(in crate::experiments) fn lights() -> LightTable {
     let mut seed = 0x19875a77;
     LightTable::points((0..LIGHT_MAX).map(|i| {
         let bank = i % 6;

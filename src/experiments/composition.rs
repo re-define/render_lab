@@ -1,5 +1,5 @@
 //! Assembly of independently configured raster geometry, lighting and overlays.
-use super::assembly::LIGHT_REGISTRY;
+use super::assembly::EXPERIMENT_LIGHTING;
 #[cfg(test)]
 use super::{cartoon, effects, motion, restir, vegetation};
 #[cfg(test)]
@@ -44,7 +44,7 @@ pub(super) fn light_revision(scene: &crate::render::RenderScene, layer: &str) ->
 }
 
 pub(super) type Configured = (Arc<dyn Technique>, Camera);
-pub(super) use crate::render::pipeline::composition::{GeometryModules, SurfaceRoute};
+pub(super) use crate::render::pipeline::composition::GeometryModules;
 pub(super) fn assemble(
     world: &World,
     tasks: &rayon::ThreadPool,
@@ -57,7 +57,7 @@ pub(super) fn assemble(
         world,
         materials,
         tasks,
-        LIGHT_REGISTRY,
+        EXPERIMENT_LIGHTING,
         color_revision,
         super::draw_visibility_overlays,
     )?;
@@ -88,7 +88,7 @@ pub fn command(engine: &mut Engine, arg: &str) -> Result<String> {
     };
     ensure!(
         ["forest", "water", "actor"].contains(layer)
-            || LIGHT_REGISTRY.iter().any(|r| r.feature == *layer),
+            || light_stack::is_hot_switchable_feature(layer),
         "unknown scene feature"
     );
     let active = match *state {
@@ -105,16 +105,9 @@ pub fn command(engine: &mut Engine, arg: &str) -> Result<String> {
     }
     let mut config = config.clone();
     config[*layer] = active.into();
-    if let Some(registration) = LIGHT_REGISTRY.iter().find(|r| r.feature == *layer) {
+    if light_stack::is_hot_switchable_feature(layer) {
         if active {
-            ensure!(
-                engine.world.first_raw_component(registration.key).is_some(),
-                "scene is missing {} for {layer}",
-                registration.key
-            );
-            if let Some(check) = registration.validate_device {
-                check(&engine.world, engine.ray_caps)?;
-            }
+            light_stack::validate_hot_feature(layer, &engine.world, engine.ray_caps)?;
             engine
                 .technique
                 .prepare_feature(layer, &engine.world, &engine.tasks)?;

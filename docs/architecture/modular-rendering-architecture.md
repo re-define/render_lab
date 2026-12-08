@@ -9,7 +9,7 @@
 
 ## 1. 当前引擎已实现的渲染技术全景
 
-截至当前版本，引擎已在纯 Rust 2024 + Vulkan 1.4 + 168 份 Slang 着色器（169 个 SPIR-V 目标）上实现了 **8 大领域、28 项具体渲染技术**：
+截至当前版本，引擎已在纯 Rust 2024 + Vulkan 1.4 + 168 份 Slang 着色器（159 个 SPIR-V 目标，ABI v2 将材质解析目标由 23 个收敛至 12 个）上实现了 **8 大领域、28 项具体渲染技术**：
 
 | 领域 | 已实现渲染技术 | 源码落点 | 当前适用场景 |
 | --- | --- | --- | --- |
@@ -26,7 +26,7 @@
 | **3. 阴影系统** | 接收面驱动 5 级 × 8×8 虚拟阴影图（VSM），支持 `VsmAnchor` 浮动原点零脏页复用与跨级连续淡出滤波 | [shadows.rs](../../src/render/lighting/shadows.rs) · [vsm_sample.slang](../../shaders/lighting/shadows/vsm_sample.slang) | 全部 4 大场景 |
 | | 区域静态/代理轮廓 VSM（`RegionalVsmShadowAlgorithm`，自动简化轮廓 + `6×5×6` 体素树冠包络） | [shadows/regional.rs](../../src/render/lighting/shadows/regional.rs) | `highlands` / `windward-reach` / `mistwood` |
 | | 动态蒙皮角色 VSM（`SkinnedVsmShadowAlgorithm`，按需 `SkinnedJobs` + 世界高度带） | [shadows/skinned.rs](../../src/render/lighting/shadows/skinned.rs) | `citadel` |
-| | VSM 着色前 `ShadowMaskSlot` 与着色后 Resolve 自动分流 | [shadows/interface.rs](../../src/render/lighting/shadows/interface.rs) | `highlands` / `windward-reach`（着色前）；`citadel` / `mistwood`（着色后） |
+| | VSM 着色前多掩码合成 `ShadowMaskSlot`（`shadow_mask_combine.comp` 按 `min()` 合并，无一票否决降级） | [shadows/interface.rs](../../src/render/lighting/shadows/interface.rs) · [shadow_mask_combine.slang](../../shaders/lighting/shadows/shadow_mask_combine.slang) | 全场景（含 `citadel` / `mistwood` / `highlands` / `windward-reach` 全部着色前） |
 | | 光追软阴影（方向光太阳盘角半径采样 + 点光源遮挡射线） | [restir_visibility.slang](../../shaders/lighting/restir/restir_visibility.slang) | `citadel` |
 | **4. 光照、GI 与降噪** | 稳定实体 ID GPU 场景灯表（平行光 + 点光源 + `sky_fraction`） | [lights.rs](../../src/render/lights.rs) | 全场景 |
 | | ReSTIR DI（时域重投影 + RIS 候选 + 空间复用 + 可见性追踪） | [restir.rs](../../src/render/lighting/restir.rs) · [restir/graph.rs](../../src/render/lighting/restir/graph.rs) | `citadel` |
@@ -34,12 +34,12 @@
 | | GI-1.2 多反弹漫反射全局光（8×8 屏幕探针 × 8 路径 + 屏幕空间预追踪 + 世界辐射哈希缓存延迟二次反弹） | [diffuse_gi.rs](../../src/render/lighting/diffuse_gi.rs) | `citadel` |
 | | Studio HDR IBL（漫反射辐照度、GGX 预过滤、BRDF LUT 与可选天空背景） | [ibl.rs](../../src/render/lighting/ibl.rs) | `citadel` / `mistwood` |
 | **5. 材质、虚拟纹理与透明** | Visibility-Buffer 分箱着色（`groupshared` 局部直方图 + `ComputeDisjointWrite` 并发写 + 零使用 Bin 跳过） | [material/shading.rs](../../src/render/material/shading.rs) | 全场景 |
-| | 多种着色模型：PBR（含 SurfacePalette 与叶漫反射透射）、Toon、Mixed、GI 植被/石材/林地、角色面部 SDF 赛璐璐 | [material.rs](../../src/render/material.rs) · [experiments/vegetation.rs](../../src/experiments/vegetation.rs) · [experiments/cartoon.rs](../../src/experiments/cartoon.rs) | 按场景静态注册 |
+| | 统一 ABI v2 着色模型：PBR（含 SurfacePalette 与叶漫反射透射）、Toon、GI 植被/石材/林地、角色面部 SDF 赛璐璐 | [material.rs](../../src/render/material.rs) · [lighting_abi.slang](../../shaders/materials/lighting_abi.slang) · [features/vegetation.rs](../../src/render/features/vegetation.rs) · [features/cartoon.rs](../../src/render/features/cartoon.rs) | 全场景核心 `RenderFeatureRegistry` 自动注册 |
 | | 64 KiB 虚拟纹理分页流送（常驻尾级 Mip + GPU UV 足迹反馈） | [material/streamed.rs](../../src/render/material/streamed.rs) | 任意带虚拟纹理资产的场景 |
 | | `AlphaMode::Mask` 丢弃与 `AlphaMode::Blend` 16×16 瓦片深度排序线性 HDR 透明合成 | [pipeline/transparency.rs](../../src/render/pipeline/transparency.rs) | 全场景 |
 | **6. 特效、粒子、描边与大气** | 4-Pass GPU Compute 粒子系统（模拟/3D Curl 噪声/深度碰撞、PCG 发射、16×16 分块双调排序、软深度 HDR 合成、浮动原点平移） | [particles.rs](../../src/render/particles.rs) | 核心已挂接，但 4 大场景尚未投放发射器 |
-| | 程序 GPU 流体曲面（阶梯瀑布粒子积分、弯曲河道平流与历史回溯、河面屏幕空间岸景反射） | [experiments/effects.rs](../../src/experiments/effects.rs) · [water.rs](../../src/experiments/effects/water.rs) · [river.rs](../../src/experiments/effects/river.rs) | `citadel`（瀑布）/ `mistwood`（河流+反射） |
-| | 4 模式描边与选中轮廓（`edges`、`hull` 外扩、`quad` 轮廓边四边形、`image` 屏幕空间） | [outline.rs](../../src/render/outline.rs) · [cartoon/renderer.rs](../../src/experiments/cartoon/renderer.rs) | 核心选中轮廓全场景；卡通描边仅 `experiments/cartoon` |
+| | 程序 GPU 流体曲面（阶梯瀑布粒子积分、弯曲河道平流与历史回溯、河面屏幕空间岸景反射） | [features/effects.rs](../../src/render/features/effects.rs) · [water.rs](../../src/render/features/effects/water.rs) · [river.rs](../../src/render/features/effects/river.rs) | 核心 `SurfaceEffectsFeature`（全场景可用，`citadel` 瀑布 / `mistwood` 河流+反射） |
+| | 4 模式描边与选中轮廓（`edges`、`hull` 外扩、`quad` 轮廓边四边形、`image` 屏幕空间） | [outline.rs](../../src/render/outline.rs) · [features/cartoon.rs](../../src/render/features/cartoon.rs) | 核心 `CartoonFeature` 与选中轮廓均全场景可用 |
 | | 程序大气天空与距离雾（`vegetation_sky.comp`：`Meadow`/`River`/`Citadel` 三种预设 + `DistanceHaze`） | [clusters/plant.rs](../../src/render/geometry/clusters/plant.rs) · [vegetation_sky.slang](../../shaders/lighting/ibl/vegetation_sky.slang) | 全部 4 大场景 |
 | **7. 时域重建与显示** | Ping-Pong 双历史 TAA（零全屏拷贝、按 `ViewId` 隔离）与 NVIDIA NGX DLSS / DLAA（直出图像零拷贝） | [post/taa.rs](../../src/render/post/taa.rs) · [post/ngx.rs](../../src/render/post/ngx.rs) | `citadel` / `highlands` / `mistwood` 默认 TAA；全场景可热切 |
 | | ACES Filmic 色调映射 + sRGB 编码 + 调试视图（运动向量/重投影/簇与体素路径/光追检查视图） | [post/tone_map.rs](../../src/render/post/tone_map.rs) · [accel.rs](../../src/render/accel.rs) | 全场景 |
@@ -49,35 +49,30 @@
 
 ## 2. 现状评估：现在能否模块化并复用到所有场景？
 
-**结论：底层已经具备 ~65% 的模块化基础，但目前仍处于“接口层半就位、装配与着色器 ABI 未闭环”的阶段，尚不能直接做到“任意渲染技术零代码改动复用到所有场景”。**
+**结论：截至 2026-12-08，Phase 1、Phase 2 与 Phase 3 已全部落地收口——12 槽单轨 `PipelineModules`、多 `GeometryContributor`、多 `ShadowMaskSlot` 合成、独立 `engine.lighting.*` 配置、核心 `RenderFeatureRegistry`（含 5 项原实验渲染技术核心化）与统一材质着色器光照 ABI v2 均已在全引擎生效，剩余 Phase 4（声明式 `RenderProfile`、集中式硬件协商、`OverlayAlgorithm`、异步拓扑热切与多视图独立 Profile）待后续推进。**
 
 ### 2.1 已经具备的良好基础（无需推倒重来）
-1. **顶层依赖严格无环（18/18 DAG，0 环）**：`rdg` 零上行依赖，`rhi` 仅依赖 `config`/`rdg`/`streaming`，`render` 对 `experiments` 零反向依赖。
-2. **`PipelineModules` 与 `FrameBlackboard` 已落地**：[render/pipeline/modules.rs](../../src/render/pipeline/modules.rs) 已定义 12 类 `RenderModuleKind` Trait 与类型安全的 `FrameBlackboard`（`VisibilitySlot`、`DepthSlot`、`MotionSlot`、`HdrColorSlot`、`ShadowMaskSlot`、`SurfaceViewSlot` 等）。
-3. **核心帧骨架已统一**：所有场景均经 [build_frame_with_staged_modules](../../src/render/pipeline.rs#L241-L445) 构建 RDG，且 `LightStack` 内部已具备按 `Signal` 依赖拓扑排序的 `stages::order`（[lighting/stages.rs](../../src/render/lighting/stages.rs)）。
-4. **部分技术已做到纯数据驱动**：只要世界包含 `PARTICLE_EMITTER`、`engine.vsm.regional`、`engine.clusters.pixel_error`、`lab.restir`、`lab.ibl`、`engine.post_mode`，连无实验宿主的 [DefaultWorldLoader](../../src/engine/transition.rs#L99-L165) 也能自动装配它们。
+1. **顶层依赖严格无环（18/18 DAG，0 环）**：`rdg` 零上行依赖，`rhi` 仅依赖 `config`/`rdg`/`streaming`，`render` 对 `engine` 与 `experiments` 零反向依赖。
+2. **单轨 12 槽 `PipelineModules` 与 `FrameBlackboard` 全接线**：[render/pipeline/modules.rs](../../src/render/pipeline/modules.rs) 与 [render/geometry/interface.rs](../../src/render/geometry/interface.rs) 已统一驱动多 `GeometryContributor`、多 `ShadowMaskSlot`（`min()` 合并）、独立 5 槽光照 DAG 与全 12 类 `RenderModuleKind`，彻底清除 `LightStack` / `Producer` 私有双轨。
+3. **核心 `RenderFeatureRegistry` 与统一着色器 ABI v2 已落地**：[render/features.rs](../../src/render/features.rs) 收拢 `ClusterLod`、`RegionalVsm`、`SkinnedVsm`、`Vegetation`（含 `WindSystem` 与 `AerialPerspectiveEffect`）、`SurfaceEffects`（瀑布/河流/反射）与 `Cartoon`（角色 SDF 与描边），[DefaultWorldLoader](../../src/engine/transition.rs) 与实验加载器共用同一注册表；全部 12 份材质解析着色器共享 [lighting_abi.slang](../../shaders/materials/lighting_abi.slang) 固定 Binding `0..14` + 8 B Push `[bin, flags]`，消除变体爆炸与 VSM 着色后降级。
 
-### 2.2 当前阻碍“全场景通用插拔”的 7 个真实代码卡点
+### 2.2 既有 7 个卡点解决进度与剩余项
 
-> 详细拆解当前引擎实现场景自定义技术的 6 大扩展点、以及 12 槽接线落地后这套自定义接口仍未解决的 10 项具体问题，见专项文档[场景自定义渲染技术实现机制与接口现存问题](scene-custom-techniques.md)。
+> 详细拆解当前引擎实现场景自定义技术的完整路径、已解决的前 5 项核心痛点与剩余 5 项待演进问题，见专项文档[场景自定义渲染技术实现机制与接口现存问题](scene-custom-techniques.md)。
 
-1. **~~`PipelineModules` 中有 6 个槽位在生产路径“声明了但未驱动执行”~~（已落地打通，2026-12-08）**
-   - 此前 [pipeline.rs](../../src/render/pipeline.rs) 生产构图仅实际调用 `material`、`shadows`、`effects`、`particles`、`post_override`、`tone_map` 这 6 类，其余 6 类只在 `prewarm_shaders` 中预热。
-   - **最新进展**：`geometry`、`accel`、`environment`、`direct_lighting`、`global_illumination`、`denoiser` 全部 6 个槽位均已接入真实生产建图路径——`SceneRenderer` 通过 `modules.geometry`（默认 `ComposedGeometry`）提交几何并通过 `modules.accel` 解析/构建 `occluders` 与 `material_hits`；`LightStack::open_modules` 将 `SceneRayAccel` / `SceneDirectLighting` / `SceneDenoiser` / `SceneDiffuseGi` / `SceneLayerEnvironment` 安装到对应槽位，且 `lighting::collect_module_stages` 支持脱离 `Restir` / `LightStack` 独立插入 `Gi12ScreenProbeGi`、`RestirDirectAlgorithm` 或自定义算法并自动按需补齐 `Signal::Surfaces`。剩余演进项为升级多 `GeometryContributor`、多 `ShadowMaskComposer` 与 `OverlayAlgorithm` 槽位。
-2. **双加载器割裂，5 项实用渲染技术仍困在 `src/experiments/`**
-   - 角色面部 SDF 与赛璐璐描边（[experiments/cartoon.rs](../../src/experiments/cartoon.rs)）、GPU 瀑布与河流平流/反射（[experiments/effects.rs](../../src/experiments/effects.rs)）、植被自定义着色程序（[experiments/vegetation.rs](../../src/experiments/vegetation.rs#L61-L95)）、帧率风动驱动挂载（[experiments/assembly.rs](../../src/experiments/assembly.rs#L37)）和动态角色 VSM 安装（[experiments/citadel.rs](../../src/experiments/citadel.rs#L56-L57)）全靠 `experiments/assembly.rs` 的硬编码 `MODULES` 数组与 `experiments::snapshot_registry()` 接线。
-   - 结果：任意新场景或外部导入的 `.glb` / `.json` 世界通过 `DefaultWorldLoader` 加载时，无法直接复用河面反射、植被自定义材质、风动系统、角色 SDF 或动态角色 VSM。
-3. **材质着色器 ABI 割裂导致阴影与光照组合爆炸（最痛点）**
-   - 不同材质分别硬编码了不同的描述符 binding 偏移与输入组合：`pbr` / `pbr_scene` / `mixed_material`、`vegetation_material` / `vegetation_scene` / `gi_foliage`、`character` / `character_gi`、`river_material`、`water_material`。
-   - **直接后果**：只要场景中存在**任意一个**未声明 `LightingInput::ShadowMask` 或无 `scene_lit` 的自定义材质（如 `citadel` 的 GI 材质/瀑布、`mistwood` 的河流/角色），[scene_consumes_shadow_mask](../../src/render/lighting/shadows/interface.rs#L17-L37) 就会把整帧 VSM 从着色前 `ShadowMaskSlot` 降级回着色后 `*_vsm_resolve.comp`（会压暗 GI、IBL 和自发光）；想把 ReSTIR 挂进 `mistwood` 或把 IBL 挂进 `highlands`，必须为各场景自定义材质补写对应着色器变体。
-4. **缺乏声明式 `RenderProfile` 与跨模块冲突仲裁**
-   - 渲染配置分散在十余个命名空间各异的组件里（`lab.restir`、`lab.ibl`、`lab.vegetation`、`lab.composition`、`lab.cartoon`、`lab.surface-effects`、`engine.clusters.*`、`engine.vsm.regional`、`engine.post_mode`、`render.skinned_lod`）。
-   - 模块间冲突缺少集中仲裁：例如同时开启 `IBL (sky: true)` 与 `AerialPerspectiveEffect` 的天空背景覆写、同时挂载 `RegionalVsm` 与 `SkinnedVsm` 时的 `ShadowMaskSlot` 覆盖（当前 `pipeline.rs:305` 只允许第一个阴影写 `ShadowMaskSlot`）、开启 ReSTIR 后 `regions::cull_to_view` 的自动关闭条件等。
-5. **硬件能力协商分散，降级策略不透明**
-   - `RayCapabilities` 校验散落在 `restir.rs`、`experiments/assembly.rs`、`clusters/gpu.rs` 与 `transition.rs`（DLSS 回退 TAA）中，缺少统一的“请求能力 → 硬件协商 → 实际降级组合”决策点。
-6. **热切换路径不统一**
-   - 切换 ReSTIR/IBL 走 `Snapshot` + `color_revision` 零重建热切；但增删阴影、特效、几何路由或材质程序必须整棵 `World` 克隆并执行 `reconfigure_world` 同步重编，且控制台命令散落在 `console.rs` 与 `experiments/commands.rs`。
-7. **多视图（Multi-View `ViewId`）无法独立定制渲染管线**
+1. **~~`PipelineModules` 6 个槽位未驱动执行、单槽 `geometry` 与 `LightStack` 双轨~~（✅ 已落地收口，2026-12-08）**
+   - `geometry` 升级为 `Vec<Arc<dyn GeometryContributor>>`（消除单槽 `ComposedGeometry`）；`accel`、`direct_lighting`、`denoiser`、`global_illumination` 拆分独立一等组件 `engine.lighting.{accel,direct,denoiser,gi}`（向后兼容 `lab.restir`）；删除 `Producer`/`Layer`/`Registration` 与 `SceneRenderer::lights`；支持多 Pre-shade 阴影掩码通过 `shadow_mask_combine.comp` 按 `min()` 合并至 `ShadowMaskSlot`。
+2. **~~双加载器割裂，5 项实用渲染技术仍困在 `src/experiments/`~~（✅ 已落地收口，2026-12-08）**
+   - 新增 [src/render/features.rs](../../src/render/features.rs)（`RenderFeature` / `RenderFeatureRegistry::builtin()`），将 `cartoon`、`effects`（瀑布/河流/反射）、`vegetation`（材质 + `WindSystem` + `AerialPerspectiveEffect`）与声明式 `engine.vsm.skinned` 全部迁入核心并在 `DefaultWorldLoader` 与 `SnapshotRegistry::default()` 自动生效。
+3. **~~材质着色器 ABI 割裂导致阴影与光照组合爆炸~~（✅ 已落地收口，2026-12-08）**
+   - 落地 [shaders/materials/lighting_abi.slang](../../shaders/materials/lighting_abi.slang) 固定 Binding `0..14` + 8 B Push Constant `[materialBin, lightingFlags]` 与逐通道独立中性哑缓冲，将材质解析目标由 23 个收敛至 12 个并彻底删除 `scene_consumes_shadow_mask` 一票否决降级逻辑，全部 4 大场景稳定走着色前 `ShadowMaskSlot`。
+4. **缺乏声明式 `RenderProfile` 与跨模块冲突仲裁（⏳ Phase 4 待推进）**
+   - 渲染配置仍分散在多个组件里（`engine.lighting.*`、`engine.clusters.*`、`engine.vsm.*`、`engine.post_mode`、`lab.*`），缺少集中式 Profile 模板与跨模块冲突仲裁（如 `IBL (sky: true)` 与 `AerialPerspectiveEffect` 天空背景覆写）。
+5. **硬件能力协商分散，降级策略不透明（⏳ Phase 4 待推进）**
+   - `RayCapabilities` 校验散落在 `restir.rs`、`features.rs`、`clusters/gpu.rs` 与 `transition.rs`（DLSS 回退 TAA）中，缺少统一的“请求能力 → 硬件协商 → `ResolvedProfile` 诊断报告”决策点。
+6. **拓扑级热切换路径未异步化，显示覆盖层未槽位化（⏳ Phase 4 待推进）**
+   - 光照 6 槽（`ibl`/`restir`/`direct`/`denoiser`/`gi`/`accel`）已支持 `PipelineModules::prepare_feature` + `color_revision` 零重建热切；但增删几何/阴影/特效仍需克隆 `World` 同步重配，且显示覆盖层（`DisplayLayers` / `RenderHooks::overlays`）尚未统一为 `OverlayAlgorithm` 槽位。
+7. **多视图（Multi-View `ViewId`）无法独立定制渲染管线（⏳ Phase 4 待推进）**
    - 引擎底层已经支持任意 N 视图 `ViewId` 独立历史，但所有视图共用 `Engine::technique`，无法让主视图跑完整 ReSTIR+GI+TAA 而让副视图（小地图/画中画/反射视图）只跑轻量化 Direct+VSM。
 
 ---
@@ -133,7 +128,7 @@ flowchart TD
 
 ### 3.2 核心抽象一：`RenderFeature`（自包含渲染技术单元）
 
-取代当前散落在 `experiments/assembly.rs::MODULES`、`LIGHT_REGISTRY`、`GeometryModules::from_world_core` 中的多套手工注册表，为每项渲染技术定义唯一自包含插件接口（位于 `src/render/features/mod.rs`）：
+取代当前散落在 `experiments/assembly.rs::MODULES`、`LIGHT_REGISTRY`、`GeometryModules::from_world_core` 中的多套手工注册表，为每项渲染技术定义唯一自包含插件接口（现已落地于 [src/render/features.rs](../../src/render/features.rs)，以下为含 Phase 4 `FeatureDescriptor` / `RenderProfile` 演进目标的完整形态）：
 
 ```rust
 /// 渲染技术能力需求与冲突声明
@@ -251,17 +246,17 @@ pub trait RenderFeature: Send + Sync {
 解决“跨场景复用材质或开关光照/阴影时着色器变体爆炸与 VSM 回退着色后”的根因：
 
 - **现状问题**：当前每个材质着色器声明不同的 binding 列表（`pbr.comp` 9 个、`mixed_material.comp` 15 个、`gi_foliage.comp` 11 个、`water_material.comp` 8 个），Rust 侧靠 `scene_consumes_shadow_mask` 扫描全部材质决定 VSM 走着色前还是着色后。
-- **ABI v2 方案**：在 `shaders/materials/lighting_abi.slang` 定义标准光照输入契约（Binding 8..15 固定语义，由 `MaterialAlgorithm` 统一绑定）：
+- **已落地的 ABI v2 方案**：在 [shaders/materials/lighting_abi.slang](../../shaders/materials/lighting_abi.slang) 定义标准光照输入契约（Binding `8..14` 固定语义 + 8 字节 Push Constant `[materialBin, lightingFlags]` 位于 `offset 60..68`，由 `VisibilityBinMaterialShading` 统一绑定，每个未启用通道自动分配独立中性哑缓冲以满足 RDG 绑定唯一性校验）：
 
-| Binding | 资源类型 | 语义 | 未启用对应模块时的中性哑缓冲（16 B） |
+| Binding / Push | 资源类型 | 语义 | 未启用对应模块时的中性哑缓冲 |
 | --- | --- | --- | --- |
 | `0..7` | 现有可见性解析槽 | `visibilityImage`、`ShadeItem[]`、像素表、地址表、相机、图集、输出 HDR、`bins` | 同现行 ABI（100% 兼容） |
-| `8` | `FrameLightingHeader` | 位掩码 `flags`（`HAS_SCENE_LIGHTS` / `HAS_SHADOW_MASK` / `HAS_RESTIR_DIRECT` / `HAS_INDIRECT_GI` / `HAS_IBL`）与全局曝光/控制 | 始终绑定（`flags = 0` 表示默认头灯） |
-| `9` | `SceneLights` | 场景光源数组（平行光 + 点光源） | 空灯表（`count = 0`） |
-| `10` | `float[] shadowMask` | Pre-shade 合并后的逐像素 `[0, 1]` 太阳可见性掩码 | 常量 `[1.0, 1.0, 1.0, 1.0]` |
-| `11` | `Radiance[] direct` | ReSTIR + SVGF 直接漫反射信号 | 零缓冲 |
-| `12` | `float4[] indirectGi` | GI-1.2 间接漫反射信号 | 零缓冲 |
-| `13..14` | `iblTables` + `iblUniform` | Studio HDR IBL 查找表与曝光/旋转控制 | 零缓冲（`flags` 跳过采样） |
+| `8` / `9` | `iblTable` / `iblControlsBuf` | Studio HDR IBL 查找表与曝光/旋转控制（144 B） | 独立 16 B / 144 B 零缓冲 |
+| `10` / `11` | `directLight` / `restirConfigBuf` | ReSTIR + SVGF 直接漫反射信号（`Radiance[]`）与控制块（144 B） | 独立 16 B / 144 B 零缓冲 |
+| `12` | `indirectLight` | GI-1.2 间接漫反射信号（`float4[]`） | 独立 16 B 零缓冲 |
+| `13` | `sceneLightsRaw` | 场景光源数组（平行光 + 点光源） | 独立 16 B 空灯表（`count = 0`） |
+| `14` | `shadowMask` | Pre-shade 合并后的逐像素 `[0, 1]` 太阳可见性掩码（`float[]`） | 独立 16 B 常量 `[1.0]` |
+| Push `60..68` | `[uint materialBin, uint lightingFlags]` | 6 位整帧一致标志位（`SCENE_LIGHTS` / `SHADOW_MASK` / `DEFERRED_STACK` / `HAS_DIRECT` / `HAS_INDIRECT` / `HAS_ENV`） | 0 额外描述符槽，GPU Wave 100% Uniform 分支 |
 
 - **封装统一辅助函数 `evaluateLighting(SurfaceEval surf, uint pixel)`**：
   - 任意材质（PBR、Toon、植被双面透射、角色面部 SDF、河流、瀑布）只需算出自己的 `albedo`、`normal`、`roughness`、`metallic`、`transmission`、`emissive`，再调用 `evaluateLighting(...)`（或按需选择只读其中若干项，如水体读 `IBL + SceneLights + ShadowMask`）。
@@ -359,7 +354,7 @@ sequenceDiagram
 
 | 阶段 | 核心改动 | 涉及文件 | 验收标准 |
 | --- | --- | --- | --- |
-| **Phase 1 · 补全 `PipelineModules` 12 槽接线（核心 6 槽生产接线已完成）** | ✅ 已打通全部 12 槽生产执行：`geometry`（`ComposedGeometry`）、`accel`（含 `combined_masked` Mega Geometry 路径与 `material_hits`）、`environment`（`SceneLayerEnvironment`）、`direct_lighting`、`denoiser`、`global_illumination` 均驱动实际 RDG 建图且支持外部覆写，并提供脱离 `Restir` 的独立 `standalone_surfaces_stage`。后续子项：升级多 `GeometryContributor` 列表、`OverlayAlgorithm` 与多 `ShadowAlgorithm` 掩码合并 | `render/pipeline/modules.rs` · `render/pipeline.rs` · `render/pipeline/composition.rs` · `render/accel/interface.rs` · `render/lighting.rs` · `render/lighting/{direct,denoise,diffuse_gi,ibl,restir,stages}.rs` | ✅ 0 外部行为变更 & `src/experiments/*` 0 改动；全量 CPU（403 lib + 11 bin + 全部集成）与 RTX 5070 硬件 GPU 回归 100% 通过 |
-| **Phase 2 · 渲染技术核心化与 `RenderFeatureRegistry`** | 引入 `RenderFeature` Trait 与 `RenderFeatureRegistry`；将 `cartoon`、`effects`（瀑布/河流/反射）、`vegetation` 材质与 `WindSystem`、`SkinnedVsm` 从 `experiments/` 迁入 `src/render/features/`；打通 `DefaultWorldLoader` | `render/features/` · `engine/transition.rs` · `experiments/assembly.rs` | 保持 18/18 顶层模块 0 环 DAG；用 `DefaultWorldLoader` 加载独立测试场景即可启用河流反射、植被风动与角色 SDF |
-| **Phase 3 · 统一着色器 ABI v2（`lighting_abi.slang`）** | 落地固定 Binding 8..15 `FrameLightingBlock` 与中性哑缓冲，收拢 `pbr`/`toon`/`foliage`/`character` 重复变体，移除 `scene_consumes_shadow_mask` 退化分支 | `shaders/materials/lighting_abi.slang` · `shaders/materials/*.slang` · `shaders/manifest.toml` · `render/material/shading.rs` | 全部 SPIR-V 通过 `spirv-val` 与 RDG 反射校验；4 大场景全部统一走 Pre-shade `ShadowMaskSlot`；Citadel / Mistwood 画面与帧时无回退 |
-| **Phase 4 · `RenderProfile`、能力协商、多视图与热切 UI** | 落地 `engine.render_profile` 与 `config/profiles/*.json`（含旧 `lab.*` 自动迁移）、`CapabilityNegotiator`、异步拓扑热切、按 `ViewId` 覆盖、控制台 `render` 命令与 GPUI 特性面板 | `config/profiles/` · `render/composer.rs` · `engine.rs` · `console.rs` · `ui/inspector/` | 任选 4 大场景均可在运行中通过控制台一键切换 `open_world_vsm` / `flagship_rt_mega` / 开关单个特性且零崩溃零泄漏；双视图独立 Profile RTX 5070 实机测试通过 |
+| **Phase 1 · 补全 `PipelineModules` 12 槽单轨接线、多 `GeometryContributor` 与多阴影合并（✅ 已完成）** | ✅ 打通全部 12 槽单轨生产执行：升级多 `GeometryContributor` 列表（删除单槽 `ComposedGeometry`）、多 `ShadowMaskSlot` `min()` 合并（`shadow_mask_combine.comp`）、删除 `LightStack`/`Producer` 双轨与 `SceneRenderer::lights`、拆分独立 `engine.lighting.{accel,direct,denoiser,gi}` 并支持 6 层零重建热切与脱离 `lab.restir` 的独立 GI-1.2 | `render/geometry/interface.rs` · `render/pipeline/{modules,composition}.rs` · `render/pipeline.rs` · `render/accel/interface.rs` · `render/lighting.rs` · `render/lighting/{direct,denoise,diffuse_gi,ibl,restir,stages,shadows/interface}.rs` | ✅ 18/18 顶层零环 DAG；全量 CPU 与 RTX 5070 硬件 GPU 回归 100% 通过 |
+| **Phase 2 · 渲染技术核心化与 `RenderFeatureRegistry`（✅ 已完成）** | ✅ 新增 `RenderFeature` Trait 与 `RenderFeatureRegistry::builtin()`；将 `cartoon`、`effects`（瀑布/河流/反射）、`vegetation`（材质 + `WindSystem` + `AerialPerspectiveEffect`）与声明式 `engine.vsm.skinned` 迁入 `src/render/features/`；`DefaultWorldLoader` 与实验加载器共享同一核心特性注册表与自动 `SnapshotRegistry` | `render/features.rs` · `render/features/{cartoon,effects,vegetation}.rs` · `render/lighting/shadows/skinned.rs` · `engine/transition.rs` · `experiments/assembly.rs` | ✅ 18/18 顶层 0 环；`DefaultWorldLoader` 脱离 `experiments/` 直接装配全部 5 项核心渲染特性与双 VSM 合并通过 |
+| **Phase 3 · 统一着色器 ABI v2（`lighting_abi.slang`）（✅ 已完成）** | ✅ 落地固定 Binding `0..14` + 8 B Push `[materialBin, lightingFlags]` 与逐通道独立中性哑缓冲，将材质解析目标由 23 个收敛至 12 个，删除 `mixed_material.slang` / `indirect_diffuse.slang` 及 `scene_consumes_shadow_mask` 退化分支 | `shaders/materials/lighting_abi.slang` · `shaders/materials/*.slang` · `shaders/manifest.toml` · `render/material.rs` · `render/material/shading.rs` | ✅ 159 个 SPIR-V 全部通过 `spirv-val` 与 RDG 反射校验（0 孤立 `.slang`）；4 大场景全部统一走 Pre-shade `ShadowMaskSlot` |
+| **Phase 4 · `OverlayAlgorithm`、`RenderProfile`、能力协商、多视图与热切 UI（⏳ 待推进）** | 落地 `OverlayAlgorithm` 槽位、`engine.render_profile` 与 `config/profiles/*.json`（含旧 `lab.*` 自动迁移）、`CapabilityNegotiator`、异步拓扑热切、按 `ViewId` 覆盖、控制台 `render` 命令与 GPUI 特性面板 | `config/profiles/` · `render/composer.rs` · `engine.rs` · `console.rs` · `ui/inspector/` | 任选 4 大场景均可在运行中通过控制台一键切换 `open_world_vsm` / `flagship_rt_mega` / 开关单个特性且零崩溃零泄漏；双视图独立 Profile RTX 5070 实机测试通过 |

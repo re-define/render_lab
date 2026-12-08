@@ -1,221 +1,28 @@
-//! Silver Wolf material and silhouette experiments.
+//! Silver Wolf scene builder, demo camera, and console controls.
+//!
+//! The core character cel shading, face SDF, and silhouette outline runtime lives in
+//! [`crate::render::features::cartoon`].
 use crate::experiments::assembly::Registration as SceneModule;
+#[cfg(test)]
+use crate::render::features::cartoon::legacy_outline_depth;
+pub use crate::render::features::cartoon::{
+    Cartoon, Outline, PROGRAM, SETTING, Settings, default_style, disable_image_outline, face_sdf,
+    silhouette_edges,
+};
+use crate::{engine::Engine, import, render::Camera, scene::*};
+use anyhow::{Context, Result, bail};
+use glam::Vec3;
+use std::{path::Path, sync::Arc};
+
 pub(super) const MODULE: SceneModule = SceneModule {
     root_writers: &[],
     key: SETTING,
     restore: None,
     install: |world, a| {
-        if world.first_raw_component(super::restir::SETTING).is_some() {
-            a.materials.register_lighting(
-                PROGRAM,
-                crate::render::material_code!("character_gi.comp"),
-                crate::render::LightingInput::INDIRECT,
-            )?;
-        } else {
-            Cartoon::register(&mut a.materials)?;
-        }
         a.camera = Some(camera(world, "face")?);
-        let cartoon = Arc::new(Cartoon::default());
-        a.visibility.ordinary(
-            cartoon.clone(),
-            Box::new(move |g, t, s, surfaces| cartoon.draw(g, t, s, surfaces)),
-        )?;
-        a.visibility.layers.display.push(Cartoon::overlay);
         Ok(())
     },
 };
-mod renderer;
-use crate::{engine::Engine, import, render::Camera, scene::*};
-use anyhow::{Context, Result, bail, ensure};
-use glam::{Vec2, Vec3};
-pub use renderer::Cartoon;
-use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::Path, sync::Arc};
-
-pub const SETTING: &str = "lab.cartoon";
-pub(super) const SNAPSHOT: crate::render::SnapshotComponent = crate::render::SnapshotComponent {
-    extract: Some(|context| {
-        let head = context
-            .raw()
-            .get("head")
-            .and_then(serde_json::Value::as_u64);
-        Ok(head
-            .and_then(|id| context.transform(id))
-            .map(|m| Arc::new(m) as crate::render::SnapshotValue))
-    }),
-    ..crate::render::SnapshotComponent::setting(SETTING)
-};
-pub(super) const PROGRAM: &str = "Character cel pixels";
-const SDF_SIZE: u32 = 128;
-
-#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum Outline {
-    Off,
-    Image,
-    Hull,
-    Quad,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct Settings {
-    #[serde(flatten)]
-    style: Style,
-    head: Id,
-    face_material: Id,
-    sdf: Id,
-}
-#[derive(Clone, Serialize, Deserialize)]
-struct Style {
-    outline: Outline,
-    width: f32,
-    azimuth: f32,
-    threshold: f32,
-    face_shadow: bool,
-    #[serde(default = "legacy_outline_depth")]
-    outline_depth: OutlineDepth,
-}
-const STYLE_FILE: &str = include_str!("../../config/toon.json");
-#[derive(Clone, Copy, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct OutlineDepth {
-    image_relative_step: f32,
-    geometry_bias_ndc: f32,
-}
-// Old saved scenes predate these fields and used the original shader defaults.
-fn legacy_outline_depth() -> OutlineDepth {
-    OutlineDepth {
-        image_relative_step: 0.023,
-        geometry_bias_ndc: 0.000002,
-    }
-}
-impl Settings {
-    fn read(world: &World) -> Result<(Id, Self)> {
-        let (id, value) = world
-            .first_raw_component(SETTING)
-            .context("open the toon experiment first")?;
-        Ok((id, Self::decode(value)?))
-    }
-
-    fn decode(value: &serde_json::Value) -> Result<Self> {
-        let settings = Self::deserialize(value)?;
-        settings.validate()?;
-        Ok(settings)
-    }
-    fn validate(&self) -> Result<()> {
-        ensure!(
-            (0.25..=8.).contains(&self.style.width),
-            "outline width must be 0.25–8 pixels"
-        );
-        ensure!(
-            (-1.0..=1.).contains(&self.style.threshold),
-            "cel threshold must be between -1 and 1"
-        );
-        ensure!(self.style.azimuth.is_finite(), "light angle must be finite");
-        ensure!(
-            (0.0..=1.0).contains(&self.style.outline_depth.image_relative_step)
-                && (0.0..=1.0).contains(&self.style.outline_depth.geometry_bias_ndc),
-            "outline depth threshold and reverse-Z bias must be in 0..=1"
-        );
-        Ok(())
-    }
-}
-
-/// Generate signed Euclidean distances to seven cheek/nose shadow contours
-/// in the character's face UV island. Positive distance denotes the lit side.
-fn face_sdf() -> Texture {
-    let phases = [-0.16, 0.10, 0.29, 0.50, 0.71, 0.90, 1.16];
-    let profile = [
-        (0., 0.),
-        (0.29, -0.02),
-        (0.38, 0.02),
-        (0.445, 0.04),
-        (0.469, -0.07),
-        (0.49, 0.015),
-        (0.57, 0.045),
-        (0.67, 0.02),
-        (0.79, -0.04),
-        (1., 0.),
-    ];
-    let mut rgba = vec![0; (7 * SDF_SIZE * SDF_SIZE * 4) as usize];
-    for (tile, center) in phases.iter().enumerate() {
-        let shape = (std::f32::consts::PI * tile as f32 / 6.).sin();
-        let contour = profile.map(|(v, offset)| Vec2::new(center + shape * offset, v));
-        for y in 0..SDF_SIZE {
-            let v = (y as f32 + 0.5) / SDF_SIZE as f32;
-            let edge = contour.windows(2).find(|s| v <= s[1].y).unwrap();
-            let boundary = edge[0]
-                .lerp(edge[1], (v - edge[0].y) / (edge[1].y - edge[0].y))
-                .x;
-            for x in 0..SDF_SIZE {
-                let uv = Vec2::new((x as f32 + 0.5) / SDF_SIZE as f32, v);
-                let distance = contour
-                    .windows(2)
-                    .map(|s| {
-                        let line = s[1] - s[0];
-                        let t = ((uv - s[0]).dot(line) / line.length_squared()).clamp(0., 1.);
-                        uv.distance(s[0] + line * t)
-                    })
-                    .fold(f32::INFINITY, f32::min);
-                let value = ((0.5 + (uv.x - boundary).signum() * distance).clamp(0., 1.) * 255.)
-                    .round() as u8;
-                let at = 4 * ((y * 7 + tile as u32) * SDF_SIZE + x) as usize;
-                rgba[at..at + 4].copy_from_slice(&[value, value, value, 255]);
-            }
-        }
-    }
-    Texture {
-        width: 7 * SDF_SIZE,
-        height: SDF_SIZE,
-        rgba,
-    }
-}
-
-/// UV and normal seams can split one geometric edge into several index
-/// edges. Weld positions only when their skinning influences also agree.
-fn silhouette_edges(mesh: &Mesh) -> Vec<Edge> {
-    let mut shared = BTreeMap::new();
-    let canonical: Vec<_> = mesh
-        .positions
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            let joints = mesh.joints.get(i).copied().unwrap_or_default();
-            let weights = mesh.weights.get(i).copied().unwrap_or_default();
-            let mut influences = std::array::from_fn::<_, 4, _>(|j| {
-                if weights[j] == 0. {
-                    (0, 0)
-                } else {
-                    (joints[j], weights[j].to_bits())
-                }
-            });
-            influences.sort_unstable();
-            *shared
-                .entry((p.map(|v| if v == 0. { 0 } else { v.to_bits() }), influences))
-                .or_insert(i as u32)
-        })
-        .collect();
-    let mut edges = BTreeMap::<[u32; 2], Vec<u32>>::new();
-    for (face, tri) in mesh.indices.chunks_exact(3).enumerate() {
-        let v = [
-            canonical[tri[0] as usize],
-            canonical[tri[1] as usize],
-            canonical[tri[2] as usize],
-        ];
-        if v[0] == v[1] || v[1] == v[2] || v[2] == v[0] {
-            continue;
-        }
-        for j in 0..3 {
-            let mut ends = [v[j], v[(j + 1) % 3]];
-            ends.sort_unstable();
-            edges.entry(ends).or_default().push(face as u32);
-        }
-    }
-    edges
-        .into_iter()
-        .map(|(vertices, faces)| Edge { vertices, faces })
-        .collect()
-}
 
 pub fn scene() -> Result<World> {
     from_gltf(crate::assets::library::SILVER_WOLF.path())
@@ -252,7 +59,7 @@ fn from_gltf(path: &Path) -> Result<World> {
         ..Default::default()
     });
     let settings = Settings {
-        style: crate::config::module("toon.json", STYLE_FILE)?,
+        style: default_style()?,
         head,
         face_material,
         sdf,
@@ -294,16 +101,6 @@ pub fn camera(world: &World, view: &str) -> Result<Camera> {
         }
         _ => bail!("toon view face|full"),
     }
-}
-
-/// A composed environment can retain facial shading without outlining the entire visibility buffer.
-pub(super) fn disable_image_outline(world: &mut World) -> Result<()> {
-    let (id, mut settings) = Settings::read(world)?;
-    if settings.style.outline == Outline::Image {
-        settings.style.outline = Outline::Off;
-        world.set_setting(id, SETTING, serde_json::to_value(settings)?);
-    }
-    Ok(())
 }
 
 pub fn command(engine: &mut Engine, arg: &str) -> Result<String> {

@@ -13,7 +13,7 @@ use crate::{
     render::{
         FrameGraph, SceneLayers, Snapshot,
         accel::interface::AccelAlgorithm,
-        geometry::interface::GeometryAlgorithm,
+        geometry::interface::{GeometryAlgorithm, GeometryAlgorithmAdapter, GeometryContributor},
         lighting::{
             denoise::DenoiserAlgorithm, diffuse_gi::GlobalIlluminationAlgorithm,
             direct::DirectLightAlgorithm, ibl::EnvironmentAlgorithm, shadows::ShadowAlgorithm,
@@ -63,6 +63,16 @@ pub trait RenderAlgorithm: Send + Sync {
     /// Register all SPIR-V shader variants that may be dispatched by this algorithm
     /// so the pipeline library can pre-warm them before frame submission.
     fn prewarm_shaders(&self, _shaders: &mut Vec<Shader>) {}
+
+    /// Lazily prepare an optional runtime feature before toggling it visible (e.g. baking IBL tables).
+    fn prepare_feature(
+        &self,
+        _feature: &str,
+        _world: &crate::scene::World,
+        _tasks: &rayon::ThreadPool,
+    ) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Typed key for publishing and retrieving RDG resources on [`FrameBlackboard`].
@@ -223,7 +233,7 @@ impl ParticleAlgorithm for NullParticleAlgorithm {
 /// particle algorithm) without modifying the frame orchestration logic.
 #[derive(Clone)]
 pub struct PipelineModules {
-    pub geometry: Option<Arc<dyn GeometryAlgorithm>>,
+    pub geometry: Vec<Arc<dyn GeometryContributor>>,
     pub accel: Option<Arc<dyn AccelAlgorithm>>,
     pub material: Arc<dyn MaterialAlgorithm>,
     pub environment: Option<Arc<dyn EnvironmentAlgorithm>>,
@@ -240,7 +250,7 @@ pub struct PipelineModules {
 impl Default for PipelineModules {
     fn default() -> Self {
         Self {
-            geometry: None,
+            geometry: Vec::new(),
             accel: None,
             material: Arc::new(VisibilityBinMaterialShading),
             environment: None,
@@ -257,9 +267,27 @@ impl Default for PipelineModules {
 }
 
 impl PipelineModules {
+    /// Install an exclusive single-pass [`GeometryAlgorithm`], replacing any prior geometry contributors.
     pub fn with_geometry(mut self, geometry: Arc<dyn GeometryAlgorithm>) -> Self {
-        self.geometry = Some(geometry);
+        self.geometry = vec![Arc::new(GeometryAlgorithmAdapter(geometry))];
         self
+    }
+
+    /// Append a composable [`GeometryContributor`] in deterministic priority order.
+    pub fn add_geometry(&mut self, contributor: Arc<dyn GeometryContributor>) {
+        self.geometry.push(contributor);
+        self.geometry.sort_by_key(|c| c.priority());
+    }
+
+    /// Builder variant of [`Self::add_geometry`].
+    pub fn with_geometry_contributor(mut self, contributor: Arc<dyn GeometryContributor>) -> Self {
+        self.add_geometry(contributor);
+        self
+    }
+
+    /// True when any installed geometry contributor drives Cluster LOD / voxel bricks.
+    pub fn has_cluster_geometry(&self) -> bool {
+        self.geometry.iter().any(|c| c.handles_clusters())
     }
 
     pub fn with_accel(mut self, accel: Arc<dyn AccelAlgorithm>) -> Self {
@@ -354,7 +382,7 @@ impl PipelineModules {
 
     /// Fill unset optional algorithm slots from `defaults` without overriding caller choices.
     pub(in crate::render) fn merge_defaults_from(&mut self, defaults: &Self) {
-        if self.geometry.is_none() {
+        if self.geometry.is_empty() && !defaults.geometry.is_empty() {
             self.geometry = defaults.geometry.clone();
         }
         if self.accel.is_none() {
@@ -374,8 +402,47 @@ impl PipelineModules {
         }
     }
 
+    pub fn prepare_feature(
+        &self,
+        feature: &str,
+        world: &crate::scene::World,
+        tasks: &rayon::ThreadPool,
+    ) -> Result<()> {
+        for geometry in &self.geometry {
+            geometry.prepare_feature(feature, world, tasks)?;
+        }
+        if let Some(accel) = &self.accel {
+            accel.prepare_feature(feature, world, tasks)?;
+        }
+        self.material.prepare_feature(feature, world, tasks)?;
+        if let Some(env) = &self.environment {
+            env.prepare_feature(feature, world, tasks)?;
+        }
+        if let Some(direct) = &self.direct_lighting {
+            direct.prepare_feature(feature, world, tasks)?;
+        }
+        if let Some(gi) = &self.global_illumination {
+            gi.prepare_feature(feature, world, tasks)?;
+        }
+        if let Some(denoiser) = &self.denoiser {
+            denoiser.prepare_feature(feature, world, tasks)?;
+        }
+        if let Some(post) = &self.post_override {
+            post.prepare_feature(feature, world, tasks)?;
+        }
+        self.tone_map.prepare_feature(feature, world, tasks)?;
+        self.particles.prepare_feature(feature, world, tasks)?;
+        for shadow in &self.shadows {
+            shadow.prepare_feature(feature, world, tasks)?;
+        }
+        for effect in &self.effects {
+            effect.prepare_feature(feature, world, tasks)?;
+        }
+        Ok(())
+    }
+
     pub fn prewarm_shaders(&self, shaders: &mut Vec<Shader>) {
-        if let Some(geometry) = &self.geometry {
+        for geometry in &self.geometry {
             geometry.prewarm_shaders(shaders);
         }
         if let Some(accel) = &self.accel {
@@ -410,9 +477,7 @@ impl PipelineModules {
     /// Return metadata for all configured algorithms in this pipeline bundle.
     pub fn catalog(&self) -> Vec<AlgorithmMeta> {
         let mut items = Vec::new();
-        if let Some(geometry) = &self.geometry {
-            items.push(geometry.meta());
-        }
+        items.extend(self.geometry.iter().map(|g| g.meta()));
         if let Some(accel) = &self.accel {
             items.push(accel.meta());
         }
@@ -684,8 +749,7 @@ mod tests {
         // 1. Standalone Forward + PipelineModules without any LightStack or lab.restir component:
         //    proves geometry, accel, environment, direct_lighting, denoiser, and GI all run live.
         let mut world = World::demo();
-        let mut materials = MaterialPrograms::default();
-        LightStack::register_builtin(&mut materials);
+        let materials = MaterialPrograms::default();
         let snap = SceneExtractor::default().snapshot(
             &world,
             Camera::fit(&world)?,
@@ -756,12 +820,12 @@ mod tests {
             ..Default::default()
         });
         let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
-        let mut stack_mats = MaterialPrograms::default();
+        let stack_mats = MaterialPrograms::default();
         let (stack, _) = LightStack::open_modules(
             &world,
-            &mut stack_mats,
+            &stack_mats,
             &pool,
-            crate::render::lighting::BUILTIN_LIGHT_REGISTRY,
+            Default::default(),
             |_| 0,
             |_, _, _, _| Ok(()),
         )?
@@ -800,6 +864,180 @@ mod tests {
         assert_eq!(direct_hits.load(Ordering::Relaxed), 2);
         assert_eq!(denoise_hits.load(Ordering::Relaxed), 2);
         assert_eq!(gi_hits.load(Ordering::Relaxed), 2);
+
+        // 4. Independent `engine.lighting.gi` + `engine.lighting.accel` without `lab.restir`:
+        let mut gi_world = World::demo();
+        gi_world.spawn(Entity {
+            name: "Independent GI".into(),
+            components: [
+                (
+                    diffuse_gi::SETTING.into(),
+                    serde_json::to_value(diffuse_gi::DiffuseGiSettings {
+                        mode: DiffuseGi::Uncached,
+                        gi_revision: 0,
+                    })?,
+                ),
+                (
+                    crate::render::accel::interface::SETTING.into(),
+                    serde_json::to_value(crate::render::accel::interface::AccelSettings {
+                        rays: restir::RayBackend::Software,
+                        mega_shadows: false,
+                        prefer_mega_shadows: false,
+                    })?,
+                ),
+            ]
+            .into(),
+            ..Default::default()
+        });
+        let gi_mats = MaterialPrograms::default();
+        let (indep_stack, _) = LightStack::open_modules(
+            &gi_world,
+            &gi_mats,
+            &pool,
+            Default::default(),
+            |_| 0,
+            |_, _, _, _| Ok(()),
+        )?
+        .expect("independent GI world opens without lab.restir");
+        assert!(indep_stack.modules().accel.is_some());
+        assert!(indep_stack.modules().global_illumination.is_some());
+        assert!(indep_stack.modules().direct_lighting.is_none());
+        assert!(indep_stack.modules().denoiser.is_none());
+        let indep_snap = SceneExtractor::default().snapshot(
+            &gi_world,
+            Camera::fit(&gi_world)?,
+            [32, 32],
+            Arc::new(gi_mats),
+        )?;
+        let indep_plan = indep_stack.build(&indep_snap)?.compile()?;
+        assert!(
+            indep_plan
+                .graph()
+                .passes
+                .iter()
+                .any(|p| p.name.contains("Uncached GI")),
+            "independent engine.lighting.gi must execute without lab.restir"
+        );
+
+        // 5. Multiple pre-shade ShadowAlgorithms compose into one ShadowMaskSlot via min-combine:
+        struct StubMaskShadow(&'static str);
+        impl RenderAlgorithm for StubMaskShadow {
+            fn meta(&self) -> AlgorithmMeta {
+                AlgorithmMeta {
+                    id: self.0,
+                    label: self.0,
+                    module: RenderModuleKind::Shadow,
+                }
+            }
+        }
+        impl crate::render::lighting::shadows::ShadowAlgorithm for StubMaskShadow {
+            fn build_shadow_mask(
+                &self,
+                g: &mut FrameGraph,
+                s: &Snapshot,
+                _inputs: ResolveInputs,
+                _depth: Resource,
+            ) -> Result<Option<Resource>> {
+                let count = (s.extent[0] * s.extent[1]) as usize;
+                Ok(Some(g.input(self.0, vec![0u8; count * 4])))
+            }
+            fn apply(&self, _g: &mut FrameGraph, _s: &Snapshot, _l: SceneLayers) -> Result<()> {
+                anyhow::bail!("pre-shade shadow mask must not fall back to post-shade apply")
+            }
+        }
+        let mut multi_shadow = PipelineModules::default();
+        multi_shadow.add_shadow(Arc::new(StubMaskShadow("shadow.stub_a")));
+        multi_shadow.add_shadow(Arc::new(StubMaskShadow("shadow.stub_b")));
+        let multi_plan = Forward::default()
+            .with_modules(multi_shadow)
+            .build(&snap)?
+            .compile()?;
+        assert!(
+            multi_plan
+                .graph()
+                .passes
+                .iter()
+                .any(|p| p.name == "Combine directional shadow masks"),
+            "multiple pre-shade shadow masks must be combined into ShadowMaskSlot"
+        );
+
+        // 6. Multiple GeometryContributors execute in deterministic priority order and reject conflicts:
+        struct OrderedContributor {
+            id: &'static str,
+            priority: i32,
+            claim_all: bool,
+            log: Arc<std::sync::Mutex<Vec<&'static str>>>,
+        }
+        impl RenderAlgorithm for OrderedContributor {
+            fn meta(&self) -> AlgorithmMeta {
+                AlgorithmMeta {
+                    id: self.id,
+                    label: self.id,
+                    module: RenderModuleKind::Geometry,
+                }
+            }
+        }
+        impl GeometryContributor for OrderedContributor {
+            fn priority(&self) -> i32 {
+                self.priority
+            }
+            fn claims_instance(
+                &self,
+                _s: &Snapshot,
+                _inst: &crate::render::RenderInstance,
+            ) -> bool {
+                self.claim_all
+            }
+            fn submit_contributor(
+                &self,
+                _g: &mut FrameGraph,
+                _ctx: &mut crate::render::DrawContext,
+                _s: &Snapshot,
+                _instances: &[&Arc<crate::render::RenderInstance>],
+            ) -> Result<()> {
+                self.log.lock().unwrap().push(self.id);
+                Ok(())
+            }
+        }
+        let order_log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let multi_geom = PipelineModules::default()
+            .with_geometry_contributor(Arc::new(OrderedContributor {
+                id: "geom.late",
+                priority: 40,
+                claim_all: false,
+                log: order_log.clone(),
+            }))
+            .with_geometry_contributor(Arc::new(OrderedContributor {
+                id: "geom.early",
+                priority: 15,
+                claim_all: false,
+                log: order_log.clone(),
+            }));
+        Forward::default()
+            .with_modules(multi_geom)
+            .build(&snap)?
+            .compile()?;
+        assert_eq!(*order_log.lock().unwrap(), vec!["geom.early", "geom.late"]);
+
+        let conflict_geom = PipelineModules::default()
+            .with_geometry_contributor(Arc::new(OrderedContributor {
+                id: "geom.claim_a",
+                priority: 20,
+                claim_all: true,
+                log: order_log.clone(),
+            }))
+            .with_geometry_contributor(Arc::new(OrderedContributor {
+                id: "geom.claim_b",
+                priority: 25,
+                claim_all: true,
+                log: order_log,
+            }));
+        let conflict_err = Forward::default()
+            .with_modules(conflict_geom)
+            .build(&snap)
+            .err()
+            .expect("conflicting geometry claims must fail");
+        assert!(conflict_err.to_string().contains("claim instance"));
         Ok(())
     }
 }

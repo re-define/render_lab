@@ -51,10 +51,15 @@ pub(super) const MODULE: Registration = Registration {
     restore: None,
     install: |world, a| {
         let view = View::for_world(world)?;
-        let mut shadows = view.shadow()?;
-        shadows.max_updates = crate::streaming::settings::Settings::load()?.vsm_updates;
-        a.visibility
-            .install_skinned_vsm(shadows, view.receiver_height_m)?;
+        if world
+            .first_raw_component(crate::render::lighting::shadows::SKINNED_VSM)
+            .is_none()
+        {
+            let mut shadows = view.shadow()?;
+            shadows.max_updates = crate::streaming::settings::Settings::load()?.vsm_updates;
+            a.visibility
+                .install_skinned_vsm(shadows, view.receiver_height_m)?;
+        }
         a.camera = Some(camera(0.0));
         a.custom_camera = true;
         a.camera_route = Some(CameraRoute {
@@ -95,6 +100,7 @@ fn build(npcs: usize, cfg: Settings) -> Result<World> {
         ..Default::default()
     });
 
+    let view = cfg.view();
     w.spawn(Entity {
         name: "Citadel composition & atmosphere".into(),
         components: [
@@ -109,6 +115,10 @@ fn build(npcs: usize, cfg: Settings) -> Result<World> {
             (clusters::SETTING.into(), cfg.cluster_pixel_error.into()),
             (post::POST_MODE.into(), "taa".into()),
             (ibl::SETTING.into(), serde_json::to_value(cfg.ibl)?),
+            (
+                crate::render::lighting::shadows::SKINNED_VSM.into(),
+                serde_json::to_value(view.skinned_vsm())?,
+            ),
             (
                 effects::SETTING.into(),
                 serde_json::json!({

@@ -9,18 +9,40 @@
 
 #define PBR_TEXELS texels
 #include "common/pbr_diffuse.slang"
-
-#ifdef MATERIAL_INDIRECT
-#define RESOLVE_BINDING_BYTES 40
-#endif
-#ifndef RESOLVE_BINDING_BYTES
-#define RESOLVE_BINDING_BYTES 32
-#endif
+#include "materials/lighting_abi.slang"
 
 struct ResolveParams {
-    [[vk::offset(RESOLVE_BINDING_BYTES)]] uint materialBin;
+    [[vk::offset(60)]] uint materialBin;
+    uint lightingFlags;
 };
 [[vk::push_constant]] ResolveParams p;
+
+inline bool hasSceneLights() {
+    return (p.lightingFlags & LIGHTING_FLAG_SCENE_LIGHTS) != 0u;
+}
+inline bool hasShadowMask() {
+    return (p.lightingFlags & LIGHTING_FLAG_SHADOW_MASK) != 0u;
+}
+inline bool hasDeferredStack() {
+    return (p.lightingFlags & LIGHTING_FLAG_DEFERRED_STACK) != 0u;
+}
+inline bool hasDirectSignal() {
+    return (p.lightingFlags & LIGHTING_FLAG_HAS_DIRECT) != 0u;
+}
+inline bool hasIndirectSignal() {
+    return (p.lightingFlags & LIGHTING_FLAG_HAS_INDIRECT) != 0u;
+}
+inline bool hasEnvSignal() {
+    return (p.lightingFlags & LIGHTING_FLAG_HAS_ENV) != 0u;
+}
+inline float sampleSunShadowMask(uint pixel) {
+    return hasShadowMask() ? shadowMask[pixel] : 1.0;
+}
+inline float3 diffuseIrradiance(uint pixel) {
+    return (hasIndirectSignal() && restirCfg.controls.w > 0.0)
+        ? indirectLight[pixel].rgb
+        : float3(0.0);
+}
 
 static const float3 resolvePalette[10] = {
     float3(57.0, 212.0, 155.0),
@@ -38,10 +60,6 @@ static const float3 resolvePalette[10] = {
 inline void storeColor(uint pixel, float3 linear) {
     pixels[pixel] = float4(max(linear, float3(0.0)), 1.0);
 }
-
-#ifdef MATERIAL_INDIRECT
-#include "materials/indirect_diffuse.slang"
-#endif
 
 #include "materials/virtual_material.slang"
 #include "materials/physical_surface.slang"
@@ -123,33 +141,12 @@ void main(uint3 groupID : SV_GroupID, uint3 localID : SV_GroupThreadID) {
     float3 emission = surfaceResponse(item, vis.y, pos, uv, b, N, physicalUv, secondaryUv);
     obj.params.xy = pbrFactors(obj.params.xy, obj.mr.xyz, physicalUv);
     float3 albedo = obj.color.rgb * (pbrPalette(obj.mr.xyz) ? pbrPaletteColor(obj.mr.xyz, surfaceUv) : linearBase);
-#ifdef POSITION_FOOTPRINT_MATERIAL
-    // Differentiate homogeneous barycentrics at the pixel centre. A neighbour
-    // across the triangle edge or the horizon need not lie on this receiver.
-    float3 cx = float3(clip[0].x, clip[1].x, clip[2].x);
-    float3 cy = float3(clip[0].y, clip[1].y, clip[2].y);
-    float3 cw = float3(clip[0].w, clip[1].w, clip[2].w);
-    float3 x = cx - ndc.x * cw;
-    float3 y = cy - ndc.y * cw;
-    float det = dot(cross(x, y), float3(1.0));
-    float3 dbx = cross(-cw * stepNdc.x, y);
-    float3 dby = cross(x, -cw * stepNdc.y);
-    float3 dx = interp3(pos, (dbx - b * dot(dbx, float3(1.0))) / det);
-    float3 dy = interp3(pos, (dby - b * dot(dby, float3(1.0))) / det);
-    float3 light = shadeFootprint(pixel, worldPos, N, V, surfaceUv, obj, dx, dy);
-#elif defined(PIXEL_POSITION_MATERIAL)
+#ifdef PIXEL_POSITION_MATERIAL
     float3 light = shadePosition(pixel, albedo, worldPos, N, V, surfaceUv, obj);
-#elif defined(POSITION_MATERIAL)
-    float3 light = shadePosition(albedo, worldPos, N, V, surfaceUv, obj);
 #elif defined(SURFACE_MATERIAL)
-    float3 light = shadeSurface(albedo, N, surfaceUv, obj);
-#elif defined(LIGHTING_MATERIAL)
-    float3 light = shadeLighting(pixel, albedo, worldPos, N, V, obj);
+    float3 light = shadeSurface(pixel, albedo, N, V, surfaceUv, obj);
 #else
-    float3 light = shadeMaterial(albedo, N, V, L, obj.params.xy);
-#endif
-#ifdef MATERIAL_INDIRECT
-    light += pbrDiffuse(albedo, obj.params.xy, dot(N, V)) * diffuseIrradiance(pixel);
+    float3 light = shadeLighting(pixel, albedo, worldPos, N, V, obj);
 #endif
     if ((obj.tex.w & 1u) != 0u) {
         float3 w = float3(clip[0].w, clip[1].w, clip[2].w);

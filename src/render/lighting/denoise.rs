@@ -9,13 +9,29 @@ use crate::{
 use Access::{ComputeRead as R, ComputeReadWrite as RW, ComputeWrite as W};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 #[repr(u32)]
 pub enum Denoise {
     Off,
     Spatial,
+    #[default]
     Svgf,
+}
+
+/// Independent scene component key configuring direct-light denoising without `lab.restir`.
+pub const SETTING: &str = "engine.lighting.denoiser";
+
+/// Independent scene-authored denoiser settings for `engine.lighting.denoiser`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DenoiserSettings {
+    #[serde(default)]
+    pub mode: Denoise,
+}
+
+pub fn decode_settings(raw: &serde_json::Value) -> Result<DenoiserSettings> {
+    Ok(DenoiserSettings::deserialize(raw)?)
 }
 
 macro_rules! spirv {

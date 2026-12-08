@@ -18,15 +18,6 @@ impl LightingInput {
         &[Self::Direct, Self::DirectControls, Self::IndirectDiffuse];
     pub const INDIRECT: &'static [Self] = &[Self::DirectControls, Self::IndirectDiffuse];
     pub const IBL: &'static [Self] = &[Self::Environment, Self::EnvironmentControls];
-    const MIXED: &'static [Self] = &[
-        Self::Environment,
-        Self::EnvironmentControls,
-        Self::Direct,
-        Self::DirectControls,
-        Self::IndirectDiffuse,
-        Self::SceneLights,
-        Self::ShadowMask,
-    ];
 }
 
 /// Each entry is a compute kernel with the per-pixel resolve ABI in shaders/materials/resolve.slang.
@@ -53,13 +44,6 @@ pub(super) struct MaterialKernel {
     lighting: &'static [LightingInput],
     pub label: &'static str,
     pub shader: MaterialCode,
-    pub scene_lit: Option<MaterialCode>,
-}
-impl MaterialKernel {
-    pub(in crate::render) fn consumes_shadow_mask(&self, scene_lit_active: bool) -> bool {
-        self.lighting.contains(&LightingInput::ShadowMask)
-            || (scene_lit_active && self.scene_lit.is_some())
-    }
 }
 impl Default for MaterialPrograms {
     fn default() -> Self {
@@ -70,14 +54,12 @@ impl Default for MaterialPrograms {
                     lighting: &[],
                     label: "PBR pixels",
                     shader: material_code!("pbr.comp"),
-                    scene_lit: Some(material_code!("pbr_scene.comp")),
                 },
                 MaterialKernel {
                     key: Shading::Toon,
                     lighting: &[],
                     label: "Toon pixels",
                     shader: material_code!("toon.comp"),
-                    scene_lit: Some(material_code!("toon_scene.comp")),
                 },
             ],
         }
@@ -86,31 +68,27 @@ impl Default for MaterialPrograms {
 impl MaterialPrograms {
     pub(crate) fn prewarm_shaders(&self, shaders: &mut Vec<Shader>) {
         for kernel in &self.kernels {
-            for code in std::iter::once(kernel.shader).chain(kernel.scene_lit) {
-                shaders.push(Shader::Compute(code));
-            }
+            shaders.push(Shader::Compute(kernel.shader));
         }
     }
-    pub(crate) fn replace_builtin(&mut self, pbr: MaterialCode, toon: MaterialCode) {
-        for (kernel, code) in self.kernels.iter_mut().zip([pbr, toon]) {
-            kernel.shader = code;
-            kernel.scene_lit = None;
-            kernel.lighting = LightingInput::MIXED;
-        }
+    pub fn has_program(&self, name: &str) -> bool {
+        self.kernels.iter().any(|k| k.label == name)
     }
     /// Returns the stable identifier to store in Material::shading. The GPU bin number
     /// belongs to this registry and is never serialized into the scene.
     pub fn register(&mut self, name: &'static str, spirv: MaterialCode) -> Result<Shading> {
-        self.register_kernel(name, spirv, None, &[])
+        self.register_kernel(name, spirv, &[])
     }
 
-    pub(crate) fn register_scene_lit(
+    pub fn register_if_absent(
         &mut self,
         name: &'static str,
-        shader: MaterialCode,
-        scene_lit: MaterialCode,
+        spirv: MaterialCode,
     ) -> Result<Shading> {
-        self.register_kernel(name, shader, Some(scene_lit), &[])
+        if let Some(existing) = self.kernels.iter().find(|k| k.label == name) {
+            return Ok(existing.key.clone());
+        }
+        self.register(name, spirv)
     }
 
     pub fn register_lighting(
@@ -126,45 +104,34 @@ impl MaterialPrograms {
                 .all(|(i, input)| !inputs[..i].contains(input)),
             "duplicate lighting input for {name}"
         );
-        self.register_kernel(name, shader, None, inputs)
+        self.register_kernel(name, shader, inputs)
     }
 
-    pub(crate) fn lighting(&self) -> impl Iterator<Item = (u32, &str, &[LightingInput], bool)> {
+    pub(crate) fn lighting(&self) -> impl Iterator<Item = (u32, &str, &[LightingInput])> {
         self.kernels
             .iter()
             .enumerate()
             .filter(|(_, kernel)| !kernel.lighting.is_empty())
-            .map(|(bin, kernel)| {
-                (
-                    bin as u32,
-                    kernel.label,
-                    kernel.lighting,
-                    matches!(kernel.key, Shading::Pbr | Shading::Toon),
-                )
-            })
+            .map(|(bin, kernel)| (bin as u32, kernel.label, kernel.lighting))
     }
 
     fn register_kernel(
         &mut self,
         name: &'static str,
         shader: MaterialCode,
-        scene_lit: Option<MaterialCode>,
         lighting: &'static [LightingInput],
     ) -> Result<Shading> {
         ensure!(
             !name.trim().is_empty() && !self.kernels.iter().any(|k| k.label == name),
             "duplicate or empty shading program name"
         );
-        for spirv in std::iter::once(shader).chain(scene_lit) {
-            validate_material_spirv(spirv)?;
-        }
+        validate_material_spirv(shader)?;
         let id = Shading::Custom(name.into());
         self.kernels.push(MaterialKernel {
             key: id.clone(),
             lighting,
             label: name,
             shader,
-            scene_lit,
         });
         Ok(id)
     }

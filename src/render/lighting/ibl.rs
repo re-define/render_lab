@@ -1,19 +1,21 @@
 use crate::rdg::PassPhase;
 use crate::render::FrameGraph;
-use crate::render::lighting::{AddLight, Contribution, Producer, Registration, Signal};
+use crate::render::lighting::{
+    AddLight, COMPOSITION_SETTING, Contribution, Signal, enabled_in_world, layer_enabled,
+};
 use crate::render::pipeline::modules::{AlgorithmMeta, RenderAlgorithm, RenderModuleKind};
 mod bake;
 
 use crate::{
     rdg::{Access, Dispatch, Op, Resource, Shader},
-    render::{Camera, PosedSurface, Snapshot},
+    render::{Camera, Snapshot},
     scene::World,
 };
 use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub const SETTING: &str = "lab.ibl";
 pub const CAMERA: Camera = Camera {
@@ -67,11 +69,6 @@ pub fn decode(raw: &serde_json::Value) -> Result<Settings> {
         "invalid IBL exposure or rotation"
     );
     Ok(settings)
-}
-
-pub(crate) fn open_producer(world: &World, tasks: &rayon::ThreadPool) -> Result<Box<dyn Producer>> {
-    read(world)?;
-    Ok(Box::new(BakedIblEnvironment::new(tasks)?))
 }
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -231,24 +228,65 @@ impl EnvironmentAlgorithm for DisabledEnvironment {
     }
 }
 
-pub(crate) const REGISTRATION: Registration = Registration {
-    validate_device: None,
-    key: SETTING,
-    feature: "ibl",
-    open: open_producer,
-    camera: || Ok(CAMERA),
-};
-impl Producer for BakedIblEnvironment {
-    fn as_environment(&self) -> Option<&dyn EnvironmentAlgorithm> {
-        Some(self)
+/// Lazy scene-backed [`EnvironmentAlgorithm`] installed directly into `PipelineModules::environment`.
+/// Honors live `lab.composition["ibl"]` hot-toggling and lazy [`RenderAlgorithm::prepare_feature`].
+pub struct SceneLayerEnvironment {
+    feature: &'static str,
+    baked: OnceLock<BakedIblEnvironment>,
+}
+
+impl SceneLayerEnvironment {
+    pub fn open(world: &World, tasks: &rayon::ThreadPool, feature: &'static str) -> Result<Self> {
+        read(world)?;
+        let baked = OnceLock::new();
+        if enabled_in_world(world, feature) {
+            let _ = baked.set(BakedIblEnvironment::new(tasks)?);
+        }
+        Ok(Self { feature, baked })
+    }
+}
+
+impl RenderAlgorithm for SceneLayerEnvironment {
+    fn meta(&self) -> AlgorithmMeta {
+        AlgorithmMeta {
+            id: "environment.scene_ibl",
+            label: "Scene Split-Sum HDR IBL",
+            module: RenderModuleKind::Environment,
+        }
     }
 
     fn prewarm_shaders(&self, shaders: &mut Vec<Shader>) {
-        <Self as RenderAlgorithm>::prewarm_shaders(self, shaders);
+        shaders.push(Shader::Compute(crate::render::spirv!("ibl_sky.comp")));
     }
 
-    fn prepare<'a>(&'a self, s: &'a Snapshot, _: &[PosedSurface<'_>]) -> Result<Vec<AddLight<'a>>> {
-        Ok(vec![self.stage(s)?])
+    fn prepare_feature(
+        &self,
+        feature: &str,
+        world: &World,
+        tasks: &rayon::ThreadPool,
+    ) -> Result<()> {
+        if feature == self.feature && self.baked.get().is_none() {
+            read(world)?;
+            let _ = self.baked.set(BakedIblEnvironment::new(tasks)?);
+        }
+        Ok(())
+    }
+}
+
+impl EnvironmentAlgorithm for SceneLayerEnvironment {
+    fn stage<'a>(&'a self, s: &'a Snapshot) -> Result<AddLight<'a>> {
+        self.stage_for(s)?
+            .ok_or_else(|| anyhow::anyhow!("environment feature '{}' is inactive", self.feature))
+    }
+
+    fn stage_for<'a>(&'a self, s: &'a Snapshot) -> Result<Option<AddLight<'a>>> {
+        if !layer_enabled(s.scene.setting(COMPOSITION_SETTING), self.feature) {
+            return Ok(None);
+        }
+        let Some(env) = self.baked.get() else {
+            return Ok(None);
+        };
+        env.stage_for(s)
     }
 }
 
@@ -297,8 +335,7 @@ mod tests {
             ..Default::default()
         });
         world.validate()?;
-        let mut materials = MaterialPrograms::default();
-        crate::render::lighting::LightStack::register_builtin(&mut materials);
+        let materials = MaterialPrograms::default();
         let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build()?;
         let ibl = Arc::new(BakedIblEnvironment(Ibl(pool.install(bake::tables)?)));
         let renderer = crate::render::Forward::default().with_modules(

@@ -450,43 +450,14 @@ source = "materials/pbr.slang"
 stage = "compute"
 
 [[shader]]
-out = "pbr_scene.comp"
-source = "materials/pbr.slang"
-stage = "compute"
-defines = ["-DSCENE_LIGHTING"]
-
-[[shader]]
 out = "toon.comp"
 source = "materials/toon.slang"
 stage = "compute"
 
 [[shader]]
-out = "toon_scene.comp"
-source = "materials/toon.slang"
-stage = "compute"
-defines = ["-DSCENE_LIGHTING"]
-
-[[shader]]
-out = "mixed_material.comp"
-source = "materials/mixed_material.slang"
-stage = "compute"
-
-[[shader]]
-out = "mixed_toon.comp"
-source = "materials/mixed_material.slang"
-stage = "compute"
-defines = ["-DCEL"]
-
-[[shader]]
 out = "character.comp"
 source = "materials/character.slang"
 stage = "compute"
-
-[[shader]]
-out = "character_gi.comp"
-source = "materials/character.slang"
-stage = "compute"
-defines = ["-DMATERIAL_INDIRECT"]
 
 [[shader]]
 out = "water_material.comp"
@@ -511,22 +482,10 @@ source = "materials/vegetation_material.slang"
 stage = "compute"
 
 [[shader]]
-out = "vegetation_scene.comp"
-source = "materials/vegetation_material.slang"
-stage = "compute"
-defines = ["-DSCENE_LIGHTING"]
-
-[[shader]]
 out = "vegetation_bark.comp"
 source = "materials/vegetation_material.slang"
 stage = "compute"
 defines = ["-DBARK"]
-
-[[shader]]
-out = "vegetation_bark_scene.comp"
-source = "materials/vegetation_material.slang"
-stage = "compute"
-defines = ["-DBARK", "-DSCENE_LIGHTING"]
 
 [[shader]]
 out = "vegetation_ground.comp"
@@ -535,46 +494,22 @@ stage = "compute"
 defines = ["-DGROUND"]
 
 [[shader]]
-out = "vegetation_ground_scene.comp"
-source = "materials/vegetation_material.slang"
-stage = "compute"
-defines = ["-DGROUND", "-DSCENE_LIGHTING"]
-
-[[shader]]
 out = "river_ground.comp"
 source = "materials/vegetation_material.slang"
 stage = "compute"
 defines = ["-DRIVER_GROUND", "-DGROUND"]
 
 [[shader]]
-out = "river_ground_scene.comp"
-source = "materials/vegetation_material.slang"
-stage = "compute"
-defines = ["-DRIVER_GROUND", "-DGROUND", "-DSCENE_LIGHTING"]
-
-[[shader]]
 out = "gi_woodland_soil.comp"
 source = "materials/vegetation_material.slang"
 stage = "compute"
-defines = ["-DGI_STUDY", "-DGROUND", "-DKARST_SOIL"]
+defines = ["-DGROUND", "-DKARST_SOIL"]
 
 [[shader]]
 out = "gi_limestone.comp"
 source = "materials/vegetation_material.slang"
 stage = "compute"
-defines = ["-DGI_STUDY", "-DGROUND", "-DLIMESTONE"]
-
-[[shader]]
-out = "gi_foliage.comp"
-source = "materials/vegetation_material.slang"
-stage = "compute"
-defines = ["-DGI_STUDY"]
-
-[[shader]]
-out = "gi_bark.comp"
-source = "materials/vegetation_material.slang"
-stage = "compute"
-defines = ["-DGI_STUDY", "-DBARK"]
+defines = ["-DGROUND", "-DLIMESTONE"]
 
 [[shader]]
 out = "blend_bins.comp"
@@ -669,6 +604,11 @@ out = "regional_vsm_mask.comp"
 source = "lighting/shadows/regional_vsm_resolve.slang"
 stage = "compute"
 defines = ["-DMASK_OUTPUT"]
+
+[[shader]]
+out = "shadow_mask_combine.comp"
+source = "lighting/shadows/shadow_mask_combine.slang"
+stage = "compute"
 
 [[shader]]
 out = "shadow_cut_cost.comp"

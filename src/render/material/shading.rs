@@ -10,6 +10,15 @@ use Access::{
     ComputeWrite as W,
 };
 use anyhow::Result;
+
+const NEUTRAL_CONTROLS_BYTES: usize = 144;
+const LIGHTING_FLAG_SCENE_LIGHTS: u32 = 1 << 0;
+const LIGHTING_FLAG_SHADOW_MASK: u32 = 1 << 1;
+const LIGHTING_FLAG_DEFERRED_STACK: u32 = 1 << 2;
+const LIGHTING_FLAG_HAS_DIRECT: u32 = 1 << 3;
+const LIGHTING_FLAG_HAS_INDIRECT: u32 = 1 << 4;
+const LIGHTING_FLAG_HAS_ENV: u32 = 1 << 5;
+
 pub(in crate::render) fn shade(
     g: &mut FrameGraph,
     s: &Snapshot,
@@ -67,10 +76,63 @@ pub(in crate::render) fn shade(
         "Scatter visible pixels",
         classify(spirv!("scatter.comp"), list),
     );
-    let scene_lights = (s.scene.lights.present && models.iter().any(|k| k.scene_lit.is_some()))
-        .then(|| s.scene.lights.bind(g));
-    let mut neutral_shadow_mask = None;
-    let pre_shade_mask = g.blackboard.get::<ShadowMaskSlot>().copied();
+
+    // Unified Material Lighting ABI v2: bind canonical slots 8..14 once per frame
+    // using neutral dummy buffers for inactive lighting channels, and pass a uniform
+    // frame-level `lightingFlags` bitmask alongside `materialBin`.
+    let shadow_mask_opt = lighting
+        .shadow_mask
+        .or_else(|| g.blackboard.get::<ShadowMaskSlot>().copied());
+    let mut lighting_flags = 0u32;
+    if s.scene.lights.present {
+        lighting_flags |= LIGHTING_FLAG_SCENE_LIGHTS;
+    }
+    if shadow_mask_opt.is_some() {
+        lighting_flags |= LIGHTING_FLAG_SHADOW_MASK;
+    }
+    if lighting.deferred_stack {
+        lighting_flags |= LIGHTING_FLAG_DEFERRED_STACK;
+    }
+    if lighting.direct.is_some() {
+        lighting_flags |= LIGHTING_FLAG_HAS_DIRECT;
+    }
+    if lighting.indirect.is_some() {
+        lighting_flags |= LIGHTING_FLAG_HAS_INDIRECT;
+    }
+    if lighting.environment.is_some() {
+        lighting_flags |= LIGHTING_FLAG_HAS_ENV;
+    }
+
+    let (env_tables, env_controls) = match lighting.environment {
+        Some(pair) => pair,
+        None => (
+            g.input("Disabled environment tables", vec![0; 16]),
+            g.input(
+                "Disabled environment controls",
+                vec![0; NEUTRAL_CONTROLS_BYTES],
+            ),
+        ),
+    };
+    let (direct_radiance, direct_controls) = match lighting.direct {
+        Some(pair) => pair,
+        None => (
+            g.input("Disabled direct radiance", vec![0; 16]),
+            g.input("Disabled direct controls", vec![0; NEUTRAL_CONTROLS_BYTES]),
+        ),
+    };
+    let indirect_diffuse = lighting
+        .indirect
+        .unwrap_or_else(|| g.input("Disabled indirect irradiance", vec![0; 16]));
+    let scene_lights = lighting
+        .scene_lights
+        .unwrap_or_else(|| s.scene.lights.bind(g));
+    let shadow_mask = shadow_mask_opt.unwrap_or_else(|| {
+        g.input(
+            "Unshadowed scene mask",
+            bytemuck::cast_slice(&[1.0f32; 4]).to_vec(),
+        )
+    });
+
     // Skip indirect dispatches for material bins guaranteed to have zero instances in this scene,
     // while always keeping the zero-cost counter readback pass for telemetry compatibility.
     let mut active_bins: Option<u64> = (models.len() <= 64).then_some(0u64);
@@ -93,11 +155,10 @@ pub(in crate::render) fn shade(
     }
     for (index, model) in models.iter().enumerate() {
         let name = model.label;
-        let mut shader = model.shader;
         let bin = u32::try_from(index)?;
         let bin_used = active_bins.is_none_or(|mask| (mask & (1u64 << index)) != 0);
         if bin_used {
-            let mut bindings = vec![
+            let bindings = vec![
                 (ids, S),
                 (objects, R),
                 (list, R),
@@ -107,30 +168,23 @@ pub(in crate::render) fn shade(
                 // Each bin shades a disjoint partition of screen pixels -> no WAW barriers between bins.
                 (output, DW),
                 (bins, R),
+                // Canonical Material Lighting ABI v2 slots 8..14
+                (env_tables, R),
+                (env_controls, R),
+                (direct_radiance, R),
+                (direct_controls, R),
+                (indirect_diffuse, R),
+                (scene_lights, R),
+                (shadow_mask, R),
             ];
-            if let Some(inputs) = lighting.materials.iter().find(|inputs| inputs.bin == bin) {
-                bindings.extend_from_slice(&inputs.bindings);
-            } else if let (Some(table), Some(scene_lit)) = (scene_lights, model.scene_lit) {
-                shader = scene_lit;
-                bindings.push((table, R));
-                let shadow_mask = pre_shade_mask.unwrap_or_else(|| {
-                    *neutral_shadow_mask.get_or_insert_with(|| {
-                        g.input(
-                            "Unshadowed scene mask",
-                            bytemuck::cast_slice(&[1.0f32; 4]).to_vec(),
-                        )
-                    })
-                });
-                bindings.push((shadow_mask, R));
-            }
             g.pass_in(
                 PassPhase::Shade,
                 &format!("Shade {name}"),
                 Op::ComputeIndirect {
                     program: Dispatch {
-                        shader: Shader::Compute(shader),
+                        shader: Shader::Compute(model.shader),
                         bindings,
-                        push: bin.to_ne_bytes().to_vec(),
+                        push: bytemuck::bytes_of(&[bin, lighting_flags]).to_vec(),
                     },
                     args,
                     offset: u64::from(bin) * 16,
