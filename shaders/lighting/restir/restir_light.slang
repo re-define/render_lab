@@ -16,7 +16,11 @@
 
 [[vk::binding(RAY_SHADOW_SURFACES_BINDING, 0)]] StructuredBuffer<Surface> surfaces;
 [[vk::binding(RAY_SHADOW_SELECTED_BINDING, 0)]] StructuredBuffer<DiReservoir> selected;
+#ifdef INITIAL_VISIBILITY
+[[vk::binding(RAY_SHADOW_SW_RAW_BINDING, 0)]] RWStructuredBuffer<DiReservoir> verifiedOut;
+#else
 [[vk::binding(RAY_SHADOW_SW_RAW_BINDING, 0)]] RWStructuredBuffer<Radiance> raw;
+#endif
 [[vk::binding(RAY_SHADOW_SW_MATERIALS_BINDING, 0)]] StructuredBuffer<SurfaceMaterial> surfaceMaterials;
 
 #include "lighting/restir/restir_shadow_eval.slang"
@@ -26,5 +30,9 @@
 void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
     uint2 xy = dispatchThreadID.xy;
     if (any(xy >= screenSize)) return;
+#ifdef INITIAL_VISIBILITY
+    evaluateInitialVisibility(xy);
+#else
     evaluateShadow(xy);
+#endif
 }

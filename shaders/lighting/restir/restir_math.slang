@@ -12,7 +12,8 @@
 
 static const uint RTXDI_LIGHT_VALID_BIT        = 0x80000000u;
 static const uint RTXDI_LIGHT_INDEX_MASK       = 0x7fffffffu;
-static const uint RTXDI_RESERVOIR_VIS_VERIFIED = 1u << 0u;
+static const uint RTXDI_RESERVOIR_VIS_VERIFIED   = 1u << 0u;
+static const uint RTXDI_RESERVOIR_FROM_CANONICAL = 1u << 1u;
 static const uint SURFACE_MAT_FLAG_FOLIAGE     = 1u << 0u;
 static const uint SURFACE_MAT_FLAG_EMITTER     = 1u << 1u;
 static const float RTXDI_PI                    = 3.14159265359;
@@ -215,6 +216,7 @@ inline void rtxdiStreamSample(
         r.lightData = RTXDI_LIGHT_VALID_BIT | (lightIndex & RTXDI_LIGHT_INDEX_MASK);
         r.uvData = packUnorm2x16(saturate(sampleUv));
         r.targetPdf = targetPdf;
+        r.flags &= ~RTXDI_RESERVOIR_FROM_CANONICAL;
     }
 }
 
@@ -363,15 +365,16 @@ inline DiReservoir rtxdiPairwiseFinalize(
 ) {
     if (rtxdiIsValid(canonical)) {
         float risW = st.canonicalMisWeight * canonical.targetPdf * canonical.weightSum;
-        rtxdiStreamSample(
-            st.output,
-            rtxdiLightIndex(canonical),
-            rtxdiSampleUv(canonical),
-            canonical.targetPdf,
-            risW,
-            st.canonicalM,
-            seed
-        );
+        st.output.M += st.canonicalM;
+        if (risW > 0.0 && !isnan(risW) && !isinf(risW)) {
+            st.output.weightSum += risW;
+            if (rtxdiRand(seed) * st.output.weightSum < risW) {
+                st.output.lightData = RTXDI_LIGHT_VALID_BIT | (rtxdiLightIndex(canonical) & RTXDI_LIGHT_INDEX_MASK);
+                st.output.uvData = packUnorm2x16(saturate(rtxdiSampleUv(canonical)));
+                st.output.targetPdf = canonical.targetPdf;
+                st.output.flags = canonical.flags | RTXDI_RESERVOIR_FROM_CANONICAL;
+            }
+        }
     } else {
         st.output.M += st.canonicalM;
     }

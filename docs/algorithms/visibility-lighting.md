@@ -48,8 +48,8 @@ Citadel 建场时会调用 `cartoon::disable_image_outline` 关闭角色默认�
 
 | 分支 | Citadel / Solstice 典型配置 | 当帧工作 |
 | --- | --- | --- |
-| ReSTIR DI（NVIDIA RTXDI） | 场景全 7 类光源，Vose $O(N)$ Alias Table，候选采样 + Pairwise MIS 时空复用 | 独立数学模块（`restir/math.rs`、`restir_math.slang`、`restir_rtxdi.slang`）与 32 B `DiReservoir` / 16 B Thin-GBuffer `SurfaceMaterial`：经初始 RIS + 可见性校验时域持久化 + Pairwise MIS 空间复用，按物理 GGX 分离输出未调制直接漫反射与高光辐射度。 |
-| SVGF 2.0 | 双波瓣（漫反射 + 高光）FP16 时域矩估计与 5 步 `[1, 2, 4, 8, 16]` À-trous 滤波 | 结合法线、深度、粗糙度与运动向量分别降噪直接漫反射与直接高光，内置萤火虫辐射夹紧与 `PassthroughDenoiser` 无损直通对照。 |
+| ReSTIR DI（NVIDIA RTXDI 2-ray） | 场景全 7 类光源，Vose $O(N)$ Alias Table，2-ray 初始可见性丢弃 + Boiling Filter + Pairwise MIS | 独立数学模块（`restir/math.rs`、`restir_math.slang`、`restir_rtxdi.slang`）与 32 B `DiReservoir` / 16 B Thin-GBuffer：Pass 1 初始 RIS（`M = 1`）→ Pass 2 **第 1 条初始可见性射线**丢弃遮挡样本（保 `M = 1`）→ Pass 3 时域复用（仅回写空间前 `R_temp`）+ 8×8 工作组 **Boiling Filter** → Pass 4 自适应 Pairwise MIS 空间复用 → Pass 5 **第 2 条最终着色射线**输出解调 Diffuse + GGX Specular（仅在自身 `R_temp` 被动态遮挡时重置历史 `M = 0`）。 |
+| SVGF 2.0 | 双波瓣（漫反射 + 高光）FP16 3×3 几何感知 Firefly 抑制、快慢矩 Anti-Lag 与 5 步 `[1, 2, 4, 8, 16]` À-trous | 仅对当帧输入做保色 Firefly 抑制而不拿 1-spp 裸噪声砍慢历史；通过快/慢矩偏差实现动态光影快速响应，结合法线/深度/粗糙度权重分别降噪直接漫反射与高光（支持 `PassthroughDenoiser` 无损对照）。 |
 | GI-1.2 | `gi: multi`（核心算法保持不变） | 每 8×8 像素产生屏幕探针，每个探针 8 条路径。复用统一 `RayScene` 16 B `RayInstanceAttr` 属性编码与 `ray_bindings.slang` 着色器绑定表（`RAY_TLAS_PUSH_OFFSET(N)`）；世界空间哈希缓存积累首命中辐射并支持浮动原点平移探针偏移，最后将探针结果解析回像素。 |
 | 硬件 Cubemap IBL | `Source::Studio`（Citadel / Mistwood）或 `Source::Sky` 程序 Rayleigh+Mie 天空（Solstice），支持外部 `.hdr` | 预过滤 128×128×6×7 mip `TextureCube<float4>`（嵌入式硬件三线性采样器）+ L2 球谐漫反射；结合 Fdez-Agüera 2019 多散射能量补偿与 Heitz 2014 Smith-GGX 提供精确镜面反射与环境漫反射；当 GI-1.2 开启时自动消除 GI 与 IBL 的漫反射重复叠加，全管线零硬编码回退灯。 |
 

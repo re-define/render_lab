@@ -930,7 +930,9 @@ mod tests {
         for required in [
             "Vegetation wind palettes",
             "Main mesh visibility",
-            "ReSTIR: initial",
+            "ReSTIR: initial candidate",
+            "ReSTIR: trace",
+            "ReSTIR: temporal resampling",
             "ReSTIR: spatial",
             "SVGF: temporal",
             "À-trous denoise step 16",
@@ -955,7 +957,7 @@ mod tests {
             [320, 180]
         };
         let mut frames = Vec::new();
-        for step in 0..10 {
+        for step in 0..16 {
             let dt = if step == 0 { 0.0 } else { 1.0 / 30.0 };
             assert!(engine.tick(dt, extent)?);
             let frame = engine
@@ -965,6 +967,7 @@ mod tests {
             frames.push(frame);
         }
         let first = &frames[1];
+        let prev = &frames[frames.len() - 2];
         let last = frames.last().unwrap();
         assert!(
             last.counters.get("Active wind bones").copied().unwrap_or(0) > 500,
@@ -1012,6 +1015,23 @@ mod tests {
         assert!(
             changed > pixel_count / 100,
             "expected animated foliage wind + particles + temporal convergence across frames, changed={changed}"
+        );
+        // Verify steady-state anti-flicker temporal stability on stationary camera with 17 multi-kind lights.
+        let steady_delta: f64 = prev
+            .pixels
+            .chunks_exact(4)
+            .zip(last.pixels.chunks_exact(4))
+            .map(|(a, b)| {
+                let da = (f64::from(a[2]) - f64::from(b[2])).abs();
+                let dg = (f64::from(a[1]) - f64::from(b[1])).abs();
+                let db = (f64::from(a[0]) - f64::from(b[0])).abs();
+                (da + dg + db) / 3.0
+            })
+            .sum::<f64>()
+            / pixel_count as f64;
+        assert!(
+            steady_delta < 3.5,
+            "excessive Solstice multi-light frame-to-frame flicker: steady_delta={steady_delta:.3}/255"
         );
         if let Ok(path) = std::env::var("RENDER_LAB_SOLSTICE_SHOT") {
             crate::recording::save_capture(path, extent, last.pixels.clone())?;

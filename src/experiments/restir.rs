@@ -94,7 +94,9 @@ mod tests {
                 .find(|step| plan.graph().passes[step.index].name.starts_with(prefix))
                 .unwrap()
         };
-        let temporal = step("ReSTIR: initial");
+        let initial = step("ReSTIR: initial candidate");
+        let initial_vis = step("ReSTIR: trace initial visibility");
+        let temporal = step("ReSTIR: temporal resampling");
         let spatial = step("ReSTIR: spatial");
         let shadow = step("Trace one");
         let moments = step("SVGF:");
@@ -103,6 +105,8 @@ mod tests {
         let lookup = step("Validate ReSTIR surface");
         let motion = step("Resolve visibility motion");
         assert!(lookup.parents.contains(&motion.index));
+        assert!(initial_vis.parents.contains(&initial.index));
+        assert!(temporal.parents.contains(&initial_vis.index));
         assert!(temporal.parents.contains(&lookup.index));
         assert!(moments.parents.contains(&motion.index));
         assert!(
@@ -116,6 +120,7 @@ mod tests {
         assert!(shadow.parents.contains(&spatial.index));
         assert!(moments.parents.contains(&shadow.index));
         assert!(commit.parents.contains(&moments.index));
+        assert!(commit.parents.contains(&temporal.index));
         assert!(step("Shade PBR").parents.contains(&last_filter.index));
         Ok(())
     }
@@ -408,6 +413,24 @@ mod tests {
         };
         assert!(error(&warm.pixels) < error(&uniform.pixels) / 3);
         assert_ne!(cold.pixels, warm.pixels);
+        // Verify steady-state temporal stability (no 21x black-popping or 1-spp history-chopping flicker).
+        let next = draw(&technique, cfg)?;
+        let mean_abs_delta: f64 = warm
+            .pixels
+            .chunks_exact(4)
+            .zip(next.pixels.chunks_exact(4))
+            .map(|(a, b)| {
+                let da = (f64::from(a[2]) - f64::from(b[2])).abs();
+                let dg = (f64::from(a[1]) - f64::from(b[1])).abs();
+                let db = (f64::from(a[0]) - f64::from(b[0])).abs();
+                (da + dg + db) / 3.0
+            })
+            .sum::<f64>()
+            / (warm.pixels.len() / 4) as f64;
+        assert!(
+            mean_abs_delta < 4.5,
+            "excessive ReSTIR+SVGF steady-state frame flicker: mean_abs_delta={mean_abs_delta:.3}/255"
+        );
         let reset = draw(&restarted, cfg)?;
         assert_eq!(
             cold.pixels, reset.pixels,

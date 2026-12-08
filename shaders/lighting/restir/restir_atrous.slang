@@ -73,8 +73,8 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
     bool leaf = a.sky < 0.0;
     float3 na = surfaceNormal(a);
     float roughnessA = unpackHalf2x16(surfaceMaterials[i].albedoBRoughness).y;
-    float specNormalPow = lerp(128.0, 16.0, roughnessA);
-    float sigmaSpec = max(centerSpecLuma * 0.22 + 0.02, 0.035);
+    float specNormalPow = lerp(96.0, 16.0, roughnessA);
+    float sigmaSpec = max(max(sqrt(varC) * 1.25, centerSpecLuma * 0.35 + 0.05), age <= 3.5 ? 0.35 : 0.06);
     float planeScale = (0.014 + 0.003 * a.point.w) * float(max(wavelet.stride, 1));
     float leafRadius = 0.08 + 0.02 * a.point.w * float(wavelet.stride + 1);
 
@@ -129,9 +129,11 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
             sumVar += wDiff * wDiff * max(tapDV.a, 0.0);
             totalDiff += wDiff;
 
-            // Roughness-guided specular filtering (only blend specular on non-mirror surfaces or stride <= 4).
-            if (specGeom > 1e-5 && (roughnessA > 0.12 || wavelet.stride <= 2)) {
-                float lwSpec = abs(centerSpecLuma - luma(tapSA.rgb)) / (3.0 * sigmaSpec + 1e-4);
+            // Roughness-guided specular filtering (keeps crisp mirror edges while smoothing glossy noise).
+            if (specGeom > 1e-5 && (roughnessA > 0.06 || wavelet.stride <= 4)) {
+                float tapSpecLuma = luma(tapSA.rgb);
+                float localSpecSigma = max(sigmaSpec, tapSpecLuma * 0.22);
+                float lwSpec = abs(centerSpecLuma - tapSpecLuma) / (3.5 * localSpecSigma + 1e-4);
                 float wSpec = kw * specGeom * exp(-lwSpec);
                 sumSpec += tapSA.rgb * wSpec;
                 totalSpec += wSpec;

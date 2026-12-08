@@ -47,6 +47,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
 
     uint lightCount = restirCfg.options.y;
     if (surface.id == 0u || lightCount == 0u) {
+        canonical.flags |= RTXDI_RESERVOIR_FROM_CANONICAL;
         spatial[i] = canonical;
         return;
     }
@@ -56,16 +57,21 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
     float radius = 0.08 + 0.03 * surface.point.w;
     float angle = RTXDI_TAU * rtxdiRand(seed);
 
-    // Gather up to 5 compatible spatial neighbors first so we know exact M_other
+    // Gather compatible spatial neighbors first so we know exact M_other
     // for Bitterli (2022) / NVIDIA RTXDI Pairwise MIS (guarantees exact partition of unity).
-    static const int NUM_NEIGHBORS = 5;
-    uint neighborIdx[NUM_NEIGHBORS];
-    DiReservoir neighborRes[NUM_NEIGHBORS];
+    // Adaptive RTXDI steady-state tuning: wider 5-neighbor / 16px search on young disoccluded pixels,
+    // tighter 3-neighbor / 10px search once temporal history has converged (M >= 4).
+    static const int MAX_NEIGHBORS = 5;
+    bool young = canonical.M < 4.0;
+    int numNeighbors = young ? 5 : 3;
+    float searchPixels = young ? 16.0 : 10.0;
+    uint neighborIdx[MAX_NEIGHBORS];
+    DiReservoir neighborRes[MAX_NEIGHBORS];
     int validCount = 0;
     float totalNeighborsM = 0.0;
 
-    for (int j = 0; j < NUM_NEIGHBORS; ++j) {
-        int2 p = int2(xy) + int2(round(16.0 * disk(j, NUM_NEIGHBORS, angle)));
+    for (int j = 0; j < numNeighbors; ++j) {
+        int2 p = int2(xy) + int2(round(searchPixels * disk(j, numNeighbors, angle)));
         if (!inScreen(p) || all(p == int2(xy))) continue;
         uint nIdx = indexAt(uint2(p));
         Surface nSurf = surfaces[nIdx];
@@ -80,6 +86,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
     }
 
     if (validCount == 0 || totalNeighborsM <= 0.0) {
+        canonical.flags |= RTXDI_RESERVOIR_FROM_CANONICAL;
         spatial[i] = canonical;
         return;
     }

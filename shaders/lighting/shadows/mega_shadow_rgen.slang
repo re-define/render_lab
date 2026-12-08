@@ -11,7 +11,11 @@
 
 [[vk::binding(RAY_SHADOW_SURFACES_BINDING, 0)]] StructuredBuffer<Surface> surfaces;
 [[vk::binding(RAY_SHADOW_SELECTED_BINDING, 0)]] StructuredBuffer<DiReservoir> selected;
+#ifdef INITIAL_VISIBILITY
+[[vk::binding(RAY_SHADOW_HW_RAW_BINDING, 0)]] RWStructuredBuffer<DiReservoir> verifiedOut;
+#else
 [[vk::binding(RAY_SHADOW_HW_RAW_BINDING, 0)]] RWStructuredBuffer<Radiance> raw;
+#endif
 [[vk::binding(RAY_SHADOW_HW_MATERIALS_BINDING, 0)]] StructuredBuffer<SurfaceMaterial> surfaceMaterials;
 
 #ifdef PROXY_SHADOWS
@@ -28,11 +32,21 @@
 [numthreads(8, 8, 1)]
 void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
     uint2 xy = dispatchThreadID.xy;
-    if (all(xy < screenSize)) evaluateShadow(xy);
+    if (all(xy < screenSize)) {
+#ifdef INITIAL_VISIBILITY
+        evaluateInitialVisibility(xy);
+#else
+        evaluateShadow(xy);
+#endif
+    }
 }
 #else
 [shader("raygeneration")]
 void main() {
+#ifdef INITIAL_VISIBILITY
+    evaluateInitialVisibility(DispatchRaysIndex().xy);
+#else
     evaluateShadow(DispatchRaysIndex().xy);
+#endif
 }
 #endif

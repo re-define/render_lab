@@ -441,7 +441,7 @@ mod tests {
                 resources("Cascade solver parameters") > 0,
                 has("GPU skin mesh"),
                 resources("IBL camera, exposure and rotation") == 1,
-                has("ReSTIR: initial and temporal resampling"),
+                has("ReSTIR: temporal resampling and boiling filter"),
             ];
             assert_eq!(actual, state, "{cmd}");
             assert_eq!(engine.camera.eye(), camera.eye());

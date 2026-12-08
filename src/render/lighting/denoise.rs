@@ -72,7 +72,7 @@ pub trait DenoiserAlgorithm: RenderAlgorithm {
     }
 }
 
-/// Spatiotemporal Variance-Guided Filtering (temporal accumulation + 3-step À-trous).
+/// Spatiotemporal Variance-Guided Filtering (SVGF 2.0: temporal accumulation + 5-step À-trous).
 #[derive(Default)]
 pub struct SvgfDenoiser;
 
@@ -104,7 +104,7 @@ impl DenoiserAlgorithm for SvgfDenoiser {
     }
 }
 
-/// Spatial-only 2-step edge-stopping À-trous denoiser.
+/// Spatial-only 3-step edge-stopping À-trous denoiser (`[1, 2, 4]`).
 #[derive(Default)]
 pub struct SpatialAtrousDenoiser;
 

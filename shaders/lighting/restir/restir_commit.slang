@@ -26,13 +26,14 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
         storeHistoryFrameX(cur == 0xffffffffu ? 1u : cur + 1u);
     }
     if (restirCfg.viewport.w != 0u) {
+        // Store the PRE-SPATIAL temporal reservoir (R_temp) into next frame's history so spatial
+        // neighbor correlation never cascades across frames.
         DiReservoir r = restirCfg.options.x == 2u ? reservoirs[i] : rtxdiEmptyReservoir();
-        // NVIDIA RTXDI Visibility Feedback: if the traced shadow ray found this sample occluded,
-        // kill its weight before committing to history so occluded bright lights never starve future frames!
-        if (raw[i].moments.w < 0.0) {
-            r.weightSum = 0.0;
-            r.targetPdf = 0.0;
-            r.lightData = 0u;
+        // Only invalidate cached temporal history when Final Shading proved the pixel's OWN
+        // canonical R_temp sample became dynamically occluded (`moments.w < -1.5`). When reset,
+        // clear M = 0 as well so the next frame adopts a freshly visible light without 21x darkening!
+        if (raw[i].moments.w < -1.5) {
+            r = rtxdiEmptyReservoir();
         } else if (rtxdiIsValid(r)) {
             r.flags |= RTXDI_RESERVOIR_VIS_VERIFIED;
         }

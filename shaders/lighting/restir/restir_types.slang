@@ -53,16 +53,6 @@ struct Radiance {
     float4 moments; // RGB/mean, second moment/age/variance
 };
 
-// Compact std430 history, 64 bytes per pixel. Depth is device Z.
-struct Previous {
-    float3 normal;
-    uint tag;
-    Reservoir reservoir;
-    float4 color;
-    float3 moments;
-    float depth;
-};
-
 inline float luma(float3 rgb) {
     return dot(rgb, float3(0.2126, 0.7152, 0.0722));
 }
@@ -73,14 +63,6 @@ inline Reservoir emptyReservoir() {
     r.count = 0u;
     r.sum = 0.0;
     r.target = 0.0;
-    return r;
-}
-
-inline Radiance measure(float3 rgb) {
-    float l = luma(rgb);
-    Radiance r;
-    r.color = float4(rgb, l);
-    r.moments = float4(l * l, 1.0, l * l, 0.0);
     return r;
 }
 

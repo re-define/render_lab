@@ -1,9 +1,46 @@
 #pragma once
 
+#ifdef INITIAL_VISIBILITY
+// Pass 2 (NVIDIA RTXDI 2-Ray Initial Visibility Discard — Ray #1):
+// Traces 1 shadow ray per initial candidate BEFORE temporal and spatial reuse.
+// Occluded candidates are immediately discarded (weightSum = 0, lightData = 0) while
+// preserving M = 1.0 (this frame's single unbiased visibility trial), preventing
+// wall-occluded bright lights from poisoning temporal history or spatial neighbors.
+inline void evaluateInitialVisibility(uint2 xy) {
+    uint i = indexAt(xy);
+    Surface s = surfaces[i];
+    DiReservoir r = selected[i];
+    uint lightCount = restirCfg.options.y;
+    if (s.id != 0u && lightCount != 0u && rtxdiIsValid(r)) {
+        uint light = rtxdiLightIndex(r);
+        bool keep = false;
+        if (light < lightCount) {
+            SurfaceMaterial mat = surfaceMaterials[i];
+            float3 camEye = restirCfg.cameraEye.xyz;
+            RtxdiLightEval ev = rtxdiEvaluateSample(s, mat, light, rtxdiSampleUv(r), camEye, 0.012);
+            if (ev.valid) {
+                keep = ev.rayDist < 0.003 || !rayOccluded(ev.rayOrigin, ev.rayDir, ev.rayDist);
+            }
+        }
+        if (keep) {
+            r.flags |= RTXDI_RESERVOIR_VIS_VERIFIED;
+        } else {
+            r.weightSum = 0.0;
+            r.targetPdf = 0.0;
+            r.lightData = 0u;
+            r.flags = 0u;
+        }
+    }
+    verifiedOut[i] = r;
+}
+#else
+// Pass 5 (NVIDIA RTXDI 2-Ray Final Shading — Ray #2):
 // Evaluates visibility and dual-lobe (demodulated Diffuse + GGX Specular) direct radiance
-// using the exact light sample (u, v) selected by NVIDIA RTXDI ReSTIR DI.
-// Encodes occlusion feedback in raw[i].moments.w < 0.0 so restir_commit zeroes occluded
-// reservoirs before next-frame temporal reuse without requiring extra RT bindings.
+// using the exact light sample (u, v) selected by spatial resampling.
+// Occlusion encoding in raw[i].moments.w:
+//   >= 0.0 : visible (specular luma)
+//   -1.0   : occluded sample borrowed from spatial neighbor (leave canonical R_temp untouched)
+//   -2.0   : occluded canonical R_temp sample (dynamic occluder invalidated cached history -> reset)
 inline void evaluateShadow(uint2 xy) {
     uint i = indexAt(xy);
     uint seed = rtxdiHash(i ^ rtxdiHash(restirHistoryFrame().x + 70759u));
@@ -11,6 +48,7 @@ inline void evaluateShadow(uint2 xy) {
     float3 diffuse = float3(0.0);
     float3 specular = float3(0.0);
     bool occludedSample = false;
+    bool occludedCanonical = false;
 
     uint lightCount = restirCfg.options.y;
     if (s.id != 0u && lightCount != 0u) {
@@ -69,6 +107,7 @@ inline void evaluateShadow(uint2 xy) {
                             specular = ev.specular * w;
                         } else {
                             occludedSample = true;
+                            occludedCanonical = (r.flags & RTXDI_RESERVOIR_FROM_CANONICAL) != 0u;
                         }
                     }
                 }
@@ -85,6 +124,8 @@ inline void evaluateShadow(uint2 xy) {
     Radiance outRad;
     outRad.color = float4(max(diffuse, float3(0.0)), luma(max(diffuse, float3(0.0))));
     float3 specPos = max(specular, float3(0.0));
-    outRad.moments = float4(specPos, occludedSample ? -1.0 : luma(specPos));
+    float occFlag = occludedCanonical ? -2.0 : -1.0;
+    outRad.moments = float4(specPos, occludedSample ? occFlag : luma(specPos));
     raw[i] = outRad;
 }
+#endif

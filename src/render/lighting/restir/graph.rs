@@ -398,10 +398,11 @@ pub(super) fn sample_direct(
         indices,
         ..
     } = *lighting;
-    let initial = if matches!(cfg.sampling, Sampling::Ris | Sampling::Restir) {
-        let initial = pixel_buffer(g, "Initial and temporal reservoirs", 32);
+    // Pass 1: Initial RIS candidate generation (M = 1, 0 rays).
+    let initial_candidates = if matches!(cfg.sampling, Sampling::Ris | Sampling::Restir) {
+        let candidates = pixel_buffer(g, "Initial RIS candidate reservoirs", 32);
         let name = if cfg.sampling == Sampling::Restir {
-            "ReSTIR: initial and temporal resampling"
+            "ReSTIR: initial candidate sampling"
         } else {
             "RIS: initial resampling"
         };
@@ -415,18 +416,105 @@ pub(super) fn sample_direct(
                 (lights, R),
                 (config, R),
                 (history, R),
-                (initial, W),
-                (indices, R),
+                (candidates, W),
                 (alias_table, R),
                 (materials, R),
             ],
             vec![],
         );
-        initial
+        candidates
     } else {
         g.input("Empty reservoir", vec![0; 32])
     };
-    let selected = if cfg.sampling == Sampling::Restir {
+    // Pass 2 + Pass 3 + Pass 4 (Canonical NVIDIA RTXDI 2-Ray ReSTIR DI):
+    //   Pass 2 (Ray #1): Initial visibility discard at M = 1 before temporal/spatial reuse.
+    //   Pass 3 (0 rays): Temporal resampling against previous pre-spatial R_temp + Boiling Filter.
+    //   Pass 4 (0 rays): Adaptive Pairwise MIS spatial resampling (output used ONLY for shading).
+    let (temporal, selected) = if cfg.sampling == Sampling::Restir {
+        let initial_vis = pixel_buffer(g, "Visibility-verified initial reservoirs", 32);
+        match &lighting.occluders {
+            RayScene::Hardware(n) => {
+                let read = Access::RayRead;
+                if n.inline_queries {
+                    let op = n.inline(
+                        [w.div_ceil(8), h.div_ceil(8), 1],
+                        spirv!("inline_initial_vis"),
+                        vec![
+                            (current, R),
+                            (lights, R),
+                            (config, R),
+                            (history, R),
+                            (initial_candidates, R),
+                            (initial_vis, W),
+                            (materials, R),
+                        ],
+                    );
+                    g.pass_in(
+                        PassPhase::Lighting,
+                        "ReSTIR: trace inline initial visibility rays",
+                        op,
+                    );
+                } else {
+                    super::ray_scene::initial_visibility(
+                        n,
+                        g,
+                        vec![
+                            (current, read),
+                            (lights, read),
+                            (config, read),
+                            (history, read),
+                            (initial_candidates, read),
+                            (initial_vis, Access::RayWrite),
+                            (materials, read),
+                        ],
+                    );
+                }
+            }
+            RayScene::Software {
+                nodes,
+                triangles,
+                deformed: dynamic,
+            } => {
+                pass(
+                    g,
+                    PassPhase::Lighting,
+                    "ReSTIR: trace initial visibility rays",
+                    spirv!("restir_initial_vis"),
+                    vec![
+                        (current, R),
+                        (lights, R),
+                        (config, R),
+                        (history, R),
+                        (initial_candidates, R),
+                        (*nodes, R),
+                        (*triangles, R),
+                        (initial_vis, W),
+                        (dynamic.nodes, R),
+                        (dynamic.triangles, R),
+                        (materials, R),
+                    ],
+                    vec![],
+                );
+            }
+        }
+        let temporal = pixel_buffer(g, "Temporally resampled reservoirs", 32);
+        pass(
+            g,
+            PassPhase::Lighting,
+            "ReSTIR: temporal resampling and boiling filter",
+            spirv!("restir_temporal"),
+            vec![
+                (current, R),
+                (lights, R),
+                (config, R),
+                (history, R),
+                (initial_vis, R),
+                (indices, R),
+                (materials, R),
+                (temporal, W),
+            ],
+            vec![],
+        );
         let spatial = pixel_buffer(g, "Spatially resampled reservoirs", 32);
         pass(
             g,
@@ -438,15 +526,15 @@ pub(super) fn sample_direct(
                 (lights, R),
                 (config, R),
                 (history, R),
-                (initial, R),
+                (temporal, R),
                 (spatial, W),
                 (materials, R),
             ],
             vec![],
         );
-        spatial
+        (temporal, spatial)
     } else {
-        initial
+        (initial_candidates, initial_candidates)
     };
     let raw = pixel_buffer(g, "Raw diffuse direct light", 32);
     let visibility = if cfg.sampling == Sampling::Reference {
@@ -515,9 +603,10 @@ pub(super) fn sample_direct(
             );
         }
     }
+    // Commit pre-spatial temporal reservoirs (`temporal`) to history — never spatial output!
     Samples {
         raw,
-        initial: selected,
+        initial: temporal,
     }
 }
 

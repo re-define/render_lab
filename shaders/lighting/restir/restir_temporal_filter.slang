@@ -49,6 +49,79 @@ inline float computeSpatialVariance(uint2 xy, Surface s, out float meanLuma) {
     return max(m2 - meanLuma * meanLuma, 0.0);
 }
 
+// Geometry-aware 3x3 incoming firefly suppression (preserves RGB hue while capping isolated
+// 1-spp Monte Carlo outliers without ever cutting down converged temporal history).
+inline void suppressIncomingFireflies(
+    uint2 xy,
+    Surface s,
+    bool hasHistory,
+    float prevDiffLuma,
+    float prevSpecLuma,
+    inout float3 curDiff,
+    inout float3 curSpec
+) {
+    float3 N = surfaceNormal(s);
+    bool leaf = s.sky < 0.0;
+    float diffSum = 0.0;
+    float diffM2 = 0.0;
+    float specSum = 0.0;
+    float specM2 = 0.0;
+    float diffMax1 = 0.0;
+    float diffMax2 = 0.0;
+    float specMax1 = 0.0;
+    float specMax2 = 0.0;
+    float count = 0.0;
+
+    for (int ny = -1; ny <= 1; ++ny) {
+        for (int nx = -1; nx <= 1; ++nx) {
+            if (nx == 0 && ny == 0) continue;
+            int2 np = int2(xy) + int2(nx, ny);
+            if (!inScreen(np)) continue;
+            uint j = indexAt(uint2(np));
+            Surface b = surfaces[j];
+            if (b.id == 0u || (b.sky < 0.0) != leaf) continue;
+            if (!leaf && dot(N, surfaceNormal(b)) < 0.85) continue;
+            float dl = max(raw[j].color.w, 0.0);
+            float sl = luma(max(raw[j].moments.rgb, float3(0.0)));
+            diffSum += dl;
+            diffM2 += dl * dl;
+            specSum += sl;
+            specM2 += sl * sl;
+            if (dl >= diffMax1) {
+                diffMax2 = diffMax1;
+                diffMax1 = dl;
+            } else if (dl > diffMax2) {
+                diffMax2 = dl;
+            }
+            if (sl >= specMax1) {
+                specMax2 = specMax1;
+                specMax1 = sl;
+            } else if (sl > specMax2) {
+                specMax2 = sl;
+            }
+            count += 1.0;
+        }
+    }
+
+    if (count < 3.0) return;
+
+    float dMean = diffSum / count;
+    float dStd = sqrt(max(diffM2 / count - dMean * dMean, 0.0));
+    float dCeiling = max(max(dMean + 3.5 * dStd, diffMax2 * 2.5), hasHistory ? prevDiffLuma * 3.0 : 0.0) + 0.35;
+    float curDL = luma(curDiff);
+    if (curDL > dCeiling && curDL > 1e-5) {
+        curDiff *= dCeiling / curDL;
+    }
+
+    float sMean = specSum / count;
+    float sStd = sqrt(max(specM2 / count - sMean * sMean, 0.0));
+    float sCeiling = max(max(sMean + 4.0 * sStd, specMax2 * 3.0), hasHistory ? prevSpecLuma * 3.5 : 0.0) + 0.50;
+    float curSL = luma(curSpec);
+    if (curSL > sCeiling && curSL > 1e-5) {
+        curSpec *= sCeiling / curSL;
+    }
+}
+
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
@@ -59,8 +132,6 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
     Radiance cur = raw[i];
     float3 curDiff = clamp(max(cur.color.rgb, float3(0.0)), float3(0.0), float3(65000.0));
     float3 curSpec = clamp(max(cur.moments.rgb, float3(0.0)), float3(0.0), float3(65000.0));
-    float curLuma = luma(curDiff);
-    float curSpecLuma = luma(curSpec);
 
     if (s.id == 0u) {
         outDiffVar[xy] = float4(0.0);
@@ -70,11 +141,10 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
     }
 
     bool doTemporal = restirCfg.controls.y > 1.5 && restirCfg.viewport.w != 0u && restirHistoryFrame().x != 0u;
-    float3 outDiff = curDiff;
-    float3 outSpec = curSpec;
-    float m1 = curLuma;
-    float m2 = curLuma * curLuma;
-    float age = 1.0;
+    bool hasHistory = false;
+    float3 prevDiff = float3(0.0);
+    float3 prevSpec = float3(0.0);
+    float3 prevMom = float3(0.0);
 
     if (doTemporal) {
         MotionSample ms = motion[i];
@@ -113,52 +183,48 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
 
                 if (wTotal > 1e-5) {
                     float invW = 1.0 / wTotal;
-                    float3 prevDiff = sumDiff * invW;
-                    float3 prevSpec = sumSpec * invW;
-                    float3 prevMom = sumMom * invW;
-
-                    // Compute local 3x3 neighborhood clamp to prevent ghosting on sudden light/shadow shifts.
-                    float nMean = 0.0;
-                    float nM2 = 0.0;
-                    float nCount = 0.0;
-                    float nSpecMax = curSpecLuma;
-                    for (int ny = -1; ny <= 1; ++ny) {
-                        for (int nx = -1; nx <= 1; ++nx) {
-                            int2 np = int2(xy) + int2(nx, ny);
-                            if (!inScreen(np)) continue;
-                            uint j = indexAt(uint2(np));
-                            if (surfaces[j].id == 0u) continue;
-                            float l = max(raw[j].color.w, 0.0);
-                            nMean += l;
-                            nM2 += l * l;
-                            nCount += 1.0;
-                            nSpecMax = max(nSpecMax, luma(max(raw[j].moments.rgb, float3(0.0))));
-                        }
-                    }
-                    nMean /= max(nCount, 1.0);
-                    nM2 /= max(nCount, 1.0);
-                    float nSigma = sqrt(max(nM2 - nMean * nMean, 0.0)) + 0.025;
-                    float prevDiffLuma = luma(prevDiff);
-                    float diffScale = min(1.0, (nMean + 4.0 * nSigma) / max(prevDiffLuma, 1e-5));
-
-                    // Roughness-aware specular history clamp: glossy highlights react fast, rough spec accumulates longer.
-                    float roughness = unpackHalf2x16(surfaceMaterials[i].albedoBRoughness).y;
-                    float prevSpecLuma = luma(prevSpec);
-                    float specCap = max(nSpecMax * 2.5 + 0.05, curSpecLuma * 2.0 + 0.05);
-                    float specScale = min(1.0, specCap / max(prevSpecLuma, 1e-5));
-
-                    age = min(prevMom.z + 1.0, 32.0);
-                    float alphaColor = max(1.0 / age, 0.08);
-                    float alphaMoments = max(1.0 / age, 0.20);
-                    float alphaSpec = max(1.0 / age, lerp(0.28, 0.09, roughness));
-
-                    outDiff = lerp(prevDiff * diffScale, curDiff, alphaColor);
-                    outSpec = lerp(prevSpec * specScale, curSpec, alphaSpec);
-                    m1 = lerp(prevMom.x * diffScale, curLuma, alphaMoments);
-                    m2 = lerp(prevMom.y * diffScale * diffScale, curLuma * curLuma, alphaMoments);
+                    prevDiff = sumDiff * invW;
+                    prevSpec = sumSpec * invW;
+                    prevMom = sumMom * invW;
+                    hasHistory = true;
                 }
             }
         }
+    }
+
+    // Clamp isolated 1-spp firefly spikes on incoming samples before temporal blending.
+    // (Skip firefly clamp on deterministic Reference mode so ground truth stays exact.)
+    if (restirCfg.options.x != 3u) {
+        suppressIncomingFireflies(xy, s, hasHistory, luma(prevDiff), luma(prevSpec), curDiff, curSpec);
+    }
+
+    float curLuma = luma(curDiff);
+    float3 outDiff = curDiff;
+    float3 outSpec = curSpec;
+    float m1 = curLuma;
+    float m2 = curLuma * curLuma;
+    float age = 1.0;
+
+    if (hasHistory) {
+        float roughness = unpackHalf2x16(surfaceMaterials[i].albedoBRoughness).y;
+        age = min(prevMom.z + 1.0, 32.0);
+
+        // NRD-inspired fast-vs-slow moment anti-lag:
+        // Never chop converged history using 1-spp raw noise! Instead compare the faster multi-frame
+        // moment mean (`prevMom.x`) against the slow accumulated history (`prevDiffLuma`) to
+        // smoothly boost reactivity ONLY during genuine sustained light/shadow transitions.
+        float prevDiffLuma = luma(prevDiff);
+        float fastDivergence = abs(prevMom.x - prevDiffLuma) / max(max(prevDiffLuma, prevMom.x), 0.12);
+        float antiLag = smoothstep(0.35, 1.10, fastDivergence);
+
+        float alphaColor = max(1.0 / age, lerp(0.05, 0.24, antiLag));
+        float alphaMoments = max(1.0 / age, lerp(0.14, 0.30, antiLag));
+        float alphaSpec = max(1.0 / age, lerp(lerp(0.14, 0.06, roughness), 0.28, antiLag));
+
+        outDiff = lerp(prevDiff, curDiff, alphaColor);
+        outSpec = lerp(prevSpec, curSpec, alphaSpec);
+        m1 = lerp(prevMom.x, curLuma, alphaMoments);
+        m2 = lerp(prevMom.y, curLuma * curLuma, alphaMoments);
     }
 
     float variance;

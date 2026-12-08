@@ -660,6 +660,24 @@ stage = "compute"
 defines = ["-DPROXY_SHADOWS", "-DSCENE_RAY_INLINE"]
 
 [[shader]]
+out = "mega_initial_vis.rgen"
+source = "lighting/shadows/mega_shadow_rgen.slang"
+stage = "raygeneration"
+defines = ["-DINITIAL_VISIBILITY"]
+
+[[shader]]
+out = "proxy_initial_vis.rgen"
+source = "lighting/shadows/mega_shadow_rgen.slang"
+stage = "raygeneration"
+defines = ["-DPROXY_SHADOWS", "-DINITIAL_VISIBILITY"]
+
+[[shader]]
+out = "inline_initial_vis.comp"
+source = "lighting/shadows/mega_shadow_rgen.slang"
+stage = "compute"
+defines = ["-DPROXY_SHADOWS", "-DSCENE_RAY_INLINE", "-DINITIAL_VISIBILITY"]
+
+[[shader]]
 out = "mega_shadow.rahit"
 source = "lighting/shadows/mega_shadow_rahit.slang"
 stage = "anyhit"
@@ -745,6 +763,17 @@ defines = ["-DREPROJECTION_STATS"]
 [[shader]]
 out = "restir_initial.comp"
 source = "lighting/restir/restir_initial.slang"
+stage = "compute"
+
+[[shader]]
+out = "restir_initial_vis.comp"
+source = "lighting/restir/restir_light.slang"
+stage = "compute"
+defines = ["-DINITIAL_VISIBILITY"]
+
+[[shader]]
+out = "restir_temporal.comp"
+source = "lighting/restir/restir_temporal.slang"
 stage = "compute"
 
 [[shader]]
