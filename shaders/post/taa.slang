@@ -209,53 +209,92 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
     bool wind = (sampleValue.flags & MOTION_WIND) != 0u;
     float velocity = length(sampleValue.offset);
     float slowWind = flags.z != 0u ? 0.60 * (1.0 - smoothstep(0.45, 1.3, velocity)) : 0.0;
-    float3 history = float3(0.0);
-    float confidence = 0.0;
-    uint coherentTaps = 0u;
-    int2 base = int2(floor(old));
-    float2 t = frac(old);
+
+    // Validate surface correspondence in previous jittered tag/depth space (`oldJittered`)
+    // using `oldJittered`'s own bilinear weights `jt = frac(oldJittered)` — never pair `jitterBase`
+    // with `frac(old)` (which previously checked `(xy-1)` with weight 1.0 on 75% of static frames!).
     int2 jitterBase = int2(floor(oldJittered));
+    float2 jt = frac(oldJittered);
+    float exactMatchWeight = 0.0;
+    float softMatchWeight = 0.0;
+    float reactiveWeighted = 0.0;
+    uint coherentTaps = 0u;
+    bool anyChangedRep = false;
+    bool stationarySelfMatch = false;
+
     for (int y = 0; y <= 1; ++y) {
         for (int x = 0; x <= 1; ++x) {
-            uint2 colorTap = uint2(clamp(base + int2(x, y), int2(0, 0), hi));
             uint2 tagTap = uint2(clamp(jitterBase + int2(x, y), int2(0, 0), hi));
             uint tagIndex = pixelIndex(tagTap);
-            uint colorIndex = pixelIndex(colorTap);
             uint tag = tags[tagIndex];
-            uint4 rawColorValue = historyData[colorIndex + 1u];
-            uint4 rawMetaValue = historyData[tagIndex + 1u];
-            float3 valueRgb = asfloat(rawColorValue.xyz);
-            uint depthBits = rawMetaValue.w;
+            uint depthBits = historyData[tagIndex + 1u].w;
             bool wasReactive = (depthBits & 1u) != 0u;
             bool wasWind = (depthBits & MOTION_WIND) != 0u;
             float oldDepth = asfloat(depthBits & ~3u);
             bool same = tag == sampleValue.previousTag;
             bool changedRepresentation = !same && (tag >> 2u) == (sampleValue.previousTag >> 2u);
-            float weight = (x == 0 ? 1.0 - t.x : t.x) * (y == 0 ? 1.0 - t.y : t.y);
+            float jw = (x == 0 ? 1.0 - jt.x : jt.x) * (y == 0 ? 1.0 - jt.y : jt.y);
             bool depthMatch = abs(oldDepth - sampleValue.previousDepth) <= tolerance;
-            if (!same || !depthMatch) {
-                if (debug || changedRepresentation) continue;
-                if ((wind && (!wasReactive || wasWind)) || (!tracked && wasWind)) weight *= slowWind;
-                else if (flags.z != 0u && !tracked && !reactive && !wasReactive) weight *= 0.72;
-                else continue;
-            } else {
+            float tapConf = 0.0;
+            if (same && depthMatch) {
                 coherentTaps += 1u;
+                tapConf = 1.0;
+                exactMatchWeight += jw;
+                if (all(tagTap == xy) && velocity <= 1e-4) stationarySelfMatch = true;
+            } else if (!debug) {
+                if (changedRepresentation) {
+                    anyChangedRep = true;
+                } else if ((wind && (!wasReactive || wasWind)) || (!tracked && wasWind)) {
+                    tapConf = slowWind;
+                } else if (flags.z != 0u && !tracked && !reactive && !wasReactive) {
+                    tapConf = 0.72;
+                }
             }
-            if (!debug && (reactive || wasReactive)) {
-                weight *= (tracked || !reactive) ? lerp(1.0, 0.72, reactiveWeight) : lerp(0.5, 0.14, reactiveWeight);
+            if (tapConf > 0.0) {
+                float rScale = 1.0;
+                if (!debug && (reactive || wasReactive)) {
+                    rScale = (tracked || !reactive)
+                        ? lerp(1.0, 0.72, reactiveWeight)
+                        : lerp(0.5, 0.14, reactiveWeight);
+                }
+                softMatchWeight += jw * tapConf;
+                reactiveWeighted += jw * tapConf * rScale;
             }
-            history += valueRgb * weight;
-            confidence += weight;
         }
+    }
+
+    float confidence = 0.0;
+    bool exactMatch = false;
+    if (debug) {
+        confidence = exactMatchWeight;
+        exactMatch = exactMatchWeight > 1e-5;
+    } else if (stationarySelfMatch || exactMatchWeight >= 0.08) {
+        exactMatch = true;
+        confidence = softMatchWeight > 1e-5 ? (reactiveWeighted / softMatchWeight) : 1.0;
+    } else if (!anyChangedRep && softMatchWeight > 1e-5) {
+        confidence = reactiveWeighted;
     }
     if (confidence <= 1e-5) {
         writeColor(i, fallback);
         storeNextHistory(xy, i, debug ? rawCurrent : fallback, rawMotion);
         return;
     }
-    float3 reprojected = (!debug && coherentTaps == 4u && velocity > 0.05)
-        ? sampleHistoryCatmullRom(old, hi)
-        : (history / confidence);
+
+    // Sample unjittered history color at `old` using `old`'s own coordinates/weights.
+    int2 base = int2(floor(old));
+    float2 t = frac(old);
+    float3 reprojected;
+    if (!debug && coherentTaps == 4u && velocity > 0.05) {
+        reprojected = sampleHistoryCatmullRom(old, hi);
+    } else if (velocity <= 1e-4) {
+        reprojected = sampleHistoryRgb(base, hi);
+    } else {
+        float3 c00 = sampleHistoryRgb(base + int2(0, 0), hi);
+        float3 c10 = sampleHistoryRgb(base + int2(1, 0), hi);
+        float3 c01 = sampleHistoryRgb(base + int2(0, 1), hi);
+        float3 c11 = sampleHistoryRgb(base + int2(1, 1), hi);
+        reprojected = lerp(lerp(c00, c10, t.x), lerp(c01, c11, t.x), t.y);
+    }
     if (debug) {
         float3 difference = abs(current - reprojected);
         float error = max(difference.r, max(difference.g, difference.b));
@@ -285,18 +324,25 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
     }
     float3 mean = m1 / max(wSum, 1e-5);
     float3 sigma = sqrt(max(m2 / max(wSum, 1e-5) - mean * mean, float3(0.0)));
+    // Preserve subpixel coverage when surface and view barely move; react promptly on particles/SSR/blend.
+    float stable = (flags.z != 0u && (wind || (!tracked && !reactive)))
+        ? 1.0 - smoothstep(0.25, 1.0, velocity) : 0.0;
     float gamma = lerp(1.25, 0.85, max(reactiveWeight, smoothstep(0.5, 4.0, velocity)));
+    if (exactMatch && stable > 0.5) {
+        // Widen stationary variance clipping toward the 3x3 AABB [boxMin, boxMax] so converged
+        // super-sampled subpixel edges do not oscillate across Halton jitter phases.
+        gamma = lerp(gamma, 2.5, stable);
+    }
     float3 clipMin = max(boxMin, mean - gamma * sigma);
     float3 clipMax = min(boxMax, mean + gamma * sigma);
     float3 clipped = ycocgToRgb(clipAabb(clipMin, clipMax, mean, rgbToYcocg(reprojected)));
 
-    // Preserve subpixel coverage when surface and view barely move; react promptly on particles/SSR/blend.
-    float stable = (flags.z != 0u && (wind || (!tracked && !reactive)))
-        ? 1.0 - smoothstep(0.25, 1.0, velocity) : 0.0;
     float baseBlend = lerp(0.88, 0.94, stable) * confidence / (1.0 + 0.05 * max(velocity - 1.0, 0.0));
     float blend = baseBlend * (1.0 - 0.72 * reactiveWeight);
-    float cw = karisWeight(current);
     float hw = karisWeight(clipped);
+    // Keep Karis suppression for bright incoming fireflies (`cw < hw`), without amplifying dark
+    // edge-jitter flips (`cw > hw`) 4-5x over bright converged history.
+    float cw = min(karisWeight(current), hw);
     float3 resolved = (current * ((1.0 - blend) * cw) + clipped * (blend * hw))
         / max((1.0 - blend) * cw + blend * hw, 1e-5);
     writeColor(i, resolved);

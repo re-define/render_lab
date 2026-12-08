@@ -53,9 +53,15 @@ void main(uint3 groupID : SV_GroupID, uint3 groupThreadID : SV_GroupThreadID, ui
     uint i = workIndex(groupID, groupThreadID);
     uint dummy;
     bool active = i < desiredBuf[0].x;
+    uint2 job = uint2(0u, 0u);
+    uint jobX = 0u;
     if (active) {
-        uint2 job = desiredBuf[2u + i];
-        uint jobX = job.x;
+        job = desiredBuf[2u + i];
+        jobX = job.x;
+        // Light emitter shells (lamp globes, sconces, diffusers) must never self-shadow their own lights.
+        if ((instances[jobX].tex.w & LIGHT_EMITTER) != 0u) active = false;
+    }
+    if (active) {
         Asset asset = assets[instances[jobX].routing.z];
         Cluster* clusters = assetClusters(asset);
         Cluster c = clusters[job.y];

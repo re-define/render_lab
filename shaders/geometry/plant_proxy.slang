@@ -44,6 +44,15 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID, uint3 groupID : SV_Group
 #endif
     uint slot = p.first + local;
     Instance obj = objs[slot];
+    if ((obj.tex.w & LIGHT_EMITTER) != 0u) {
+        // Emitter fixture shells do not cast shadows onto their own lights.
+        for (uint j = 0u; j < 3u; ++j) {
+            vertices[6u * i + 2u * j] = float4(0.0, 0.0, 0.0, 0.0);
+            vertices[6u * i + 2u * j + 1u] = float4(0.0, 1.0, 0.0, 0.0);
+        }
+        faces[i] = uint4(3u * i, 3u * i, 3u * i, obj.mr.w);
+        return;
+    }
     bool deform = (obj.tex.w & SKELETAL_POSE) != 0u;
     float2 uv[3];
     float3 world[3];
