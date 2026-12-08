@@ -282,3 +282,22 @@ inline float relaxAntiLag(float fastLuma, float mainLuma, float mainVar) {
     float divergence = abs(fastLuma - mainLuma) / max(sigma, 1e-4);
     return smoothstep(1.10, 2.50, divergence);
 }
+
+// Responsive Direct-channel Anti-Lag with low floor (0.004) so moving shadows on dark/metallic
+// receivers (e.g. specular 0.12 -> 0.00) trigger immediately without waiting for bright surfaces.
+inline float relaxDirectAntiLag(float fastLuma, float mainLuma, float mainVar) {
+    float sigma = sqrt(max(mainVar, 0.0)) + 0.05 * max(fastLuma, mainLuma) + 0.005;
+    float divergence = abs(fastLuma - mainLuma) / max(sigma, 1e-4);
+    return smoothstep(1.15, 2.35, divergence);
+}
+
+// Geometry-gated 5-tap spatial-vs-temporal shadow-step detector: activates only on continuous
+// receivers (`effSamples >= 2.2`), scaling expected MC std dev by `rsqrt(effSamples)` so 1-px
+// distant pillars stay untouched while moving shadows on floors/pedestals snap on Frame 1.
+inline float relaxSpatialAntiLag(float spatialLuma, float mainLuma, float mainVar, float effSamples) {
+    if (effSamples < 2.2) return 0.0;
+    float invSqrtN = rsqrt(effSamples);
+    float sigma = invSqrtN * sqrt(max(mainVar, 0.0)) + 0.07 * max(spatialLuma, mainLuma) + 0.005;
+    float divergence = abs(spatialLuma - mainLuma) / max(sigma, 1e-4);
+    return smoothstep(1.65, 2.75, divergence);
+}

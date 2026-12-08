@@ -1,7 +1,7 @@
 #pragma once
 
 struct RestirConfigData {
-    float4 reprojection;     // .xy: previous minus current jitter in render pixels; .z: screen pre-trace max distance (m)
+    float4 reprojection;     // .xy: previous minus current jitter in render pixels; .z: screen pre-trace max distance (m); .w: bitcast secondary split directional index+1 (0 = disabled)
     uint4 options;           // sampling mode, point lights, initial candidates, reference samples
     uint4 viewport;
     float4 controls;         // exposure, denoiser, light normalization, indirect estimator
@@ -19,6 +19,16 @@ struct RestirConfigData {
 
 inline int restirPrimarySunIndex() {
     return restirCfg.worldVoxelOrigin.w;
+}
+
+inline int restirSecondaryDirIndex() {
+    uint encoded = asuint(restirCfg.reprojection.w);
+    return encoded > 0u ? int(encoded - 1u) : -1;
+}
+
+inline bool restirIsSplitLight(uint lightIdx) {
+    int idx = int(lightIdx);
+    return idx == restirPrimarySunIndex() || idx == restirSecondaryDirIndex();
 }
 
 inline bool restirHasSunShadowMask() {

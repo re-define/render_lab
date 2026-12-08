@@ -28,6 +28,28 @@ pub struct AliasEntry {
 pub struct AliasTable {
     entries: Vec<AliasEntry>,
     total_weight: f32,
+    empty_split: bool,
+}
+
+/// Deterministic directional-light split indices extracted from packed GPU `LightTable` bytes.
+///
+/// Mirrors official NVIDIA RTXDI channel separation: keeping infinite directional lights (dominant
+/// sun + optional secondary directional sky fill) out of the local-light Power Alias Table prevents
+/// extreme flux ratios (e.g. a dim night zenith sky fill competing with bright local point beacons)
+/// from producing extreme `W = 1 / sourcePdf` fireflies while preserving exact unbiased lighting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct DirectionalSplit {
+    /// Highest-flux directional light (prefers non-sky sun/moon lights with `sky_fraction < 0.5`).
+    pub primary: Option<u32>,
+    /// Optional second directional light (e.g. zenith sky fill), evaluated deterministically.
+    pub secondary: Option<u32>,
+}
+
+impl DirectionalSplit {
+    #[inline]
+    pub fn contains(self, idx: u32) -> bool {
+        self.primary == Some(idx) || self.secondary == Some(idx)
+    }
 }
 
 impl AliasTable {
@@ -41,6 +63,7 @@ impl AliasTable {
             return Self {
                 entries: Vec::new(),
                 total_weight: 0.0,
+                empty_split: false,
             };
         }
         let mut clean = Vec::with_capacity(n);
@@ -67,6 +90,7 @@ impl AliasTable {
             return Self {
                 entries,
                 total_weight: n as f32,
+                empty_split: false,
             };
         }
 
@@ -122,6 +146,7 @@ impl AliasTable {
         Self {
             entries,
             total_weight: total as f32,
+            empty_split: false,
         }
     }
 
@@ -139,12 +164,32 @@ impl AliasTable {
     }
 
     /// Build a Power Alias Table from packed 64-byte GPU `LightTable` bytes while optionally
-    /// excluding a light index (such as the primary directional sun traced deterministically
-    /// outside ReSTIR DI) so remaining lights receive 100% of the proposal probability mass.
+    /// excluding a single light index.
     pub fn from_gpu_light_bytes_excluding(
         bytes: &[u8],
         active_count: u32,
         exclude: Option<u32>,
+    ) -> Self {
+        Self::from_gpu_light_bytes_for_split(
+            bytes,
+            active_count,
+            DirectionalSplit {
+                primary: exclude,
+                secondary: None,
+            },
+        )
+    }
+
+    /// Build a Power Alias Table from packed 64-byte GPU `LightTable` bytes while excluding split
+    /// directional lights evaluated deterministically outside ReSTIR DI.
+    ///
+    /// When all active lights are covered by `split` (no positive-flux local lights remain), marks
+    /// the GPU header with `flags = 1` so `rtxdiSampleAliasTable` returns `false` immediately
+    /// instead of falling back to uniform sampling across excluded directional lights.
+    pub fn from_gpu_light_bytes_for_split(
+        bytes: &[u8],
+        active_count: u32,
+        split: DirectionalSplit,
     ) -> Self {
         const HEADER: usize = 16;
         const STRIDE: usize = 64;
@@ -154,14 +199,26 @@ impl AliasTable {
         let available = (bytes.len() - HEADER) / STRIDE;
         let count = (active_count as usize).min(available);
         let mut weights = Vec::with_capacity(count);
+        let mut remaining_flux = 0.0f64;
         for i in 0..count {
-            if exclude == Some(i as u32) {
+            if split.contains(i as u32) {
                 weights.push(0.0);
                 continue;
             }
             let base = HEADER + i * STRIDE;
             let words: &[f32; 16] = bytemuck::from_bytes(&bytes[base..base + STRIDE]);
-            weights.push(gpu_light_flux(words));
+            let flux = gpu_light_flux(words);
+            if flux.is_finite() && flux > 0.0 {
+                remaining_flux += f64::from(flux);
+            }
+            weights.push(flux);
+        }
+        if remaining_flux <= 0.0 && (split.primary.is_some() || split.secondary.is_some()) {
+            return Self {
+                entries: Vec::new(),
+                total_weight: 0.0,
+                empty_split: true,
+            };
         }
         Self::from_weights(&weights)
     }
@@ -195,16 +252,23 @@ impl AliasTable {
         Some((picked, self.entries[picked].pdf))
     }
 
-    /// Pack `[count, 0, totalWeightBits, invTotalWeightBits]` header + `AliasEntry[]`
+    /// Pack `[count, flags, totalWeightBits, invTotalWeightBits]` header + `AliasEntry[]`
     /// (at least 1 dummy entry so empty tables never create zero-byte Vulkan buffers).
+    /// `flags == 1` indicates all lights were split out deterministically (skip local sampling).
     pub fn gpu_bytes(&self) -> Arc<[u8]> {
         let count = self.entries.len() as u32;
+        let flags = u32::from(self.empty_split);
         let inv_total = if self.total_weight > 0.0 {
             1.0 / self.total_weight
         } else {
             0.0
         };
-        let header: [u32; 4] = [count, 0, self.total_weight.to_bits(), inv_total.to_bits()];
+        let header: [u32; 4] = [
+            count,
+            flags,
+            self.total_weight.to_bits(),
+            inv_total.to_bits(),
+        ];
         let entry_count = self.entries.len().max(1);
         let mut out = Vec::with_capacity(16 + entry_count * size_of::<AliasEntry>());
         out.extend_from_slice(bytemuck::bytes_of(&header));
@@ -265,40 +329,71 @@ pub fn light_flux(light: &RenderLight) -> f32 {
     }
 }
 
-/// Select the highest-flux directional sun index in packed 64-byte GPU `LightTable` bytes
-/// when at least one other active light carries positive flux.
+/// Select up to two infinite directional lights (dominant primary sun + optional secondary
+/// directional sky fill) from packed 64-byte GPU `LightTable` bytes for deterministic evaluation
+/// outside the local-light Power Alias Table.
 ///
-/// Splitting the dominant directional sun into dedicated deterministic 1-ray evaluation removes
-/// sun-vs-local-light competition variance from ReSTIR DI while keeping total direct lighting
-/// strictly unbiased (`E[Sun] + E[ReSTIR(Lights \ {Sun})] == E[All Lights]`).
-pub fn primary_directional_sun(bytes: &[u8], active_count: u32) -> Option<u32> {
+/// Mirrors official NVIDIA RTXDI channel separation: separating infinite directional lights from
+/// finite local lights removes sun-vs-local competition AND eliminates extreme `1 / sourcePdf`
+/// weight spikes when a low-flux directional sky fill shares the table with high-flux local lamps.
+pub fn directional_split(bytes: &[u8], active_count: u32) -> DirectionalSplit {
     const HEADER: usize = 16;
     const STRIDE: usize = 64;
     if bytes.len() < HEADER || active_count < 2 {
-        return None;
+        return DirectionalSplit::default();
     }
     let available = (bytes.len() - HEADER) / STRIDE;
     let count = (active_count as usize).min(available);
     if count < 2 {
-        return None;
+        return DirectionalSplit::default();
     }
+    // Prefer non-sky directional emitters (`sky_fraction < 0.5`) as primary so VSM sun masks
+    // always bind to the true sun/moon even during dim twilight transitions.
     let mut best_sun: Option<(u32, f32)> = None;
-    let mut total_flux = 0.0f32;
+    let mut second_sun: Option<(u32, f32)> = None;
+    let mut best_sky: Option<(u32, f32)> = None;
+    let mut non_dir_flux = 0.0f32;
     for i in 0..count {
         let base = HEADER + i * STRIDE;
         let words: &[f32; 16] = bytemuck::from_bytes(&bytes[base..base + STRIDE]);
         let flux = gpu_light_flux(words);
-        if flux.is_finite() && flux > 0.0 {
-            total_flux += flux;
-            let kind = words[3].round() as u32;
-            if kind == 0 && best_sun.is_none_or(|(_, best)| flux > best) {
-                best_sun = Some((i as u32, flux));
+        if !(flux.is_finite() && flux > 0.0) {
+            continue;
+        }
+        let kind = words[3].round() as u32;
+        if kind == 0 {
+            let is_sky_fill = words[11] >= 0.5;
+            if !is_sky_fill {
+                if best_sun.is_none_or(|(_, b)| flux > b) {
+                    second_sun = best_sun;
+                    best_sun = Some((i as u32, flux));
+                } else if second_sun.is_none_or(|(_, s)| flux > s) {
+                    second_sun = Some((i as u32, flux));
+                }
+            } else if best_sky.is_none_or(|(_, b)| flux > b) {
+                best_sky = Some((i as u32, flux));
             }
+        } else {
+            non_dir_flux += flux;
         }
     }
-    let (sun_idx, sun_flux) = best_sun?;
-    // Only split when remaining lights still carry positive flux so AliasTable stays well-defined.
-    ((total_flux - sun_flux) > 1e-6).then_some(sun_idx)
+    let (primary, secondary) = match (best_sun, second_sun, best_sky) {
+        (Some((p, _)), Some((s, _)), _) => (Some(p), Some(s)),
+        (Some((p, _)), None, Some((sky, _))) => (Some(p), Some(sky)),
+        (Some((p, _)), None, None) => (Some(p), None),
+        (None, _, Some((sky, _))) => (Some(sky), None),
+        (None, _, None) => return DirectionalSplit::default(),
+    };
+    if secondary.is_none() && non_dir_flux <= 1e-6 {
+        return DirectionalSplit::default();
+    }
+    DirectionalSplit { primary, secondary }
+}
+
+/// Select the highest-flux directional sun index in packed 64-byte GPU `LightTable` bytes
+/// when directional splitting applies.
+pub fn primary_directional_sun(bytes: &[u8], active_count: u32) -> Option<u32> {
+    directional_split(bytes, active_count).primary
 }
 
 /// Flux proxy directly from the 64-byte GPU `SceneLight` record (`4 × float4`).
@@ -507,12 +602,14 @@ mod tests {
     }
 
     #[test]
-    fn primary_sun_split_excludes_only_dominant_sun_and_never_samples_it() {
+    fn directional_split_excludes_sun_and_sky_fill_from_local_alias_table() {
+        let mut sky_fill = Light::directional([0.52, 0.70, 1.0], 0.0616);
+        sky_fill.sky_fraction = 0.80;
         let lights = [
-            Light::directional([1.0, 0.88, 0.68], 2.15),
-            Light::directional([0.52, 0.70, 1.0], 0.44),
-            Light::point([1.0, 0.76, 0.36], 34.0, 26.0),
-            Light::point([0.24, 0.82, 1.0], 24.0, 22.0),
+            Light::directional([0.65, 0.78, 1.0], 0.38),
+            sky_fill,
+            Light::point([1.0, 0.76, 0.36], 66.3, 26.0),
+            Light::point([0.24, 0.82, 1.0], 46.8, 22.0),
         ];
         let mut w = crate::scene::World::default();
         for l in lights {
@@ -531,11 +628,18 @@ mod tests {
         .unwrap();
         let bytes = snap.scene.lights.bytes();
         let count = snap.scene.lights().len() as u32;
-        let sun = primary_directional_sun(bytes, count);
-        assert_eq!(sun, Some(0));
+        let split = directional_split(bytes, count);
+        assert_eq!(
+            split,
+            DirectionalSplit {
+                primary: Some(0),
+                secondary: Some(1),
+            }
+        );
 
-        let table = AliasTable::from_gpu_light_bytes_excluding(bytes, count, sun);
+        let table = AliasTable::from_gpu_light_bytes_for_split(bytes, count, split);
         assert_eq!(table.entries()[0].pdf, 0.0);
+        assert_eq!(table.entries()[1].pdf, 0.0);
         let pdf_sum: f32 = table.entries().iter().map(|e| e.pdf).sum();
         assert!((pdf_sum - 1.0).abs() < 1e-5, "pdf_sum={pdf_sum}");
         for iy in 0..128 {
@@ -543,9 +647,47 @@ mod tests {
             for ix in 0..128 {
                 let u1 = (ix as f32 + 0.5) / 128.0;
                 let (picked, pdf) = table.sample(u1, u2).unwrap();
-                assert_ne!(picked, 0, "excluded primary sun must never be sampled");
-                assert!(pdf > 0.0);
+                assert!(
+                    picked >= 2,
+                    "excluded directional lights must never be sampled (got {picked})"
+                );
+                assert!(pdf > 0.3, "local lights must hold balanced pdf (got {pdf})");
             }
         }
+
+        // Pure directional scene (sun + sky fill, 0 local lights) sets empty_split header flag.
+        let mut dir_only = crate::scene::World::default();
+        dir_only.spawn(crate::scene::Entity {
+            local: Mat4::IDENTITY,
+            light: Some(Box::new(Light::directional([1.0, 0.88, 0.68], 2.0))),
+            ..Default::default()
+        });
+        dir_only.spawn(crate::scene::Entity {
+            local: Mat4::IDENTITY,
+            light: Some(Box::new(sky_fill)),
+            ..Default::default()
+        });
+        let snap2 = crate::render::Snapshot::new(
+            &dir_only,
+            crate::render::Camera::default(),
+            [16, 16],
+            Default::default(),
+        )
+        .unwrap();
+        let split2 = directional_split(snap2.scene.lights.bytes(), 2);
+        assert_eq!(
+            split2,
+            DirectionalSplit {
+                primary: Some(0),
+                secondary: Some(1),
+            }
+        );
+        let empty =
+            AliasTable::from_gpu_light_bytes_for_split(snap2.scene.lights.bytes(), 2, split2);
+        assert!(empty.is_empty());
+        let gpu = empty.gpu_bytes();
+        let header: &[u32; 4] = bytemuck::from_bytes(&gpu[..16]);
+        assert_eq!(header[0], 0);
+        assert_eq!(header[1], 1);
     }
 }

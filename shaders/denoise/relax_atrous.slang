@@ -108,8 +108,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
     float specAge = inFastSpecAge.Load(int3(int2(xy), 0)).a;
     float centerSL = luma(centerS.rgb);
     float varS = stride == 1 ? prefilterVariance(xy, inSpecVar) : max(centerS.a, 0.0);
-    float sigmaSpec = max(sqrt(varS) * 3.0, centerSL * 0.28 + 0.04);
-    if (specAge < 3.5) sigmaSpec = max(sigmaSpec, 0.38);
+    float sigmaSpec = max(sqrt(varS) * (splitSun ? 2.1 : 3.0), centerSL * 0.22 + 0.02);
+    if (specAge < 3.5) sigmaSpec = max(sigmaSpec, splitSun ? 0.18 : 0.38);
+    if (stride >= 4) sigmaSpec = min(sigmaSpec, centerSL * (splitSun ? 0.70 : 1.25) + (splitSun ? 0.04 : 0.10));
     // Adaptive specular footprint: mirror surfaces skip wide strides so highlights stay razor sharp.
     bool filterSpec = !leaf && (roughA > 0.05 || stride <= 2) && (roughA > 0.14 || stride <= 4);
 
@@ -151,7 +152,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
                 if (gSpec > 1e-5) {
                     float4 tapS = inSpecVar.Load(int3(p, 0));
                     float tapSL = luma(tapS.rgb);
-                    float localSpecSigma = max(sigmaSpec, tapSL * 0.22);
+                    float localSpecSigma = max(sigmaSpec, min(centerSL, tapSL) * 0.22);
                     float lwS = abs(centerSL - tapSL) / (localSpecSigma + 1e-4);
                     float ws = kw * gSpec * exp(-lwS);
                     sumS += tapS.rgb * ws;

@@ -14,7 +14,7 @@
   },
   "ibl": { "exposure": -0.35, "yaw": 26.0, "sky": false, "view": "combined" },
   "restir": {
-    "gi": "multi", "rays": "auto", "light_source": "scene", "candidates": 6,
+    "gi": "multi", "rays": "auto", "light_source": "scene", "candidates": 12,
     "lights": 16384, "reference_samples": 256, "ev": 0.0, "sampling": "restir", "denoise": "relax"
   },
   "lighting": {

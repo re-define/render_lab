@@ -25,7 +25,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
 
     uint lightCount = restirCfg.options.y;
     uint candidates = restirCfg.options.z;
-    if (surface.id != 0u && lightCount != 0u && candidates != 0u) {
+    if (surface.id != 0u && lightCount != 0u && candidates != 0u && aliasTable[0].y == 0u) {
         SurfaceMaterial mat = surfaceMaterials[i];
         float3 camEye = restirCfg.cameraEye.xyz;
 
@@ -42,7 +42,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
             if (!rtxdiSampleAliasTable(aliasTable, lightCount, u1, u2, lightIdx, sourcePdf)) {
                 continue;
             }
-            if (int(lightIdx) == restirPrimarySunIndex()) {
+            if (restirIsSplitLight(lightIdx)) {
                 continue;
             }
             float2 sampleUv = rtxdiRand2(seed);

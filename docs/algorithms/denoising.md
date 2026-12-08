@@ -44,14 +44,14 @@ flowchart LR
 2. **双历史时域累积与 Anti-Lag（[relax_temporal.slang](../../shaders/denoise/relax_temporal.slang)）**：
    - 使用 Ping-Pong A/B 历史缓冲（每像素 **64 B** 单缓存行存储 Direct，`48 B` 存储 Indirect；头字 `uint4[0].x` 携带帧时钟校验 `curClock - prevClock == 1`，在首帧、切镜、分辨率变更或开关切换时零残留自动重置）。
    - 同时维护 **Fast 历史**（快速跟踪动态光影变化，Direct 2.5 帧 / Indirect 5 帧）与 **Main 历史**（稳态收敛，Direct 32 帧 / Indirect 24 帧）。
-   - **Fast-vs-Main Anti-Lag**：按噪声标准差归一化比较 `|luma(Fast) - luma(Main)|`，静态噪声下保持 `0` 避免砍断已收敛历史，动态角色阴影滑过静态地面时对漫反射与高光双通道同步快速追踪（保持 `age ≥ 4` 绕开 `History Fix` 宽核抹平，并在 `History Clamping` 中直接与重投影的上一帧稳态历史比对 Anti-Lag）；`History Fix` 对角色脚后新暴露像素补加直接漫反射亮度保边权重，`À-trous` 宽步长（`stride ≥ 4`）在拆分主太阳模式下收紧亮度阈值，防止亮地渗入细长人物剪影。
+   - **Fast-vs-Main Anti-Lag 与 5-tap 移动阴影步进检测**：Indirect 通道沿用原方差归一化 `relaxAntiLag`；Direct 通道针对暗色/金属表面高光阴影降低噪声地板（`0.005`），并在连续不透明接收面（几何有效邻域权重 `≥ 2.2`）叠加 5-tap 几何一致局部均值突变检测 `relaxSpatialAntiLag`（按 `rsqrt(effSamples)` 缩放方差，1-px 远景细柱自动豁免）。Anti-Lag 激活时 `Main` 与 `Fast` 同步迅速追踪（`alpha → 0.98`，消除 sRGB 2.2 伽马下残留 12% 线性历史造成的斜向重影条纹），同时将方差更新率冻结至 `0.04`（既不因阴影入场虚增方差致盲离场检测，也不塌缩斑驳半影方差引发振荡）；`History Fix` 对角色脚后新暴露像素补加直接漫反射亮度保边权重，`À-trous` 宽步长（`stride ≥ 4`）在主太阳拆分模式下同步收紧漫反射与高光亮度阈值，高光分支改用 `min(centerSL, tapSL)` 杜绝亮区高光渗入暗影。
 3. **遮挡暴露修复 History Fix（[relax_history_fix.slang](../../shaders/denoise/relax_history_fix.slang)）**：
    - `age >= 4` 的收敛像素零开销直通；`age < 4` 的新暴露/首帧像素按自适应步长 `round(4 / age)`（`4 → 2 → 1`）做稀疏双边重建并补充紧邻 `±1` 回退，消除镜头移动与动态遮挡边缘的闪烁弹跳。
 4. **方差引导 À-trous 小波滤波（[relax_atrous.slang](../../shaders/denoise/relax_atrous.slang)）**：
    - 采用原生 NRD ReLAX 的 `3×3`（9-tap）小波核，Direct 执行 4 步 `[1, 2, 4, 8]`，Indirect GI-1.2 执行 3 步 `[1, 2, 4]`；仅在 `stride == 1` 对中心方差做 `3×3` 高斯预滤波（更宽步长直接复用已平滑方差），按法线幂次、平面距离、世界半径、粗糙度（含低粗糙度镜面步长裁剪）与方差引导亮度权重滤波；双面薄树叶（`sky < 0`）启用对称法线权重。
 5. **邻域方差钳位稳态化与零拷贝提交（[relax_history_clamping.slang](../../shaders/denoise/relax_history_clamping.slang)）**：
    - 对 À-trous 输出计算 `3×3` 几何一致局部均值/标准差包络，将重投影的上一帧稳态结果软钳位至 `[mean ± γ·std]`（静止收敛时更宽以压制残余微闪，Anti-Lag 激活时收紧防拖影）并做最终混合。
-   - 同时向 Ping-Pong 目标缓冲写回**未模糊的 Main 历史**（仅在 `age < 8` 时混入小比例滤波结果加速冷启动，防止 30 帧累积软化锐利阴影）与新的稳态历史，省去额外全屏拷贝 Pass。
+   - 同时向 Ping-Pong 目标缓冲写回**未模糊的 Main 历史**（仅在 `age < 8` 时混入小比例滤波结果加速冷启动，防止 30 帧累积软化锐利阴影）与新的稳态历史，省去额外全屏拷贝 Pass；Direct 通道并将经 `3×3` 均值一致性校验后的移动光照响应掩码写入 `outputDirect.moments.w`，由 `resolve.slang` 经线性场景色 `alpha`（`1 - reactive`）零成本透传给 `taa.slang`。
 
 ---
 

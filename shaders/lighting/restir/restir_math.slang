@@ -152,6 +152,12 @@ inline bool rtxdiSampleAliasTable(
     out float sourcePdf
 ) {
     uint count = aliasTable[0].x;
+    uint flags = aliasTable[0].y;
+    if (flags != 0u) {
+        lightIndex = 0u;
+        sourcePdf = 0.0;
+        return false;
+    }
     if (count == 0u) {
         if (fallbackCount == 0u) {
             lightIndex = 0u;

@@ -304,45 +304,90 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
     }
 
     // Karis inverse-luma tone-weighted YCoCg variance clipping (suppresses fireflies & ghosting).
+    float centerDepth = depthImage.Load(int3(int2(xy), 0));
+    float centerDepthTol = depthTolerance(centerDepth);
+    bool geomSmooth = exactMatch && coherentTaps == 4u && !wind && !tracked && !reactive;
+    float centerLightReactive = saturate(1.0 - color[i].a);
+    float neighborLightReactive = 0.0;
     float3 m1 = float3(0.0);
     float3 m2 = float3(0.0);
     float wSum = 0.0;
+    float ySum = 0.0;
+    float y2Sum = 0.0;
     float3 boxMin = float3(1e9);
     float3 boxMax = float3(-1e9);
     for (int y = -1; y <= 1; ++y) {
         for (int x = -1; x <= 1; ++x) {
             uint2 tap = uint2(clamp(int2(xy) + int2(x, y), int2(0, 0), hi));
-            float3 rgb = readColor(pixelIndex(tap));
+            uint tapIdx = pixelIndex(tap);
+            if (geomSmooth && (x == 0 || y == 0) && (x != 0 || y != 0)) {
+                float tapDepth = depthImage.Load(int3(int2(tap), 0));
+                if (abs(tapDepth - centerDepth) > centerDepthTol) {
+                    geomSmooth = false;
+                }
+            }
+            float4 tapSample = color[tapIdx];
+            float3 rgb = tapSample.rgb;
+            if (x != 0 || y != 0) {
+                neighborLightReactive = max(neighborLightReactive, saturate(1.0 - tapSample.a));
+            }
             float3 yco = rgbToYcocg(rgb);
             float kw = karisWeight(rgb);
             m1 += yco * kw;
             m2 += yco * yco * kw;
             wSum += kw;
+            ySum += yco.x;
+            y2Sum += yco.x * yco.x;
             boxMin = min(boxMin, yco);
             boxMax = max(boxMax, yco);
         }
     }
     float3 mean = m1 / max(wSum, 1e-5);
     float3 sigma = sqrt(max(m2 / max(wSum, 1e-5) - mean * mean, float3(0.0)));
-    // Preserve subpixel coverage when surface and view barely move; react promptly on particles/SSR/blend.
+    float yMean = ySum * (1.0 / 9.0);
+    float ySigma = sqrt(max(y2Sum * (1.0 / 9.0) - yMean * yMean, 0.0));
+    float3 curYco = rgbToYcocg(current);
+    float3 reprojYco = rgbToYcocg(reprojected);
+    float dCur = reprojYco.x - curYco.x;
+    float dMean = reprojYco.x - yMean;
+    float curRelDiff = abs(dCur) / max(max(reprojYco.x, curYco.x), 0.08);
+    float meanRelDiff = abs(dMean) / max(max(reprojYco.x, yMean), 0.08);
+    float meanSigmaDiff = abs(dMean) / max(ySigma, 0.03 * max(max(reprojYco.x, yMean), 0.08));
+    // Combine NRD ReLAX direct-lighting reactive mask (proven moving shadow/light transitions
+    // on opaque receivers) with coherent 3x3 luminance shift detection. On continuous surfaces,
+    // dilate the reactive mask by 1 px so moving shadow penumbra fringes clear completely while
+    // static subpixel silhouettes, distant pillars, and foliage retain full TAA stabilization.
+    float relaxReactive = geomSmooth
+        ? max(centerLightReactive, 0.75 * neighborLightReactive)
+        : (wind ? 0.0 : centerLightReactive);
+    float lumaChange = (geomSmooth && dCur * dMean > 0.0)
+        ? smoothstep(0.18, 0.42, min(curRelDiff, meanRelDiff))
+            * smoothstep(0.85, 1.65, meanSigmaDiff)
+        : 0.0;
+    float lightingChange = max(lumaChange, relaxReactive);
+
+    // Preserve subpixel coverage when surface and view barely move; react promptly on particles/SSR/shadows.
     float stable = (flags.z != 0u && (wind || (!tracked && !reactive)))
         ? 1.0 - smoothstep(0.25, 1.0, velocity) : 0.0;
+    float steadyStable = stable * (1.0 - lightingChange);
     float gamma = lerp(1.25, 0.85, max(reactiveWeight, smoothstep(0.5, 4.0, velocity)));
-    if (exactMatch && stable > 0.5) {
+    if (exactMatch && steadyStable > 0.5) {
         // Widen stationary variance clipping toward the 3x3 AABB [boxMin, boxMax] so converged
         // super-sampled subpixel edges do not oscillate across Halton jitter phases.
-        gamma = lerp(gamma, 2.5, stable);
+        gamma = lerp(gamma, 2.5, steadyStable);
     }
+    gamma = lerp(gamma, 0.55, lightingChange);
     float3 clipMin = max(boxMin, mean - gamma * sigma);
     float3 clipMax = min(boxMax, mean + gamma * sigma);
-    float3 clipped = ycocgToRgb(clipAabb(clipMin, clipMax, mean, rgbToYcocg(reprojected)));
+    float3 clipped = ycocgToRgb(clipAabb(clipMin, clipMax, mean, reprojYco));
 
-    float baseBlend = lerp(0.88, 0.94, stable) * confidence / (1.0 + 0.05 * max(velocity - 1.0, 0.0));
+    float baseBlend = lerp(0.88, 0.94, steadyStable) * confidence / (1.0 + 0.05 * max(velocity - 1.0, 0.0));
+    baseBlend = lerp(baseBlend, min(baseBlend, 0.18), lightingChange);
     float blend = baseBlend * (1.0 - 0.72 * reactiveWeight);
     float hw = karisWeight(clipped);
-    // Keep Karis suppression for bright incoming fireflies (`cw < hw`), without amplifying dark
-    // edge-jitter flips (`cw > hw`) 4-5x over bright converged history.
-    float cw = min(karisWeight(current), hw);
+    // Keep Karis suppression for isolated bright fireflies on steady pixels, without allowing HDR
+    // Karis weights to lock stale dark shadow history over newly sunlit pixels during shadow exit.
+    float cw = lerp(min(karisWeight(current), hw), hw, lightingChange);
     float3 resolved = (current * ((1.0 - blend) * cw) + clipped * (blend * hw))
         / max((1.0 - blend) * cw + blend * hw, 1e-5);
     writeColor(i, resolved);

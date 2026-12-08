@@ -29,10 +29,13 @@ inline bool spatiallyCompatible(Surface a, SurfaceMaterial matA, Surface b, Surf
     if (abs(dot(delta, na)) >= 0.04 + 0.004 * a.point.w || dot(delta, delta) >= radius * radius) {
         return false;
     }
-    // Prevent sharing glossy GGX specular reservoirs across strongly mismatched roughness lobes.
+    // Official NVIDIA RTXDI `RAB_AreMaterialsSimilar`: prevent sharing GGX specular reservoirs
+    // across mismatched roughness lobes or dielectric <-> metallic boundaries.
     float roughA = unpackHalf2x16(matA.albedoBRoughness).y;
     float roughB = unpackHalf2x16(matB.albedoBRoughness).y;
-    return abs(roughA - roughB) <= 0.35;
+    float metalA = unpackHalf2x16(matA.metalTrans).x;
+    float metalB = unpackHalf2x16(matB.metalTrans).x;
+    return abs(roughA - roughB) <= 0.25 && abs(metalA - metalB) <= 0.35;
 }
 
 [shader("compute")]
@@ -105,7 +108,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
         float neighborAtCanon = 0.0;
         if (rtxdiIsValid(nRes)) {
             uint nLight = rtxdiLightIndex(nRes);
-            if (nLight < lightCount && int(nLight) != restirPrimarySunIndex()) {
+            if (nLight < lightCount && !restirIsSplitLight(nLight)) {
                 RtxdiLightEval evalN = rtxdiEvaluateSample(
                     surface, matC, nLight, rtxdiSampleUv(nRes), camEye, 0.012
                 );
@@ -114,7 +117,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
         }
 
         float canonAtNeighbor = 0.0;
-        if (canonValid && canonLight < lightCount) {
+        if (canonValid && canonLight < lightCount && !restirIsSplitLight(canonLight)) {
             RtxdiLightEval evalC = rtxdiEvaluateSample(
                 nSurf, nMat, canonLight, canonUv, camEye, 0.012
             );

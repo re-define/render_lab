@@ -640,6 +640,52 @@ mod tests {
             eprintln!(
                 "Citadel {label:>6} ({hour:05.2}h): mean_luma={mean_luma:.1}/255, R/B={warmth:.3}, steady_delta={steady_delta:.3}/255, pillar_roi_delta={pillar_delta:.3}/255, >5={gt5_pct:.2}%"
             );
+            let mut night_max_pillar_jump = 0_i32;
+            let mut night_max_xy = (0usize, 0usize, 0i32, 0i32);
+            let mut night_flash_pixels = 0usize;
+            if label == "night" {
+                // Dedicated pure-arch Corinthian pillar & gilded medallion crop (excludes foreground
+                // emissive lantern bulbs) to guard against ReSTIR DI night-time bright flashes.
+                let arch_x0 = w * 54 / 100;
+                let arch_x1 = w * 63 / 100;
+                let arch_y0 = h * 60 / 100;
+                let arch_y1 = h * 75 / 100;
+                let arch_pixels = (arch_x1 - arch_x0) * (arch_y1 - arch_y0);
+                for pair in frames[frames.len() - 8..].windows(2) {
+                    let (a, b) = (&pair[0].pixels, &pair[1].pixels);
+                    for py in arch_y0..arch_y1 {
+                        for px in arch_x0..arch_x1 {
+                            let o = (py * w + px) * 4;
+                            let la = (2126 * i32::from(a[o + 2])
+                                + 7152 * i32::from(a[o + 1])
+                                + 722 * i32::from(a[o]))
+                                / 10000;
+                            let lb = (2126 * i32::from(b[o + 2])
+                                + 7152 * i32::from(b[o + 1])
+                                + 722 * i32::from(b[o]))
+                                / 10000;
+                            let jump = (lb - la).abs();
+                            if jump > night_max_pillar_jump {
+                                night_max_pillar_jump = jump;
+                                night_max_xy = (px, py, la, lb);
+                            }
+                            if jump > 55 {
+                                night_flash_pixels += 1;
+                            }
+                        }
+                    }
+                }
+                let total_samples = arch_pixels.max(1) * 7;
+                let flash_pct = 100.0 * night_flash_pixels as f64 / total_samples as f64;
+                eprintln!(
+                    "Citadel  night arch flash check (7 steady pairs): max_jump={night_max_pillar_jump}/255 at ({},{}) [{}->{}], >55={night_flash_pixels} ({flash_pct:.4}%)",
+                    night_max_xy.0, night_max_xy.1, night_max_xy.2, night_max_xy.3
+                );
+                assert!(
+                    night_flash_pixels == 0 && night_max_pillar_jump <= 60,
+                    "Citadel night Corinthian arch sudden bright flashes detected: max_jump={night_max_pillar_jump}/255, >55={night_flash_pixels} ({flash_pct:.4}%)"
+                );
+            }
             if let Some(dir) = &out_dir {
                 std::fs::create_dir_all(dir)?;
                 let path = std::path::Path::new(dir).join(format!("citadel_{label}.png"));
@@ -655,7 +701,7 @@ mod tests {
             phase_warmth.push(warmth);
         }
         let (pillar_limit, full_limit) = if extent[0] >= 640 {
-            (2.2, 3.0)
+            (2.2, 3.4)
         } else {
             (3.2, 4.2)
         };

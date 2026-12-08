@@ -172,12 +172,16 @@ pub(super) fn receivers(
             rigid_bvh: packed(rigid.occlusion),
         },
     )?;
-    // Split the dominant authored directional sun out of ReSTIR DI into dedicated deterministic
-    // 1-ray soft-shadow evaluation so local lights receive 100% of ReSTIR's reservoir budget.
-    let primary_sun = (authored && matches!(cfg.sampling, Sampling::Ris | Sampling::Restir))
-        .then(|| math::primary_directional_sun(s.scene.lights.bytes(), amount))
-        .flatten();
-    let primary_sun_i32 = primary_sun.map_or(-1i32, |idx| idx as i32);
+    // Split authored infinite directional lights (dominant sun + optional zenith sky fill) out of
+    // ReSTIR DI into deterministic evaluation so local lights receive 100% of the Alias Table mass
+    // and never suffer extreme flux-ratio weight explosions against dim directional fills.
+    let dir_split = if authored && matches!(cfg.sampling, Sampling::Ris | Sampling::Restir) {
+        math::directional_split(s.scene.lights.bytes(), amount)
+    } else {
+        math::DirectionalSplit::default()
+    };
+    let primary_sun_i32 = dir_split.primary.map_or(-1i32, |idx| idx as i32);
+    let secondary_dir_bits = dir_split.secondary.map_or(0u32, |idx| idx + 1);
     let has_sun_shadow_mask = g
         .blackboard
         .get::<crate::render::pipeline::ShadowMaskSlot>()
@@ -189,7 +193,12 @@ pub(super) fn receivers(
     };
     canopy_sky[3] = if has_sun_shadow_mask { 1.0 } else { 0.0 };
     let config = Uniform {
-        reprojection: [jitter[0], jitter[1], 1.2, 0.],
+        reprojection: [
+            jitter[0],
+            jitter[1],
+            1.2,
+            f32::from_bits(secondary_dir_bits),
+        ],
         options: [
             cfg.sampling as u32,
             amount,
@@ -229,7 +238,7 @@ pub(super) fn receivers(
             s.scene.lights.signature,
             s.scene.lights.bytes(),
             amount,
-            primary_sun,
+            dir_split,
         );
         (s.scene.lights.bind(g), bytes)
     } else {
@@ -238,7 +247,7 @@ pub(super) fn receivers(
             technique.generation,
             technique.lights.bytes(),
             amount,
-            None,
+            math::DirectionalSplit::default(),
         );
         (technique.lights.bind(g), bytes)
     };
@@ -281,7 +290,7 @@ pub(super) fn receivers(
         backend,
         authored,
         amount,
-        primary_sun,
+        dir_split,
         s.scene
             .setting(VEGETATION_SETTING)
             .and_then(|v| v.get("coarse_shadows"))

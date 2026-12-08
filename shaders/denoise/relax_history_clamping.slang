@@ -112,7 +112,14 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
     float4 fastDA = accumFastDiffAge.Load(int3(int2(xy), 0));
     float3 curFiltDiff = relaxSanitize(filtD.rgb);
     float diffAge = fastDA.a;
-    float diffAntilag = relaxAntiLag(luma(fastDA.rgb), luma(fixD.rgb), fixD.a);
+    float diffAntilag =
+#ifdef RELAX_INDIRECT
+        relaxAntiLag(luma(fastDA.rgb), luma(fixD.rgb), fixD.a);
+#else
+        leaf
+            ? relaxAntiLag(luma(fastDA.rgb), luma(fixD.rgb), fixD.a)
+            : relaxDirectAntiLag(luma(fastDA.rgb), luma(fixD.rgb), fixD.a);
+#endif
 
 #ifndef RELAX_INDIRECT
     float4 filtS = filteredSpecVar.Load(int3(int2(xy), 0));
@@ -120,7 +127,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
     float4 fastSA = accumFastSpecAge.Load(int3(int2(xy), 0));
     float3 curFiltSpec = relaxSanitize(filtS.rgb);
     float specAge = fastSA.a;
-    float specAntilag = relaxAntiLag(luma(fastSA.rgb), luma(fixS.rgb), fixS.a);
+    float specAntilag = leaf
+        ? relaxAntiLag(luma(fastSA.rgb), luma(fixS.rgb), fixS.a)
+        : relaxDirectAntiLag(luma(fastSA.rgb), luma(fixS.rgb), fixS.a);
 #endif
 
     // Reproject previous post-À-trous stabilized history for final anti-shimmer stabilization.
@@ -186,27 +195,45 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
 
     float3 finalDiff = curFiltDiff;
     float nextStabAge = 1.0;
+    float directDiffAntilag = 0.0;
 
     if (hasStab) {
-        // Measure Anti-Lag against the actual reprojected stabilized history (`prevStabDiff`)
-        // rather than `fixD`, so moving shadows immediately break out of stale bright-floor history.
+        // Measure Anti-Lag against Fast history (`fastDA`) vs reprojected stabilized history
+        // (`prevStabDiff`) so single-frame Halton edge jitter stays rock-solid while genuine
+        // moving shadows immediately break out of stale history on both entry and exit.
         float stabAntilag = max(
             diffAntilag,
+#ifdef RELAX_INDIRECT
             relaxAntiLag(luma(fastDA.rgb), luma(prevStabDiff), fixD.a)
+#else
+            leaf
+                ? relaxAntiLag(luma(fastDA.rgb), luma(prevStabDiff), fixD.a)
+                : relaxDirectAntiLag(luma(fastDA.rgb), luma(prevStabDiff), fixD.a)
+#endif
         );
         float3 dMean, dStd;
         localEnvelope3x3(xy, a, na, leaf, filteredDiffVar, curFiltDiff, dMean, dStd);
+#ifdef RELAX_INDIRECT
+        directDiffAntilag = stabAntilag;
         float gammaD = lerp(2.25, 0.55, stabAntilag);
         float3 dMargin = max(dStd * gammaD, dMean * 0.04 + float3(0.008));
         float3 clampedPrevD = clamp(prevStabDiff, max(dMean - dMargin, float3(0.0)), dMean + dMargin);
         nextStabAge = min(prevStabAge + 1.0, 20.0);
-        float baseAlpha =
-#ifdef RELAX_INDIRECT
-            0.12;
+        float alphaStabD = max(1.0 / nextStabAge, lerp(0.12, 0.88, stabAntilag));
 #else
-            0.15;
+        // Require spatially coherent 3x3 mean shift for TAA reactive mask so dappled static
+        // solar-disk penumbras keep full TAA stabilization while moving shadows react immediately.
+        directDiffAntilag = min(
+            stabAntilag,
+            relaxDirectAntiLag(luma(dMean), luma(prevStabDiff), fixD.a)
+        );
+        float gammaD = lerp(2.15, 0.25, stabAntilag);
+        float3 dMargin = max(dStd * gammaD, dMean * 0.04 + float3(0.004));
+        float3 clampedPrevD = clamp(prevStabDiff, max(dMean - dMargin, float3(0.0)), dMean + dMargin);
+        float rawStabAge = min(prevStabAge + 1.0, 16.0);
+        nextStabAge = lerp(rawStabAge, min(rawStabAge, 1.5), stabAntilag);
+        float alphaStabD = max(1.0 / nextStabAge, lerp(0.16, leaf ? 0.90 : 0.98, stabAntilag));
 #endif
-        float alphaStabD = max(1.0 / nextStabAge, lerp(baseAlpha, 0.88, stabAntilag));
         finalDiff = lerp(clampedPrevD, curFiltDiff, alphaStabD);
     }
 
@@ -232,17 +259,24 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
     outputIndirect[i] = float4(relaxSanitize(finalDiff), 0.0);
 #else
     float3 finalSpec = curFiltSpec;
+    float directSpecAntilag = 0.0;
     if (hasStab) {
         float stabSpecAntilag = max(
             specAntilag,
-            relaxAntiLag(luma(fastSA.rgb), luma(prevStabSpec), fixS.a)
+            leaf
+                ? relaxAntiLag(luma(fastSA.rgb), luma(prevStabSpec), fixS.a)
+                : relaxDirectAntiLag(luma(fastSA.rgb), luma(prevStabSpec), fixS.a)
         );
         float3 sMean, sStd;
         localEnvelope3x3(xy, a, na, leaf, filteredSpecVar, curFiltSpec, sMean, sStd);
-        float gammaS = lerp(2.0, 0.50, stabSpecAntilag);
-        float3 sMargin = max(sStd * gammaS, sMean * 0.06 + float3(0.01));
+        directSpecAntilag = min(
+            stabSpecAntilag,
+            relaxDirectAntiLag(luma(sMean), luma(prevStabSpec), fixS.a)
+        );
+        float gammaS = lerp(1.95, 0.25, stabSpecAntilag);
+        float3 sMargin = max(sStd * gammaS, sMean * 0.06 + float3(0.005));
         float3 clampedPrevS = clamp(prevStabSpec, max(sMean - sMargin, float3(0.0)), sMean + sMargin);
-        float alphaStabS = max(1.0 / nextStabAge, lerp(lerp(0.24, 0.14, roughA), 0.88, stabSpecAntilag));
+        float alphaStabS = max(1.0 / nextStabAge, lerp(lerp(0.24, 0.15, roughA), leaf ? 0.90 : 0.98, stabSpecAntilag));
         finalSpec = lerp(clampedPrevS, curFiltSpec, alphaStabS);
     }
 
@@ -268,9 +302,16 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
     nextH.flags = leaf ? 1u : 0u;
     storeRelaxDirectHistory(nextHistoryRaw, i, nextH, a.normalOct);
 
+    // Pack NRD ReLAX direct-lighting transition mask into `packed.moments.w` (0 = steady,
+    // 1 = moving shadow / direct-light transition on opaque receiver) so TAA immediately drops
+    // stale shadow history without touching static subpixel edges, foliage, or distant pillars.
+    float directReactive = (!leaf && hasStab && prevStabAge >= 2.0)
+        ? smoothstep(0.22, 0.72, max(directDiffAntilag, directSpecAntilag))
+        : 0.0;
+
     Radiance packed;
     packed.color = float4(relaxSanitize(finalDiff), luma(relaxSanitize(finalDiff)));
-    packed.moments = float4(relaxSanitize(finalSpec), relaxSanitizeScalar(filtD.a));
+    packed.moments = float4(relaxSanitize(finalSpec), directReactive);
     outputDirect[i] = packed;
 #endif
 }

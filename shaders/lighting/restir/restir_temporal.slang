@@ -46,47 +46,60 @@ void main(
                     SurfaceMaterial mat = surfaceMaterials[i];
                     float3 camEye = restirCfg.cameraEye.xyz;
 
-                    float targetPrevAtCurr = 0.0;
-                    if (rtxdiIsValid(prev)) {
-                        uint prevLight = rtxdiLightIndex(prev);
-                        if (prevLight < lightCount && int(prevLight) != restirPrimarySunIndex()) {
-                            RtxdiLightEval prevEval = rtxdiEvaluateSample(
-                                surface, mat, prevLight, rtxdiSampleUv(prev), camEye, 0.012
-                            );
-                            targetPrevAtCurr = prevEval.targetPdf;
-                        } else {
-                            prev.weightSum = 0.0;
-                            prev.targetPdf = 0.0;
-                            prev.lightData = 0u;
+                    // Official NVIDIA RTXDI `RAB_AreMaterialsSimilar` guard:
+                    // Reject temporal reservoir reuse across mismatched roughness/metallic bands
+                    // (e.g. matte marble shaft <-> gilded bronze ring sharing one pillar entity tag).
+                    bool matSimilar = true;
+                    if (prev.reserved1 != 0u) {
+                        float2 prevRM = unpackHalf2x16(prev.reserved0);
+                        float curRough = clamp(unpackHalf2x16(mat.albedoBRoughness).y, 0.04, 1.0);
+                        float curMetal = saturate(unpackHalf2x16(mat.metalTrans).x);
+                        matSimilar = abs(curRough - prevRM.x) <= 0.25 && abs(curMetal - prevRM.y) <= 0.35;
+                    }
+
+                    if (matSimilar) {
+                        float targetPrevAtCurr = 0.0;
+                        if (rtxdiIsValid(prev)) {
+                            uint prevLight = rtxdiLightIndex(prev);
+                            if (prevLight < lightCount && !restirIsSplitLight(prevLight)) {
+                                RtxdiLightEval prevEval = rtxdiEvaluateSample(
+                                    surface, mat, prevLight, rtxdiSampleUv(prev), camEye, 0.012
+                                );
+                                targetPrevAtCurr = prevEval.targetPdf;
+                            } else {
+                                prev.weightSum = 0.0;
+                                prev.targetPdf = 0.0;
+                                prev.lightData = 0u;
+                            }
                         }
-                    }
 
-                    float targetCurrAtPrev = current.targetPdf;
-                    if (rtxdiIsValid(current) && dot(hist.normal, surfaceNormal(surface)) < 0.995) {
-                        Surface prevSurf = surface;
-                        prevSurf.normalOct = encodeSurfaceNormal(hist.normal);
-                        RtxdiLightEval currAtPrev = rtxdiEvaluateSample(
-                            prevSurf, mat, rtxdiLightIndex(current), rtxdiSampleUv(current), camEye, 0.012
+                        float targetCurrAtPrev = current.targetPdf;
+                        if (rtxdiIsValid(current) && dot(hist.normal, surfaceNormal(surface)) < 0.995) {
+                            Surface prevSurf = surface;
+                            prevSurf.normalOct = encodeSurfaceNormal(hist.normal);
+                            RtxdiLightEval currAtPrev = rtxdiEvaluateSample(
+                                prevSurf, mat, rtxdiLightIndex(current), rtxdiSampleUv(current), camEye, 0.012
+                            );
+                            targetCurrAtPrev = currAtPrev.targetPdf;
+                        }
+
+                        current = rtxdiCombineTemporal(
+                            current,
+                            prev,
+                            targetPrevAtCurr,
+                            targetCurrAtPrev,
+                            20.0,
+                            seed
                         );
-                        targetCurrAtPrev = currAtPrev.targetPdf;
                     }
-
-                    current = rtxdiCombineTemporal(
-                        current,
-                        prev,
-                        targetPrevAtCurr,
-                        targetCurrAtPrev,
-                        20.0,
-                        seed
-                    );
                 }
             }
         }
     }
 
-    // NVIDIA RTXDI Workgroup Boiling Filter:
-    // Suppresses extreme temporal reservoir weight spikes (e.g. > 12x the 8x8 tile mean)
-    // before they propagate into spatial reuse or next-frame temporal history.
+    // NVIDIA RTXDI Workgroup Boiling Filter (leave-one-out tile mean):
+    // Suppresses extreme reservoir weight spikes (> 12x the remaining 8x8 tile mean) on both
+    // initial (M = 1) and converged reservoirs before they clone into spatial reuse or history.
     float myWeight = (inBounds && rtxdiIsValid(current)) ? (current.weightSum * current.targetPdf) : 0.0;
     gsWeights[groupIndex] = myWeight;
     gsCounts[groupIndex] = myWeight > 0.0 ? 1u : 0u;
@@ -101,11 +114,21 @@ void main(
     }
 
     if (inBounds) {
+        uint idx = indexAt(xy);
         uint validCount = gsCounts[0];
-        float avgWeight = validCount > 0u ? (gsWeights[0] / float(validCount)) : 0.0;
-        if (validCount >= 8u && current.M > 1.5 && avgWeight > 1e-4 && myWeight > avgWeight * 12.0) {
-            current = rtxdiEmptyReservoir();
+        if (validCount >= 4u && myWeight > 0.0) {
+            float otherAvg = (gsWeights[0] - myWeight) / float(validCount - 1u);
+            if (otherAvg > 1e-4 && myWeight > otherAvg * 12.0) {
+                current = rtxdiEmptyReservoir();
+            }
         }
-        temporalOut[indexAt(xy)] = current;
+        if (surfaces[idx].id != 0u) {
+            SurfaceMaterial matOut = surfaceMaterials[idx];
+            float outRough = clamp(unpackHalf2x16(matOut.albedoBRoughness).y, 0.04, 1.0);
+            float outMetal = saturate(unpackHalf2x16(matOut.metalTrans).x);
+            current.reserved0 = packHalf2x16(float2(outRough, outMetal));
+            current.reserved1 = 1u;
+        }
+        temporalOut[idx] = current;
     }
 }

@@ -55,8 +55,8 @@ static const float3 resolvePalette[10] = {
     float3(249.0, 238.0, 213.0)
 };
 
-inline void storeColor(uint pixel, float3 linear) {
-    pixels[pixel] = float4(max(linear, float3(0.0)), 1.0);
+inline void storeColor(uint pixel, float3 linear, float lightingReactive = 0.0) {
+    pixels[pixel] = float4(max(linear, float3(0.0)), 1.0 - saturate(lightingReactive));
 }
 
 #include "materials/virtual_material.slang"
@@ -158,5 +158,10 @@ void main(uint3 groupID : SV_GroupID, uint3 localID : SV_GroupThreadID) {
         for (uint j = 0u; j < 3u; ++j) if ((mask & (1u << j)) == 0u) dist[j] = 1e5;
         light *= lerp(0.16, 1.0, smoothstep(0.55, 1.5, min(dist.x, min(dist.y, dist.z))));
     }
-    storeColor(pixel, light + emission);
+    // Forward NRD ReLAX direct-lighting transition mask (encoded in `directLight.moments.w`
+    // when Denoise::Relax == 3 is active) via HDR alpha (`1 - reactive`) into TAA.
+    float lightingReactive = (hasDirectSignal() && restirCfg.controls.y > 2.5)
+        ? saturate(directLight[pixel].moments.w)
+        : 0.0;
+    storeColor(pixel, light + emission, lightingReactive);
 }
