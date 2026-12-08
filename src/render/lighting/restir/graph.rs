@@ -140,13 +140,17 @@ pub(super) fn receivers(
     let amount = if authored {
         u32::try_from(s.scene.lights().len())?
     } else {
-        cfg.lights
+        cfg.lights.min(technique.lights.count())
     };
     ensure!(
         amount <= LIGHT_MAX,
         "ReSTIR supports up to {LIGHT_MAX} active light instances"
     );
-    let normalization = if authored { 1. } else { 1. / amount as f32 };
+    let normalization = if authored || amount == 0 {
+        1.
+    } else {
+        1. / amount as f32
+    };
     let motion = motion.filter(|_| uses_history);
     let jitter = s.temporal.as_ref().map_or([0.; 2], |f| f.jitter_delta);
     let packed =
@@ -242,18 +246,20 @@ pub(super) fn receivers(
         cfg.sampling as u32,
         g.accel.cluster_shadow.is_some(),
         backend,
-        cfg.denoise as u32,
+        authored,
         amount,
-        authored.then_some(s.scene.lights.signature),
         s.scene
             .setting(VEGETATION_SETTING)
             .and_then(|v| v.get("coarse_shadows"))
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false),
-        cfg.candidates,
         cfg.reference_samples,
     )
         .hash(&mut key);
+    let clock = g.input(
+        "Lighting frame clock",
+        bytemuck::bytes_of(&[technique.next_clock(s.view_id), 0u32, 0, 0]).to_vec(),
+    );
     // std430 Previous occupies 64 bytes. Stateless sampling only needs the seed counter.
     let history = g.history_buffer(
         "Previous reservoirs and radiance moments",
@@ -319,9 +325,8 @@ pub(super) fn receivers(
         cfg.gi_revision,
         backend,
         g.accel.cluster_shadow.is_some(),
+        authored,
         amount,
-        cfg.candidates,
-        authored.then_some(s.scene.lights.signature),
     )
         .hash(&mut gi_key);
     let material_hits = (indirect && separate && !combined_hardware)
@@ -344,6 +349,7 @@ pub(super) fn receivers(
         surface_hits,
         config,
         lights,
+        clock,
         history,
         indices,
         motion: motion.unwrap_or(camera),

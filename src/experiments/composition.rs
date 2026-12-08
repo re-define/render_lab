@@ -197,16 +197,23 @@ mod tests {
         };
         let off = different(&pixels[0], &pixels[1]);
         let restored = different(&pixels[0], &pixels[2]);
-        // The toon actor receives the environment while the vegetation uses its own
-        // material. Count actual illuminated pixels going dark and being relit.
+        // The toon actor receives the environment in addition to the scene's directional sun/sky
+        // lights while the vegetation uses its own material. Count pixels whose lighting visibly
+        // dims when IBL turns off (without any pixel brightening) and recovers when IBL returns.
         let mut darkened = 0;
+        let mut brightened = 0;
         let mut relit = 0;
         for ((on, off), again) in pixels[0]
             .chunks_exact(4)
             .zip(pixels[1].chunks_exact(4))
             .zip(pixels[2].chunks_exact(4))
         {
-            if on[..3].iter().any(|c| *c >= 10) && off[..3] == [0, 0, 0] {
+            let on_sum = u16::from(on[0]) + u16::from(on[1]) + u16::from(on[2]);
+            let off_sum = u16::from(off[0]) + u16::from(off[1]) + u16::from(off[2]);
+            if off_sum > on_sum + 3 {
+                brightened += 1;
+            }
+            if on_sum >= off_sum + 9 {
                 darkened += 1;
                 relit += usize::from(
                     on[..3]
@@ -217,9 +224,10 @@ mod tests {
             }
         }
         println!(
-            "pixels={} changed_with_ibl_off={off} changed_after_restoring_ibl={restored} lit_to_black={darkened} recovered_lighting={relit}",
+            "pixels={} changed_with_ibl_off={off} changed_after_restoring_ibl={restored} darkened={darkened} brightened={brightened} recovered_lighting={relit}",
             480 * 300
         );
+        assert_eq!(brightened, 0, "disabling IBL must never brighten pixels");
         assert!(
             darkened >= 100,
             "no material visibly lost its environment lighting"

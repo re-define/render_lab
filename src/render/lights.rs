@@ -204,6 +204,7 @@ fn pack_lights(lights: &[GpuLight]) -> Arc<[u8]> {
 pub(crate) struct LightTable {
     label: &'static str,
     bytes: Arc<[u8]>,
+    count: u32,
 }
 
 #[derive(Default)]
@@ -214,10 +215,16 @@ impl LightTable {
         let lights: Vec<_> = points
             .map(|(p, energy, range)| GpuLight::point(p, energy, range, 0.))
             .collect();
+        let count = u32::try_from(lights.len()).unwrap_or(u32::MAX);
         Self {
             label: "Point light table",
             bytes: pack_lights(&lights),
+            count,
         }
+    }
+
+    pub(crate) fn count(&self) -> u32 {
+        self.count
     }
 
     pub(crate) fn bind(&self, graph: &mut FrameGraph) -> Resource {
@@ -298,6 +305,7 @@ impl SceneLights {
             }
         }
         if layout_changed {
+            self.table.count = u32::try_from(self.entries.len()).unwrap_or(u32::MAX);
             self.table.bytes =
                 pack_lights(&self.entries.iter().map(GpuLight::from).collect::<Vec<_>>());
         }
@@ -338,12 +346,14 @@ impl SceneLights {
         let bytes = pack_lights(&entries.iter().map(GpuLight::from).collect::<Vec<_>>());
         let signature = entries.iter().fold(0, |sum, light| sum ^ Self::hash(light));
         let diffuse_sky = Self::sky(&entries);
+        let count = u32::try_from(entries.len()).unwrap_or(u32::MAX);
         Self {
             present,
             entries,
             table: LightTable {
                 label: "Scene light instances",
                 bytes,
+                count,
             },
             signature,
             diffuse_sky,

@@ -35,6 +35,7 @@ pub(super) enum Context {}
 impl Context {
     pub fn evaluate(
         &self,
+        _: crate::rdg::ViewId,
         _: vk::CommandBuffer,
         _: [(&Image, ImageDesc); 4],
         _: crate::rdg::Dlss,
@@ -226,7 +227,7 @@ mod native {
                         _request: self,
                         _device: owner,
                     }),
-                    active: None,
+                    active: std::collections::HashMap::new(),
                     retired: Vec::new(),
                     last_retire: Vec::new(),
                 }),
@@ -251,7 +252,7 @@ mod native {
 
     struct State {
         session: Option<Session>,
-        active: Option<(Config, FeatureHandle)>,
+        active: std::collections::HashMap<crate::rdg::ViewId, (Config, FeatureHandle)>,
         retired: Vec<(Vec<u64>, FeatureHandle)>,
         last_retire: Vec<u64>,
     }
@@ -284,6 +285,7 @@ mod native {
     impl Context {
         pub fn evaluate(
             &self,
+            view_id: crate::rdg::ViewId,
             cmd: vk::CommandBuffer,
             images: [(&Image, ImageDesc); 4],
             pass: crate::rdg::Dlss,
@@ -301,9 +303,9 @@ mod native {
                 output: images[3].1.extent,
                 hdr: pass.hdr,
             };
-            let changed = state.active.as_ref().map(|(c, _)| *c) != Some(config);
+            let changed = state.active.get(&view_id).map(|(c, _)| *c) != Some(config);
             let mut feature_ptr = if changed {
-                if let Some((_, old)) = state.active.take() {
+                if let Some((_, old)) = state.active.remove(&view_id) {
                     let target = state.last_retire.clone();
                     state.retired.push((target, old));
                 }
@@ -311,7 +313,7 @@ mod native {
             } else {
                 state
                     .active
-                    .as_ref()
+                    .get(&view_id)
                     .map_or(null_mut(), |(_, h)| h.0.as_ptr())
             };
             unsafe {
@@ -334,7 +336,7 @@ mod native {
                     pass.jitter.as_ptr(),
                 );
                 if code != 1 {
-                    if let Some(old) = state.active.take().map(|(_, h)| h) {
+                    if let Some(old) = state.active.remove(&view_id).map(|(_, h)| h) {
                         let target = state.last_retire.clone();
                         state.retired.push((target, old));
                     } else if let Some(ptr) = NonNull::new(feature_ptr) {
@@ -346,7 +348,9 @@ mod native {
                 if changed {
                     let handle = NonNull::new(feature_ptr)
                         .context("NGX did not return a DLSS feature handle")?;
-                    state.active = Some((config, FeatureHandle(handle)));
+                    state
+                        .active
+                        .insert(view_id, (config, FeatureHandle(handle)));
                 }
             }
             Ok(())
@@ -391,7 +395,7 @@ mod native {
         fn drop(&mut self) {
             let state = self.state.get_mut().unwrap();
             if let Some(mut session) = state.session.take() {
-                if let Some((_, active)) = state.active.take() {
+                for (_, (_, active)) in state.active.drain() {
                     session.handles.push(active);
                 }
                 for (_, retired) in state.retired.drain(..) {

@@ -11,7 +11,7 @@ use Access::{
 };
 use anyhow::Result;
 
-const NEUTRAL_CONTROLS_BYTES: usize = 144;
+const NEUTRAL_CONTROLS_BYTES: usize = 160;
 const LIGHTING_FLAG_SCENE_LIGHTS: u32 = 1 << 0;
 const LIGHTING_FLAG_SHADOW_MASK: u32 = 1 << 1;
 const LIGHTING_FLAG_DEFERRED_STACK: u32 = 1 << 2;

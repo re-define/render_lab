@@ -513,6 +513,7 @@ impl Backend {
                 Op::Dlss(_) | Op::Present(_)
             )
         };
+        let active_view = self.active_view;
         let record = |rec: &mut Recorder,
                       range: &std::ops::Range<usize>,
                       worker,
@@ -521,6 +522,7 @@ impl Backend {
             let start = Instant::now();
             unsafe {
                 rec.record(record::RecordInput {
+                    view_id: active_view,
                     plan: &plan,
                     steps: &plan.steps[range.clone()],
                     base_rank: range.start,

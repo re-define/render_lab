@@ -304,6 +304,7 @@ pub struct Restir {
     pub(crate) lights: LightTable,
     pub(crate) generation: u64,
     pub(crate) shadow: graph::ShadowCache,
+    frame_clock: std::sync::Mutex<std::collections::HashMap<crate::rdg::ViewId, u32>>,
 }
 
 impl Default for Restir {
@@ -324,7 +325,15 @@ impl Restir {
             lights,
             generation: GENERATION.fetch_add(1, Ordering::Relaxed),
             shadow: Default::default(),
+            frame_clock: Default::default(),
         }
+    }
+
+    pub(crate) fn next_clock(&self, view: crate::rdg::ViewId) -> u32 {
+        let mut map = self.frame_clock.lock().unwrap();
+        let entry = map.entry(view).or_insert(0);
+        *entry = entry.wrapping_add(1).max(1);
+        *entry
     }
 
     /// Construct a ReSTIR producer with an explicit history generation (used in tests).
@@ -334,6 +343,7 @@ impl Restir {
             lights,
             generation,
             shadow: Default::default(),
+            frame_clock: Default::default(),
         }
     }
 
@@ -349,10 +359,16 @@ impl Restir {
         uses_history: bool,
     ) -> Result<AddLight<'a>> {
         let backend = accel.resolve_traversal(s)?;
-        let rigid = (backend == Traversal::Software)
-            .then(|| self.shadow.get(&s.scene, surfaces, indirect))
-            .transpose()?
-            .unwrap_or_default();
+        let rigid = if backend == Traversal::Software {
+            if surfaces.is_empty() {
+                let owned = crate::render::Forward::default().posed_surfaces(s, |_| true)?;
+                self.shadow.get(&s.scene, &owned, indirect)?
+            } else {
+                self.shadow.get(&s.scene, surfaces, indirect)?
+            }
+        } else {
+            Default::default()
+        };
         Ok(AddLight::new(
             "Lighting surfaces",
             &[],
@@ -424,6 +440,7 @@ impl RenderAlgorithm for RestirDirectAlgorithm {
             Shader::Compute(shader_bytes!("restir_initial.comp")),
             Shader::Compute(shader_bytes!("restir_spatial.comp")),
             Shader::Compute(shader_bytes!("restir_light.comp")),
+            Shader::Compute(shader_bytes!("inline_shadow.comp")),
             Shader::RayTracing(
                 shader_bytes!("proxy_shadow.rgen"),
                 shader_bytes!("mega_shadow.rmiss"),
@@ -829,7 +846,10 @@ pub(in crate::render) fn standalone_surfaces_stage<'a>(
 ) -> Result<AddLight<'a>> {
     let cfg = resolve_surface_settings(s, indirect)?;
     let backend = accel.resolve_traversal(s)?;
-    let technique = Restir::new();
+    static STANDALONE_STATE: std::sync::OnceLock<Arc<Restir>> = std::sync::OnceLock::new();
+    let technique = STANDALONE_STATE
+        .get_or_init(|| Arc::new(Restir::new()))
+        .clone();
     let rigid = if backend == Traversal::Software {
         if surfaces.is_empty() {
             let owned = crate::render::Forward::default().posed_surfaces(s, |_| true)?;

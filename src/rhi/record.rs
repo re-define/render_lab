@@ -5,6 +5,7 @@ use vulkanalia::vk::{
 };
 
 pub(super) struct RecordInput<'a> {
+    pub(super) view_id: crate::rdg::ViewId,
     pub(super) plan: &'a Plan,
     pub(super) steps: &'a [Step],
     pub(super) base_rank: usize,
@@ -183,6 +184,7 @@ pub(super) fn scope(a: Access) -> (S, A, L) {
     }
 }
 struct RecordContext<'a> {
+    view_id: crate::rdg::ViewId,
     plan: &'a Plan,
     res: &'a [Physical],
     descriptor_slots: &'a [u32],
@@ -315,6 +317,7 @@ impl Recorder {
     }
     pub(super) unsafe fn record(&mut self, input: RecordInput<'_>) -> Result<()> {
         let RecordInput {
+            view_id,
             plan,
             steps,
             base_rank,
@@ -339,6 +342,7 @@ impl Recorder {
         self.barriers_count = [0; 3];
         self.render_passes_recorded = 0;
         let cx = RecordContext {
+            view_id,
             plan,
             res,
             descriptor_slots,
@@ -985,7 +989,7 @@ impl Recorder {
                     .ngx
                     .as_ref()
                     .context("DLSS unavailable")?
-                    .evaluate(cmd, images, dlss)?;
+                    .evaluate(cx.view_id, cmd, images, dlss)?;
                 // NGX binds its own pipelines and descriptor state on `cmd`.
                 state.reset();
             }

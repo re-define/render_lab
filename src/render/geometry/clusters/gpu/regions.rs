@@ -398,10 +398,7 @@ impl Draws {
                     let frame = s.temporal.as_ref().unwrap();
                     for &row in &page.order[i..i + len] {
                         let history = frame.region_history_at([span.page_index, row])?;
-                        let mut data = [0; 24];
-                        if let Some(model) = history.previous_model {
-                            data[..16].copy_from_slice(&model.to_cols_array().map(f32::to_bits));
-                        }
+                        let mut data = history.previous_model.map_or([0; 24], model_record);
                         data[19] = history.tokens[1];
                         self.previous.push(data);
                     }

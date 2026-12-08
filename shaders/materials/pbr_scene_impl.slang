@@ -1,7 +1,7 @@
 #pragma once
 
-// Shared direct response for the visibility resolve and transparent forward shading.
-inline float3 shadeScenePbr(
+// Shared direct response for the visibility resolve and transparent forward shading (no ambient floor).
+inline float3 shadeScenePbrDirect(
     float3 albedo,
     float3 position,
     float3 N,
@@ -10,7 +10,7 @@ inline float3 shadeScenePbr(
     float transmission,
     float sunShadow = 1.0
 ) {
-    float3 result = albedo * 0.14;
+    float3 result = float3(0.0);
     float nv = max(dot(N, V), 0.001);
     float3 R = reflect(-V, N);
     uint count = sceneLightHeader().x;
@@ -73,4 +73,17 @@ inline float3 shadeScenePbr(
         }
     }
     return result;
+}
+
+inline float3 shadeScenePbr(
+    float3 albedo,
+    float3 position,
+    float3 N,
+    float3 V,
+    float2 mr,
+    float transmission,
+    float sunShadow = 1.0
+) {
+    return albedo * (1.0 - mr.x) * 0.14
+        + shadeScenePbrDirect(albedo, position, N, V, mr, transmission, sunShadow);
 }

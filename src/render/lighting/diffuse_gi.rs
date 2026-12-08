@@ -106,11 +106,23 @@ impl RenderAlgorithm for Gi12ScreenProbeGi {
         shaders.extend([
             Shader::Compute(shader!("clear")),
             Shader::Compute(shader!("trace")),
+            Shader::Compute(shader!("inline")),
             Shader::Compute(shader!("cache")),
             Shader::Compute(shader!("probe")),
             Shader::Compute(shader!("uncached")),
             Shader::Compute(shader!("resolve")),
             Shader::Compute(shader!("store")),
+            Shader::RayTracing(
+                include_bytes!(concat!(env!("OUT_DIR"), "/gi12_proxy.rgen.spv")),
+                include_bytes!(concat!(env!("OUT_DIR"), "/gi12_hit.rmiss.spv")),
+                include_bytes!(concat!(env!("OUT_DIR"), "/gi12_hit.rchit.spv")),
+            ),
+            Shader::ClusterRays(
+                include_bytes!(concat!(env!("OUT_DIR"), "/gi12_mega.rgen.spv")),
+                include_bytes!(concat!(env!("OUT_DIR"), "/gi12_hit.rmiss.spv")),
+                include_bytes!(concat!(env!("OUT_DIR"), "/mega_gi.rahit.spv")),
+                include_bytes!(concat!(env!("OUT_DIR"), "/gi12_cluster.rchit.spv")),
+            ),
         ]);
     }
 }
@@ -219,7 +231,7 @@ pub fn stage(s: &Snapshot, mode: DiffuseGi) -> super::AddLight<'_> {
                         surface_hits: scene.surface_hits,
                         config: scene.config,
                         lights: scene.lights,
-                        history: scene.history,
+                        history: scene.clock,
                         old_pixels: scene.indices,
                     };
                     Ok(Contribution::IndirectDiffuse(build(

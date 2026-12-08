@@ -40,7 +40,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
             if (!compatible(a, b, 0.03 + 0.014 * a.point.w * float(wavelet.stride + 1))) continue;
             Radiance tap = inputLight[j];
             float3 nb = surfaceNormal(b);
-            float lw = abs(center.color.w - tap.color.w) / (3.5 * sigma + sqrt(tap.moments.z));
+            float lw = abs(center.color.w - tap.color.w) / (4.0 * sigma + 1e-4);
             float geomWeight;
             if (leaf) {
                 float radial = length(b.point.xyz - a.point.xyz) / (0.08 + 0.02 * a.point.w * float(wavelet.stride + 1));

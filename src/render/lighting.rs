@@ -395,12 +395,14 @@ pub(in crate::render) fn collect_module_stages<'a>(
     {
         layers.push(stage);
     }
-    if let Some(denoiser) = &modules.denoiser
-        && has_output(layers, Signal::RawDirect)
-        && !has_output(layers, Signal::Direct)
-        && let Some(stage) = denoiser.stage_for(s)?
-    {
-        layers.push(stage);
+    if has_output(layers, Signal::RawDirect) && !has_output(layers, Signal::Direct) {
+        if let Some(denoiser) = &modules.denoiser
+            && let Some(stage) = denoiser.stage_for(s)?
+        {
+            layers.push(stage);
+        } else {
+            layers.push(denoise::stage_with(Arc::new(denoise::PassthroughDenoiser)));
+        }
     }
     if let Some(gi) = &modules.global_illumination
         && !has_output(layers, Signal::IndirectDiffuse)

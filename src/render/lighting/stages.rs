@@ -46,6 +46,7 @@ pub struct SurfaceLighting {
     pub surface_hits: Resource,
     pub config: Resource,
     pub lights: Resource,
+    pub clock: Resource,
     pub history: Resource,
     pub indices: Resource,
     pub motion: Resource,

@@ -120,8 +120,10 @@ extern "C" uint32_t lab_ngx_evaluate(
     eval.pInDepth = &depth_resource;
     eval.pInMotionVectors = &motion_resource;
     eval.InRenderSubrectDimensions = {input.width, input.height};
-    eval.InJitterOffsetX = jitter[0];
-    eval.InJitterOffsetY = jitter[1];
+    // Projection translates geometry by (+jitter.x, +jitter.y) pixels, so each pixel center samples
+    // the scene at (-jitter.x, -jitter.y) matching NVIDIA NGX's sample-offset convention.
+    eval.InJitterOffsetX = -jitter[0];
+    eval.InJitterOffsetY = -jitter[1];
     eval.InMVScaleX = 1.f;
     eval.InMVScaleY = 1.f;
     eval.InPreExposure = 1.f;

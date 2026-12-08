@@ -106,7 +106,7 @@ float3 shadePosition(
     float sunVis = sampleSunShadowMask(pixel);
     if (hasDirectSignal()) {
         float directScale = restirCfg.controls.x;
-        float3 direct = albedo * directLight[pixel].color.rgb * sunVis;
+        float3 direct = albedo * directLight[pixel].color.rgb;
         float3 bounce = pbrDiffuse(albedo, obj.params.xy, dot(normal, V)) * diffuseIrradiance(pixel);
         return (direct + bounce) * (directScale > 0.0 ? directScale : 1.0);
     }

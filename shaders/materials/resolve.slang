@@ -39,9 +39,7 @@ inline float sampleSunShadowMask(uint pixel) {
     return hasShadowMask() ? shadowMask[pixel] : 1.0;
 }
 inline float3 diffuseIrradiance(uint pixel) {
-    return (hasIndirectSignal() && restirCfg.controls.w > 0.0)
-        ? indirectLight[pixel].rgb
-        : float3(0.0);
+    return hasIndirectSignal() ? indirectLight[pixel].rgb : float3(0.0);
 }
 
 static const float3 resolvePalette[10] = {

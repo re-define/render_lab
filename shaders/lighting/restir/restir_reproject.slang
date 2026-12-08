@@ -20,7 +20,7 @@ inline uint historyPixel(uint2 xy, Surface surface, MotionSample sampleValue) {
     float2 old = float2(xy) + sampleValue.offset + restirCfg.reprojection.xy;
     if (any(old < float2(-0.5)) || any(old >= float2(screenSize) - 0.5)) return 0xffffffffu;
     int2 base = int2(floor(old));
-    float best = 1.0;
+    float best = 2.5;
     uint result = 0xffffffffu;
     bool leaf = surface.sky < 0.0;
     float minNormalDot = leaf ? 0.50 : 0.93;
