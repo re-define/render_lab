@@ -388,6 +388,7 @@ fn direct_denoise_stage<'a>(
                     raw: samples.raw,
                     initial_reservoirs: samples.initial,
                     restir_history: scene.history,
+                    sun_shadow: samples.sun_shadow,
                 },
             )?;
             Ok(Contribution::Direct(output, scene.config))

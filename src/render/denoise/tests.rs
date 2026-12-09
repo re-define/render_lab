@@ -27,7 +27,7 @@ fn denoiser_algorithms_expose_metadata_and_motion_contracts() {
 
     let mut shaders = Vec::new();
     relax.prewarm_shaders(&mut shaders);
-    assert_eq!(shaders.len(), 11);
+    assert_eq!(shaders.len(), 13);
 }
 
 #[test]

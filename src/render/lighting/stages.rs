@@ -49,6 +49,10 @@ pub struct SurfaceLighting {
     pub config: Resource,
     pub lights: Resource,
     pub alias_table: Resource,
+    pub unbounded_alias_table: Resource,
+    pub light_grid_cell_size: f32,
+    pub light_count: u32,
+    pub separate_sun_sigma: bool,
     pub clock: Resource,
     pub frame_clock: u32,
     pub view_id: crate::rdg::ViewId,
@@ -78,6 +82,7 @@ impl SurfaceLighting {
             current: self.current,
             materials: self.materials,
             config: self.config,
+            lights: self.lights,
             motion: self.motion,
             depth: self.depth,
             clock: self.clock,
@@ -93,6 +98,7 @@ impl SurfaceLighting {
 pub struct Samples {
     pub raw: Resource,
     pub initial: Resource,
+    pub sun_shadow: Option<Resource>,
 }
 
 pub enum Contribution {

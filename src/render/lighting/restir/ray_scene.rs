@@ -6,7 +6,7 @@ fn dispatch_ray_pass(
     g: &mut FrameGraph,
     mut bindings: Vec<(Resource, Access)>,
     initial_vis: bool,
-    sun_mask: Option<Resource>,
+    final_sun: Option<(Resource, Resource)>,
 ) {
     let miss = shader!("mega_shadow.rmiss");
     let (name, shader) = if let Some(cluster) = scene.cluster {
@@ -14,8 +14,9 @@ fn dispatch_ray_pass(
             (cluster.metadata, Access::RayRead),
             (cluster.view, Access::RayRead),
         ]);
-        if let Some(mask) = sun_mask {
+        if let Some((mask, sun_out)) = final_sun {
             bindings.push((mask, Access::RayRead));
+            bindings.push((sun_out, Access::RayWrite));
         }
         if initial_vis {
             (
@@ -29,16 +30,18 @@ fn dispatch_ray_pass(
         } else {
             (
                 "Trace Mega Geometry shadow rays",
-                Shader::ClusterShadows(
+                Shader::ClusterRays(
                     shader!("mega_shadow.rgen"),
                     miss,
                     shader!("mega_shadow.rahit"),
+                    shader!("opaque_shadow.rchit"),
                 ),
             )
         }
     } else {
-        if let Some(mask) = sun_mask {
+        if let Some((mask, sun_out)) = final_sun {
             bindings.push((mask, Access::RayRead));
+            bindings.push((sun_out, Access::RayWrite));
         }
         if initial_vis {
             (
@@ -77,6 +80,7 @@ pub(super) fn shadows(
     g: &mut FrameGraph,
     bindings: Vec<(Resource, Access)>,
     sun_mask: Resource,
+    raw_sun_shadow: Resource,
 ) {
-    dispatch_ray_pass(scene, g, bindings, false, Some(sun_mask));
+    dispatch_ray_pass(scene, g, bindings, false, Some((sun_mask, raw_sun_shadow)));
 }

@@ -24,7 +24,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
     MotionSample s = samples[i];
     bool valid = s.previousDepth >= 0.0;
     vectors[xy] = valid ? s.offset : float2(0.0);
-    // Mark disoccluded, translucent, particle, and SSR pixels so NGX biases toward current color
-    // instead of reusing stale background history at zero velocity.
-    biasMask[xy] = valid ? motionReactiveWeight(s.flags) : 1.0;
+    // Combine disoccluded/translucent/particle/SSR reactivity with NRD SIGMA + ReLAX
+    // lighting-transition reactivity (encoded as `1.0 - color[i].a` by resolve.slang)
+    // so NGX immediately drops stale shadow history at zero surface velocity.
+    float lightReactive = saturate(1.0 - color[i].a);
+    biasMask[xy] = valid ? max(motionReactiveWeight(s.flags), lightReactive) : 1.0;
 }

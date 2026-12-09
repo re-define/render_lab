@@ -761,6 +761,17 @@ stage = "compute"
 defines = ["-DREPROJECTION_STATS"]
 
 [[shader]]
+out = "restir_light_grid_clear.comp"
+source = "lighting/restir/restir_light_grid.slang"
+stage = "compute"
+defines = ["-DGRID_CLEAR"]
+
+[[shader]]
+out = "restir_light_grid_build.comp"
+source = "lighting/restir/restir_light_grid.slang"
+stage = "compute"
+
+[[shader]]
 out = "restir_initial.comp"
 source = "lighting/restir/restir_initial.slang"
 stage = "compute"
@@ -812,6 +823,16 @@ out = "svgf_atrous_final.comp"
 source = "denoise/svgf_atrous.slang"
 stage = "compute"
 defines = ["-DFINAL_PACK"]
+
+[[shader]]
+out = "sigma_spatial.comp"
+source = "denoise/sigma_spatial.slang"
+stage = "compute"
+
+[[shader]]
+out = "sigma_temporal.comp"
+source = "denoise/sigma_temporal.slang"
+stage = "compute"
 
 [[shader]]
 out = "relax_direct_prepass.comp"

@@ -273,7 +273,7 @@ inline float relaxSpecGeomWeight(
     return pow(nd, normalPow) * exp(-plane - 0.35 * dist) * roughW;
 }
 
-// NRD ReLAX Fast-vs-Main Anti-Lag:
+// NRD ReLAX Fast-vs-Main Anti-Lag (used by GI-1.2 Indirect channel).
 // Compares the responsive fast history against the converged main history normalized
 // by expected Monte Carlo standard deviation. Stays near 0 under steady-state noise
 // and smoothly ramps toward 1 during real light/shadow motion.
@@ -283,21 +283,22 @@ inline float relaxAntiLag(float fastLuma, float mainLuma, float mainVar) {
     return smoothstep(1.10, 2.50, divergence);
 }
 
-// Responsive Direct-channel Anti-Lag with low floor (0.004) so moving shadows on dark/metallic
-// receivers (e.g. specular 0.12 -> 0.00) trigger immediately without waiting for bright surfaces.
-inline float relaxDirectAntiLag(float fastLuma, float mainLuma, float mainVar) {
-    float sigma = sqrt(max(mainVar, 0.0)) + 0.05 * max(fastLuma, mainLuma) + 0.005;
-    float divergence = abs(fastLuma - mainLuma) / max(sigma, 1e-4);
-    return smoothstep(1.15, 2.35, divergence);
+// Reversible Reinhard perceptual luminance compression l / (1 + l).
+// Maps unbounded HDR radiance [0, +inf) cleanly into [0, 1) with Jacobian 1 / (1 + l)^2
+// so variance normalization and Anti-Lag remain scale-invariant across dark metals and
+// bright emitters without scene-specific linear HDR floor constants.
+inline float relaxPerceptualLuma(float linearLuma) {
+    float l = max(linearLuma, 0.0);
+    return l / (1.0 + l);
 }
 
-// Geometry-gated 5-tap spatial-vs-temporal shadow-step detector: activates only on continuous
-// receivers (`effSamples >= 2.2`), scaling expected MC std dev by `rsqrt(effSamples)` so 1-px
-// distant pillars stay untouched while moving shadows on floors/pedestals snap on Frame 1.
-inline float relaxSpatialAntiLag(float spatialLuma, float mainLuma, float mainVar, float effSamples) {
-    if (effSamples < 2.2) return 0.0;
-    float invSqrtN = rsqrt(effSamples);
-    float sigma = invSqrtN * sqrt(max(mainVar, 0.0)) + 0.07 * max(spatialLuma, mainLuma) + 0.005;
-    float divergence = abs(spatialLuma - mainLuma) / max(sigma, 1e-4);
-    return smoothstep(1.65, 2.75, divergence);
+// Standard perceptual-space Fast-vs-Main Anti-Lag for Direct local-light denoising.
+inline float relaxPerceptualAntiLag(float fastLinear, float mainLinear, float mainLinearVar) {
+    float fp = relaxPerceptualLuma(fastLinear);
+    float mp = relaxPerceptualLuma(mainLinear);
+    float denom = 1.0 + max(mainLinear, 0.0);
+    float sigmaP = sqrt(max(mainLinearVar, 0.0)) / (denom * denom);
+    float sigma = sigmaP + 0.025 * max(fp, mp) + 0.012;
+    float divergence = abs(fp - mp) / max(sigma, 1e-4);
+    return smoothstep(1.20, 2.50, divergence);
 }

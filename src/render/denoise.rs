@@ -11,6 +11,7 @@
 //! - [`PassthroughDenoiser`]: Unfiltered passthrough preserving ReSTIR reservoir commit.
 
 pub mod relax;
+pub mod sigma;
 pub mod svgf;
 #[cfg(test)]
 mod tests;
@@ -75,6 +76,7 @@ pub struct DenoiseSurface {
     pub current: Resource,
     pub materials: Resource,
     pub config: Resource,
+    pub lights: Resource,
     pub motion: Resource,
     pub depth: Resource,
     pub clock: Resource,
@@ -90,6 +92,8 @@ pub struct DirectDenoiseInput {
     pub raw: Resource,
     pub initial_reservoirs: Resource,
     pub restir_history: Resource,
+    /// Optional separated primary directional sun visibility + hit distance stream for NRD SIGMA.
+    pub sun_shadow: Option<Resource>,
 }
 
 /// Pluggable spatiotemporal denoiser transforming raw direct and/or indirect lighting

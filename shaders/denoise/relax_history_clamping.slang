@@ -25,6 +25,10 @@
 [[vk::binding(12, 0)]] Texture2D<float4> accumFastSpecAge;
 [[vk::binding(13, 0)]] RWStructuredBuffer<uint4> nextHistoryRaw;
 [[vk::binding(14, 0)]] RWStructuredBuffer<Radiance> outputDirect;
+#define SCENE_LIGHT_BINDING 15
+#include "common/scene_lights.slang"
+#include "lighting/restir/restir_rtxdi.slang"
+[[vk::binding(16, 0)]] StructuredBuffer<uint> sigmaSunVis;
 #endif
 
 // ============================================================================
@@ -116,9 +120,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
 #ifdef RELAX_INDIRECT
         relaxAntiLag(luma(fastDA.rgb), luma(fixD.rgb), fixD.a);
 #else
-        leaf
-            ? relaxAntiLag(luma(fastDA.rgb), luma(fixD.rgb), fixD.a)
-            : relaxDirectAntiLag(luma(fastDA.rgb), luma(fixD.rgb), fixD.a);
+        relaxPerceptualAntiLag(luma(fastDA.rgb), luma(fixD.rgb), fixD.a);
 #endif
 
 #ifndef RELAX_INDIRECT
@@ -127,9 +129,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
     float4 fastSA = accumFastSpecAge.Load(int3(int2(xy), 0));
     float3 curFiltSpec = relaxSanitize(filtS.rgb);
     float specAge = fastSA.a;
-    float specAntilag = leaf
-        ? relaxAntiLag(luma(fastSA.rgb), luma(fixS.rgb), fixS.a)
-        : relaxDirectAntiLag(luma(fastSA.rgb), luma(fixS.rgb), fixS.a);
+    float specAntilag = relaxPerceptualAntiLag(luma(fastSA.rgb), luma(fixS.rgb), fixS.a);
 #endif
 
     // Reproject previous post-À-trous stabilized history for final anti-shimmer stabilization.
@@ -206,9 +206,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
 #ifdef RELAX_INDIRECT
             relaxAntiLag(luma(fastDA.rgb), luma(prevStabDiff), fixD.a)
 #else
-            leaf
-                ? relaxAntiLag(luma(fastDA.rgb), luma(prevStabDiff), fixD.a)
-                : relaxDirectAntiLag(luma(fastDA.rgb), luma(prevStabDiff), fixD.a)
+            relaxPerceptualAntiLag(luma(fastDA.rgb), luma(prevStabDiff), fixD.a)
 #endif
         );
         float3 dMean, dStd;
@@ -221,18 +219,16 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
         nextStabAge = min(prevStabAge + 1.0, 20.0);
         float alphaStabD = max(1.0 / nextStabAge, lerp(0.12, 0.88, stabAntilag));
 #else
-        // Require spatially coherent 3x3 mean shift for TAA reactive mask so dappled static
-        // solar-disk penumbras keep full TAA stabilization while moving shadows react immediately.
         directDiffAntilag = min(
             stabAntilag,
-            relaxDirectAntiLag(luma(dMean), luma(prevStabDiff), fixD.a)
+            relaxPerceptualAntiLag(luma(dMean), luma(prevStabDiff), fixD.a)
         );
-        float gammaD = lerp(2.15, 0.25, stabAntilag);
+        float gammaD = lerp(2.15, 0.35, stabAntilag);
         float3 dMargin = max(dStd * gammaD, dMean * 0.04 + float3(0.004));
         float3 clampedPrevD = clamp(prevStabDiff, max(dMean - dMargin, float3(0.0)), dMean + dMargin);
         float rawStabAge = min(prevStabAge + 1.0, 16.0);
-        nextStabAge = lerp(rawStabAge, min(rawStabAge, 1.5), stabAntilag);
-        float alphaStabD = max(1.0 / nextStabAge, lerp(0.16, leaf ? 0.90 : 0.98, stabAntilag));
+        nextStabAge = lerp(rawStabAge, min(rawStabAge, 2.0), stabAntilag);
+        float alphaStabD = max(1.0 / nextStabAge, lerp(0.14, 0.88, stabAntilag));
 #endif
         finalDiff = lerp(clampedPrevD, curFiltDiff, alphaStabD);
     }
@@ -263,26 +259,25 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
     if (hasStab) {
         float stabSpecAntilag = max(
             specAntilag,
-            leaf
-                ? relaxAntiLag(luma(fastSA.rgb), luma(prevStabSpec), fixS.a)
-                : relaxDirectAntiLag(luma(fastSA.rgb), luma(prevStabSpec), fixS.a)
+            relaxPerceptualAntiLag(luma(fastSA.rgb), luma(prevStabSpec), fixS.a)
         );
         float3 sMean, sStd;
         localEnvelope3x3(xy, a, na, leaf, filteredSpecVar, curFiltSpec, sMean, sStd);
         directSpecAntilag = min(
             stabSpecAntilag,
-            relaxDirectAntiLag(luma(sMean), luma(prevStabSpec), fixS.a)
+            relaxPerceptualAntiLag(luma(sMean), luma(prevStabSpec), fixS.a)
         );
-        float gammaS = lerp(1.95, 0.25, stabSpecAntilag);
+        float gammaS = lerp(1.95, 0.35, stabSpecAntilag);
         float3 sMargin = max(sStd * gammaS, sMean * 0.06 + float3(0.005));
         float3 clampedPrevS = clamp(prevStabSpec, max(sMean - sMargin, float3(0.0)), sMean + sMargin);
-        float alphaStabS = max(1.0 / nextStabAge, lerp(lerp(0.24, 0.15, roughA), leaf ? 0.90 : 0.98, stabSpecAntilag));
+        float alphaStabS = max(1.0 / nextStabAge, lerp(lerp(0.24, 0.15, roughA), 0.88, stabSpecAntilag));
         finalSpec = lerp(clampedPrevS, curFiltSpec, alphaStabS);
     }
 
     float youngFeedS = saturate((6.0 - specAge) / 5.0) * 0.25 * saturate((roughA - 0.06) * 3.0);
     float3 nextSpecMain = lerp(relaxSanitize(fixS.rgb), curFiltSpec, youngFeedS);
 
+    // Commit pure local-light history to nextHistoryRaw BEFORE composing analytic SIGMA sun!
     RelaxDirectHistory nextH;
     nextH.diffMain = nextDiffMain;
     nextH.diffAge = diffAge;
@@ -302,16 +297,43 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
     nextH.flags = leaf ? 1u : 0u;
     storeRelaxDirectHistory(nextHistoryRaw, i, nextH, a.normalOct);
 
-    // Pack NRD ReLAX direct-lighting transition mask into `packed.moments.w` (0 = steady,
-    // 1 = moving shadow / direct-light transition on opaque receiver) so TAA immediately drops
-    // stale shadow history without touching static subpixel edges, foliage, or distant pillars.
-    float directReactive = (!leaf && hasStab && prevStabAge >= 2.0)
-        ? smoothstep(0.22, 0.72, max(directDiffAntilag, directSpecAntilag))
+    // Compose analytic primary directional sun modulated by NRD SIGMA denoised visibility.
+    // Keeps sun specular razor-sharp, eliminates boot/pillar light leaking, and merges
+    // exact SIGMA scalar shadow motion with local-light anti-lag into the unified reactive mask.
+    float3 outDiff = finalDiff;
+    float3 outSpec = finalSpec;
+    float shadowReactive = 0.0;
+    if (restirSeparateSunSigma() && !leaf) {
+        float2 sigmaPair = unpackHalf2x16(sigmaSunVis[i]);
+        float sunVis = saturate(sigmaPair.x);
+        shadowReactive = saturate(sigmaPair.y);
+        int sunIdx = restirPrimarySunIndex();
+        if (sunIdx >= 0 && uint(sunIdx) < restirCfg.options.y && sunVis > 0.0) {
+            RtxdiLightEval sunEv = rtxdiEvaluateSample(
+                a,
+                matA,
+                uint(sunIdx),
+                float2(0.0, 0.0),
+                restirCfg.cameraEye.xyz,
+                0.0
+            );
+            if (sunEv.valid) {
+                outDiff += sunEv.diffuse * sunVis;
+                outSpec += sunEv.specular * sunVis;
+            }
+        }
+    }
+
+    float localReactive = (!leaf && hasStab && prevStabAge >= 2.0)
+        ? smoothstep(0.28, 0.78, max(directDiffAntilag, directSpecAntilag))
         : 0.0;
+    float directReactive = max(localReactive, shadowReactive);
 
     Radiance packed;
-    packed.color = float4(relaxSanitize(finalDiff), luma(relaxSanitize(finalDiff)));
-    packed.moments = float4(relaxSanitize(finalSpec), directReactive);
+    float3 cleanDiff = relaxSanitize(outDiff);
+    float3 cleanSpec = relaxSanitize(outSpec);
+    packed.color = float4(cleanDiff, luma(cleanDiff));
+    packed.moments = float4(cleanSpec, directReactive);
     outputDirect[i] = packed;
 #endif
 }

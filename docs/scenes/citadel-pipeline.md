@@ -18,7 +18,7 @@
 | `lab.vegetation` | `preset: "citadel"`，`mode: "auto"`，`raster: "auto"`，`wind: 1.15`，`pixels: 0.55`，`prefer_mega_shadows: true` | 核心 `VegetationFeature`（`WindSystem` 帧率风相位更新 + `AerialPerspectiveEffect` + 植被/石材 ABI v2 材质 + Mega Geometry 阴影簇） |
 | `lab.surface-effects` | `kind: "water"` | 核心 `SurfaceEffectsFeature`（`Effects` 自定义几何贡献者：2 处阶梯瀑布 GPU 粒子求解与网格重建 + `Playback` 时钟） |
 | `lab.cartoon`（`npcs > 0`） | 建场时调用 `cartoon::disable_image_outline` 将默认屏幕描边切为 `Outline::Off`，保留面部 SDF 阴影与卡通着装参数 | 核心 `CartoonFeature`（160 NPC 池化蒙皮与普通物理体 + 注册统一 `character.comp`） |
-| `lab.restir` + `lab.ibl`（或独立 `engine.lighting.*`） | ReSTIR `candidates: 12`、`sampling: "restir"`、`denoise: "relax"`、`gi: "multi"`、`rays: "auto"`；IBL `exposure: -0.35`、`yaw: 26°`、`sky: false` | `PipelineModules` 5 个光照/光追槽（`SceneRayAccel`、`SceneDirectLighting`、`SceneDenoiser`、`SceneDiffuseGi`、`SceneLayerEnvironment`），全部材质统一走 ABI v2 `lighting_abi.slang` |
+| `lab.restir` + `lab.ibl`（或独立 `engine.lighting.*`） | ReSTIR `candidates: 8`（配 GPU 3D Local Light Grid）、`sampling: "restir"`、`denoise: "relax"`（含 NRD SIGMA）、`gi: "multi"`、`rays: "auto"`；IBL `exposure: -0.35`、`yaw: 26°`、`sky: false` | `PipelineModules` 5 个光照/光追槽（`SceneRayAccel`、`SceneDirectLighting`、`SceneDenoiser`、`SceneDiffuseGi`、`SceneLayerEnvironment`），全部材质统一走 ABI v2 `lighting_abi.slang` |
 | `engine.post_mode` | `"taa"` | `TaaPostAlgorithm`（Ping-Pong 双历史缓冲） |
 
 **场景光源与 24 小时昼夜循环**（[day_night.rs](../../src/experiments/citadel/day_night.rs)、[terrain.rs](../../src/experiments/citadel/terrain.rs#L57-L83)、[monuments.rs](../../src/experiments/citadel/monuments.rs#L233-L255)）：
@@ -51,13 +51,15 @@ flowchart TD
 
     F --> V["阶段 3：可见性解析、运动向量与 Pre-shade 角色 VSM\nvisibility::resolve（ShadeItem / 地址表 / surface_motion.comp）\nSkinnedVsmShadowAlgorithm::build_shadow_mask → ShadowMaskSlot（高度 [-3, 18] m）"]
 
-    subgraph G3["阶段 4：PipelineModules 光照 DAG（ReSTIR DI + GI-1.2 + NRD ReLAX + IBL）"]
+    subgraph G3["阶段 4：PipelineModules 光照 DAG（3D Light Grid + ReSTIR DI + NRD SIGMA/ReLAX + GI-1.2 + IBL）"]
         V --> R1["restir_surface.comp 重建 32B 接收面（区分双面薄树叶 sky < 0）"]
-        R1 --> R2["ReSTIR DI 2-ray：restir_reproject → restir_initial → 初始可见性射线 → restir_temporal + Boiling Filter → restir_spatial"]
-        M5 --> R3["Trace Mega Geometry shadow rays\nmega_shadow.rgen + mega_shadow.rahit（融合 Pre-shade 角色 VSM ShadowMaskSlot）"]
+        R1 --> R2["ReSTIR DI 2-ray：3D Light Grid clear/build → restir_reproject → restir_initial → 初始可见性射线 → restir_temporal + Boiling Filter → restir_spatial"]
+        M5 --> R3["Trace Mega Geometry shadow rays (ClusterRays)\nmega_shadow.rgen + rahit + opaque_shadow.rchit（float hitDist + Pre-shade 角色 VSM）"]
         V --> R3
         R2 --> R3
-        R3 --> R4["独立 NRD ReLAX（Direct）：pre-pass → Fast/Main 时域 + Anti-Lag → History Fix → 4 步 3×3 À-trous → History Clamping"]
+        R3 --> S1["NRD SIGMA（主太阳阴影）：sigma_spatial（物理接触硬化）→ sigma_temporal（16 B/px 历史 + shadowReactive）"]
+        R3 --> R4["感知空间 NRD ReLAX（纯局域光）：pre-pass → Fast/Main 时域 → History Fix → 4 步 3×3 À-trous → History Clamping + 解析合成 sunEv·sigmaVis"]
+        S1 --> R4
         R1 --> GI1["GI-1.2：8×8 屏幕探针（每探针 8 路径）\ngi12_clear → 屏幕空间预追踪 + 硬件光追 → gi12_cache → gi12_probe → gi12_store → gi12_resolve"]
         M5 --> GI1
         GI1 --> GI2["独立 NRD ReLAX（Indirect）：pre-pass → Fast/Main 时域 → History Fix → 3 步 3×3 À-trous → History Clamping"]
@@ -114,11 +116,11 @@ flowchart TD
 
 ### 阶段 4：LightStack 光照管线（ReSTIR DI + GI-1.2 + NRD ReLAX + IBL）
 1. **接收面重建与远景防闪烁**：`restir_surface.comp` 与 `resolve.slang` 共用 [pbr_diffuse.slang](../../shaders/common/pbr_diffuse.slang) 的重心预滤波 `samplePbrPaletteBary`（消除粗 Cluster LOD 跨材质三角形的幽灵材质与亚像素跳变）以及 [surface.slang](../../shaders/materials/surface.slang) 的解析重心导数 Geometric Specular AA（`geometricSpecularAaRoughness`），同时重建 32 字节 `Surface`（薄双面树叶存为负值 `-(1 + sky)`）。
-2. **ReSTIR DI 2-ray + 平行光确定性拆分**（[restir/graph.rs](../../src/render/lighting/restir/graph.rs) · [restir/math.rs](../../src/render/lighting/restir/math.rs)）：
-   - `directional_split` 自动选出主导平行光（太阳/月光）与次级平行天顶补光（`sky_fraction = 0.80`）并全部从局域光 Vose Alias Table 中剔除，彻底消除夜间天顶补光与 20 盏局域信标灯混表时 `1:253,800` 采样概率导致的 `W = 42,301` 夜间柱子闪白，同时令 20 盏信标/上射灯独占 100% 水库采样预算；`restir_reproject.comp`（含同实体紧深度曲率凹槽回退 `nd ≥ 0.60`）→ `restir_initial.comp`（每像素 12 候选，显著缓解外圈柱廊夜间空水库）→ 第 1 条初始可见性射线丢弃遮挡样本 → `restir_temporal.comp`（基于 `DiReservoir.reserved0/1` 的 `RAB_AreMaterialsSimilar` 粗糙度/金属度校验防止大理石柱身与鎏金环跨材质借用水库 + 留一均值 8×8 Boiling Filter）→ `restir_spatial.comp` 材质门控自适应 Pairwise MIS 空间复用。
-   - `Trace Mega Geometry shadow rays`（`mega_shadow.rgen` + `mega_shadow.rahit` + `mega_shadow.rmiss`）：每像素对局部光水库发射最终着色射线（上限按 `max(lightCount * 16, 256)` 缩放防极端离群权重），并对拆分出的主太阳/月光与次级天顶平行补光独立以低差异 Cranley-Patterson R2 盘面序列确定性追踪软影射线（背光面 0 射线，视图深度缩放 `rayBias = 0.012 + 0.0005 * depth` 避免远距粗 LOD 自交），同时着色前角色 VSM `ShadowMaskSlot` 仅调制非天光平行主光（VSM 全遮挡像素跳过太阳射线，零压暗本地信标灯、天顶补光、GI-1.2 或 IBL，使全广场 160 名 NPC 在 `0..89 m` 均投射清晰地面阴影），总直接光严格无偏（`E[Dir0] + E[Dir1] + E[ReSTIR(Local)] == E[All Lights]`）。
-3. **独立 NRD ReLAX 时空降噪（Direct + Indirect）**（[denoise.rs](../../src/render/denoise.rs) · [relax.rs](../../src/render/denoise/relax.rs)）：
-   - 先经 `restir_commit_reservoir.comp` 写回空间前 `R_temp` 水库历史，再对直接光（漫反射 + GGX 高光）与 GI-1.2 解析输出分别执行原生 5 阶段 NRD ReLAX（Pre-pass → Fast/Main 双历史时域与 5-tap 移动阴影步进 Anti-Lag + 过渡期方差冻结 → History Fix → 4/3 步 3×3 À-trous 含高光暗影防渗漏 → History Clamping & Ping-Pong Commit），并将移动光照响应掩码经 `directLight.moments.w → hdrColor.a` 透传给 TAA，彻底消除行走人物阴影的斜向频闪重影与拖尾。
+2. **ReSTIR DI 2-ray + GPU 3D Local Light Grid + 平行光拆分**（[restir/graph.rs](../../src/render/lighting/restir/graph.rs) · [restir/math.rs](../../src/render/lighting/restir/math.rs) · [restir_light_grid.slang](../../shaders/lighting/restir/restir_light_grid.slang)）：
+   - `directional_split` 将主导平行光（太阳/月光）与次级平行天顶补光（`sky_fraction = 0.80`）移出局域光表确定性评估；`partition_gpu_light_bytes` 将 20 盏有限半径点光源（`22–26 m`）散射进相机居中世界对齐的 `32×16×32` GPU 3D 局域光网格（自适应格距 `7.7 m`，`clear+build` 实测仅 `0.004 ms`，单 δ 灯走零方差单次求值快路径），使 `candidates: 8` 即可 100% 命中当前体素内有效信标灯并消除夜间柱廊噪点；随后经 `restir_reproject.comp` → Pass 2 初始可见性射线 → `restir_temporal.comp`（`RAB_AreMaterialsSimilar` + 留一均值 8×8 Boiling Filter）→ `restir_spatial.comp` Pairwise MIS 空间复用。
+   - `Trace Mega Geometry shadow rays`（`Shader::ClusterRays`：`mega_shadow.rgen` + `mega_shadow.rahit` + `opaque_shadow.rchit` + `mega_shadow.rmiss`）：局域光水库继续走 `SKIP_CLOSEST_HIT` 零开销二值遮挡；ReLAX 下不透明表面主太阳射线改用 `rayShadowHitDist` 记录精确最近遮挡距离（VSM 全遮挡写 `0.05 m` 并跳过射线），输出至独立 8 B/px `rawSunShadow` 通道，保证 `raw` 100% 仅含局域光与天光。
+3. **独立 NRD SIGMA（主太阳阴影）+ 感知空间 NRD ReLAX（Direct 局域光 + Indirect GI-1.2）**（[denoise.rs](../../src/render/denoise.rs) · [sigma.rs](../../src/render/denoise/sigma.rs) · [relax.rs](../../src/render/denoise/relax.rs)）：
+   - 先经 `restir_commit_reservoir.comp` 写回空间前 `R_temp` 水库历史；NRD SIGMA（`sigma_spatial` + `sigma_temporal`，共 `0.456 ms`）对不透明主太阳阴影做物理接触硬化（`penumbraPx < 0.75 px` 半径归零杜绝靴底/柱基漏光，连续地面移动阴影单帧重置并产出精确标量 `shadowReactive`）；感知空间 NRD ReLAX Direct 仅对纯局域光滤波并在写回纯局域光历史后解析合成 `sunEv * sigmaVis`（保持金属/大理石太阳高光锐利），将 `max(localReactive, shadowReactive)` 经 `directLight.moments.w → hdrColor.a` 统一透传给 **TAA 与 DLSS**；GI-1.2 Indirect 保持独立 3 步 ReLAX 零侵入。
 4. **GI-1.2 多反弹漫反射全局光**（[diffuse_gi.rs](../../src/render/lighting/diffuse_gi.rs#L216-L330)）：
    - 每 8×8 像素生成一个屏幕探针，每探针追踪 8 条路径（核心算法保持不变）。
    - `gi12_clear.comp` 清理采样并淘汰过期世界体素格 → 屏幕空间预追踪 + 硬件光追补全首命中并采样世界哈希缓存 → `gi12_cache.comp` 解析首命中直接光与延迟二次反弹 → `gi12_probe.comp` 积分探针并传递二次命中 → `gi12_store.comp` 存探针历史 → `gi12_resolve.comp` 上采样解析为 `Signal::RawIndirectDiffuse`，再由独立降噪模块完成全分辨率时域/空域降噪。
@@ -140,7 +142,7 @@ flowchart TD
 在材质着色前，`SkinnedVsmShadowAlgorithm::build_shadow_mask` 已完成角色太阳 VSM（`vsm_mark` → `vsm_skin_bounds` → `vsm_allocate/clear` → `vsm_skin_jobs` → `vsm_raster_skinned` → `skinned_vsm_mask.comp`，`npcs == 0` 时跳过）并写入 `ShadowMaskSlot`（高度范围 `[-3.0, 18.0] m`），仅在着色阶段调制直接太阳光而不压暗 GI/IBL/自发光。材质着色后按 [pipeline.rs](../../src/render/pipeline.rs#L368-L450) 执行：
 1. **圣城 24 小时动态天空**（`AerialPerspectiveEffect`）：`vegetation_sky.comp`（由 `PlantSettings.sky_sun_dir` 驱动动态分支）为背景像素绘制昼夜/黎明/黄昏渐变天空、太阳盘与 Mie 霞光、对跖月盘与月晕、三维星空及与实时地平线色匹配的远景大气透视。
 2. **透明合成**：`transparency::composite`（当存在 `AlphaMode::Blend` 表面时执行 16×16 像素块排序合成；默认 Citadel 全为不透明表面，快速跳过）。
-3. **时域抗锯齿（TAA）**：[TaaPostAlgorithm](../../src/render/post/taa.rs) 运行 `taa.comp` 使用按 `ViewId` 隔离的 A/B Ping-Pong 双历史缓冲完成重投影、邻域夹紧与历史写回（零额外全屏拷贝 Pass）。
+3. **时域抗锯齿（TAA）与 DLSS 统一响应掩码**：[TaaPostAlgorithm](../../src/render/post/taa.rs) 运行 `taa.comp` 使用按 `ViewId` 隔离的 A/B Ping-Pong 双历史缓冲，在标准可逆 Reinhard Tonemap 空间完成 3×3 YCoCg 方差裁剪与对称混合并消费 SIGMA + ReLAX 统一光照响应掩码（同时已接入 `dlss.slang` 的 `pInBiasCurrentColorMask`）。
 4. **色调映射与叠加**：`tone_map.comp` 执行一次 ACES Filmic 曲线 + sRGB 编码输出 BGRA8；因默认关闭角色 `Outline::Image`，仅在控制台/UI 选中某实体时执行 `Selection outline`（`outline_image.comp`）。
 
 ---

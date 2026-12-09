@@ -875,9 +875,9 @@ mod tests {
                 0.0,
             ];
             let lights_buf = g.input("Test sun", bytemuck::cast_slice(&lamp).to_vec());
-            // Matches ReSTIR Uniform (160 bytes): options=[Reference(0), 1, 1, 1], viewport=[16, 1, 0, 0], controls=[1, 0, 1, 0].
-            let mut cfg_words = [0u32; 40];
-            cfg_words[4] = 0; // Sampling::Reference
+            // Matches ReSTIR Uniform (224 bytes = 56 words): options=[Uniform(0), 1, 1, 1], viewport=[24, 1, 0, 0], controls=[1, 0, 1, 0].
+            let mut cfg_words = [0u32; 56];
+            cfg_words[4] = 0; // Sampling::Uniform
             cfg_words[5] = 1; // amount
             cfg_words[6] = 1; // candidates
             cfg_words[7] = 1; // reference_samples
@@ -885,17 +885,36 @@ mod tests {
             cfg_words[9] = 1; // height
             cfg_words[12] = 1.0f32.to_bits(); // exposure
             cfg_words[14] = 1.0f32.to_bits(); // normalization
+            cfg_words[35] = (-1i32) as u32; // world_voxel_origin.w = -1 (no split primary sun)
+            cfg_words[42] = (-5.0f32).to_bits(); // camera_eye.z = -5 (facing +Z receiver normal)
+            cfg_words[43] = 1.0f32.to_bits();
             let config_buf = g.input(
                 "Test ReSTIR controls",
                 bytemuck::cast_slice(&cfg_words).to_vec(),
             );
             let clock_buf = g.input("Test clock", vec![0u8; 16]);
-            let selected_buf = g.input("Test reservoirs", vec![0u8; 24 * 16]);
+            let selected_buf = g.input("Test reservoirs", vec![0u8; 24 * 32]);
+            let one_h = half::f16::from_f32(1.0).to_bits() as u32;
+            let rough_h = half::f16::from_f32(0.8).to_bits() as u32;
+            let mut mats = vec![0u32; 24 * 4];
+            for i in 0..24 {
+                mats[i * 4] = one_h | (one_h << 16);
+                mats[i * 4 + 1] = one_h | (rough_h << 16);
+            }
+            let mats_buf = g.input("Test materials", bytemuck::cast_slice(&mats).to_vec());
             let meta_buf = g.input(
                 "Test cluster metadata",
                 bytemuck::cast_slice(&[0xffff0000u32, 0, 0, 0, 0xffff0000u32, 0, 0, 0]).to_vec(),
             );
             let view_buf = g.input("Test cluster view", vec![0u8; 256]);
+            let sun_mask_buf = g.input("Test sun mask", 1.0f32.to_ne_bytes().to_vec());
+            let raw_sun_out = g.resource(
+                "Test raw sun shadow",
+                Storage::Buffer {
+                    bytes: 8,
+                    initial: None,
+                },
+            );
             let raw_out = g.resource(
                 "Test shadow output",
                 Storage::Buffer {
@@ -911,10 +930,11 @@ mod tests {
                     tlas: ptlas,
                     blases: vec![cblas],
                     program: Dispatch {
-                        shader: Shader::ClusterShadows(
+                        shader: Shader::ClusterRays(
                             include_bytes!(concat!(env!("OUT_DIR"), "/mega_shadow.rgen.spv")),
                             include_bytes!(concat!(env!("OUT_DIR"), "/mega_shadow.rmiss.spv")),
                             include_bytes!(concat!(env!("OUT_DIR"), "/mega_shadow.rahit.spv")),
+                            include_bytes!(concat!(env!("OUT_DIR"), "/opaque_shadow.rchit.spv")),
                         ),
                         bindings: vec![
                             (surface_buf, Access::RayRead),
@@ -923,10 +943,14 @@ mod tests {
                             (clock_buf, Access::RayRead),
                             (selected_buf, Access::RayRead),
                             (raw_out, Access::RayWrite),
+                            (mats_buf, Access::RayRead),
                             (meta_buf, Access::RayRead),
                             (view_buf, Access::RayRead),
+                            (sun_mask_buf, Access::RayRead),
+                            (raw_sun_out, Access::RayWrite),
                         ],
-                        push: vec![],
+                        // 11 bindings = 44 B; pad 4 B so TLAS u64 aligns to 8-byte offset 48.
+                        push: vec![0u8; 4],
                     },
                 },
             );

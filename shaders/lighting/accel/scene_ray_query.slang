@@ -33,6 +33,19 @@ inline bool rayOccluded(float3 origin, float3 direction, float limit) {
     return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
 }
 
+// Closest-hit occluder distance in metres (< 0.0 = unoccluded) for NRD SIGMA contact-hardening shadows.
+inline float rayShadowHitDist(float3 origin, float3 direction, float limit) {
+    RayQuery<RAY_FLAG_NONE> q;
+    RayDesc ray;
+    ray.Origin = origin;
+    ray.TMin = 0.0001;
+    ray.Direction = direction;
+    ray.TMax = limit;
+    q.TraceRayInline(loadSceneTlas(packU64(rayScene.tlas)), RAY_FLAG_NONE, 2u, ray);
+    while (q.Proceed()) {}
+    return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? q.CommittedRayT() : -1.0;
+}
+
 #ifdef SCENE_RAY_CLOSEST
 #include "lighting/accel/ray_triangle_hit.slang"
 inline bool rayClosest(float3 origin, float3 direction, float limit, out SceneRayHit hit) {
@@ -115,7 +128,8 @@ inline bool rayOccluded(float3 origin, float3 direction, float limit) {
 }
 #else
 inline bool rayOccluded(float3 origin, float3 direction, float limit) {
-    uint shadowStatus = 0u;
+    // Initialized >= 0.0; closest-hit is skipped for speed, while miss sets hitDist = -1.0.
+    float hitDist = 0.0;
     RayDesc ray;
     ray.Origin = origin;
     ray.TMin = 0.0001;
@@ -124,9 +138,25 @@ inline bool rayOccluded(float3 origin, float3 direction, float limit) {
     TraceRay(
         loadSceneTlas(packU64(rayScene.tlas)),
         RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_CLOSEST_HIT_SHADER,
-        2u, 0u, 0u, 0u, ray, shadowStatus
+        2u, 0u, 0u, 0u, ray, hitDist
     );
-    return shadowStatus == 0u;
+    return hitDist >= 0.0;
+}
+
+// Closest-hit occluder distance in metres (< 0.0 = unoccluded) for NRD SIGMA contact-hardening shadows.
+inline float rayShadowHitDist(float3 origin, float3 direction, float limit) {
+    float hitDist = -1.0;
+    RayDesc ray;
+    ray.Origin = origin;
+    ray.TMin = 0.0001;
+    ray.Direction = direction;
+    ray.TMax = limit;
+    TraceRay(
+        loadSceneTlas(packU64(rayScene.tlas)),
+        RAY_FLAG_NONE,
+        2u, 0u, 0u, 0u, ray, hitDist
+    );
+    return hitDist;
 }
 #endif
 
@@ -144,6 +174,18 @@ inline bool rayOccluded(float3 origin, float3 direction, float limit) {
 #else
     return traceTree(origin, direction, limit, true, false).id != 0xffffffffu;
 #endif
+}
+
+inline float rayShadowHitDist(float3 origin, float3 direction, float limit) {
+    Hit h = traceTree(origin, direction, limit, false, false);
+#ifdef SKINNED_SHADOWS
+    if (SCENE_HAS_DEFORMED) {
+        float bestLimit = h.id != 0xffffffffu ? h.distance : limit;
+        Hit d = traceTree(origin, direction, bestLimit, false, true);
+        if (d.id != 0xffffffffu) h = d;
+    }
+#endif
+    return h.id != 0xffffffffu ? h.distance : -1.0;
 }
 
 #ifdef SCENE_RAY_CLOSEST

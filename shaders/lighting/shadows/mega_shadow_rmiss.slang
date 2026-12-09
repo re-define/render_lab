@@ -1,4 +1,4 @@
 [shader("miss")]
-void main(inout uint missed) {
-    missed = 1u;
+void main(inout float hitDist) {
+    hitDist = -1.0;
 }

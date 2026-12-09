@@ -693,6 +693,7 @@ mod tests {
                         Ok(Contribution::RawDirect(Samples {
                             raw: g.input("Test raw direct", vec![0; 32]),
                             initial: g.input("Test initial reservoirs", vec![0; 16]),
+                            sun_shadow: None,
                         }))
                     },
                 )

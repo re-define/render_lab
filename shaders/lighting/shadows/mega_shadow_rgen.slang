@@ -27,9 +27,11 @@
 #else
 #ifdef PROXY_SHADOWS
 [[vk::binding(RAY_SHADOW_HW_PROXY_SUN_MASK_BINDING, 0)]] StructuredBuffer<float> sunShadowMask;
+[[vk::binding(RAY_SHADOW_HW_PROXY_SUN_OUT_BINDING, 0)]] RWStructuredBuffer<float2> rawSunShadow;
 #define TLAS_OFFSET RAY_TLAS_PUSH_OFFSET(RAY_SHADOW_PROXY_FINAL_BINDING_COUNT)
 #else
 [[vk::binding(RAY_SHADOW_HW_MEGA_SUN_MASK_BINDING, 0)]] StructuredBuffer<float> sunShadowMask;
+[[vk::binding(RAY_SHADOW_HW_MEGA_SUN_OUT_BINDING, 0)]] RWStructuredBuffer<float2> rawSunShadow;
 #define TLAS_OFFSET RAY_TLAS_PUSH_OFFSET(RAY_SHADOW_MEGA_FINAL_BINDING_COUNT)
 #endif
 #endif

@@ -18,6 +18,9 @@ macro_rules! spirv {
     };
 }
 
+const RESTIR_FLAG_HAS_UNBOUNDED: u32 = 1 << 0;
+const RESTIR_FLAG_SEPARATE_SUN_SIGMA: u32 = 1 << 1;
+
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
 struct Uniform {
@@ -30,6 +33,9 @@ struct Uniform {
     world_voxel_origin: [i32; 4],
     rebase_shift: [f32; 4],
     camera_eye: [f32; 4],
+    grid_origin_cell: [f32; 4],
+    grid_dims: [u32; 4],
+    proj_params: [f32; 4],
 }
 
 #[cfg(test)]
@@ -192,6 +198,57 @@ pub(super) fn receivers(
         [0.; 4]
     };
     canopy_sky[3] = if has_sun_shadow_mask { 1.0 } else { 0.0 };
+    let (lights, tables) = if authored {
+        let tables = technique.alias_tables(
+            true,
+            s.scene.lights.signature,
+            s.scene.lights.bytes(),
+            amount,
+            dir_split,
+        );
+        (s.scene.lights.bind(g), tables)
+    } else {
+        let tables = technique.alias_tables(
+            false,
+            technique.generation,
+            technique.lights.bytes(),
+            amount,
+            math::DirectionalSplit::default(),
+        );
+        (technique.lights.bind(g), tables)
+    };
+    let grid_enabled =
+        tables.cell_size > 0.0 && matches!(cfg.sampling, Sampling::Ris | Sampling::Restir);
+    let cell_size = if grid_enabled { tables.cell_size } else { 0.0 };
+    let eye = s.camera.eye();
+    let grid_origin_cell = if grid_enabled {
+        let dims = math::LIGHT_GRID_DIMS;
+        let half = glam::Vec3::new(
+            dims[0] as f32 * 0.5,
+            dims[1] as f32 * 0.5,
+            dims[2] as f32 * 0.5,
+        );
+        let snapped = (eye / cell_size).floor() * cell_size - half * cell_size;
+        [snapped.x, snapped.y, snapped.z, cell_size]
+    } else {
+        [0.0; 4]
+    };
+    let mut restir_flags = 0u32;
+    if grid_enabled && tables.has_unbounded {
+        restir_flags |= RESTIR_FLAG_HAS_UNBOUNDED;
+    }
+    let separate_sun_sigma = dir_split.primary.is_some()
+        && cfg.denoise == Denoise::Relax
+        && matches!(cfg.sampling, Sampling::Ris | Sampling::Restir);
+    if separate_sun_sigma {
+        restir_flags |= RESTIR_FLAG_SEPARATE_SUN_SIGMA;
+    }
+    let cam_forward = s.camera.forward();
+    let view_mat = glam::Mat4::look_at_rh(eye, s.camera.target, glam::Vec3::Y);
+    let unjittered_proj = s.camera.view_projection(s.output_extent()) * view_mat.inverse();
+    let focal_y = unjittered_proj.y_axis.y.abs().max(1e-3);
+    let inv_focal_px = 2.0 / (h.max(1) as f32 * focal_y);
+
     let config = Uniform {
         reprojection: [
             jitter[0],
@@ -229,29 +286,20 @@ pub(super) fn receivers(
             primary_sun_i32,
         ],
         rebase_shift: technique.region_rebase_shift(s.view_id, s.region_origin),
-        camera_eye: s.camera.eye().extend(1.0).to_array(),
+        camera_eye: eye.extend(1.0).to_array(),
+        grid_origin_cell,
+        grid_dims: [
+            math::LIGHT_GRID_DIMS[0],
+            math::LIGHT_GRID_DIMS[1],
+            math::LIGHT_GRID_DIMS[2],
+            restir_flags,
+        ],
+        proj_params: [inv_focal_px, cam_forward.x, cam_forward.y, cam_forward.z],
     };
     let config = g.input("ReSTIR controls", bytemuck::bytes_of(&config).to_vec());
-    let (lights, alias_bytes) = if authored {
-        let bytes = technique.alias_table_bytes(
-            true,
-            s.scene.lights.signature,
-            s.scene.lights.bytes(),
-            amount,
-            dir_split,
-        );
-        (s.scene.lights.bind(g), bytes)
-    } else {
-        let bytes = technique.alias_table_bytes(
-            false,
-            technique.generation,
-            technique.lights.bytes(),
-            amount,
-            math::DirectionalSplit::default(),
-        );
-        (technique.lights.bind(g), bytes)
-    };
-    let alias_table = g.resident_input("ReSTIR power alias table", alias_bytes);
+    let alias_table = g.resident_input("ReSTIR power alias table", tables.global);
+    let unbounded_alias_table =
+        g.resident_input("ReSTIR unbounded power alias table", tables.unbounded);
     let current = pixel_buffer(g, "World normal, position and instance ID", 32);
     let surface_hits = pixel_buffer(g, "Visible surface UV and GI material", 16);
     let materials = pixel_buffer(g, "Visible surface PBR materials", 16);
@@ -396,6 +444,10 @@ pub(super) fn receivers(
         config,
         lights,
         alias_table,
+        unbounded_alias_table,
+        light_grid_cell_size: cell_size,
+        light_count: amount,
+        separate_sun_sigma,
         clock,
         frame_clock,
         view_id: s.view_id,
@@ -422,13 +474,53 @@ pub(super) fn sample_direct(
         materials,
         lights,
         alias_table,
+        unbounded_alias_table,
+        light_grid_cell_size,
+        light_count,
         config,
         history,
         indices,
         ..
     } = *lighting;
-    // Pass 1: Initial RIS candidate generation (M = 1, 0 rays).
+    // Pass 0 + Pass 1: GPU 3D Local Light Grid (when bounded local lights exist) + Initial RIS (M = 1, 0 rays).
     let initial_candidates = if matches!(cfg.sampling, Sampling::Ris | Sampling::Restir) {
+        let (grid_counts, grid_lists) = if light_grid_cell_size > 0.0 && light_count > 0 {
+            let counts = g.local_buffer("ReSTIR 3D light grid counts", math::LIGHT_GRID_CELLS * 4);
+            let lists = g.local_buffer(
+                "ReSTIR 3D light grid lists",
+                math::LIGHT_GRID_CELLS * math::LIGHT_GRID_MAX_PER_CELL as usize * 4,
+            );
+            g.pass_in(
+                PassPhase::Lighting,
+                "ReSTIR: clear 3D local light grid",
+                Op::Compute {
+                    program: crate::rdg::Dispatch {
+                        shader: Shader::Compute(spirv!("restir_light_grid_clear")),
+                        bindings: vec![(config, R), (lights, R), (counts, W)],
+                        push: vec![],
+                    },
+                    groups: [(math::LIGHT_GRID_CELLS as u32).div_ceil(64), 1, 1],
+                },
+            );
+            g.pass_in(
+                PassPhase::Lighting,
+                "ReSTIR: build 3D local light grid",
+                Op::Compute {
+                    program: crate::rdg::Dispatch {
+                        shader: Shader::Compute(spirv!("restir_light_grid_build")),
+                        bindings: vec![(config, R), (lights, R), (counts, RW), (lists, W)],
+                        push: vec![],
+                    },
+                    groups: [light_count.div_ceil(64), 1, 1],
+                },
+            );
+            (counts, lists)
+        } else {
+            (
+                g.input("Empty 3D light grid counts", vec![0u8; 4]),
+                g.input("Empty 3D light grid lists", vec![0u8; 4]),
+            )
+        };
         let candidates = pixel_buffer(g, "Initial RIS candidate reservoirs", 32);
         let name = if cfg.sampling == Sampling::Restir {
             "ReSTIR: initial candidate sampling"
@@ -448,6 +540,9 @@ pub(super) fn sample_direct(
                 (candidates, W),
                 (alias_table, R),
                 (materials, R),
+                (grid_counts, R),
+                (grid_lists, R),
+                (unbounded_alias_table, R),
             ],
             vec![],
         );
@@ -566,6 +661,11 @@ pub(super) fn sample_direct(
         (initial_candidates, initial_candidates)
     };
     let raw = pixel_buffer(g, "Raw diffuse direct light", 32);
+    let raw_sun_shadow = if lighting.separate_sun_sigma {
+        pixel_buffer(g, "Raw SIGMA primary sun visibility and hit distance", 8)
+    } else {
+        g.local_buffer("Inactive SIGMA sun shadow buffer", 8)
+    };
     let sun_mask = g
         .blackboard
         .get::<crate::render::pipeline::ShadowMaskSlot>()
@@ -597,6 +697,7 @@ pub(super) fn sample_direct(
                         (raw, W),
                         (materials, R),
                         (sun_mask, R),
+                        (raw_sun_shadow, W),
                     ],
                 );
                 g.pass_in(PassPhase::Lighting, "Trace inline proxy shadow rays", op);
@@ -614,6 +715,7 @@ pub(super) fn sample_direct(
                         (materials, read),
                     ],
                     sun_mask,
+                    raw_sun_shadow,
                 );
             }
         }
@@ -640,6 +742,7 @@ pub(super) fn sample_direct(
                     (dynamic.triangles, R),
                     (materials, R),
                     (sun_mask, R),
+                    (raw_sun_shadow, W),
                 ],
                 vec![],
             );
@@ -649,6 +752,7 @@ pub(super) fn sample_direct(
     Samples {
         raw,
         initial: temporal,
+        sun_shadow: lighting.separate_sun_sigma.then_some(raw_sun_shadow),
     }
 }
 
@@ -734,6 +838,7 @@ mod tests {
                 "Empty directional shadow mask",
                 1.0_f32.to_ne_bytes().to_vec(),
             );
+            let raw_sun_shadow = g.local_buffer("Inactive sun shadow", 8);
             pass(
                 &mut g,
                 PassPhase::Lighting,
@@ -752,6 +857,7 @@ mod tests {
                     (dynamic_triangles, R),
                     (materials, R),
                     (sun_mask, R),
+                    (raw_sun_shadow, W),
                 ],
                 vec![],
             );
@@ -879,6 +985,7 @@ mod tests {
         mask_vals[1] = 0.0; // pixel 1 is occluded by VSM caster
         let sun_mask = g.input("Sun shadow mask", bytemuck::cast_slice(&mask_vals).to_vec());
         let raw = pixel_buffer(&mut g, "Direct radiance", 32);
+        let raw_sun_shadow = g.local_buffer("Inactive sun shadow", 8);
         pass(
             &mut g,
             PassPhase::Lighting,
@@ -897,6 +1004,7 @@ mod tests {
                 (dynamic_triangles, R),
                 (materials, R),
                 (sun_mask, R),
+                (raw_sun_shadow, W),
             ],
             vec![],
         );
@@ -974,14 +1082,8 @@ mod tests {
                 "View",
                 bytemuck::bytes_of(&Uniform {
                     reprojection: [0.6, 0., 0., 0.],
-                    options: [0; 4],
                     viewport: [8, 1, 0, 1],
-                    controls: [0.; 4],
-                    canopy_sky: [0.; 4],
-                    view_projection: [0.; 16],
-                    world_voxel_origin: [0; 4],
-                    rebase_shift: [0.; 4],
-                    camera_eye: [0.; 4],
+                    ..Uniform::zeroed()
                 })
                 .to_vec(),
             );

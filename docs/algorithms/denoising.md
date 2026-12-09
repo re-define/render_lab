@@ -8,7 +8,7 @@
 
 | 模式 (`Denoise`) | 配置值 / 控制台 | 实现类 | 覆盖通道 | 源码位置 |
 | --- | --- | --- | --- | --- |
-| **`Relax`（默认）** | `"relax"` / `restir denoise relax` | `RelaxDenoiser` | **Direct（漫反射 + 高光）+ Indirect（GI-1.2）** | [relax.rs](../../src/render/denoise/relax.rs) |
+| **`Relax`（默认）** | `"relax"` / `restir denoise relax` | `RelaxDenoiser` + `sigma` | **SIGMA（主太阳阴影）+ Direct（纯局域光漫反射/高光）+ Indirect（GI-1.2）** | [relax.rs](../../src/render/denoise/relax.rs) · [sigma.rs](../../src/render/denoise/sigma.rs) |
 | **`Svgf`** | `"svgf"` / `restir denoise svgf` | `SvgfDenoiser` | Direct（漫反射 + 高光，5 步 À-trous） | [svgf.rs](../../src/render/denoise/svgf.rs) |
 | **`Spatial`** | `"spatial"` / `restir denoise spatial` | `SpatialAtrousDenoiser` | Direct（纯空域 3 步 À-trous） | [svgf.rs](../../src/render/denoise/svgf.rs) |
 | **`Off`** | `"off"` / `restir denoise off` | `PassthroughDenoiser` | 无滤波直通（仅提交 ReSTIR 水库历史） | [svgf.rs](../../src/render/denoise/svgf.rs) |
@@ -19,39 +19,44 @@
 
 ---
 
-## 原生 Slang NRD ReLAX 五阶段管线
+## 原生 Slang NRD SIGMA（主太阳阴影）+ 感知空间 NRD ReLAX 五阶段管线
 
-针对 `render_lab` 的纯 `VK_EXT_descriptor_heap` RHI，NRD ReLAX 完全以原生 Slang Compute 着色器实现（同一套 6 份着色器源码通过 `-DRELAX_INDIRECT` 编译为 Direct 与 Indirect 两套 SPIR-V，零外部 `VkDescriptorSet` 依赖，全部 11 份 Compute 管线均接入 `prewarm_shaders`）：
+针对 `render_lab` 的纯 `VK_EXT_descriptor_heap` RHI，默认 `Denoise::Relax` 组合了 **2-Pass NRD SIGMA 太阳阴影降噪器**（仅当场景拆分出主平行光时按需派发，室内无太阳场景 0 Pass 零开销）与 **5-Pass NRD ReLAX 管线**（同一套 6 份源码通过 `-DRELAX_INDIRECT` 编译为 Direct 与 Indirect 两套 SPIR-V，零外部 `VkDescriptorSet` 依赖，全部 **13 份** Compute 管线接入 `prewarm_shaders`）：
 
 ```mermaid
 flowchart LR
-    RAW["原始输入\nReSTIR DI (Diff+Spec) 或 GI-1.2 (Indirect)"] --> P1["1. Pre-pass\nrelax_prepass.slang\n3x3 保色萤火虫抑制 + 几何紧致预滤波"]
-    P1 --> P2["2. Temporal Accumulation\nrelax_temporal.slang\n2x2 双线性重投影 + Fast/Main 双历史 + Anti-Lag"]
+    SUN["主太阳原始通道\nfloat2(vis, hitDist)"] --> S1["SIGMA 1. Spatial\nsigma_spatial.slang\n物理半影接触硬化 + 9-tap Vogel"]
+    S1 --> S2["SIGMA 2. Temporal\nsigma_temporal.slang\n16 B/px Ping-Pong + 移动阴影 Anti-Lag"]
+    RAW["原始输入\nReSTIR 纯局域光 或 GI-1.2 Indirect"] --> P1["1. Pre-pass\nrelax_prepass.slang\n3x3 保色萤火虫抑制 + 几何紧致预滤波"]
+    P1 --> P2["2. Temporal Accumulation\nrelax_temporal.slang\n2x2 重投影 + 感知空间 Fast/Main Anti-Lag"]
     HIST_IN["Ping-Pong 历史缓冲 (上帧)\nDirect 64 B/px · Indirect 48 B/px"] --> P2
     P2 --> P3["3. History Fix\nrelax_history_fix.slang\nage < 4 像素多半径稀疏双边重建 (stride 4→2→1)"]
-    P3 --> P4["4. Variance-Guided À-trous\nrelax_atrous.slang\n3x3 核 · Direct [1,2,4,8] · Indirect [1,2,4]"]
-    P4 --> P5["5. History Clamping & Commit\nrelax_history_clamping.slang\n3x3 方差包络稳态锁定 + Ping-Pong 零拷贝写回"]
+    P3 --> P4["4. Variance-Guided À-trous\nrelax_atrous.slang\n3x3 核 · Direct 感知空间 [1,2,4,8] · Indirect [1,2,4]"]
+    P4 --> P5["5. History Clamping & Compose\nrelax_history_clamping.slang\n提交纯局域光历史 + 解析合成 sunEv·sigmaVis"]
+    S2 --> P5
     HIST_IN --> P5
     P3 --> P5
     P5 --> HIST_OUT["Ping-Pong 历史缓冲 (本帧)"]
-    P5 --> OUT["输出\nSignal::Direct (32 B Radiance)\n或 Signal::IndirectDiffuse (16 B float4)"]
+    P5 --> OUT["输出\nSignal::Direct (32 B Radiance, w=统一 reactive)\n或 Signal::IndirectDiffuse (16 B float4)"]
 ```
 
 ### 各阶段核心机制
 
+0. **NRD SIGMA 物理接触硬化太阳阴影通道（[sigma.rs](../../src/render/denoise/sigma.rs) · [sigma_spatial.slang](../../shaders/denoise/sigma_spatial.slang) · [sigma_temporal.slang](../../shaders/denoise/sigma_temporal.slang)）**：
+   - ReSTIR Pass 5 的 4 套光追后端统一使用 4 B `float hitDist` 载荷，不透明表面主太阳射线记录精确最近遮挡距离（米，VSM 全遮挡写 `0.05 m` 并跳过射线）；薄双面树叶卡片保持走 ReLAX 独立树叶等价类以消除子像素叶面法线翻转闪烁并跳过最近命中着色器。
+   - **Pass 1（`sigma_spatial.slang`）**：在 3×3 几何一致邻域（及软半影外缘 4 路 stride-2 探测）搜索最小遮挡距离 `minHitDist`，按物理投影公式 `penumbraPx = (minHitDist * sin(sunAngularRadius)) / (viewZ * invFocalPx)` 计算屏幕半影半径；当 `penumbraPx < 0.75 px` 时滤波半径严格塌缩为 `0`（靴底/柱基零漏光），更宽软半影采用 IGN 旋转 9-tap Vogel 圆盘与像素尺度平面/线性深边停。
+   - **Pass 2（`sigma_temporal.slang`）**：使用紧凑 **16 B/px** Ping-Pong 历史与带曲率软回退的 2×2 双线性重投影；仅在连续接收面（`wSum ≥ 2.2`）基于 3×3 空间均值偏移触发 `shadowMotion` 单帧重置，输出打包 4 B/px `half2(denoisedVis, shadowReactive)`，杜绝静态 Halton 边缘误触发的同时令移动角色阴影单帧无残影。
 1. **Pre-pass（[relax_prepass.slang](../../shaders/denoise/relax_prepass.slang)）**：
    - 收集几何一致的 `3×3` 邻域统计量，对孤立 1-spp 萤火虫做保色上限钳位（自动跳过 `Sampling::Reference` 确定性真值模式），并叠加轻度几何保边预滤波以稳定后续方差估计。
-2. **双历史时域累积与 Anti-Lag（[relax_temporal.slang](../../shaders/denoise/relax_temporal.slang)）**：
+2. **双历史时域累积与感知空间 Anti-Lag（[relax_temporal.slang](../../shaders/denoise/relax_temporal.slang) · [relax_common.slang](../../shaders/denoise/relax_common.slang)）**：
    - 使用 Ping-Pong A/B 历史缓冲（每像素 **64 B** 单缓存行存储 Direct，`48 B` 存储 Indirect；头字 `uint4[0].x` 携带帧时钟校验 `curClock - prevClock == 1`，在首帧、切镜、分辨率变更或开关切换时零残留自动重置）。
-   - 同时维护 **Fast 历史**（快速跟踪动态光影变化，Direct 2.5 帧 / Indirect 5 帧）与 **Main 历史**（稳态收敛，Direct 32 帧 / Indirect 24 帧）。
-   - **Fast-vs-Main Anti-Lag 与 5-tap 移动阴影步进检测**：Indirect 通道沿用原方差归一化 `relaxAntiLag`；Direct 通道针对暗色/金属表面高光阴影降低噪声地板（`0.005`），并在连续不透明接收面（几何有效邻域权重 `≥ 2.2`）叠加 5-tap 几何一致局部均值突变检测 `relaxSpatialAntiLag`（按 `rsqrt(effSamples)` 缩放方差，1-px 远景细柱自动豁免）。Anti-Lag 激活时 `Main` 与 `Fast` 同步迅速追踪（`alpha → 0.98`，消除 sRGB 2.2 伽马下残留 12% 线性历史造成的斜向重影条纹），同时将方差更新率冻结至 `0.04`（既不因阴影入场虚增方差致盲离场检测，也不塌缩斑驳半影方差引发振荡）；`History Fix` 对角色脚后新暴露像素补加直接漫反射亮度保边权重，`À-trous` 宽步长（`stride ≥ 4`）在主太阳拆分模式下同步收紧漫反射与高光亮度阈值，高光分支改用 `min(centerSL, tapSL)` 杜绝亮区高光渗入暗影。
+   - 同时维护 **Fast 历史**（Direct 2.5 帧 / Indirect 5 帧）与 **Main 历史**（Direct 32 帧 / Indirect 24 帧）。Indirect 通道 100% 沿用原 `relaxAntiLag`；Direct 通道现在仅处理纯局域光 + 天光，采用尺度无关的**可逆 Reinhard 感知空间 Anti-Lag**（`relaxPerceptualLuma(l) = l / (1 + l)` 与 Delta 方法方差变换 `σ_p = σ / (1 + l)²`），无需任何场景线性 HDR 地板常数或 `local5TapLuma` 补丁。
 3. **遮挡暴露修复 History Fix（[relax_history_fix.slang](../../shaders/denoise/relax_history_fix.slang)）**：
    - `age >= 4` 的收敛像素零开销直通；`age < 4` 的新暴露/首帧像素按自适应步长 `round(4 / age)`（`4 → 2 → 1`）做稀疏双边重建并补充紧邻 `±1` 回退，消除镜头移动与动态遮挡边缘的闪烁弹跳。
 4. **方差引导 À-trous 小波滤波（[relax_atrous.slang](../../shaders/denoise/relax_atrous.slang)）**：
-   - 采用原生 NRD ReLAX 的 `3×3`（9-tap）小波核，Direct 执行 4 步 `[1, 2, 4, 8]`，Indirect GI-1.2 执行 3 步 `[1, 2, 4]`；仅在 `stride == 1` 对中心方差做 `3×3` 高斯预滤波（更宽步长直接复用已平滑方差），按法线幂次、平面距离、世界半径、粗糙度（含低粗糙度镜面步长裁剪）与方差引导亮度权重滤波；双面薄树叶（`sky < 0`）启用对称法线权重。
-5. **邻域方差钳位稳态化与零拷贝提交（[relax_history_clamping.slang](../../shaders/denoise/relax_history_clamping.slang)）**：
-   - 对 À-trous 输出计算 `3×3` 几何一致局部均值/标准差包络，将重投影的上一帧稳态结果软钳位至 `[mean ± γ·std]`（静止收敛时更宽以压制残余微闪，Anti-Lag 激活时收紧防拖影）并做最终混合。
-   - 同时向 Ping-Pong 目标缓冲写回**未模糊的 Main 历史**（仅在 `age < 8` 时混入小比例滤波结果加速冷启动，防止 30 帧累积软化锐利阴影）与新的稳态历史，省去额外全屏拷贝 Pass；Direct 通道并将经 `3×3` 均值一致性校验后的移动光照响应掩码写入 `outputDirect.moments.w`，由 `resolve.slang` 经线性场景色 `alpha`（`1 - reactive`）零成本透传给 `taa.slang`。
+   - 采用原生 NRD ReLAX 的 `3×3`（9-tap）小波核，Direct 执行 4 步 `[1, 2, 4, 8]`，Indirect GI-1.2 执行 3 步 `[1, 2, 4]`；Direct 通道完全在感知空间执行亮度边停（高光仍用 `min(centerSL, tapSL)` 防渗漏）并按 `pixelWorld = viewZ * invFocalPx` 动态缩放平面与半径容差（彻底移除 `splitSun` / `stride ≥ 4` 硬截断）；Indirect 通道保持不变。
+5. **邻域方差钳位稳态化、零拷贝提交与解析太阳合成（[relax_history_clamping.slang](../../shaders/denoise/relax_history_clamping.slang)）**：
+   - 先对纯局域光完成 `3×3` 邻域方差钳位并写回 `nextHistoryRaw`（保持历史 100% 纯净零太阳污染），再在 Direct 输出端对不透明表面精确解析求值主太阳漫反射与 GGX 高光（`sampleUv = (0, 0)` 零太阳盘高光抖动）乘以 SIGMA `denoisedVis` 叠加，并将 `max(localReactive, shadowReactive)` 写入 `outputDirect.moments.w`，经 `resolve.slang`（`hdrColor.a = 1 - reactive`）统一喂给 **TAA 与 DLSS**。
 
 ---
 
@@ -61,9 +66,9 @@ flowchart LR
 
 | 组合 | 平均帧间差 `mean` | 跳变 `>5/255` 像素占比 | `p95` | `p99` |
 | --- | ---: | ---: | ---: | ---: |
-| `SVGF 2.0 + GI-1.2 Multi` | `0.796` | `4.05%` | `5` | `21` |
-| `SVGF 2.0`（关闭 GI） | `0.514` | `2.11%` | `3` | `16` |
-| **`NRD ReLAX + GI-1.2 Multi`** | **`0.472`（-40.7%）** | **`1.93%`（-52.3%）** | **`3`** | **`15`** |
-| `NRD ReLAX`（关闭 GI） | `0.484` | `1.94%` | `3` | `15` |
+| `SVGF 2.0 + GI-1.2 Multi` | `0.929` | `4.75%` | `6` | `24` |
+| `SVGF 2.0`（关闭 GI） | `0.497` | `1.90%` | `3` | `16` |
+| **`NRD SIGMA + ReLAX + GI-1.2 Multi`** | **`0.566`（-39.1%）** | **`2.03%`（-57.3%）** | **`3`** | **`16`** |
+| `NRD SIGMA + ReLAX`（关闭 GI） | `0.550` | `1.99%` | `3` | `16` |
 
-开启 NRD ReLAX 后，**GI-1.2 带来的额外闪烁跳变从 `+1.94%` 直接归零（`1.93%` vs `1.94%`）**，且开启 GI-1.2 时的整屏稳定性甚至优于关闭 GI 的 SVGF 2.0。
+开启 NRD SIGMA + ReLAX 后，**GI-1.2 带来的额外 `>5/255` 闪烁跳变从 `+2.85%` 压至 `+0.04%`（`2.03%` vs `1.99%`）**，整屏跳变相对 SVGF 2.0 下降 **57.3%**，同时不透明表面接触阴影零漏光、移动角色阴影零拖影。

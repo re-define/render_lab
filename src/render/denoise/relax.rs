@@ -52,6 +52,8 @@ impl RenderAlgorithm for RelaxDenoiser {
     fn prewarm_shaders(&self, shaders: &mut Vec<Shader>) {
         shaders.extend([
             Shader::Compute(spirv!("restir_commit_reservoir.comp")),
+            Shader::Compute(spirv!("sigma_spatial.comp")),
+            Shader::Compute(spirv!("sigma_temporal.comp")),
             Shader::Compute(spirv!("relax_direct_prepass.comp")),
             Shader::Compute(spirv!("relax_direct_temporal.comp")),
             Shader::Compute(spirv!("relax_direct_history_fix.comp")),
@@ -79,7 +81,15 @@ impl DenoiserAlgorithm for RelaxDenoiser {
     ) -> Resource {
         // Commit ReSTIR DI's pre-spatial reservoir + surface history for next frame's reprojection.
         commit_reservoir_history(g, surface, input);
-        denoise_direct_relax(g, surface, input.raw)
+        let sigma_sun = match input.sun_shadow {
+            Some(raw_sun) => super::sigma::denoise_sun_shadow(g, surface, raw_sun),
+            // half2(1.0, 0.0) fallback when no primary directional sun is separated.
+            None => g.input(
+                "Inactive SIGMA sun visibility",
+                0x3c00_u32.to_ne_bytes().to_vec(),
+            ),
+        };
+        denoise_direct_relax(g, surface, input.raw, sigma_sun)
     }
 
     fn denoise_indirect(
@@ -100,7 +110,7 @@ fn history_key(tag: &[u8; 8], base_key: u64, view_id: u32) -> u64 {
     h.finish()
 }
 
-fn ping_pong_history(
+pub(super) fn ping_pong_history(
     g: &mut FrameGraph,
     labels: [&'static str; 2],
     tags: [&[u8; 8]; 2],
@@ -131,6 +141,7 @@ fn denoise_direct_relax(
     g: &mut FrameGraph,
     surface: &DenoiseSurface,
     raw_direct: Resource,
+    sigma_sun: Resource,
 ) -> Resource {
     let (prev_history, next_history) = ping_pong_history(
         g,
@@ -267,6 +278,8 @@ fn denoise_direct_relax(
             (fast_spec, S),
             (next_history, W),
             (final_direct, W),
+            (surface.lights, R),
+            (sigma_sun, R),
         ],
         vec![],
     );

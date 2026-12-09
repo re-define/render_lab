@@ -31,6 +31,142 @@ pub struct AliasTable {
     empty_split: bool,
 }
 
+/// 3D camera-centered local light grid dimensions (`32 × 16 × 32 = 16,384` cells),
+/// matching `shaders/lighting/restir/restir_light_grid_common.slang`.
+pub const LIGHT_GRID_DIMS: [u32; 3] = [32, 16, 32];
+pub const LIGHT_GRID_CELLS: usize =
+    (LIGHT_GRID_DIMS[0] * LIGHT_GRID_DIMS[1] * LIGHT_GRID_DIMS[2]) as usize;
+pub const LIGHT_GRID_MAX_PER_CELL: u32 = 16;
+/// Maximum finite light range (in multiples of `cell_size`) scattered into the 3D local light grid.
+/// Finite lights larger than `6 × cell_size` route to the disjoint unbounded Alias Table so
+/// adversarial huge-range lights never saturate grid scatter bandwidth.
+pub const LIGHT_GRID_MAX_RANGE_CELLS: f32 = 6.0;
+
+/// Disjoint partition of non-split scene lights into grid-bounded finite lights and
+/// global unbounded/oversized lights (matching NVIDIA RTXDI local light grid + env/infinite pool).
+#[derive(Clone, Debug)]
+pub struct LightPartition {
+    /// World-space cell edge length in metres (`0.0` when no grid-eligible bounded lights exist).
+    pub cell_size: f32,
+    /// Number of active finite local lights scattered into the GPU 3D light grid.
+    pub bounded_count: u32,
+    /// Vose Power Alias Table over ONLY non-split unbounded/oversized local lights.
+    pub unbounded_alias: AliasTable,
+    /// True when at least one positive-flux non-split unbounded/oversized local light exists.
+    pub has_unbounded: bool,
+}
+
+/// Partition packed 64-byte GPU `LightTable` records into two strictly disjoint pools:
+/// 1. Finite bounded local lights (`Point/Spot/Rect/Disk/Tube` with `0 < range <= 6 * cell_size`)
+///    for the camera-centered GPU 3D Local Light Grid.
+/// 2. Unbounded or oversized non-split local lights (`Hemisphere`, extra directional, `range == 0`,
+///    or `range > 6 * cell_size`) into `unbounded_alias`.
+///
+/// The grid cell size is derived automatically from the median active bounded light range
+/// (`clamp(median_range * 0.35, 2.0, 16.0)`) with zero scene-specific hardcoding.
+pub fn partition_gpu_light_bytes(
+    bytes: &[u8],
+    active_count: u32,
+    split: DirectionalSplit,
+) -> LightPartition {
+    const HEADER: usize = 16;
+    const STRIDE: usize = 64;
+    let empty_unbounded = AliasTable {
+        entries: Vec::new(),
+        total_weight: 0.0,
+        empty_split: true,
+    };
+    if bytes.len() < HEADER || active_count == 0 {
+        return LightPartition {
+            cell_size: 0.0,
+            bounded_count: 0,
+            unbounded_alias: empty_unbounded,
+            has_unbounded: false,
+        };
+    }
+    let available = (bytes.len() - HEADER) / STRIDE;
+    let count = (active_count as usize).min(available);
+
+    let mut ranges = Vec::new();
+    for i in 0..count {
+        if split.contains(i as u32) {
+            continue;
+        }
+        let base = HEADER + i * STRIDE;
+        let words: &[f32; 16] = bytemuck::from_bytes(&bytes[base..base + STRIDE]);
+        let flux = gpu_light_flux(words);
+        if !(flux.is_finite() && flux > 0.0) {
+            continue;
+        }
+        let kind = words[3].round() as u32;
+        let range = words[7];
+        if (1..=5).contains(&kind) && range.is_finite() && range > 0.0 {
+            ranges.push(range);
+        }
+    }
+    if ranges.is_empty() {
+        return LightPartition {
+            cell_size: 0.0,
+            bounded_count: 0,
+            unbounded_alias: empty_unbounded,
+            has_unbounded: false,
+        };
+    }
+    ranges.sort_by(|a, b| a.total_cmp(b));
+    let median_range = ranges[ranges.len() / 2];
+    let cell_size = (median_range * 0.35).clamp(2.0, 16.0);
+    let max_grid_range = cell_size * LIGHT_GRID_MAX_RANGE_CELLS;
+
+    let mut bounded_count = 0u32;
+    let mut unbounded_weights = Vec::with_capacity(count);
+    let mut unbounded_flux = 0.0f64;
+    for i in 0..count {
+        if split.contains(i as u32) {
+            unbounded_weights.push(0.0);
+            continue;
+        }
+        let base = HEADER + i * STRIDE;
+        let words: &[f32; 16] = bytemuck::from_bytes(&bytes[base..base + STRIDE]);
+        let flux = gpu_light_flux(words);
+        if !(flux.is_finite() && flux > 0.0) {
+            unbounded_weights.push(0.0);
+            continue;
+        }
+        let kind = words[3].round() as u32;
+        let range = words[7];
+        if (1..=5).contains(&kind) && range.is_finite() && range > 0.0 && range <= max_grid_range {
+            bounded_count += 1;
+            unbounded_weights.push(0.0);
+        } else {
+            unbounded_flux += f64::from(flux);
+            unbounded_weights.push(flux);
+        }
+    }
+    if bounded_count == 0 {
+        return LightPartition {
+            cell_size: 0.0,
+            bounded_count: 0,
+            unbounded_alias: empty_unbounded,
+            has_unbounded: false,
+        };
+    }
+    if unbounded_flux <= 0.0 {
+        LightPartition {
+            cell_size,
+            bounded_count,
+            unbounded_alias: empty_unbounded,
+            has_unbounded: false,
+        }
+    } else {
+        LightPartition {
+            cell_size,
+            bounded_count,
+            unbounded_alias: AliasTable::from_weights(&unbounded_weights),
+            has_unbounded: true,
+        }
+    }
+}
+
 /// Deterministic directional-light split indices extracted from packed GPU `LightTable` bytes.
 ///
 /// Mirrors official NVIDIA RTXDI channel separation: keeping infinite directional lights (dominant
@@ -689,5 +825,96 @@ mod tests {
         let header: &[u32; 4] = bytemuck::from_bytes(&gpu[..16]);
         assert_eq!(header[0], 0);
         assert_eq!(header[1], 1);
+    }
+
+    #[test]
+    fn light_partition_is_strictly_disjoint_and_adapts_cell_size() {
+        let mut world = crate::scene::World::default();
+        // 0: primary sun (split)
+        world.spawn(crate::scene::Entity {
+            local: Mat4::IDENTITY,
+            light: Some(Box::new(Light::directional([1.0, 0.9, 0.8], 2.0))),
+            ..Default::default()
+        });
+        // 1..3: finite local lamps (~10 m range -> cell_size = 3.5 m, max_grid_range = 21 m)
+        for _ in 0..3 {
+            world.spawn(crate::scene::Entity {
+                local: Mat4::IDENTITY,
+                light: Some(Box::new(Light::point([1.0, 0.7, 0.4], 15.0, 10.0))),
+                ..Default::default()
+            });
+        }
+        // 4: oversized stadium point light (range = 200 m > 6 * 3.5 m -> routed to unbounded pool)
+        world.spawn(crate::scene::Entity {
+            local: Mat4::IDENTITY,
+            light: Some(Box::new(Light::point([0.5, 0.8, 1.0], 80.0, 200.0))),
+            ..Default::default()
+        });
+        // 5: hemisphere light (infinite -> routed to unbounded pool)
+        world.spawn(crate::scene::Entity {
+            local: Mat4::IDENTITY,
+            light: Some(Box::new(Light::hemisphere(
+                [0.4, 0.6, 1.0],
+                [0.1, 0.1, 0.1],
+                1.0,
+            ))),
+            ..Default::default()
+        });
+        let snap = crate::render::Snapshot::new(
+            &world,
+            crate::render::Camera::default(),
+            [16, 16],
+            Default::default(),
+        )
+        .unwrap();
+        let bytes = snap.scene.lights.bytes();
+        let count = snap.scene.lights().len() as u32;
+        let split = directional_split(bytes, count);
+        let part = partition_gpu_light_bytes(bytes, count, split);
+        assert_eq!(split.primary, Some(0));
+        assert!(
+            (part.cell_size - 3.5).abs() < 1e-4,
+            "cell_size={}",
+            part.cell_size
+        );
+        assert_eq!(part.bounded_count, 3);
+        assert!(part.has_unbounded);
+        // Split sun (0) and grid-bounded lamps (1..3) must have ZERO pdf in unbounded_alias!
+        for i in 0..=3 {
+            assert_eq!(part.unbounded_alias.entries()[i].pdf, 0.0);
+        }
+        // Oversized lamp (4) and hemisphere (5) must hold 100% of unbounded_alias pdf!
+        assert!(part.unbounded_alias.entries()[4].pdf > 0.0);
+        assert!(part.unbounded_alias.entries()[5].pdf > 0.0);
+        let sum: f32 = part.unbounded_alias.entries().iter().map(|e| e.pdf).sum();
+        assert!((sum - 1.0).abs() < 1e-5, "sum={sum}");
+
+        // Pure finite scene (sun + 2 finite points) -> has_unbounded == false, empty_split header flag == 1.
+        let mut finite_world = crate::scene::World::default();
+        finite_world.spawn(crate::scene::Entity {
+            local: Mat4::IDENTITY,
+            light: Some(Box::new(Light::directional([1.0, 0.9, 0.8], 2.0))),
+            ..Default::default()
+        });
+        finite_world.spawn(crate::scene::Entity {
+            local: Mat4::IDENTITY,
+            light: Some(Box::new(Light::point([1.0, 0.7, 0.4], 40.0, 24.0))),
+            ..Default::default()
+        });
+        let snap_f = crate::render::Snapshot::new(
+            &finite_world,
+            crate::render::Camera::default(),
+            [16, 16],
+            Default::default(),
+        )
+        .unwrap();
+        let split_f = directional_split(snap_f.scene.lights.bytes(), 2);
+        let part_f = partition_gpu_light_bytes(snap_f.scene.lights.bytes(), 2, split_f);
+        assert_eq!(part_f.bounded_count, 1);
+        assert!(!part_f.has_unbounded);
+        assert!((part_f.cell_size - 8.4).abs() < 1e-4);
+        let gpu_u = part_f.unbounded_alias.gpu_bytes();
+        let hdr: &[u32; 4] = bytemuck::from_bytes(&gpu_u[..16]);
+        assert_eq!(hdr[1], 1);
     }
 }

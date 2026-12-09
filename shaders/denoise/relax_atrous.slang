@@ -80,24 +80,27 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
     float centerDL = luma(centerD.rgb);
     // Stride 1 runs a 3x3 Gaussian variance pre-filter; wider strides reuse the already-smoothed variance.
     float varD = stride == 1 ? prefilterVariance(xy, inDiffVar) : max(centerD.a, 0.0);
-    bool splitSun = restirPrimarySunIndex() >= 0;
-    float phiD =
 #ifdef RELAX_INDIRECT
-        2.6;
-#else
-        (stride >= 4 ? (splitSun ? 1.25 : 1.55) : (splitSun ? 1.85 : 2.15));
-#endif
+    float phiD = 2.6;
     float sigmaDiff = max(sqrt(varD) * phiD, centerDL * 0.08 + 0.018);
-#ifdef RELAX_INDIRECT
     if (diffAge < 3.0) sigmaDiff = max(sigmaDiff, 0.35);
-#else
-    if (diffAge < 2.5) sigmaDiff = max(sigmaDiff, 0.14);
-    // Keep wide À-trous strides from bleeding sunlit floor into narrow character shadows.
-    if (stride >= 4) sigmaDiff = min(sigmaDiff, centerDL * (splitSun ? 0.65 : 1.15) + (splitSun ? 0.06 : 0.12));
-#endif
-
     float planeScale = (0.013 + 0.0028 * a.point.w) * float(stride);
     float radialScale = (0.08 + 0.024 * a.point.w) * float(stride + 1);
+#else
+    // Standard perceptual-space À-trous edge-stopping on pure local lights (primary directional sun
+    // is denoised separately by NRD SIGMA, eliminating sun-vs-local compromises and stride hacks).
+    float centerDP = relaxPerceptualLuma(centerDL);
+    float dDenom = 1.0 + max(centerDL, 0.0);
+    float phiD = 2.15;
+    float sigmaDiffP = max((sqrt(varD) / (dDenom * dDenom)) * phiD, centerDP * 0.12 + 0.025);
+    if (diffAge < 2.5) sigmaDiffP = max(sigmaDiffP, 0.18);
+    float pixelWorld = max(restirLinearViewZ(a.point.xyz) * restirInvFocalPx(), 1e-4);
+    float planeScale = max(pixelWorld * float(stride) * 1.4, 0.012);
+    // Volumetric foliage canopies span 3D depth across adjacent pixels; keep opaque surfaces tight.
+    float radialScale = leaf
+        ? max(pixelWorld * float(stride + 1) * 10.0, 0.14)
+        : max(pixelWorld * float(stride + 1) * 3.8, 0.06);
+#endif
 
     float w0 = kernel[0] * kernel[0];
     float3 sumD = centerD.rgb * w0;
@@ -107,10 +110,9 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
 #ifndef RELAX_INDIRECT
     float specAge = inFastSpecAge.Load(int3(int2(xy), 0)).a;
     float centerSL = luma(centerS.rgb);
+    float centerSP = relaxPerceptualLuma(centerSL);
     float varS = stride == 1 ? prefilterVariance(xy, inSpecVar) : max(centerS.a, 0.0);
-    float sigmaSpec = max(sqrt(varS) * (splitSun ? 2.1 : 3.0), centerSL * 0.22 + 0.02);
-    if (specAge < 3.5) sigmaSpec = max(sigmaSpec, splitSun ? 0.18 : 0.38);
-    if (stride >= 4) sigmaSpec = min(sigmaSpec, centerSL * (splitSun ? 0.70 : 1.25) + (splitSun ? 0.04 : 0.10));
+    float stdS = sqrt(varS);
     // Adaptive specular footprint: mirror surfaces skip wide strides so highlights stay razor sharp.
     bool filterSpec = !leaf && (roughA > 0.05 || stride <= 2) && (roughA > 0.14 || stride <= 4);
 
@@ -120,7 +122,7 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
 #endif
 
     // Authentic NVIDIA NRD ReLAX 3x3 (9-tap) À-trous kernel: cuts scattered L2 memory bandwidth
-    // by ~2.8x vs 5x5 while spanning the full multi-scale footprint across strides [1, 2, 4, 8, 16].
+    // by ~2.8x vs 5x5 while spanning the full multi-scale footprint across strides [1, 2, 4, 8].
     for (int y = -1; y <= 1; ++y) {
         for (int x = -1; x <= 1; ++x) {
             if (x == 0 && y == 0) continue;
@@ -138,7 +140,12 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
             float gDiff = relaxDiffGeomWeight(a, b, na, nb, leaf, planeScale, radialScale, 28.0);
             if (gDiff > 1e-5) {
                 float4 tapD = inDiffVar.Load(int3(p, 0));
+#ifdef RELAX_INDIRECT
                 float lwD = abs(centerDL - luma(tapD.rgb)) / (sigmaDiff + 1e-4);
+#else
+                float tapDP = relaxPerceptualLuma(luma(tapD.rgb));
+                float lwD = abs(centerDP - tapDP) / (sigmaDiffP + 1e-4);
+#endif
                 float wd = kw * gDiff * exp(-lwD);
                 sumD += tapD.rgb * wd;
                 sumVarD += wd * wd * max(tapD.a, 0.0);
@@ -152,8 +159,11 @@ void main(uint3 dispatchThreadID : SV_DispatchThreadID) {
                 if (gSpec > 1e-5) {
                     float4 tapS = inSpecVar.Load(int3(p, 0));
                     float tapSL = luma(tapS.rgb);
-                    float localSpecSigma = max(sigmaSpec, min(centerSL, tapSL) * 0.22);
-                    float lwS = abs(centerSL - tapSL) / (localSpecSigma + 1e-4);
+                    float tapSP = relaxPerceptualLuma(tapSL);
+                    float sDenom = 1.0 + min(centerSL, tapSL);
+                    float localSpecSigmaP = max((stdS / (sDenom * sDenom)) * 2.4, min(centerSP, tapSP) * 0.22 + 0.025);
+                    if (specAge < 3.5) localSpecSigmaP = max(localSpecSigmaP, 0.22);
+                    float lwS = abs(centerSP - tapSP) / (localSpecSigmaP + 1e-4);
                     float ws = kw * gSpec * exp(-lwS);
                     sumS += tapS.rgb * ws;
                     sumVarS += ws * ws * max(tapS.a, 0.0);

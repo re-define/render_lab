@@ -20,7 +20,7 @@
 void main(inout SceneRayHit payload, in BuiltInTriangleIntersectionAttributes attribs)
 #else
 [shader("anyhit")]
-void main(inout uint payload, in BuiltInTriangleIntersectionAttributes attribs)
+void main(inout float payload, in BuiltInTriangleIntersectionAttributes attribs)
 #endif
 {
     if (!coveredHit(metadata[GetClusterID()].xy, cameraBuf[0])) IgnoreHit();

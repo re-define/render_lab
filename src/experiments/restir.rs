@@ -161,6 +161,66 @@ mod tests {
         assert!(moments.parents.contains(&svgf_step("Trace one").index));
         assert!(svgf_commit.parents.contains(&moments.index));
         assert!(svgf_step("Shade PBR").parents.contains(&last_filter.index));
+
+        // 3. Authored directional sun + bounded finite local lights activate both the GPU 3D Local
+        //    Light Grid (clear -> build -> initial) and NRD SIGMA sun shadow denoiser (shadow ->
+        //    sigma_spatial -> sigma_temporal -> relax_direct_clamp).
+        let mut authored_world = scene::scene()?;
+        authored_world.spawn(crate::scene::Entity {
+            local: crate::scene::Light::aiming(Vec3::new(0.3, -1.0, -0.25))?,
+            light: Some(Box::new(crate::scene::Light::directional(
+                [1.0, 0.9, 0.8],
+                2.0,
+            ))),
+            ..Default::default()
+        });
+        authored_world.spawn(crate::scene::Entity {
+            local: glam::Mat4::from_translation(Vec3::new(0.0, 3.0, -2.0)),
+            light: Some(Box::new(crate::scene::Light::point(
+                [1.0, 0.7, 0.3],
+                24.0,
+                16.0,
+            ))),
+            ..Default::default()
+        });
+        let authored_snap = Snapshot::new(
+            &authored_world,
+            camera("overview")?,
+            [64, 48],
+            Default::default(),
+        )?;
+        let authored_plan = graph::build(
+            &authored_snap,
+            &technique,
+            Settings {
+                light_source: LightSource::Scene,
+                ..Settings::default()
+            },
+        )?
+        .compile()?;
+        let authored_step = |prefix| {
+            authored_plan
+                .steps()
+                .iter()
+                .find(|step| {
+                    authored_plan.graph().passes[step.index]
+                        .name
+                        .starts_with(prefix)
+                })
+                .unwrap_or_else(|| panic!("missing authored pass prefix '{prefix}'"))
+        };
+        let grid_clear = authored_step("ReSTIR: clear 3D local light grid");
+        let grid_build = authored_step("ReSTIR: build 3D local light grid");
+        let auth_initial = authored_step("ReSTIR: initial candidate");
+        let auth_shadow = authored_step("Trace one");
+        let sigma_spatial = authored_step("NRD SIGMA: contact-hardening sun spatial");
+        let sigma_temporal = authored_step("NRD SIGMA: temporal sun stabilization");
+        let auth_clamp = authored_step("ReLAX Direct: history clamping");
+        assert!(grid_build.parents.contains(&grid_clear.index));
+        assert!(auth_initial.parents.contains(&grid_build.index));
+        assert!(sigma_spatial.parents.contains(&auth_shadow.index));
+        assert!(sigma_temporal.parents.contains(&sigma_spatial.index));
+        assert!(auth_clamp.parents.contains(&sigma_temporal.index));
         Ok(())
     }
 

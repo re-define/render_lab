@@ -300,8 +300,16 @@ pub fn validate_device(world: &World, caps: crate::rhi::RayCapabilities) -> Resu
     Ok(())
 }
 
+#[derive(Clone)]
+pub(crate) struct CachedAliasTables {
+    pub global: Arc<[u8]>,
+    pub unbounded: Arc<[u8]>,
+    pub cell_size: f32,
+    pub has_unbounded: bool,
+}
+
 type AliasTableCache =
-    std::sync::Mutex<Option<((bool, u64, u32, math::DirectionalSplit), Arc<[u8]>)>>;
+    std::sync::Mutex<Option<((bool, u64, u32, math::DirectionalSplit), CachedAliasTables)>>;
 
 /// Core ReSTIR direct-illumination runtime with optional synthetic fallback light bank.
 pub struct Restir {
@@ -337,25 +345,32 @@ impl Restir {
         }
     }
 
-    pub(crate) fn alias_table_bytes(
+    pub(crate) fn alias_tables(
         &self,
         authored: bool,
         signature: u64,
         bytes: &[u8],
         active_count: u32,
         split: math::DirectionalSplit,
-    ) -> Arc<[u8]> {
+    ) -> CachedAliasTables {
         let key = (authored, signature, active_count, split);
         let mut cache = self.alias_cache.lock().unwrap();
-        if let Some((cached_key, cached_bytes)) = cache.as_ref()
+        if let Some((cached_key, cached)) = cache.as_ref()
             && *cached_key == key
         {
-            return cached_bytes.clone();
+            return cached.clone();
         }
-        let table = math::AliasTable::from_gpu_light_bytes_for_split(bytes, active_count, split)
+        let global = math::AliasTable::from_gpu_light_bytes_for_split(bytes, active_count, split)
             .gpu_bytes();
-        *cache = Some((key, table.clone()));
-        table
+        let part = math::partition_gpu_light_bytes(bytes, active_count, split);
+        let entry = CachedAliasTables {
+            global,
+            unbounded: part.unbounded_alias.gpu_bytes(),
+            cell_size: part.cell_size,
+            has_unbounded: part.has_unbounded,
+        };
+        *cache = Some((key, entry.clone()));
+        entry
     }
 
     pub(crate) fn next_clock(&self, view: crate::rdg::ViewId) -> u32 {
@@ -481,6 +496,8 @@ impl RenderAlgorithm for RestirDirectAlgorithm {
             Shader::Compute(shader_bytes!("restir_surface.comp")),
             Shader::Compute(shader_bytes!("restir_reproject.comp")),
             Shader::Compute(shader_bytes!("restir_reproject_stats.comp")),
+            Shader::Compute(shader_bytes!("restir_light_grid_clear.comp")),
+            Shader::Compute(shader_bytes!("restir_light_grid_build.comp")),
             Shader::Compute(shader_bytes!("restir_initial.comp")),
             Shader::Compute(shader_bytes!("restir_initial_vis.comp")),
             Shader::Compute(shader_bytes!("restir_temporal.comp")),
@@ -498,10 +515,11 @@ impl RenderAlgorithm for RestirDirectAlgorithm {
                 shader_bytes!("mega_shadow.rmiss"),
                 shader_bytes!("opaque_shadow.rchit"),
             ),
-            Shader::ClusterShadows(
+            Shader::ClusterRays(
                 shader_bytes!("mega_shadow.rgen"),
                 shader_bytes!("mega_shadow.rmiss"),
                 shader_bytes!("mega_shadow.rahit"),
+                shader_bytes!("opaque_shadow.rchit"),
             ),
             Shader::ClusterShadows(
                 shader_bytes!("mega_initial_vis.rgen"),
