@@ -7,6 +7,8 @@ use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
 
 pub const LADDER: u32 = 1;
+/// Motion-warped obstacle vaulting and high-ledge mantling mode.
+pub const VAULT_MANTLE: u32 = 2;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum ModeChange {
@@ -84,8 +86,15 @@ static CLIMB: ModeDefinition = ModeDefinition {
     exit: |_, v| Ok(v),
 };
 
+static VAULT_MODE: ModeDefinition = ModeDefinition {
+    key: VAULT_MANTLE,
+    enter: |_, _| Ok(()),
+    step: |_, frame| Ok(frame.carrier_velocity + frame.desired_velocity),
+    exit: |_, v| Ok(v.clamp_length_max(12.0)),
+};
+
 pub(super) fn validate_registry(modes: &[ModeDefinition]) -> Result<()> {
-    let mut keys = std::collections::BTreeSet::from([LADDER]);
+    let mut keys = std::collections::BTreeSet::from([LADDER, VAULT_MANTLE]);
     for mode in modes {
         ensure!(
             mode.key != 0 && keys.insert(mode.key),
@@ -97,7 +106,8 @@ pub(super) fn validate_registry(modes: &[ModeDefinition]) -> Result<()> {
 }
 
 fn definition(key: u32, modes: &[ModeDefinition]) -> Result<&ModeDefinition> {
-    std::iter::once(&CLIMB)
+    [&CLIMB, &VAULT_MODE]
+        .into_iter()
         .chain(modes)
         .find(|m| m.key == key)
         .with_context(|| format!("unknown movement mode {key}"))

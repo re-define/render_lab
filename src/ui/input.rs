@@ -5,12 +5,16 @@ use gpui::{
 use render_lab::render::{Camera, CameraControl, CameraInput};
 use std::{cell::Cell, rc::Rc};
 
-const KEYS: [&str; 11] = ["w", "s", "a", "d", "e", "q", "space", "i", "k", "j", "l"];
+const KEYS: [&str; 12] = [
+    "w", "s", "a", "d", "e", "q", "space", "i", "k", "j", "l", "v",
+];
 
 #[derive(Default)]
 pub(super) struct Navigation {
     held: Cell<u16>,
     modifiers: Cell<Modifiers>,
+    jump_pressed: Cell<bool>,
+    vault_pressed: Cell<bool>,
     drag_button: Cell<Option<MouseButton>>,
     pointer: Cell<Option<Point<Pixels>>>,
     drag_delta: Cell<[f32; 2]>,
@@ -25,10 +29,18 @@ impl Navigation {
             return;
         };
         let flag = 1u16 << index;
+        let was_down = (self.held.get() & flag) != 0;
         let held = self.held.get() & !flag;
         let chord = key.modifiers.alt || key.modifiers.platform;
-        self.held
-            .set(if pressed && !chord { held | flag } else { held });
+        let next_down = pressed && !chord;
+        if next_down && !was_down {
+            if index == 6 {
+                self.jump_pressed.set(true);
+            } else if index == 11 {
+                self.vault_pressed.set(true);
+            }
+        }
+        self.held.set(if next_down { held | flag } else { held });
     }
 
     pub fn set_modifiers(&self, modifiers: Modifiers) {
@@ -39,12 +51,32 @@ impl Navigation {
         i8::from((self.held.get() & (1u16 << index)) != 0)
     }
 
-    pub fn motion_keys(&self) -> [i8; 2] {
-        [self.down(10) - self.down(9), self.down(7) - self.down(8)]
+    pub fn motion_keys(&self, include_wasd: bool) -> [i8; 2] {
+        let mut side = self.down(10) - self.down(9);
+        let mut forward = self.down(7) - self.down(8);
+        if include_wasd {
+            side = (side + self.down(3) - self.down(2)).clamp(-1, 1);
+            forward = (forward + self.down(0) - self.down(1)).clamp(-1, 1);
+        }
+        [side, forward]
+    }
+
+    pub fn take_jump_pressed(&self) -> bool {
+        self.jump_pressed.replace(false)
+    }
+
+    pub fn take_vault_pressed(&self) -> bool {
+        self.vault_pressed.replace(false)
+    }
+
+    pub fn sprint_down(&self) -> bool {
+        self.modifiers.get().shift
     }
 
     pub fn clear(&self) {
         self.held.set(0);
+        self.jump_pressed.set(false);
+        self.vault_pressed.set(false);
         self.drag_button.set(None);
         self.pointer.set(None);
         self.drag_delta.set([0.; 2]);
@@ -52,11 +84,16 @@ impl Navigation {
         self.scroll.set(0.);
     }
 
-    pub fn take_input(&self) -> CameraInput {
-        let side = f32::from(self.down(3) - self.down(2));
-        let up = i8::from(self.down(4) != 0 || self.down(6) != 0);
-        let vertical = f32::from(up - self.down(5));
-        let forward = f32::from(self.down(0) - self.down(1));
+    pub fn take_input(&self, suppress_character_keys: bool) -> CameraInput {
+        let (side, vertical, forward) = if suppress_character_keys {
+            (0.0, f32::from(self.down(4) - self.down(5)), 0.0)
+        } else {
+            let side = f32::from(self.down(3) - self.down(2));
+            let up = i8::from(self.down(4) != 0 || self.down(6) != 0);
+            let vertical = f32::from(up - self.down(5));
+            let forward = f32::from(self.down(0) - self.down(1));
+            (side, vertical, forward)
+        };
         let mods = self.modifiers.get();
         CameraInput {
             drag: self.drag_delta.replace([0.; 2]),
@@ -68,8 +105,14 @@ impl Navigation {
         }
     }
 
-    pub fn advance(&self, control: &mut CameraControl, camera: &mut Camera, dt: f32) -> bool {
-        control.apply(camera, self.take_input(), dt)
+    pub fn advance(
+        &self,
+        control: &mut CameraControl,
+        camera: &mut Camera,
+        dt: f32,
+        suppress_character_keys: bool,
+    ) -> bool {
+        control.apply(camera, self.take_input(suppress_character_keys), dt)
     }
 
     pub fn paint(self: &Rc<Self>, bounds: Bounds<Pixels>, window: &mut Window) {
@@ -185,7 +228,7 @@ mod tests {
             ..Default::default()
         };
         navigation.drag(&hover);
-        assert!(navigation.advance(&mut control, &mut camera, 0.016));
+        assert!(navigation.advance(&mut control, &mut camera, 0.016, false));
         assert!(camera.yaw < initial.yaw && camera.pitch > initial.pitch);
         assert!(camera.eye().abs_diff_eq(initial.eye(), 0.0001));
 
@@ -195,7 +238,7 @@ mod tests {
         hover.pressed_button = Some(MouseButton::Right);
         hover.position.x += px(50.);
         navigation.drag(&hover);
-        assert!(!navigation.advance(&mut control, &mut camera, 0.016));
+        assert!(!navigation.advance(&mut control, &mut camera, 0.016, false));
         assert_eq!(camera.yaw, dragged);
 
         // FreeFly scroll wheel scales fly speed (including Shift+Wheel horizontal delta).
@@ -208,7 +251,7 @@ mod tests {
             ..Default::default()
         };
         navigation.wheel(&wheel_event);
-        assert!(!navigation.advance(&mut control, &mut camera, 0.016));
+        assert!(!navigation.advance(&mut control, &mut camera, 0.016, false));
         assert!(control.speed_scale > 1.0);
 
         // Q/E + Shift moves vertically at fast speed.
@@ -224,7 +267,7 @@ mod tests {
             },
             true,
         );
-        assert!(navigation.advance(&mut control, &mut camera, 0.1));
+        assert!(navigation.advance(&mut control, &mut camera, 0.1, false));
         assert!(camera.eye().y > before_y);
         navigation.clear();
 
@@ -243,7 +286,7 @@ mod tests {
             delta: ScrollDelta::Lines(point(0., 3.)),
             ..Default::default()
         });
-        assert!(navigation.advance(&mut control, &mut camera, 0.016));
+        assert!(navigation.advance(&mut control, &mut camera, 0.016, false));
         assert!(camera.target.abs_diff_eq(target, 1e-5));
         assert!(camera.distance < dist);
 

@@ -7,10 +7,12 @@ pub const HEIGHTFIELD: &str = "engine.physics.heightfield";
 pub const ANGULAR_BODY: &str = "engine.physics.angular_body";
 pub const TURNTABLE: &str = "lab.physics.turntable";
 pub const SPRING: &str = "lab.physics.spring_plate";
+pub const GRAVITY_VOLUME: &str = "engine.physics.gravity_volume";
 
 pub const LINEAR_BODY: &str = "engine.motion.linear_body";
 pub const CHARACTER_BODY: &str = "engine.character.body";
 pub const RAGDOLL_OWNER: &str = "animation.ragdoll_owner";
+pub const WARP_STATE: &str = "engine.animation.warp_state";
 
 pub const RECEIVER_ONLY: &str = "engine.vsm.receiver_only";
 

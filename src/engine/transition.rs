@@ -42,6 +42,7 @@ pub struct ConfiguredWorld {
     pub movement: MovementControls,
     pub technique: Arc<dyn Technique>,
     pub post_mode: Option<post::Mode>,
+    pub uaf_evaluators: Vec<Box<dyn crate::animation::UafActorEvaluator>>,
 }
 
 impl ConfiguredWorld {
@@ -52,6 +53,8 @@ impl ConfiguredWorld {
     }
 
     pub fn apply(self, e: &mut Engine) {
+        let was_async = e.threading_mode() == crate::engine::SimulationThreadingMode::Async;
+        let _ = e.stop_physics_thread();
         e.extraction.install_registry(self.snapshot_registry);
         e.movement = self.movement;
         e.camera = self.camera;
@@ -59,6 +62,7 @@ impl ConfiguredWorld {
         e.materials = self.materials;
         e.schedule = self.schedule;
         e.technique = self.technique;
+        e.set_uaf_evaluators(self.uaf_evaluators);
         if let Some(mode) = self.post_mode {
             let effective = if mode.uses_ngx() && e.dlss_unavailable().is_some() {
                 post::Mode::Taa
@@ -66,6 +70,9 @@ impl ConfiguredWorld {
                 mode
             };
             let _ = e.select_post(effective);
+        }
+        if was_async {
+            let _ = e.start_physics_thread();
         }
     }
 }
@@ -164,6 +171,7 @@ impl WorldLoader for DefaultWorldLoader {
             movement,
             technique,
             post_mode: post::configured_mode(world)?,
+            uaf_evaluators: Vec::new(),
         })
     }
 }

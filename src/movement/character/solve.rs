@@ -25,6 +25,7 @@ pub(super) struct Solved {
     pub before: Mat4,
     pub policy: MotionPolicy,
     pub body: CharacterBody,
+    pub effective_gravity: Vec3,
     pub spring_impulse: Option<(Id, f32, f32)>,
     pub reactions: Vec<(Id, super::contact::Reaction)>,
     pub faces: Vec<SupportFace>,
@@ -62,11 +63,34 @@ pub(super) fn solve(
     }
     let request = motion.root;
     let policy = cx.motion_policy(actor, MotionPolicy::DYNAMIC)?;
+    let has_gravity_zones = !cx
+        .component_owners(crate::physics::GRAVITY_VOLUME)?
+        .is_empty();
+    let grav_sample = if has_gravity_zones && policy.physics != PhysicsParticipation::Off {
+        let parent_world = query.parent_world(actor);
+        let world_sole = parent_world.transform_point3(body.particle.position);
+        crate::physics::sample_gravity_with(
+            query,
+            body.capsule,
+            world_sole,
+            Vec3::NEG_Y * body.gravity,
+            body.capsule.mask,
+            |id| {
+                cx.component::<crate::physics::GravityVolume>(id, crate::physics::GRAVITY_VOLUME)
+                    .ok()
+                    .flatten()
+                    .map(|v| *v)
+            },
+        )
+    } else {
+        crate::physics::GravitySample::baseline(Vec3::NEG_Y * body.gravity)
+    };
+    let effective_gravity = grav_sample.acceleration;
+    let eff_gravity_mag = grav_sample.downward_magnitude();
     let spring_impulse: Option<(Id, f32, f32)> = None;
     let start = before_root.w_axis.truncate();
     let target = request.target_local().w_axis.truncate();
-    let predicted =
-        start + body.particle.velocity() * dt - Vec3::Y * (0.5 * body.gravity * dt * dt);
+    let predicted = start + body.particle.velocity() * dt + 0.5 * effective_gravity * dt * dt;
     // Include both feet and the root sweep. While tracking a landing retain distant candidates.
     let margin = Vec3::new(
         body.capsule.radius.max(0.75),
@@ -79,7 +103,9 @@ pub(super) fn solve(
     };
     if motion.track_landing {
         let end = start + body.particle.velocity() * 3.;
-        area.lo = area.lo.min(end - Vec3::Y * (4.5 * body.gravity) - margin);
+        area.lo = area
+            .lo
+            .min(end - Vec3::Y * (4.5 * eff_gravity_mag.max(0.5)) - margin);
         area.hi = area.hi.max(end + margin);
     }
     let mut candidates = if policy.physics != PhysicsParticipation::Off {
@@ -146,6 +172,7 @@ pub(super) fn solve(
             request,
             policy,
             body,
+            effective_gravity: Vec3::ZERO,
             spring_impulse,
             reactions: Vec::new(),
             faces: floors,
@@ -157,6 +184,7 @@ pub(super) fn solve(
         spring_impulse,
         events,
         dt,
+        grav: grav_sample,
     };
     let find_support_face = |id: Id, at: Vec3, faces: &[SupportFace]| {
         SupportFace::highest_below(at, faces, at.y + settings.max_step)
@@ -186,14 +214,18 @@ pub(super) fn solve(
             active_spring_support,
             &mut step,
         );
-        let mut acceleration = -body.gravity * Vec3::Y;
+        let mut acceleration = effective_gravity;
         if body.support.is_none()
             && let Some(grip) = motion.grip
             && query.permits_grip(grip.support, body.capsule.mask)
         {
-            let lift = grip.fraction * body.gravity * grip.load;
+            let lift = grip.fraction * eff_gravity_mag * grip.load;
             acceleration += Vec3::Y * lift;
             body.palm_impulse += body.particle.mass * lift * dt;
+        }
+        if body.support.is_none() && grav_sample.air_drag > 0.0 {
+            let drag_decay = (-grav_sample.air_drag * dt).exp();
+            body.particle.momentum *= drag_decay;
         }
         body.particle.advance(acceleration, dt);
     }
@@ -224,30 +256,37 @@ pub(super) fn solve(
         );
     }
     let mut rigids = super::contact::Contacts::default();
-    rigids.sample(cx, query, actor, &candidates)?;
-    let slide = slide_with_contacts(
-        SlideQuery {
-            shape: body.capsule,
-            start: before,
-            end: body.particle.position,
-            dt,
-            friction: settings.wall_friction,
-            walkable_normal_y: settings.walkable_normal_y,
-        },
-        &candidates,
-        solid,
-        &mut body.particle,
-        |id, p, at, n, v| {
-            if rigids
-                .respond(id, p, at, n, settings.wall_friction)
-                .is_none()
-            {
-                p.contact(n, v, 0., settings.wall_friction);
-            }
-        },
-    );
-    body.particle.position = slide.end;
-    let blocking_normal = slide.blocking;
+    let bypass_wall_slide = body
+        .mode
+        .is_some_and(|m| m.key == super::modes::VAULT_MANTLE);
+    let blocking_normal = if bypass_wall_slide {
+        None
+    } else {
+        rigids.sample(cx, query, actor, &candidates)?;
+        let slide = slide_with_contacts(
+            SlideQuery {
+                shape: body.capsule,
+                start: before,
+                end: body.particle.position,
+                dt,
+                friction: settings.wall_friction,
+                walkable_normal_y: settings.walkable_normal_y,
+            },
+            &candidates,
+            solid,
+            &mut body.particle,
+            |id, p, at, n, v| {
+                if rigids
+                    .respond(id, p, at, n, settings.wall_friction)
+                    .is_none()
+                {
+                    p.contact(n, v, 0., settings.wall_friction);
+                }
+            },
+        );
+        body.particle.position = slide.end;
+        slide.blocking
+    };
     if mode_velocity.is_none() {
         resolve_support_contact(&mut body, before, &motion, &floors, &mut step, &mut rigids);
     } else {
@@ -278,6 +317,7 @@ pub(super) fn solve(
         request,
         policy,
         body,
+        effective_gravity,
         spring_impulse: step.spring_impulse,
         reactions: rigids.reactions(),
         faces: floors,
@@ -290,6 +330,7 @@ struct StepOut<'a> {
     spring_impulse: Option<(Id, f32, f32)>,
     events: MotionEvents,
     dt: f32,
+    grav: crate::physics::GravitySample,
 }
 
 /// Apply carrier velocity sync and either a takeoff `Launch` or bounded slope/air traction.
@@ -305,17 +346,31 @@ fn apply_drive_and_launch(
     let settings = body.settings;
     let was_grounded = body.support.is_some();
     if was_grounded {
+        body.coyote_time = settings.coyote_window;
         body.particle
             .impulse((base - body.base_velocity) * body.particle.mass);
+    } else {
+        body.coyote_time = (body.coyote_time - dt).max(0.0);
     }
+    if body.jump_buffer > 0.0 {
+        body.jump_buffer = (body.jump_buffer - dt).max(0.0);
+    }
+    let can_jump = was_grounded || (settings.coyote_window > 0.0 && body.coyote_time > 0.0);
     step.events.was_grounded = was_grounded;
     step.events.carrier_velocity = base;
     let mass = body.particle.mass;
     let before = body.particle.position;
     let goal = motion.root.target_local().w_axis.truncate();
-    if let Some(launch) = motion.launch.filter(|_| was_grounded) {
+    let launch_req = motion.launch.filter(|_| can_jump).or_else(|| {
+        (can_jump && body.jump_buffer > 0.0).then_some(super::Launch {
+            horizontal_velocity: (body.particle.velocity() - base) * PLANAR,
+            vertical_scale: 1.0,
+        })
+    });
+    if let Some(launch) = launch_req {
         let dv = launch.horizontal_velocity * PLANAR - (body.particle.velocity() - base) * PLANAR;
-        let impulse = dv * mass + Vec3::Y * (body.jump_impulse * launch.vertical_scale);
+        let v_impulse = body.jump_impulse * launch.vertical_scale * step.grav.jump_impulse_scale;
+        let impulse = dv * mass + Vec3::Y * v_impulse;
         if let Some(plate_id) = active_spring_support
             && let Some(plate_mass) = step.springs.active_mass(plate_id)
         {
@@ -323,13 +378,20 @@ fn apply_drive_and_launch(
         }
         body.particle.impulse(impulse);
         body.support = None;
+        body.coyote_time = 0.0;
+        body.jump_buffer = 0.0;
         body.flight_time = 0.;
         body.palm_impulse = 0.;
         step.events.launched = true;
         return;
     }
     let desired_horiz = (goal - before) * PLANAR / dt;
-    let weight_impulse = mass * body.gravity * dt;
+    let eff_gravity = step.grav.downward_magnitude().max(0.25);
+    let weight_impulse = mass * eff_gravity * dt;
+    let eff_air_control = step
+        .grav
+        .air_control_override
+        .unwrap_or(settings.air_control);
     let impulse = if was_grounded {
         match support_face.filter(|f| f.normal.y < 0.9999) {
             // Project desired horizontal velocity onto the slope tangent; scale traction by normal force.
@@ -346,10 +408,12 @@ fn apply_drive_and_launch(
                     .clamp_length_max(settings.traction * weight_impulse)
             }
         }
-    } else if settings.air_control > 0. {
+    } else if eff_air_control > 0. {
         let current_horiz = body.particle.velocity() * PLANAR;
+        // Scale air control using baseline gravity weight so low-G zones remain controllable.
+        let air_weight = mass * body.gravity * dt;
         ((desired_horiz - current_horiz) * mass)
-            .clamp_length_max(settings.air_control * settings.traction * weight_impulse)
+            .clamp_length_max(eff_air_control * settings.traction * air_weight)
     } else {
         Vec3::ZERO
     };
@@ -396,10 +460,13 @@ fn resolve_support_contact(
         body.flight_time += contact.map_or(dt, |(t, _, _)| dt * t);
     }
     if contact.is_none() && (motion.track_landing || step.events.launched) {
-        step.events.landing_eta = floors
-            .iter()
-            .filter_map(|f| f.landing_time(end, body.particle.velocity(), body.gravity))
-            .min_by(f32::total_cmp);
+        let g = step.grav.downward_magnitude();
+        if g > 1e-3 {
+            step.events.landing_eta = floors
+                .iter()
+                .filter_map(|f| f.landing_time(end, body.particle.velocity(), g))
+                .min_by(f32::total_cmp);
+        }
     }
     if let Some((fraction, surf, at)) = contact {
         let plate_mass = step.springs.active_mass(surf.id);

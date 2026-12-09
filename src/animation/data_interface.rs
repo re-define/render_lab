@@ -1,5 +1,5 @@
 //! Strongly-typed UAF Data Interfaces, public parameter blackboards, and runtime injection payloads.
-use crate::physics::SupportFace;
+use crate::physics::{ActorKinematicSnapshot, SupportFace};
 use anyhow::{Result, ensure};
 use glam::{Vec2, Vec3};
 use serde::{Deserialize, Serialize};
@@ -128,10 +128,15 @@ impl ParameterBag {
 pub struct MoverDataInterface {
     pub planar_velocity: Vec2,
     pub planar_speed: f32,
+    pub vertical_velocity: f32,
     pub yaw_rate: f32,
     pub grounded: bool,
+    pub flight_time: f32,
+    pub landing_eta: Option<f32>,
     pub landing_impulse: f32,
     pub gravity: Vec3,
+    pub gravity_scale: f32,
+    pub active_mode: u32,
     pub blocking_normal: Option<Vec3>,
     pub surfaces: Arc<[SupportFace]>,
     pub sim_lod: SimLod,
@@ -142,10 +147,15 @@ impl Default for MoverDataInterface {
         Self {
             planar_velocity: Vec2::ZERO,
             planar_speed: 0.,
+            vertical_velocity: 0.,
             yaw_rate: 0.,
             grounded: true,
+            flight_time: 0.,
+            landing_eta: None,
             landing_impulse: 0.,
             gravity: Vec3::NEG_Y * 9.81,
+            gravity_scale: 1.,
+            active_mode: 0,
             blocking_normal: None,
             surfaces: Arc::default(),
             sim_lod: SimLod::Full,
@@ -154,16 +164,51 @@ impl Default for MoverDataInterface {
 }
 
 impl MoverDataInterface {
+    /// Construct a read-only UAF Data Interface directly from a wait-free [`ActorKinematicSnapshot`]
+    /// produced by the dedicated `lab-physics` thread (zero `&World` borrow).
+    pub fn from_physics_snapshot(
+        actor: &ActorKinematicSnapshot,
+        facing_yaw: f32,
+        yaw_rate: f32,
+        sim_lod: SimLod,
+    ) -> Self {
+        let (sin_y, cos_y) = facing_yaw.sin_cos();
+        let forward = Vec2::new(-sin_y, -cos_y);
+        let right = Vec2::new(cos_y, -sin_y);
+        let vel_xz = Vec2::new(actor.velocity.x, actor.velocity.z);
+        Self {
+            planar_velocity: Vec2::new(vel_xz.dot(right), vel_xz.dot(forward)),
+            planar_speed: vel_xz.length(),
+            vertical_velocity: actor.velocity.y,
+            yaw_rate,
+            grounded: actor.grounded,
+            flight_time: actor.flight_time,
+            landing_eta: actor.landing_eta,
+            landing_impulse: actor.landing_impulse,
+            gravity: actor.gravity,
+            gravity_scale: actor.gravity_scale,
+            active_mode: actor.active_mode.unwrap_or(0),
+            blocking_normal: actor.blocking_normal,
+            surfaces: actor.surfaces.clone(),
+            sim_lod,
+        }
+    }
+
     /// Built-in on-demand parameters exposed automatically to UAF `BlendSpace1D` and layer weights.
     pub fn builtin_float(&self, name: &str) -> Option<f32> {
         match name {
             "mover.speed" | "speed" => Some(self.planar_speed),
             "mover.forward_speed" => Some(self.planar_velocity.y),
             "mover.side_speed" => Some(self.planar_velocity.x),
+            "mover.vertical_velocity" => Some(self.vertical_velocity),
             "mover.yaw_rate" => Some(self.yaw_rate),
             "mover.grounded" => Some(if self.grounded { 1. } else { 0. }),
             "mover.airborne" => Some(if self.grounded { 0. } else { 1. }),
+            "mover.flight_time" => Some(self.flight_time),
+            "mover.landing_eta" => Some(self.landing_eta.unwrap_or(0.)),
             "mover.landing_impulse" => Some(self.landing_impulse),
+            "mover.gravity_scale" => Some(self.gravity_scale),
+            "mover.mode" => Some(self.active_mode as f32),
             _ => None,
         }
     }

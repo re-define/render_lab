@@ -339,3 +339,24 @@ cargo run --release --locked --example windward_pacing -- --present --mistwood -
   - **24 小时昼夜循环与夜间柱廊零突闪**：Citadel `960×540` 实测黎明 `pillar_roi = 0.967/255`、正午 `2.002/255`（右拱门纯柱 `1.311`）、黄昏 **`0.739/255`**（优于重构前 `0.850`）、星夜 **`1.427/255`**（优于重构前 `1.508`），夜间拱门连续 7 组稳态帧对 `>55/255` 突变亮斑 **0 像素（0.0000%）**、`max_jump = 33/255`（`320×180` 仅 `25/255`）。
   - **Solstice 与性能表现**：Solstice `ReLAX + SIGMA + GI-1.2` 稳态跳变进一步降至 **`mean = 0.566` / `>5 = 2.03%`**（相对 SVGF `0.929 / 4.75%` 降 **-57.3%**，优于重构前 `0.604 / 2.10%`）；TAA 静态亚像素闪烁抑制 **95.8%**；Citadel 160-NPC 1280×720 实测 3D Light Grid `clear+build = 0.004 ms`、SIGMA 两 Pass 共 `0.456 ms`、TAA `0.178 ms`、`extract_ms` P50 `1.93 ms`、`gpu_span_ms` P50/P95 `19.11 / 19.84 ms`。
   - **全量回归**：**42/42 项 RTX 5070 硬件 GPU 测试**（含 `citadel` 540p+180p+CLAS、`render::lighting` 14/14、`render::denoise`、`render::post` 2/2、`experiments::restir` 6/6、`solstice`、`composition` 4/4、`rhi::clusters`、`render_pipeline` 10/10）全部通过，18/18 顶层模块 0 环路、0 `allow(dead_code)`、0 孤立 `.slang`、0 损坏 Markdown 相对链接。
+
+### 2026-12-09 · 独立物理线程 `lab-physics`、离主线程 UAF 异步动画管线、Motion Warping、障碍物翻越与 `motion-gym` 动作测试场
+
+围绕“降低主线程开销、物理/动画/渲染解耦与通用可扩展动作验证”完成全链路架构升级，保持 18/18 顶层模块 0 环路、0 `unsafe` 跨线程缓冲、0 外部依赖新增，同时保留确定性 `Lockstep` 模式供测试与离线录屏复用：
+
+- **零 `unsafe` 跨线程安全交换层与独立物理线程 `lab-physics`（[exchange.rs](../../src/sim/exchange.rs) · [snapshot.rs](../../src/physics/snapshot.rs) · [physics_thread.rs](../../src/engine/physics_thread.rs)）**：
+  - 在 `sim` 层实现无等待三缓冲 `TripleBuffer<T>`、多订阅者 `SnapshotBroadcast<T>`（主线程与 UAF 工作线程各自持独立 `TripleReader`，零锁竞争）与复用存储双缓冲 `CommandBuffer<C>`；
+  - `AsyncPhysicsHandle` 启动独立 OS 线程 `"lab-physics"` 按固定步频后台推进 `Schedule`，每步捕获不可变 `PhysicsSnapshot`（含 O(log N) 二分查找、墙钟插值因子 `interpolation_alpha` 与线程性能指标）；交互窗口默认启用 `SimulationThreadingMode::Async`，`console` 新增 `physics [async|lockstep|hz N|status]` 热切命令并对修改世界的控制台命令自动执行安全挂起/恢复屏障。
+- **离主线程 UAF 异步求值与 Direct-to-Extract 姿态直出（[async_eval.rs](../../src/animation/runtime/async_eval.rs) · [scene.rs](../../src/render/scene.rs)）**：
+  - `UafAsyncRuntime` 通过 `kick_async` 在主线程以非阻塞微秒级触发 Rayon 工作池并行评估全部角色动画图（`UafActorEvaluator` + 内置 `CoreHumanoidHooks` 足部/手部 IK 与物理肢体钩子），读取独立 `PhysicsSnapshot` 订阅端并向渲染管线发布三缓冲 `PoseOutputBatch`；
+  - `SceneExtractor::snapshot_with_overrides` 将 `RenderPoseOverrides` 直接注入增量提取 `updates.locals`，主线程零 `Arc::make_mut(world)` 写回、零全量场景重建（`Journal` 游标持续增量有效）。
+- **通用 Motion Warping、障碍物扫描器、`VAULT_MANTLE` 模式与空间重力体（[warping.rs](../../src/animation/warping.rs) · [traversal.rs](../../src/movement/traversal.rs) · [modes.rs](../../src/movement/character/modes.rs) · [zones.rs](../../src/physics/zones.rs)）**：
+  - 实现支持 `SkewWarp` / `ScaleWarp` / `DirectBlend`、多时间窗、移动平台锚点跟踪（`anchor_entity`）与浮动原点重基的通用 `MotionWarpSolver`，并作为 `StackedTrait::MotionWarp` 接入动画图与 `MoverDataInterface`；
+  - 基于 `CollisionWorld` 实现几何无关的障碍物射线/胶囊扫掠探测 `scan_obstacle`（自动判别 `Vault` 翻越 / `Mantle` 攀爬、顶棚净空与斜坡剔除），注册内置 `VAULT_MANTLE` 模式并新增土狼时间（`coyote_window`）与跳跃预输入缓冲（`jump_buffer`）；
+  - 新增附着于 `BoxSurface::Sensor` 碰撞体的 `GravityVolume`（支持 `gravity_scale`、`gravity_override`、`air_drag`、`air_control_override`、`jump_impulse_scale` 与优先级），统一接入 `CharacterMover` 角色跳跃与 `LinearBody` 刚体自由落体。
+- **简洁动作测试场 `motion-gym` 与 3D 调试可视化（[motion_gym.rs](../../src/experiments/motion_gym.rs) · [motion_gym_overlay.slang](../../shaders/post/motion_gym_overlay.slang) · [experiment-catalog.md](../experiment-catalog.md)）**：
+  - 新增 `--experiment motion-gym`（支持 `--npcs 0..=128` 群体扩展）：1 m / 4 m 标尺网格白盒测试场，划分阶梯跳台、东侧 `0.65m`/`0.95m`/`1.20m` 翻越栏、东北 `1.10m`/`1.55m`/`2.05m` 攀爬台与红色低顶棚防穿越测试、西侧半透明 `0.25g` 低重力区（含 2.6m/4.2m 高台、4 个低重力动态刚体盒、弹射板与旋转转盘）以及南侧 `18°/30°/44°/58°` 斜坡与刚体箱堆；
+  - 新增实时 3D 屏幕叠加层（物理胶囊体、青/绿 Motion Warping 目标环与轨迹弧、障碍物探测射线、速度矢量）、`WASD`/`Space`/`V`/`Shift` 角色第三人称控制、`gym` 控制台命令与浮动 HUD 实时展示 `Phys` / `UAF Main/Work` / 重力倍率。
+- **RTX 5070 实测验证**：
+  - **65 角色（1 Hero + 64 蒙皮 NPC，1280×720）主线程开销对比**：`Lockstep` 模式下 `main_p50 = 0.751 ms`（`phys_step = 0.601 ms`、`uaf_main_submit = 0.131 ms`、`extract_p50 = 0.729 ms`）；切换至 **`Async`** 模式后 `main_p50` 降至 **`0.009 ms`（-98.8%，83× 降幅）**、`uaf_main_submit = 0.004 ms`、`extract_p50 = 0.666 ms`（`lab-physics` 独立线程 `0.675 ms`，UAF 并行工作线程 `0.107 ms`）；
+  - 全量验证通过：`cargo fmt`、`clippy -D warnings`、全量 CPU 单元测试与集成测试、RTX 5070 GPU 回归（`render_pipeline` 11/11、`solstice` 2/2、`render::denoise` 3/3、`motion-gym` 3 机位视觉与 65 角色实测）、18/18 顶层模块 0 环路、0 `allow(dead_code)`、184 `.slang` / 179 SPIR-V / 0 孤立着色器、0 损坏 Markdown 链接。

@@ -17,6 +17,7 @@ mod sampling;
 pub mod sync;
 pub mod traits;
 pub mod vm;
+pub mod warping;
 
 pub use data_interface::{
     InjectedPose, MoverDataInterface, ParamValue, ParameterBag, SIM_LOD_CONFIG, SimLod,
@@ -34,13 +35,20 @@ pub use rig::{
     RigPose, SkeletonRig, children_map,
 };
 pub use runtime::{
-    EvalScratch, POSE_GRAPH_ASSET, PoseGraphCache, UAF_POSE_GRAPH_ACTOR, UafPoseGraphActor,
+    ActorPoseOutput, CoreHumanoidHooks, EvalScratch, POSE_GRAPH_ASSET, PoseGraphCache,
+    PoseOutputBatch, RootMotionFeedback, UAF_POSE_GRAPH_ACTOR, UafActorEvaluator, UafAsyncMetrics,
+    UafAsyncRuntime, UafEvalContext, UafPoseGraphActor,
 };
 pub use sync::SyncGroupTable;
-pub use traits::{BaseTrait, BlendSample1D, FOOT_PLACEMENT, HAND_IK, PHYSICAL_LIMBS, StackedTrait};
+pub use traits::{
+    BaseTrait, BlendSample1D, FOOT_PLACEMENT, HAND_IK, MOTION_WARP, PHYSICAL_LIMBS, StackedTrait,
+};
 pub use vm::{
     AdditiveTask, EvalTask, EvaluationPlan, LayerPhases, PROCEDURAL_REGISTRY, PoseOperator,
     ProceduralContext, ProceduralRegistry, ResolvedSource, SampleCache, SamplePair, UpdateContext,
     apply_additive_rotations, apply_masked_rotations, blend_rotation_layers,
     sample_resolved_rotation,
+};
+pub use warping::{
+    MotionWarpSolver, MotionWarpState, WARP_STATE, WarpMode, WarpStepResult, WarpTarget, WarpWindow,
 };

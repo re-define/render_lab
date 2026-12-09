@@ -271,6 +271,7 @@ impl TelemetryState {
             vram_used_mib,
             vram_budget_mib,
             vram_pct,
+            sim_summary: String::new(),
             history_frame_ms: self.tracker.frame_ms.iter().copied().collect(),
             history_gpu_ms: self.tracker.gpu_ms.iter().copied().collect(),
         })

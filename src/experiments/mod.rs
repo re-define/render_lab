@@ -8,6 +8,7 @@ pub mod highlands;
 pub mod inspect;
 mod landmarks;
 pub mod mistwood;
+pub mod motion_gym;
 pub mod shared_assets;
 pub mod solstice;
 mod worker_rig;
@@ -36,6 +37,7 @@ pub const PRESETS: &[(&str, SceneBuilder)] = &[
     ("windward-reach", windward::scene),
     ("mistwood", mistwood::scene),
     ("solstice", solstice::scene),
+    ("motion-gym", motion_gym::scene),
 ];
 
 pub fn load_target(target: &str) -> Result<World> {
@@ -98,7 +100,7 @@ pub(super) struct VisibilityOverlay {
     pub component: SnapshotComponent,
     pub draw: fn(&mut FrameGraph, &Snapshot, Resource, Resource) -> Result<()>,
 }
-const VISIBILITY_OVERLAYS: &[VisibilityOverlay] = &[motion::silver::OVERLAY];
+const VISIBILITY_OVERLAYS: &[VisibilityOverlay] = &[motion::silver::OVERLAY, motion_gym::OVERLAY];
 
 pub(super) fn draw_visibility_overlays(
     graph: &mut FrameGraph,

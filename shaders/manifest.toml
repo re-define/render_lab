@@ -957,3 +957,8 @@ defines = ["-DGI_CLUSTER_HIT"]
 out = "gi12_hit.rmiss"
 source = "lighting/gi/gi12_hit_rmiss.slang"
 stage = "miss"
+
+[[shader]]
+out = "motion_gym_overlay.comp"
+source = "post/motion_gym_overlay.slang"
+stage = "compute"

@@ -15,7 +15,7 @@ use render_lab::{
     scene::{Id, World},
 };
 use state::TelemetryState;
-use std::{rc::Rc, sync::Arc, time::Instant};
+use std::{rc::Rc, time::Instant};
 use tour::Tour;
 use viewport::ViewportSurface;
 
@@ -70,39 +70,62 @@ impl Studio {
             .unwrap_or_default()
     }
 
+    fn character_orbit_active(&self) -> bool {
+        self.engine.camera_control.mode == render_lab::render::CameraMode::Orbit
+            && self
+                .engine
+                .movement
+                .target(&self.engine.world)
+                .is_some_and(|id| self.engine.movement.camera_follows(&self.engine.world, id))
+    }
+
     fn control_motion(&mut self, dt: f32) -> bool {
         let Some(id) = self.engine.movement.target(&self.engine.world) else {
             self.motion_keys = [0; 2];
             self.motion_anchor = None;
             return false;
         };
-        let root = self.engine.world.entities[&id].local.w_axis.truncate();
-        let keys = self.navigation.motion_keys();
-        let new_actor = self.motion_anchor.is_none_or(|(old, _)| old != id);
+        let root = self
+            .engine
+            .actor_world_position(id)
+            .unwrap_or_else(|| self.engine.world.entities[&id].local.w_axis.truncate());
         let follows = self.engine.camera_control.mode == render_lab::render::CameraMode::Orbit
             && self.engine.movement.camera_follows(&self.engine.world, id);
+        let keys = self.navigation.motion_keys(follows);
+        let jump = follows && self.navigation.take_jump_pressed();
+        let vault = follows && self.navigation.take_vault_pressed();
+        let sprint = follows && self.navigation.sprint_down();
         let followed = self.motion_anchor.map_or(root, |(old, previous)| {
             if old != id || !follows {
                 return root;
             }
-            let delta = (root - previous) * (1. - (-5. * dt).exp());
+            let delta = (root - previous) * (1. - (-6. * dt).exp());
             self.engine.camera.target += delta;
             previous + delta
         });
         self.motion_anchor = Some((id, followed));
         // An idle keyboard leaves a restored or scripted analog command in control.
-        if (keys != self.motion_keys || (new_actor && keys != [0; 2]))
-            && let Err(e) = self.engine.movement.apply_in_camera(
-                Arc::make_mut(&mut self.engine.world),
-                id,
-                render_lab::engine::MoveIntent {
-                    side: keys[0],
-                    forward: keys[1],
+        let send_input = keys != self.motion_keys || keys != [0; 2] || jump || vault;
+        if send_input {
+            let input = render_lab::movement::MovementInput {
+                planar: render_lab::movement::AnalogMove {
+                    side: f32::from(keys[0]),
+                    forward: f32::from(keys[1]),
                 },
-                self.engine.camera.yaw,
-            )
-        {
-            self.message = format!("{e:#}");
+                vertical: 0.0,
+                jump,
+                sprint,
+                actions: if vault { 1 } else { 0 },
+            };
+            let ctx = render_lab::movement::MoveContext {
+                space: render_lab::movement::InputSpace::CameraRelative {
+                    yaw: self.engine.camera.yaw,
+                },
+                facing: self.engine.movement.facing_mode(),
+            };
+            if let Err(e) = self.engine.apply_movement_input(id, input, ctx) {
+                self.message = format!("{e:#}");
+            }
         }
         self.motion_keys = keys;
         true
@@ -251,9 +274,13 @@ impl Studio {
         } else {
             self.navigation.set_modifiers(window.modifiers());
         }
-        let manual =
-            self.navigation
-                .advance(&mut self.engine.camera_control, &mut self.engine.camera, dt);
+        let char_orbit = self.character_orbit_active();
+        let manual = self.navigation.advance(
+            &mut self.engine.camera_control,
+            &mut self.engine.camera,
+            dt,
+            char_orbit,
+        );
         let keyboard_motion = self.control_motion(dt);
         if keyboard_motion != self.keyboard_motion {
             self.keyboard_motion = keyboard_motion;
@@ -332,9 +359,35 @@ impl Studio {
         }
         if received_frame {
             if self.console.ui.show_hud
-                && let Some(metrics) = self.telemetry.maybe_hud_metrics(now)
+                && let Some(mut metrics) = self.telemetry.maybe_hud_metrics(now)
                 && let Some(hud) = &self.hud
             {
+                let pm = self.engine.physics_metrics();
+                let um = self.engine.uaf_metrics();
+                let phys_tag = if pm.async_mode { "Async" } else { "Lock" };
+                let g_str = self
+                    .engine
+                    .movement
+                    .target(&self.engine.world)
+                    .and_then(|id| self.engine.physics_snapshot().actor(id))
+                    .map(|a| format!(" · {:.2}g", a.gravity_scale))
+                    .unwrap_or_default();
+                metrics.sim_summary = if um.actors_evaluated > 0 {
+                    format!(
+                        "Phys {phys_tag} {:.0}Hz {:.2}ms · UAF {:.2}/{:.2}ms ({}){g_str}",
+                        pm.actual_hz,
+                        pm.step_us as f64 / 1000.0,
+                        um.main_submit_us as f64 / 1000.0,
+                        um.worker_eval_us as f64 / 1000.0,
+                        um.actors_evaluated,
+                    )
+                } else {
+                    format!(
+                        "Phys {phys_tag} {:.0}Hz {:.2}ms{g_str}",
+                        pm.actual_hz,
+                        pm.step_us as f64 / 1000.0,
+                    )
+                };
                 hud.update(cx, |hud, cx| hud.update(metrics, cx));
             }
             let inspector_open = self.console.ui.show_graph;
@@ -730,6 +783,9 @@ pub fn run(
     };
     engine.set_ordered_completions(benchmark.is_some());
     engine.set_substep_interpolation(benchmark.is_none());
+    if benchmark.is_none() {
+        let _ = engine.set_threading_mode(render_lab::engine::SimulationThreadingMode::Async);
+    }
     Application::new().run(move |cx| {
         let bounds = Bounds::centered(None, size(px(1440.), px(860.)), cx);
         let studio = cx

@@ -11,7 +11,7 @@ const LOCAL_FACES: [(Vec3, [usize; 2]); 6] = [
     (Vec3::NEG_Z, [0, 1]),
 ];
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct SupportFace {
     pub id: Id,
     pub world: Mat4,

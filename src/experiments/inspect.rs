@@ -1,5 +1,5 @@
 //! The desktop window and recording host consume scene-provided controls and observations.
-use super::{cartoon, motion::silver, windward};
+use super::{cartoon, motion::silver, motion_gym, windward};
 use crate::{
     engine::Engine,
     scene::{Id, World},
@@ -11,13 +11,14 @@ pub struct ControlGroup {
     pub buttons: Vec<(&'static str, String, bool)>,
 }
 pub fn controls(world: &World) -> Vec<ControlGroup> {
+    let mut groups = motion_gym::controls(world);
     let Some((_, settings)) = world.first_raw_component(cartoon::SETTING) else {
-        return Vec::new();
+        return groups;
     };
     let mode = settings["outline"].as_str().unwrap_or("off");
     let angle = settings["azimuth"].as_f64().unwrap_or_default();
     let sdf = settings["face_shadow"].as_bool() == Some(true);
-    vec![
+    groups.extend([
         ControlGroup {
             label: "Outline".into(),
             buttons: [
@@ -41,20 +42,19 @@ pub fn controls(world: &World) -> Vec<ControlGroup> {
                 ),
             ],
         },
-    ]
+    ]);
+    groups
 }
 pub fn details(world: &World, target: Option<Id>) -> Result<Vec<String>> {
-    Ok(
-        silver::status_for(world, target)?.map_or_else(Vec::new, |p| {
-            vec![
-                format!(
-                    "Motion · {} · sample {} · cost {:.3}",
-                    p.clip, p.sample, p.cost
-                ),
-                format!("{} · {} poses scored", p.search, p.evaluated),
-            ]
-        }),
-    )
+    let mut out = motion_gym::details(world, target);
+    if let Some(p) = silver::status_for(world, target)? {
+        out.push(format!(
+            "Motion · {} · sample {} · cost {:.3}",
+            p.clip, p.sample, p.cost
+        ));
+        out.push(format!("{} · {} poses scored", p.search, p.evaluated));
+    }
+    Ok(out)
 }
 pub fn activity(world: &World) -> Result<Option<(String, String)>> {
     Ok(silver::status(world)?.map(|s| {

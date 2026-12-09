@@ -4,9 +4,9 @@
 
 ## 已经能复用什么
 
-- **根运动交接**。输入驱动可注册，角色生产者发带步号的 `ProposedMotion`，Mover 拥有模拟根并发布 `ResolvedMotion`。动画可读实际速度、支撑与落地结果。已有移动平台、台阶、墙面滑移、跳跃、抬手承重和人群分离。[输入驱动](../../src/movement.rs) · [角色协议](../../src/movement/character.rs) · [求解器](../../src/movement/character/solve.rs)
-- **姿态组合**。已有剪辑、1D 混合、遮罩、加法层、同步组、惯性过渡、注入点和自定义程序化节点。项目还实现了人形重定向、两骨 IK 和部分物理姿态。可以沿用图编译和求值计划。[图节点](../../src/animation/traits.rs) · [求值与扩展](../../src/animation/vm.rs)
-- **碰撞查询与积分**。已有碰撞层掩码、可更新的盒体 BVH、胶囊连续扫掠、初始穿透修正、支撑面历史、弹簧与角动量积分。保存和恢复时可重建运行期查询数据。[碰撞形状](../../src/physics/collision.rs) · [查询](../../src/physics/world.rs) · [扫掠](../../src/physics/sweep.rs)
+- **根运动交接与障碍物穿越**。输入驱动可注册，角色生产者发带步号的 `ProposedMotion`，Mover 拥有模拟根并发布 `ResolvedMotion`。动画可读实际速度、支撑、滞空时间与落地预测。已有移动平台、台阶、墙面滑移、跳跃（含土狼时间与预输入缓冲）、`VAULT_MANTLE` 障碍物翻越/攀爬、几何射线/胶囊障碍探测、抬手承重和人群分离。[输入驱动](../../src/movement.rs) · [角色协议](../../src/movement/character.rs) · [求解器](../../src/movement/character/solve.rs) · [障碍物探测](../../src/movement/traversal.rs)
+- **姿态组合、Motion Warping 与离主线程 UAF**。已有剪辑、1D 混合、遮罩、加法层、同步组、惯性过渡、注入点、通用 `MotionWarpSolver`（多时间窗、移动平台锚点与浮动原点重基）和自定义程序化节点。`UafAsyncRuntime` 支持在 Rayon 工作线程并行求值角色姿态，并经 `RenderPoseOverrides` 直接注入增量场景提取（主线程零 `World` 写回）。[图节点](../../src/animation/traits.rs) · [Motion Warping](../../src/animation/warping.rs) · [UAF 异步运行时](../../src/animation/runtime/async_eval.rs) · [求值与扩展](../../src/animation/vm.rs)
+- **碰撞查询、空间重力体与独立物理线程**。已有碰撞层掩码、可更新的盒体 BVH、胶囊连续扫掠、初始穿透修正、支撑面历史、基于 `BoxSurface::Sensor` 的 `GravityVolume` 空间重力场（统一作用于角色与刚体）、弹簧与角动量积分。运行期可通过零 `unsafe` 三缓冲 `TripleBuffer` 与 `SnapshotBroadcast` 将物理推进解耦至独立 `lab-physics` 线程，并与确定性 `Lockstep` 模式无缝切换。[碰撞形状](../../src/physics/collision.rs) · [重力体](../../src/physics/zones.rs) · [独立物理线程](../../src/engine/physics_thread.rs) · [安全缓冲](../../src/sim/exchange.rs)
 
 ## 哪些能力还缺，先补什么
 
@@ -34,7 +34,7 @@
 
 | 适用目标 | 已有基础、待补功能与验证 |
 | --- | --- |
-| 自定义重力、游泳或飞行 | 当前模拟保存重力大小，支撑面和多数输入/求解使用父空间的 Y 轴。若目标包含任意重力或水中升潜，需把上方向、三维意图和支撑判定一起纳入模式环境。验证旋转重力后角色能沿新地面移动、跳起和着陆。 |
+| 自定义重力、游泳或飞行 | 已支持沿父空间 Y 轴缩放或覆写重力的空间 `GravityVolume`（覆盖角色跳跃/滞空、空气阻力、空中操控与刚体落体，见 [motion-gym](../../src/experiments/motion_gym.rs)）。若目标扩展到任意倾斜上方向或水中升潜，需把任意上方向、三维意图和支撑判定一起纳入模式环境，并验证旋转重力后角色沿新地面移动、跳起与着陆。 |
 | 大量静止道具 | 动态刚体成对接触稳定后，再考虑接触持续缓存、约束分岛、休眠和唤醒。用两组互不接触的箱堆验证稳定性，并检查只唤醒受撞一组时的耗时。 |
 | 联机预测或回放编辑器 | `step` 序号、时钟检查点和失败子步回滚已有覆盖。联机用途还需要按输入序号保存历史、接收权威状态后回放后续输入、去重事件、平滑显示误差。用延迟到达的输入验证同一落地事件只触发一次。 |
 

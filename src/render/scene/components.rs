@@ -303,6 +303,7 @@ impl SceneExtractor {
             substep_interpolation: false,
             last_interpolated: Default::default(),
             last_clock_alpha: Default::default(),
+            last_override_revision: 0,
             palettes: Default::default(),
             pose_tasks: None,
             stream_limits: None,

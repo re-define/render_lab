@@ -43,6 +43,7 @@ const CORE_HELP: &[&str] = &[
     "stats",
     "schedule [profile on/off]",
     "tick [MODULE HZ/frame/default]",
+    "physics [async|lockstep|hz N|status]",
     "interp [on/off/status]",
     "simlod [status/off/on [FULL_M MEDIUM_M]]",
     "memory idle/alloc/driver [NAME or #OWNER]",
@@ -345,6 +346,42 @@ impl Console {
             .strip_prefix('"')
             .and_then(|s| s.strip_suffix('"'))
             .unwrap_or(raw_arg);
+        let async_readonly = matches!(
+            verb,
+            "help"
+                | "physics"
+                | "camera"
+                | "post"
+                | "hud"
+                | "stats"
+                | "rdg"
+                | "interp"
+                | "record"
+                | "stoprecord"
+                | "pause"
+                | "memory"
+        );
+        let was_async = if !async_readonly {
+            engine.suspend_async_physics()?
+        } else {
+            false
+        };
+        let result = self.execute_inner(engine, passes, line, verb, raw_arg, arg);
+        if was_async {
+            let _ = engine.resume_async_physics();
+        }
+        result
+    }
+
+    fn execute_inner(
+        &mut self,
+        engine: &mut Engine,
+        passes: &[PassReport],
+        line: &str,
+        verb: &str,
+        raw_arg: &str,
+        arg: &str,
+    ) -> Result<String> {
         match verb {
             "help" => {
                 let mut entries: Vec<&'static str> = CORE_HELP.to_vec();
@@ -462,6 +499,38 @@ impl Console {
                     "Controlled entity: {:?}. Available: {:?}",
                     engine.movement.target(&engine.world),
                     engine.movement.candidates(&engine.world)
+                ));
+            }
+            "physics" => {
+                use crate::engine::SimulationThreadingMode;
+                let mut words = arg.split_whitespace();
+                match words.next().unwrap_or("status") {
+                    "async" => engine.set_threading_mode(SimulationThreadingMode::Async)?,
+                    "lockstep" => engine.set_threading_mode(SimulationThreadingMode::Lockstep)?,
+                    "hz" => {
+                        let hz: f32 = words
+                            .next()
+                            .context("physics hz N")?
+                            .parse()
+                            .context("expected numeric Hz")?;
+                        engine.set_physics_step_hz(hz)?;
+                    }
+                    "status" => {}
+                    _ => bail!("physics [async|lockstep|hz N|status]"),
+                }
+                let m = engine.physics_metrics();
+                let mode_str = match engine.threading_mode() {
+                    SimulationThreadingMode::Async => "async (lab-physics)",
+                    SimulationThreadingMode::Lockstep => "lockstep",
+                };
+                return Ok(format!(
+                    "Physics {mode_str} · target {:.0} Hz · actual {:.1} Hz · step {:.3} ms · ticks {} · actors {} · bodies {}",
+                    engine.physics_step_hz(),
+                    m.actual_hz,
+                    m.step_us as f64 / 1000.0,
+                    m.total_substeps,
+                    engine.physics_snapshot().actors.len(),
+                    engine.physics_snapshot().bodies.len()
                 ));
             }
             "tick" => {

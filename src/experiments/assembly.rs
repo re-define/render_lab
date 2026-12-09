@@ -17,6 +17,7 @@ pub(super) struct Assembly {
     pub custom_camera: bool,
     pub camera_route: Option<crate::render::CameraRoute>,
     pub visibility: composition::GeometryModules,
+    pub uaf_evaluators: Vec<Box<dyn crate::animation::UafActorEvaluator>>,
 }
 
 use crate::render::lighting::LightingInstallOptions;
@@ -39,6 +40,7 @@ const MODULES: &[Registration] = &[
     super::citadel::MODULE,
     super::highlands::MODULE,
     super::mistwood::MODULE,
+    super::motion_gym::MODULE,
     super::solstice::MODULE,
     super::windward::MODULE,
 ];
@@ -108,12 +110,13 @@ impl SceneConfiguration {
             custom_camera: false,
             camera_route: None,
             visibility: composition::GeometryModules::with_pager(pager),
+            uaf_evaluators: Vec::new(),
         };
         crate::engine::assembly::install_simulation(
             world,
             &mut a.schedule,
             &mut a.movement,
-            has(motion::silver::contact::SETTING),
+            has(motion::silver::contact::SETTING) || has(motion_gym::SETTING),
         )?;
         features.install_all(
             world,
@@ -147,6 +150,7 @@ impl SceneConfiguration {
             movement: a.movement,
             technique,
             post_mode,
+            uaf_evaluators: a.uaf_evaluators,
         })
     }
 }

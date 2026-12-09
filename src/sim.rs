@@ -2,6 +2,7 @@
 pub use crate::scene::TickRate;
 mod clocks;
 mod context;
+pub mod exchange;
 mod plan;
 mod transforms;
 mod undo;

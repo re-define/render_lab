@@ -409,6 +409,7 @@ pub struct SceneExtractor {
     substep_interpolation: bool,
     last_interpolated: BTreeSet<Id>,
     last_clock_alpha: BTreeMap<&'static str, f32>,
+    last_override_revision: u64,
     previous: Option<Arc<RenderScene>>,
     cursor: Option<ChangeCursor>,
     last_asset_meshes:
@@ -428,6 +429,22 @@ pub struct SceneExtractor {
         >,
     >,
     dependencies: Dependencies,
+}
+
+/// Direct-to-Extract transform and skeletal pose overrides supplied by the dedicated
+/// `lab-physics` thread and off-main-thread UAF animation workers — bypasses Main Thread
+/// ECS `Arc::make_mut(world)` mutations completely.
+#[derive(Clone, Default)]
+pub struct RenderPoseOverrides {
+    pub revision: u64,
+    pub locals: Vec<(Id, Mat4)>,
+    pub poses: Vec<(u64, crate::scene::PoseLayout, Arc<[Mat4]>)>,
+}
+
+impl RenderPoseOverrides {
+    pub fn is_empty(&self) -> bool {
+        self.locals.is_empty() && self.poses.is_empty()
+    }
 }
 
 struct Palette {
@@ -467,6 +484,7 @@ impl SceneExtractor {
         self.pending_visual = false;
         self.last_interpolated.clear();
         self.last_clock_alpha.clear();
+        self.last_override_revision = 0;
         self.previous = None;
         self.cursor = None;
         self.last_asset_meshes = Default::default();
@@ -482,6 +500,19 @@ impl SceneExtractor {
         extent: [u32; 2],
         materials: Arc<MaterialPrograms>,
     ) -> Result<Snapshot> {
+        self.snapshot_with_overrides(world, camera, extent, materials, None)
+    }
+
+    /// Extract a render snapshot, optionally applying Direct-to-Extract transform and skeletal
+    /// pose overrides from `lab-physics` and off-main-thread UAF workers without mutating `World`.
+    pub fn snapshot_with_overrides(
+        &mut self,
+        world: &World,
+        camera: Camera,
+        extent: [u32; 2],
+        materials: Arc<MaterialPrograms>,
+        overrides: Option<&RenderPoseOverrides>,
+    ) -> Result<Snapshot> {
         super::SkinnedLodSettings::configured()?;
         // Take the cursor before trying an edit. A failed extraction is reconciled in full on retry.
         let cursor = self.cursor.take();
@@ -489,12 +520,21 @@ impl SceneExtractor {
             .as_ref()
             .and_then(|cursor| world.entities.changes(cursor));
         let partial = match edits {
-            Some(edits) => self.incremental(world, edits.writes(), edits.poses())?,
+            Some(edits) => self.incremental(world, edits.writes(), edits.poses(), overrides)?,
             None => None,
         };
         let scene = match partial {
             Some(scene) => scene,
-            None => self.rebuild(world)?,
+            None => {
+                let rebuilt = self.rebuild(world)?;
+                self.previous = Some(rebuilt.clone());
+                if overrides.is_some_and(|o| !o.is_empty()) {
+                    self.incremental(world, std::iter::empty(), std::iter::empty(), overrides)?
+                        .unwrap_or(rebuilt)
+                } else {
+                    rebuilt
+                }
+            }
         };
         self.cursor = Some(world.entities.cursor());
         self.previous = Some(scene.clone());

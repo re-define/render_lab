@@ -163,10 +163,14 @@ impl SceneExtractor {
         world: &World,
         edits: impl Iterator<Item = (Id, EntityWrite)>,
         poses: impl Iterator<Item = &'a PublishedPose>,
+        overrides: Option<&RenderPoseOverrides>,
     ) -> Result<Option<Arc<RenderScene>>> {
         let previous = self.previous.as_ref().expect("cursor requires a snapshot");
         let edits: BTreeSet<_> = edits.collect();
         let mut poses = poses.peekable();
+        let overrides_dirty = overrides.is_some_and(|o| {
+            !o.is_empty() && (o.revision == 0 || o.revision != self.last_override_revision)
+        });
         let interp_dirty = self.substep_interpolation
             && ((!world.substep_history.is_empty() && world.clock_alpha != self.last_clock_alpha)
                 || self
@@ -178,6 +182,7 @@ impl SceneExtractor {
             || !Arc::ptr_eq(&self.last_asset_textures, &world.assets.textures)
             || !Arc::ptr_eq(&self.last_asset_materials, &world.assets.materials);
         if !self.pending_visual
+            && !overrides_dirty
             && !interp_dirty
             && !assets_changed
             && edits.is_empty()
@@ -311,6 +316,29 @@ impl SceneExtractor {
                 updates
                     .locals
                     .push((self.transforms.slots[&id], pose.revision, effective));
+            }
+        }
+        if let Some(ov) = overrides
+            && !ov.is_empty()
+        {
+            self.last_override_revision = ov.revision;
+            for &(id, local) in &ov.locals {
+                if !structural.contains(&id)
+                    && let Some(&slot) = self.transforms.slots.get(&id)
+                {
+                    updates.locals.push((slot, u64::MAX, local));
+                }
+            }
+            for (pose_rev, layout, locals) in &ov.poses {
+                scene.stats.pose_blocks_read += 1;
+                for (&id, &local) in layout.joints().iter().zip(locals.iter()) {
+                    if !structural.contains(&id)
+                        && let Some(&slot) = self.transforms.slots.get(&id)
+                    {
+                        scene.stats.pose_locals_read += 1;
+                        updates.locals.push((slot, *pose_rev, local));
+                    }
+                }
             }
         }
         let mut dirty_components = BTreeSet::new();

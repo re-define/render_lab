@@ -28,6 +28,10 @@ impl AngularBody {
     fn velocity(self, orientation: Quat, momentum: Vec3) -> Vec3 {
         orientation * ((orientation.conjugate() * momentum) / self.inertia)
     }
+    /// Current parent-space angular velocity (rad/s) for a given orientation.
+    pub fn angular_velocity(self, orientation: Quat) -> Vec3 {
+        self.velocity(orientation, self.momentum)
+    }
     /// Midpoint integration on rotations. Keep the parent-space momentum constant in free flight.
     pub fn advance(&mut self, orientation: Quat, dt: f32) -> Result<Quat> {
         self.validate()?;

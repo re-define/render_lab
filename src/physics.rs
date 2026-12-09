@@ -10,9 +10,11 @@ pub use heightfield::{HEIGHTFIELD, HeightField};
 pub mod kinematic;
 mod platforms;
 pub mod rigid;
+pub mod snapshot;
 mod support;
 mod sweep;
 pub mod world;
+pub mod zones;
 
 pub use angular::{ANGULAR_BODY, AngularBody};
 pub use backend::PhysicsBackend;
@@ -23,12 +25,20 @@ pub use crowd::{
 use glam::Vec3;
 pub use platforms::{PredictedSpring, SPRING, Spring, SpringSet, TURNTABLE, Turntables};
 use serde::{Deserialize, Serialize};
+pub use snapshot::{
+    ActorKinematicSnapshot, FixedPoseSnapshot, PHYSICS_SNAPSHOT, PhysicsSnapshot,
+    PhysicsThreadMetrics, RigidBodySnapshot, interpolate_mat4,
+};
 pub use support::SupportFace;
 pub(crate) use sweep::{depenetrate_capsule, sweep_capsule};
 pub use world::queries::{Hit, QueryFilter, SensorEvent, SensorPhase, SensorTracker};
 pub use world::{
     CHARACTER_COLLISION, ColliderCandidate, CollisionPublisherSpec, CollisionWorld,
     LINEAR_COLLISION,
+};
+pub use zones::{
+    GRAVITY_VOLUME, GravitySample, GravityVolume, sample_gravity_capsule, sample_gravity_point,
+    sample_gravity_point_with, sample_gravity_with,
 };
 
 /// Register physics validation and floating-origin rebase hooks with `scene::hooks`
@@ -77,6 +87,11 @@ impl crate::scene::World {
         for &id in self.entities.component_owners(SPRING) {
             self.typed_component::<Spring>(id, SPRING)?
                 .context("missing spring state")?
+                .validate()?;
+        }
+        for &id in self.entities.component_owners(GRAVITY_VOLUME) {
+            self.typed_component::<GravityVolume>(id, GRAVITY_VOLUME)?
+                .context("missing gravity volume")?
                 .validate()?;
         }
         for &id in self.entities.component_owners(ANGULAR_BODY) {

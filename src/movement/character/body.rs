@@ -26,6 +26,9 @@ pub struct MoverSettings {
     pub wall_friction: f32,
     /// Minimum world-up component of a walkable support normal (`0.65` ≈ 49.5°; realistic human walking ≈ `0.82` / 35°).
     pub walkable_normal_y: f32,
+    /// Grace window (seconds) after walking off a ledge during which jumps are still honoured.
+    /// Defaults to `0.0` (strictly grounded launches); interactive platforming scenes can set `~0.12`.
+    pub coyote_window: f32,
 }
 
 impl Default for MoverSettings {
@@ -38,6 +41,7 @@ impl Default for MoverSettings {
             landing_friction: cfg.landing_friction,
             wall_friction: cfg.wall_friction,
             walkable_normal_y: cfg.walkable_normal_y,
+            coyote_window: 0.0,
         }
     }
 }
@@ -51,7 +55,8 @@ impl MoverSettings {
                 && (0.0..=1.0).contains(&self.air_control)
                 && (0.0..=2.0).contains(&self.landing_friction)
                 && (0.0..=2.0).contains(&self.wall_friction)
-                && (0.0..=1.0).contains(&self.walkable_normal_y),
+                && (0.0..=1.0).contains(&self.walkable_normal_y)
+                && (0.0..=0.5).contains(&self.coyote_window),
             "invalid character mover settings"
         );
         Ok(())
@@ -101,6 +106,12 @@ pub struct CharacterBody {
     pub crowd_separation: bool,
     #[serde(default)]
     pub settings: MoverSettings,
+    /// Remaining coyote-time grace window (seconds) after stepping off a ledge.
+    #[serde(default)]
+    pub coyote_time: f32,
+    /// Buffered jump window (seconds) so slightly early jump presses launch on touchdown.
+    #[serde(default)]
+    pub jump_buffer: f32,
     #[serde(default)]
     pub(super) previous_faces: Vec<(Id, PreviousFace)>,
     #[serde(default)]
@@ -132,6 +143,8 @@ impl CharacterBody {
             capsule: Capsule::default(),
             crowd_separation: true,
             settings: MoverSettings::default(),
+            coyote_time: 0.,
+            jump_buffer: 0.,
             previous_faces: Vec::new(),
             base_velocity: Vec3::ZERO,
         }

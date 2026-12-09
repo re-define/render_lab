@@ -106,6 +106,8 @@ pub enum StackedTrait {
     FootPlacement,
     /// Shorthand for `Procedural { node: "hand_ik", max_lod: Full }`.
     HandIk,
+    /// Shorthand for `Procedural { node: "motion_warp", max_lod: Full }`.
+    MotionWarp,
 }
 
 impl StackedTrait {
@@ -118,6 +120,7 @@ impl StackedTrait {
             Self::PhysicalLimbs => Some((PHYSICAL_LIMBS, SimLod::Full)),
             Self::FootPlacement => Some((FOOT_PLACEMENT, SimLod::Medium)),
             Self::HandIk => Some((HAND_IK, SimLod::Full)),
+            Self::MotionWarp => Some((MOTION_WARP, SimLod::Full)),
             _ => None,
         }
     }
@@ -126,6 +129,7 @@ impl StackedTrait {
 pub const PHYSICAL_LIMBS: &str = "physical_limbs";
 pub const FOOT_PLACEMENT: &str = "foot_placement";
 pub const HAND_IK: &str = "hand_ik";
+pub const MOTION_WARP: &str = "motion_warp";
 
 fn default_one() -> f32 {
     1.

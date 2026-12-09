@@ -14,6 +14,7 @@ pub(super) struct HudMetrics {
     pub vram_used_mib: f64,
     pub vram_budget_mib: f64,
     pub vram_pct: f64,
+    pub sim_summary: String,
     pub history_frame_ms: Vec<f32>,
     pub history_gpu_ms: Vec<f32>,
 }
@@ -238,6 +239,15 @@ impl Render for Hud {
                                 ),
                         )
                         .child(sparkline)
+                        .when(!m.sim_summary.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .font_family(theme::MONO_FONT)
+                                    .text_xs()
+                                    .text_color(rgb(0x93c5fd))
+                                    .child(m.sim_summary.clone()),
+                            )
+                        })
                         .when(!m.mode.is_empty() && m.mode != "Swapchain", |d| {
                             d.child(
                                 div()
@@ -261,7 +271,7 @@ pub(super) fn open(
             titlebar: None,
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                 point(px(0.), px(0.)),
-                size(px(360.), px(164.)),
+                size(px(360.), px(188.)),
             ))),
             focus: false,
             show: false,

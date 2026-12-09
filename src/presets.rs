@@ -1,7 +1,7 @@
 //! Named experiments and file-backed scenes accepted by the executable and runtime map transitions.
 pub use crate::experiments::{PRESETS, SceneBuilder, load_target};
 use crate::{
-    experiments::{citadel, mistwood},
+    experiments::{citadel, mistwood, motion_gym},
     import,
     render::clusters,
     scene::World,
@@ -12,12 +12,13 @@ use std::path::Path;
 pub fn load(name: &str, path: Option<&Path>, npcs: Option<usize>) -> Result<World> {
     if let Some(npcs) = npcs {
         ensure!(
-            path.is_none() && matches!(name, "citadel" | "mistwood"),
-            "--npcs applies to a new citadel or mistwood world"
+            path.is_none() && matches!(name, "citadel" | "mistwood" | "motion-gym"),
+            "--npcs applies to a new citadel, mistwood, or motion-gym world"
         );
         return match name {
             "citadel" => citadel::scene_with_npcs(npcs),
             "mistwood" => mistwood::scene_with_population(Some(npcs)),
+            "motion-gym" => motion_gym::scene_with_npcs(npcs),
             _ => unreachable!(),
         };
     }

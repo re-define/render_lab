@@ -60,6 +60,7 @@ const DEFAULT_READS: &[SimulationData] = &[
     Component(PROPOSED),
     Component(RESOLVED),
     Component(SPRING),
+    Component(crate::physics::GRAVITY_VOLUME),
     SimResource(CHARACTER_COLLISION),
     SimResource(CROWD_SNAPSHOT),
     LocalTransformsById,
@@ -390,7 +391,7 @@ fn commit(
             root_local: root,
             velocity,
             gravity: if simulated {
-                Vec3::NEG_Y * result.body.gravity
+                result.effective_gravity
             } else {
                 Vec3::ZERO
             },

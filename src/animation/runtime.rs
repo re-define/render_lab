@@ -5,12 +5,17 @@
 //! Matching search index, `PhysicalLimbs` authoring helpers, and standalone `UafPoseGraphActor`
 //! simulation system into core `crate::animation`, keeping character-specific assets and courses
 //! thin inside `experiments/`.
+pub mod async_eval;
 pub mod evaluator;
 pub mod locomotion;
 pub mod physical_limbs;
 pub mod pose_graph;
 pub mod search;
 
+pub use async_eval::{
+    ActorPoseOutput, CoreHumanoidHooks, PoseOutputBatch, RootMotionFeedback, UafActorEvaluator,
+    UafAsyncMetrics, UafAsyncRuntime, UafEvalContext,
+};
 pub use evaluator::{
     UAF_POSE_GRAPH_ACTOR, UafEvalOutcome, UafPoseGraphActor, UafProceduralHooks,
     apply_lod_transition, execute_evaluation_plan, register_pose_graph_actors,

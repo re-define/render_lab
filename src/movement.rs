@@ -1,6 +1,7 @@
 //! Per-entity control input, reference-frame projection, and the handoff from proposed to resolved root motion.
 pub mod character;
 pub mod linear;
+pub mod traversal;
 use crate::scene::{Id, Mobility, MotionPolicy, PhysicsParticipation, World};
 use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Quat, Vec2, Vec3};
@@ -242,7 +243,7 @@ pub struct MovementDriver {
     pub apply: fn(&mut World, Id, MovementInput, MoveContext) -> Result<()>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct MovementControls {
     drivers: Vec<MovementDriver>,
     facing_mode: FacingMode,
@@ -373,11 +374,19 @@ impl MovementControls {
         (self.driver(world, id)?.apply)(world, id, input, context)?;
         if input.jump
             && let Some(mut body) = world.character_body(id)?
-            && body.support.is_some()
         {
-            body.particle.momentum.y += body.jump_impulse;
-            body.support = None;
-            world.set_character_body(id, body)?;
+            if body.support.is_some()
+                || (body.settings.coyote_window > 0.0 && body.coyote_time > 0.0)
+            {
+                body.particle.momentum.y += body.jump_impulse;
+                body.support = None;
+                body.coyote_time = 0.0;
+                body.jump_buffer = 0.0;
+                world.set_character_body(id, body)?;
+            } else if body.settings.coyote_window > 0.0 {
+                body.jump_buffer = 0.12;
+                world.set_character_body(id, body)?;
+            }
         }
         Ok(())
     }

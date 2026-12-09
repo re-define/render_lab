@@ -1,5 +1,5 @@
 //! Scene-specific diagnostics registered by the experiment package.
-use super::{cartoon, citadel, composition, effects, motion, vegetation};
+use super::{cartoon, citadel, composition, effects, motion, motion_gym, vegetation};
 use crate::{
     console::{CommandExtension, CommandOutcome},
     engine::Engine,
@@ -28,6 +28,7 @@ const HELP: &[&str] = &[
     "effect restart/time SECONDS",
     "feature forest/water/actor/ibl/restir on/off",
     "citadel time [0..24] · citadel day-cycle [on|off|speed SECONDS]",
+    "gym status|debug [on|off]|jump|vault|tp center|vault|mantle|lowg|slope|crowd N|reset",
 ];
 
 const COMMANDS: &[Command] = &[
@@ -70,6 +71,10 @@ const COMMANDS: &[Command] = &[
     Command {
         usage: HELP[9],
         handler: Handler::Query(citadel::day_night::command),
+    },
+    Command {
+        usage: HELP[10],
+        handler: Handler::Query(motion_gym::command),
     },
 ];
 

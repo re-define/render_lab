@@ -8,6 +8,7 @@ use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::{sync::Arc, thread, time::Instant};
 
 pub(crate) mod assembly;
+pub mod physics_thread;
 mod pipeline;
 #[derive(Clone, Copy, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,6 +35,7 @@ impl EngineSettings {
 }
 pub use crate::movement::{MoveIntent, MovementControls};
 pub use assembly::{SceneModule, SceneModuleRegistry, SpringOwner};
+pub use physics_thread::{AsyncPhysicsHandle, PhysicsCommand, SimulationThreadingMode};
 use pipeline::Pipeline;
 pub mod transition;
 pub use crate::sim::{
@@ -128,6 +130,13 @@ pub struct Engine {
     pub schedule: Schedule,
     pub movement: MovementControls,
     pub sim_lod: crate::animation::SimLodConfig,
+    threading_mode: SimulationThreadingMode,
+    physics_step_hz: f32,
+    physics_thread: Option<AsyncPhysicsHandle>,
+    latest_physics: Arc<crate::physics::PhysicsSnapshot>,
+    uaf_runtime: crate::animation::UafAsyncRuntime,
+    latest_poses: Arc<crate::animation::PoseOutputBatch>,
+    override_revision: u64,
     pub technique: Arc<dyn Technique>,
     pub tasks: Arc<ThreadPool>,
     timing: EngineTiming,
@@ -235,6 +244,13 @@ impl Engine {
             schedule: Schedule::default(),
             movement: Default::default(),
             sim_lod: Default::default(),
+            threading_mode: SimulationThreadingMode::Lockstep,
+            physics_step_hz: crate::config::simulation::movement().fixed_step_hz as f32,
+            physics_thread: None,
+            latest_physics: Arc::new(crate::physics::PhysicsSnapshot::default()),
+            uaf_runtime: crate::animation::UafAsyncRuntime::new(),
+            latest_poses: Arc::new(crate::animation::PoseOutputBatch::default()),
+            override_revision: 0,
             technique,
             tasks,
             pipeline,
@@ -251,6 +267,10 @@ impl Engine {
         })
     }
     pub(crate) fn reset_for_new_world(&mut self) {
+        let _ = self.stop_physics_thread();
+        self.uaf_runtime.set_evaluators(Vec::new());
+        self.latest_poses = Arc::new(crate::animation::PoseOutputBatch::default());
+        self.override_revision = 0;
         self.extraction.reset();
         self.post.reset();
         self.sim_lod = Default::default();
@@ -258,6 +278,159 @@ impl Engine {
         self.initial_view = None;
         self.opening_settled = false;
         self.world_epoch = self.world_epoch.wrapping_add(1).max(1);
+    }
+
+    pub fn threading_mode(&self) -> SimulationThreadingMode {
+        self.threading_mode
+    }
+
+    pub fn physics_step_hz(&self) -> f32 {
+        self.physics_step_hz
+    }
+
+    pub fn set_physics_step_hz(&mut self, hz: f32) -> Result<()> {
+        anyhow::ensure!(
+            hz.is_finite() && (15.0..=240.0).contains(&hz),
+            "physics step frequency must be in 15..=240 Hz"
+        );
+        self.physics_step_hz = hz;
+        if let Some(handle) = &self.physics_thread {
+            handle.send_urgent(PhysicsCommand::SetTargetHz(hz));
+        }
+        Ok(())
+    }
+
+    /// Switch between dedicated `lab-physics` async thread and deterministic lockstep mode.
+    pub fn set_threading_mode(&mut self, mode: SimulationThreadingMode) -> Result<()> {
+        if self.threading_mode == mode {
+            if mode == SimulationThreadingMode::Async && self.physics_thread.is_none() {
+                self.start_physics_thread()?;
+            }
+            return Ok(());
+        }
+        match mode {
+            SimulationThreadingMode::Async => {
+                self.threading_mode = SimulationThreadingMode::Async;
+                self.start_physics_thread()?;
+            }
+            SimulationThreadingMode::Lockstep => {
+                self.stop_physics_thread()?;
+                self.threading_mode = SimulationThreadingMode::Lockstep;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn start_physics_thread(&mut self) -> Result<()> {
+        if self.physics_thread.is_some() {
+            return Ok(());
+        }
+        let schedule = std::mem::take(&mut self.schedule);
+        let handle = AsyncPhysicsHandle::spawn(
+            self.world.clone(),
+            schedule,
+            self.movement.clone(),
+            self.tasks.clone(),
+            self.world_epoch,
+            self.physics_step_hz,
+        )?;
+        self.physics_thread = Some(handle);
+        Ok(())
+    }
+
+    pub(crate) fn stop_physics_thread(&mut self) -> Result<()> {
+        let Some(handle) = self.physics_thread.take() else {
+            return Ok(());
+        };
+        let state = handle.shutdown()?;
+        self.world = state.world;
+        self.schedule = state.schedule;
+        self.movement = state.movement;
+        self.latest_physics = state.snapshot;
+        self.extraction.reset();
+        Ok(())
+    }
+
+    /// Temporarily synchronize `lab-physics` back onto the main thread for authoritative
+    /// world edits (save, console mutations, map transitions). Returns `true` if Async mode
+    /// was active and should be resumed via [`Self::resume_async_physics`].
+    pub fn suspend_async_physics(&mut self) -> Result<bool> {
+        if self.physics_thread.is_some() {
+            self.stop_physics_thread()?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub fn resume_async_physics(&mut self) -> Result<()> {
+        if self.threading_mode == SimulationThreadingMode::Async && self.physics_thread.is_none() {
+            self.start_physics_thread()?;
+        }
+        Ok(())
+    }
+
+    /// Non-blocking movement input dispatch: enqueues into `CommandBuffer` in Async mode
+    /// or writes directly in Lockstep mode.
+    pub fn apply_movement_input(
+        &mut self,
+        actor: crate::scene::Id,
+        input: crate::movement::MovementInput,
+        context: crate::movement::MoveContext,
+    ) -> Result<()> {
+        if let Some(handle) = &self.physics_thread {
+            handle.send(PhysicsCommand::ApplyInput {
+                actor,
+                input,
+                context,
+            });
+            Ok(())
+        } else {
+            self.movement
+                .apply_input(Arc::make_mut(&mut self.world), actor, input, context)
+        }
+    }
+
+    pub fn physics_snapshot(&self) -> &Arc<crate::physics::PhysicsSnapshot> {
+        &self.latest_physics
+    }
+
+    pub fn physics_metrics(&self) -> crate::physics::PhysicsThreadMetrics {
+        self.latest_physics.metrics
+    }
+
+    pub fn uaf_metrics(&self) -> crate::animation::UafAsyncMetrics {
+        self.uaf_runtime.metrics()
+    }
+
+    pub fn set_uaf_evaluators(
+        &mut self,
+        evaluators: Vec<Box<dyn crate::animation::UafActorEvaluator>>,
+    ) {
+        self.uaf_runtime.set_evaluators(evaluators);
+    }
+
+    pub fn latest_uaf_poses(&self) -> &Arc<crate::animation::PoseOutputBatch> {
+        &self.latest_poses
+    }
+
+    /// Smoothly interpolated actor world translation (reads wait-free `PhysicsSnapshot` first).
+    pub fn actor_world_position(&self, id: crate::scene::Id) -> Option<glam::Vec3> {
+        if let Some(actor) = self.latest_physics.actor(id) {
+            let alpha = if self.extraction.substep_interpolation()
+                && self.latest_physics.metrics.async_mode
+            {
+                self.latest_physics.interpolation_alpha(Instant::now())
+            } else {
+                1.0
+            };
+            let local = crate::physics::interpolate_mat4(actor.prev_local, actor.curr_local, alpha);
+            return Some(local.w_axis.truncate());
+        }
+        self.world
+            .entities
+            .get(&id)
+            .map(|e| e.local.w_axis.truncate())
     }
     pub fn set_world_loader(&mut self, loader: Arc<dyn WorldLoader>) {
         self.world_loader = Some(loader);
@@ -328,6 +501,7 @@ impl Engine {
     /// Re-restore and reconfigure an edited candidate world, refreshing residency, extraction,
     /// cluster page bindings, lifecycle hooks, and world epoch cleanly.
     pub fn reconfigure_world(&mut self, mut candidate: World) -> Result<()> {
+        let was_async = self.suspend_async_physics()?;
         let loader = self.effective_world_loader();
         candidate.clocks = self.schedule.checkpoints(&candidate);
         loader.restore(&mut candidate)?;
@@ -348,6 +522,9 @@ impl Engine {
         self.world_epoch = self.world_epoch.wrapping_add(1).max(1);
         prepared.apply(self);
         loader.on_loaded(self);
+        if was_async {
+            self.resume_async_physics()?;
+        }
         Ok(())
     }
     /// Save committed component state and the clock phase needed to resume at the next substep.
@@ -380,11 +557,15 @@ impl Engine {
     /// Shift the simulation and the primary camera into a nearby integer cell frame.
     /// External cameras should subtract the returned vector from their target on this boundary.
     pub fn rebase_regions(&mut self, origin: [i64; 2]) -> Result<glam::Vec3> {
+        let was_async = self.suspend_async_physics()?;
         let shift = Arc::make_mut(&mut self.world).rebase_regions(origin)?;
         self.camera.target -= shift;
         self.sim_lod.camera_eye -= shift;
         if let Some(residency) = &mut self.residency {
             residency.rebase(origin);
+        }
+        if was_async {
+            self.resume_async_physics()?;
         }
         Ok(shift)
     }
@@ -440,32 +621,90 @@ impl Engine {
             )?;
         }
         let simulation_start = Instant::now();
-        if self.sim_lod.enabled {
-            self.sim_lod.camera_eye = self.camera.eye();
-            self.sim_lod.focused_actor = self.movement.target(&self.world);
-            let lod_changed = self
+        if let Some(handle) = &mut self.physics_thread {
+            let want_pause = dt <= 0.0;
+            if handle.is_paused() != want_pause {
+                handle.set_paused(want_pause);
+            }
+            if self.sim_lod.enabled {
+                let mut next_lod = self.sim_lod;
+                next_lod.camera_eye = self.camera.eye();
+                next_lod.focused_actor = self.movement.target(&self.world);
+                if next_lod != self.sim_lod {
+                    self.sim_lod = next_lod;
+                    handle.send(PhysicsCommand::SetSimLod(next_lod));
+                }
+            }
+            // Wait-free O(1) snapshot acquisition from dedicated lab-physics thread.
+            self.latest_physics = handle.latest_snapshot();
+            if self.uaf_runtime.has_evaluators() {
+                self.uaf_runtime.kick_async(
+                    self.latest_physics.clone(),
+                    self.sim_lod,
+                    dt,
+                    &self.tasks,
+                );
+                self.latest_poses = self.uaf_runtime.latest_batch();
+            }
+        } else {
+            if self.sim_lod.enabled {
+                self.sim_lod.camera_eye = self.camera.eye();
+                self.sim_lod.focused_actor = self.movement.target(&self.world);
+                let lod_changed = self
+                    .world
+                    .simulation_resources
+                    .get(crate::animation::SIM_LOD_CONFIG)
+                    .and_then(|v| v.downcast_ref::<crate::animation::SimLodConfig>())
+                    .is_none_or(|cur| *cur != self.sim_lod);
+                if lod_changed {
+                    Arc::make_mut(&mut self.world)
+                        .simulation_resources
+                        .insert(crate::animation::SIM_LOD_CONFIG, Arc::new(self.sim_lod));
+                }
+            } else if self
                 .world
                 .simulation_resources
                 .get(crate::animation::SIM_LOD_CONFIG)
                 .and_then(|v| v.downcast_ref::<crate::animation::SimLodConfig>())
-                .is_none_or(|cur| *cur != self.sim_lod);
-            if lod_changed {
+                .is_some_and(|cur| cur.enabled)
+            {
                 Arc::make_mut(&mut self.world)
                     .simulation_resources
                     .insert(crate::animation::SIM_LOD_CONFIG, Arc::new(self.sim_lod));
             }
-        } else if self
-            .world
-            .simulation_resources
-            .get(crate::animation::SIM_LOD_CONFIG)
-            .and_then(|v| v.downcast_ref::<crate::animation::SimLodConfig>())
-            .is_some_and(|cur| cur.enabled)
-        {
-            Arc::make_mut(&mut self.world)
-                .simulation_resources
-                .insert(crate::animation::SIM_LOD_CONFIG, Arc::new(self.sim_lod));
+            let lockstep_start = Instant::now();
+            self.schedule.tick(&mut self.world, dt, &self.tasks)?;
+            let step_us = lockstep_start.elapsed().as_micros() as u64;
+            let step_seconds = 1.0 / self.physics_step_hz.clamp(15.0, 240.0);
+            let next_tick = self.latest_physics.tick.saturating_add(1);
+            self.latest_physics = physics_thread::capture_physics_snapshot(
+                &self.world,
+                self.world_epoch,
+                next_tick,
+                step_seconds,
+                crate::physics::PhysicsThreadMetrics {
+                    step_us,
+                    actual_hz: if dt > 1e-4 {
+                        1.0 / dt
+                    } else {
+                        self.physics_step_hz
+                    },
+                    substeps_last_wakeup: ((dt / step_seconds).round() as u32).max(1),
+                    total_substeps: next_tick,
+                    commands_drained: 0,
+                    async_mode: false,
+                },
+                &std::collections::BTreeMap::new(),
+            );
+            if self.uaf_runtime.has_evaluators() {
+                self.latest_poses = self.uaf_runtime.evaluate_sync(
+                    &self.latest_physics,
+                    self.sim_lod,
+                    dt,
+                    &self.tasks,
+                );
+            }
         }
-        self.schedule.tick(&mut self.world, dt, &self.tasks)?;
         let ownership_start = Instant::now();
         if let Some(rt) = &mut self.residency {
             rt.complete_actor_step(Arc::make_mut(&mut self.world));
@@ -666,9 +905,14 @@ impl Engine {
         if self.extraction.visual_pose_budget().is_some() {
             self.extraction.focused_actor = self.movement.target(&self.world);
         }
-        let mut snapshot =
-            self.extraction
-                .snapshot(&self.world, self.camera, extent, self.materials.clone())?;
+        let overrides = self.build_render_overrides(extraction_started);
+        let mut snapshot = self.extraction.snapshot_with_overrides(
+            &self.world,
+            self.camera,
+            extent,
+            self.materials.clone(),
+            overrides.as_ref(),
+        )?;
         snapshot.view_id = crate::render::ViewId::PRIMARY;
         snapshot.world_epoch = self.world_epoch;
         snapshot.delta_time = dt.max(0.0);
@@ -705,6 +949,49 @@ impl Engine {
         self.pipeline.submit(frame)?;
         Ok(true)
     }
+    fn build_render_overrides(
+        &mut self,
+        now: Instant,
+    ) -> Option<crate::render::scene::RenderPoseOverrides> {
+        let async_active = self.physics_thread.is_some();
+        let has_uaf = !self.latest_poses.poses.is_empty();
+        if !async_active && !has_uaf {
+            return None;
+        }
+        self.override_revision = self.override_revision.wrapping_add(1).max(1);
+        let mut out = crate::render::scene::RenderPoseOverrides {
+            revision: self.override_revision,
+            locals: Vec::new(),
+            poses: Vec::new(),
+        };
+        if async_active {
+            let alpha = if self.extraction.substep_interpolation() {
+                self.latest_physics.interpolation_alpha(now)
+            } else {
+                1.0
+            };
+            out.locals
+                .reserve(self.latest_physics.actors.len() + self.latest_physics.bodies.len());
+            for a in self.latest_physics.actors.iter() {
+                let m = crate::physics::interpolate_mat4(a.prev_local, a.curr_local, alpha);
+                out.locals.push((a.id, m));
+            }
+            for b in self.latest_physics.bodies.iter() {
+                let m = crate::physics::interpolate_mat4(b.prev_local, b.curr_local, alpha);
+                out.locals.push((b.id, m));
+            }
+            for p in self.latest_physics.fixed_poses.iter() {
+                out.poses
+                    .push((p.revision, p.layout.clone(), p.locals.clone()));
+            }
+        }
+        for p in self.latest_poses.poses.iter() {
+            out.poses
+                .push((p.revision, p.layout.clone(), p.locals.clone()));
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
     /// Attach a typed platform window handle for swapchain presentation.
     ///
     /// # Safety

@@ -107,6 +107,7 @@ impl SimulationSystem for Integrate {
                 Component(crate::physics::HEIGHTFIELD),
                 Component(CAPSULE),
                 Component(SPRING),
+                Component(crate::physics::GRAVITY_VOLUME),
                 Component(MOTION_POLICY),
                 SimResource(LINEAR_COLLISION),
                 LocalTransformsById,
@@ -242,7 +243,35 @@ impl SimulationSystem for Integrate {
                     mass: body.mass,
                 };
                 apply_control_traction(id, &body, &mut particle, cx, dt)?;
-                particle.advance(body.acceleration, dt);
+                let has_zones = !cx
+                    .component_owners(crate::physics::GRAVITY_VOLUME)?
+                    .is_empty();
+                let grav = if has_zones {
+                    let parent_world = query.parent_world(id);
+                    let world_pos = parent_world.transform_point3(before_pos);
+                    crate::physics::sample_gravity_point_with(
+                        query,
+                        world_pos,
+                        0.25,
+                        body.acceleration,
+                        u32::MAX,
+                        |vol_id| {
+                            cx.component::<crate::physics::GravityVolume>(
+                                vol_id,
+                                crate::physics::GRAVITY_VOLUME,
+                            )
+                            .ok()
+                            .flatten()
+                            .map(|v| *v)
+                        },
+                    )
+                } else {
+                    crate::physics::GravitySample::baseline(body.acceleration)
+                };
+                if grav.air_drag > 0.0 && body.support.is_none() {
+                    particle.momentum *= (-grav.air_drag * dt).exp();
+                }
+                particle.advance(grav.acceleration, dt);
                 let (rotation, mut dirty_ang) = step_angular(id, local, cx, dt)?;
                 if let Some(proxy) = body_proxy(id, cx, local, rotation)? {
                     let (sup, imp) = collide_linear_body(
