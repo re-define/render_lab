@@ -11,6 +11,7 @@ pub mod kinematic;
 mod platforms;
 pub mod rigid;
 pub mod snapshot;
+pub mod solver;
 mod support;
 mod sweep;
 pub mod world;
@@ -28,6 +29,11 @@ use serde::{Deserialize, Serialize};
 pub use snapshot::{
     ActorKinematicSnapshot, FixedPoseSnapshot, PHYSICS_SNAPSHOT, PhysicsSnapshot,
     PhysicsThreadMetrics, RigidBodySnapshot, interpolate_mat4,
+};
+pub use solver::{
+    CELL_SIZE, CellCoord, DynamicRigidDesc, GravityVolumeDesc, PartitionedSpatialSnapshot,
+    PhysicsCellPayload, PhysicsStorage, PhysicsStreamingMetrics, RigidControlDesc, SpringDesc,
+    StaticBoxDesc, TerrainTileDesc, TurntableDesc, WarmContactCache, cell_of_point,
 };
 pub use support::SupportFace;
 pub(crate) use sweep::{depenetrate_capsule, sweep_capsule};

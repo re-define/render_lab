@@ -90,6 +90,19 @@ impl Residency {
         movement: &impl ActorDrivers,
         dt: f32,
     ) -> Result<()> {
+        self.advance_drivers_with_positions(world, views, movement, |_| None, dt)
+    }
+
+    /// Like [`Self::advance_drivers`], but queries `live_positions` (e.g., from `PhysicsSnapshot`
+    /// in Async physics mode) before falling back to Game Thread `World` transforms.
+    pub fn advance_drivers_with_positions(
+        &mut self,
+        world: &mut World,
+        views: &[Vec3],
+        movement: &impl ActorDrivers,
+        live_positions: impl Fn(Id) -> Option<Vec3>,
+        dt: f32,
+    ) -> Result<()> {
         let started = Instant::now();
         let mut ids = movement.candidates(world);
         ids.extend(world.active_region_actors());
@@ -114,24 +127,40 @@ impl Residency {
         });
         let sources = ids
             .into_iter()
-            .map(|id| (id, actor_position(world, id)))
+            .map(|id| {
+                (
+                    id,
+                    live_positions(id).unwrap_or_else(|| actor_position(world, id)),
+                )
+            })
             .collect::<Vec<_>>();
         let controlled = movement.target(world);
         self.advance_actors_with_focus(world, views, &sources, controlled, dt)?;
         self.counts.advance_us = started.elapsed().as_micros() as u64;
         Ok(())
     }
+
     /// Commit cell membership after movement, so position, ownership and the extracted frame agree.
     pub fn complete_actor_step(&mut self, world: &mut World) {
+        self.complete_actor_step_with_positions(world, |_| None);
+    }
+
+    /// Like [`Self::complete_actor_step`], using live positions from `PhysicsSnapshot` when running
+    /// physics asynchronously off the Main Thread.
+    pub fn complete_actor_step_with_positions(
+        &mut self,
+        world: &mut World,
+        live_positions: impl Fn(Id) -> Option<Vec3>,
+    ) {
         let changes: Vec<_> = world
             .partition
             .actor_owners
             .iter()
             .filter_map(|(&id, &old)| {
-                let cell = world
-                    .entities
-                    .contains_key(&id)
-                    .then(|| absolute(self.origin, tile(actor_position(world, id))));
+                let cell = world.entities.contains_key(&id).then(|| {
+                    let pos = live_positions(id).unwrap_or_else(|| actor_position(world, id));
+                    absolute(self.origin, tile(pos))
+                });
                 (cell != Some(old)).then_some((id, cell))
             })
             .collect();

@@ -1,14 +1,22 @@
 //! Dedicated Physics Thread (`lab-physics`) and wait-free snapshot/command bridge.
 //!
-//! Runs fixed-step physics and Mover domains asynchronously off the Main Thread,
-//! exchanging commands via [`crate::sim::exchange::CommandBuffer`] and publishing
-//! immutable [`PhysicsSnapshot`]s via [`crate::sim::exchange::SnapshotBroadcast`]
-//! (`TripleBuffer` per subscriber — Main Thread and UAF Animation Workers).
+//! Modeled after Unreal Engine's Chaos Physics Thread (`FPBDRigidsSolver` +
+//! `FChaosMarshallingManager`):
+//! - In **Native Chaos mode** (`AsyncPhysicsHandle::spawn_native`), `"lab-physics"` owns **ONLY**
+//!   a dedicated [`PhysicsScene`] (Structure-of-Arrays particles + two-tier 32 m cell-partitioned
+//!   spatial acceleration + [`crate::movement::PhysicsSimCallback`] hooks) and holds **ZERO**
+//!   `crate::scene::World`, meshes, materials, textures, or lights. World Partition cells stream in
+//!   and out incrementally via [`PhysicsSceneDelta`] without stopping the thread, and floating-origin
+//!   rebases execute in-place with zero thread teardown.
+//! - In **Legacy Bridge mode** (`AsyncPhysicsHandle::spawn_legacy`), scenes that still rely on
+//!   ECS-coupled fixed animation systems (`silver::contact`, `RagdollSystem`) run ONLY their fixed
+//!   phases off the Main Thread while variable-rate frame systems (`DayNightSystem`, `WindSystem`,
+//!   `SurfaceEffects`, `Players`, `Morphs`) remain on the Main Thread.
 
 use crate::{
     animation::SimLodConfig,
     movement::{
-        MoveContext, MovementControls, MovementInput,
+        MoveContext, MovementControls, MovementInput, PhysicsScene, PhysicsSceneDelta,
         character::{CHARACTER_BODY, CharacterBody, RESOLVED, ResolvedMotion},
         linear::{LINEAR_BODY, LinearBody},
     },
@@ -52,17 +60,37 @@ pub enum SimulationThreadingMode {
     Lockstep,
 }
 
-/// Authoritative state handed back to Main Thread across a synchronization barrier or shutdown.
-pub struct PhysicsSyncState {
-    pub world: Arc<World>,
-    pub schedule: Schedule,
-    pub movement: MovementControls,
-    pub snapshot: Arc<PhysicsSnapshot>,
-    pub tick: u64,
+/// Authoritative state handed back to Main Thread across a clean shutdown barrier.
+pub enum PhysicsSyncState {
+    /// Dedicated Chaos-style SoA solver state (no `World` was ever owned by `lab-physics`).
+    Native {
+        scene: Box<PhysicsScene>,
+        snapshot: Arc<PhysicsSnapshot>,
+        tick: u64,
+    },
+    /// Legacy ECS-coupled fixed-step state handed back from the compatibility bridge.
+    Legacy {
+        world: Arc<World>,
+        fixed_schedule: Box<Schedule>,
+        movement: MovementControls,
+        snapshot: Arc<PhysicsSnapshot>,
+        tick: u64,
+    },
 }
 
-type WorldEditFn =
-    Box<dyn FnOnce(&mut World, &mut Schedule, &mut MovementControls) -> Result<()> + Send>;
+impl PhysicsSyncState {
+    pub fn tick(&self) -> u64 {
+        match self {
+            Self::Native { tick, .. } | Self::Legacy { tick, .. } => *tick,
+        }
+    }
+
+    pub fn snapshot(&self) -> &Arc<PhysicsSnapshot> {
+        match self {
+            Self::Native { snapshot, .. } | Self::Legacy { snapshot, .. } => snapshot,
+        }
+    }
+}
 
 /// Commands sent asynchronously from Main Thread or UAF Workers into `lab-physics`.
 pub enum PhysicsCommand {
@@ -71,6 +99,9 @@ pub enum PhysicsCommand {
         input: MovementInput,
         context: MoveContext,
     },
+    /// Stream in/out World Partition cells, upsert/remove entities, update contact gating,
+    /// adjust gravity scale, or rebase origin in-place on `PhysicsScene`.
+    ApplyDelta(PhysicsSceneDelta),
     ApplyImpulse {
         body: Id,
         impulse: Vec3,
@@ -79,22 +110,17 @@ pub enum PhysicsCommand {
     SetSimLod(SimLodConfig),
     SetPaused(bool),
     SetTargetHz(f32),
-    RebaseOrigin([i64; 2]),
-    MutateWorld {
-        edit: WorldEditFn,
-        reply: Option<mpsc::SyncSender<Result<()>>>,
+    RebaseOrigin {
+        new_origin: [i64; 2],
+        shift: Vec3,
     },
-    ReplaceWorld {
-        world: Arc<World>,
-        schedule: Box<Schedule>,
-        movement: MovementControls,
-        epoch: u64,
+    /// Non-blocking save helper: apply authoritative physics state into a cloned GT `World`
+    /// without stopping or restarting `lab-physics`.
+    SyncIntoWorld {
+        world: Box<World>,
+        reply: mpsc::SyncSender<Result<World>>,
     },
-    /// Return a cloned authoritative snapshot of the physics world/clocks without stopping the thread.
-    SnapshotWorld {
-        reply: mpsc::SyncSender<Arc<World>>,
-    },
-    /// Stop `lab-physics` and return ownership of `(World, Schedule, MovementControls)`.
+    /// Stop `lab-physics` cleanly and return authoritative state.
     Shutdown {
         reply: mpsc::SyncSender<PhysicsSyncState>,
     },
@@ -135,6 +161,7 @@ impl WakeSignal {
 
 /// Handle held by [`crate::engine::Engine`] while [`SimulationThreadingMode::Async`] is active.
 pub struct AsyncPhysicsHandle {
+    native: bool,
     commands: CommandSender<PhysicsCommand>,
     wake: Arc<WakeSignal>,
     main_reader: TripleReader<Arc<PhysicsSnapshot>>,
@@ -144,16 +171,69 @@ pub struct AsyncPhysicsHandle {
 }
 
 impl AsyncPhysicsHandle {
-    /// Spawn the dedicated `lab-physics` OS thread owning `(world, schedule, movement)`.
-    pub fn spawn(
+    /// Spawn the dedicated `lab-physics` OS thread owning **ONLY** [`PhysicsScene`]
+    /// (Chaos-style SoA particles + 32 m cell-partitioned spatial acceleration — ZERO `World`).
+    pub fn spawn_native(scene: PhysicsScene, tasks: Arc<ThreadPool>, step_hz: f32) -> Result<Self> {
+        let step_hz = step_hz.clamp(15.0, 240.0);
+        let step_seconds = 1.0 / step_hz;
+        let spatial = scene.storage.snapshot_spatial();
+        let initial_snap = scene.capture_snapshot(
+            &spatial,
+            step_seconds,
+            PhysicsThreadMetrics {
+                actual_hz: step_hz,
+                async_mode: true,
+                streaming: scene.storage.metrics,
+                ..Default::default()
+            },
+        );
+        let mut broadcast = SnapshotBroadcast::new(initial_snap);
+        let main_reader = broadcast.subscribe();
+        let anim_reader = broadcast.subscribe();
+        let (tx, rx) = command_buffer::<PhysicsCommand>();
+        let wake = Arc::new(WakeSignal::new());
+        let wake_thread = wake.clone();
+        let paused = Arc::new(AtomicBool::new(false));
+        let paused_thread = paused.clone();
+
+        let join = thread::Builder::new()
+            .name("lab-physics".into())
+            .spawn(move || {
+                native_physics_thread_main(
+                    Box::new(scene),
+                    tasks,
+                    step_hz,
+                    rx,
+                    broadcast,
+                    wake_thread,
+                    paused_thread,
+                );
+            })
+            .context("failed to spawn native lab-physics thread")?;
+
+        Ok(Self {
+            native: true,
+            commands: tx,
+            wake,
+            main_reader,
+            anim_reader: Some(anim_reader),
+            paused,
+            join: Some(join),
+        })
+    }
+
+    /// Spawn `lab-physics` in Legacy Bridge mode for scenes whose `Schedule` still carries
+    /// ECS-coupled fixed animation systems (`silver::contact`, `RagdollSystem`, etc.).
+    pub fn spawn_legacy(
         world: Arc<World>,
-        schedule: Schedule,
+        fixed_schedule: Schedule,
         movement: MovementControls,
         tasks: Arc<ThreadPool>,
         epoch: u64,
         step_hz: f32,
     ) -> Result<Self> {
-        let step_seconds = 1.0 / step_hz.clamp(15.0, 240.0);
+        let step_hz = step_hz.clamp(15.0, 240.0);
+        let step_seconds = 1.0 / step_hz;
         let initial_snap = capture_physics_snapshot(
             &world,
             epoch,
@@ -178,22 +258,23 @@ impl AsyncPhysicsHandle {
         let join = thread::Builder::new()
             .name("lab-physics".into())
             .spawn(move || {
-                physics_thread_main(
+                legacy_physics_thread_main(
                     world,
-                    schedule,
+                    fixed_schedule,
                     movement,
                     tasks,
                     epoch,
-                    step_hz.clamp(15.0, 240.0),
+                    step_hz,
                     rx,
                     broadcast,
                     wake_thread,
                     paused_thread,
                 );
             })
-            .context("failed to spawn lab-physics thread")?;
+            .context("failed to spawn legacy lab-physics thread")?;
 
         Ok(Self {
+            native: false,
             commands: tx,
             wake,
             main_reader,
@@ -203,8 +284,10 @@ impl AsyncPhysicsHandle {
         })
     }
 
-    pub fn command_sender(&self) -> CommandSender<PhysicsCommand> {
-        self.commands.clone()
+    /// True when `lab-physics` is executing on the dedicated SoA [`PhysicsScene`] (zero `World`).
+    #[inline]
+    pub fn is_native(&self) -> bool {
+        self.native
     }
 
     /// Take the dedicated wait-free [`TripleReader`] reserved for UAF Animation Workers.
@@ -237,31 +320,19 @@ impl AsyncPhysicsHandle {
         self.main_reader.read_cloned()
     }
 
-    /// Execute a synchronized closure on the authoritative physics `(World, Schedule, MovementControls)`.
-    pub fn mutate_sync(
-        &self,
-        edit: impl FnOnce(&mut World, &mut Schedule, &mut MovementControls) -> Result<()>
-        + Send
-        + 'static,
-    ) -> Result<()> {
+    /// Produce an authoritative `World` copy containing the latest physics state without stopping
+    /// or restarting `lab-physics` (used for non-disruptive `Engine::save_scene`).
+    pub fn sync_world_copy(&self, gt_world: &World) -> Result<World> {
         let (tx, rx) = mpsc::sync_channel(1);
-        self.send_urgent(PhysicsCommand::MutateWorld {
-            edit: Box::new(edit),
-            reply: Some(tx),
+        self.send_urgent(PhysicsCommand::SyncIntoWorld {
+            world: Box::new(gt_world.clone()),
+            reply: tx,
         });
         rx.recv_timeout(Duration::from_secs(10))
-            .context("lab-physics mutate_sync timed out")?
+            .context("lab-physics sync_world_copy timed out")?
     }
 
-    /// Fetch a consistent cloned `Arc<World>` snapshot from `lab-physics` (e.g. for Save / Inspect).
-    pub fn snapshot_world(&self) -> Result<Arc<World>> {
-        let (tx, rx) = mpsc::sync_channel(1);
-        self.send_urgent(PhysicsCommand::SnapshotWorld { reply: tx });
-        rx.recv_timeout(Duration::from_secs(10))
-            .context("lab-physics snapshot_world timed out")
-    }
-
-    /// Stop `lab-physics` cleanly and recover authoritative `(World, Schedule, MovementControls)`.
+    /// Stop `lab-physics` cleanly and recover authoritative state.
     pub fn shutdown(mut self) -> Result<PhysicsSyncState> {
         let (tx, rx) = mpsc::sync_channel(1);
         self.send_urgent(PhysicsCommand::Shutdown { reply: tx });
@@ -272,6 +343,11 @@ impl AsyncPhysicsHandle {
             let _ = join.join();
         }
         Ok(state)
+    }
+
+    /// Stop `lab-physics` and discard its state without merging back (used on whole-world swap).
+    pub fn discard(self) {
+        let _ = self.shutdown();
     }
 }
 
@@ -286,13 +362,161 @@ impl Drop for AsyncPhysicsHandle {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn physics_thread_main(
-    mut world: Arc<World>,
-    mut schedule: Schedule,
-    mut movement: MovementControls,
+/// Dedicated Chaos-style physics thread main loop owning ONLY `Box<PhysicsScene>` (ZERO `World`).
+fn native_physics_thread_main(
+    mut scene: Box<PhysicsScene>,
     tasks: Arc<ThreadPool>,
-    mut epoch: u64,
+    mut target_hz: f32,
+    mut rx: CommandReceiver<PhysicsCommand>,
+    mut broadcast: SnapshotBroadcast<PhysicsSnapshot>,
+    wake: Arc<WakeSignal>,
+    paused_flag: Arc<AtomicBool>,
+) {
+    let mut paused = paused_flag.load(Ordering::Acquire);
+    let mut last_step = Instant::now();
+    let mut ema_hz = target_hz;
+    let mut pending = Vec::with_capacity(64);
+
+    loop {
+        let step_seconds = 1.0 / target_hz.clamp(15.0, 240.0);
+        rx.drain_into(&mut pending);
+        let commands_drained = pending.len() as u32;
+        let mut shutdown_reply: Option<mpsc::SyncSender<PhysicsSyncState>> = None;
+        let mut structural_dirty = false;
+
+        for cmd in pending.drain(..) {
+            match cmd {
+                PhysicsCommand::ApplyInput {
+                    actor,
+                    input,
+                    context,
+                } => {
+                    scene.apply_input(actor, input, context);
+                }
+                PhysicsCommand::ApplyDelta(delta) => {
+                    scene.apply_delta(delta);
+                    structural_dirty = true;
+                }
+                PhysicsCommand::ApplyImpulse {
+                    body,
+                    impulse,
+                    world_point,
+                } => {
+                    scene.apply_delta(PhysicsSceneDelta::ApplyImpulse {
+                        body,
+                        impulse,
+                        world_point,
+                    });
+                }
+                PhysicsCommand::SetSimLod(_) => {}
+                PhysicsCommand::SetPaused(p) => {
+                    paused = p;
+                    paused_flag.store(p, Ordering::Release);
+                    if !p {
+                        last_step = Instant::now();
+                    }
+                }
+                PhysicsCommand::SetTargetHz(hz) => {
+                    target_hz = hz.clamp(15.0, 240.0);
+                }
+                PhysicsCommand::RebaseOrigin { new_origin, shift } => {
+                    scene.apply_delta(PhysicsSceneDelta::RebaseOrigin { new_origin, shift });
+                    structural_dirty = true;
+                }
+                PhysicsCommand::SyncIntoWorld { mut world, reply } => {
+                    let res = scene.sync_back_to_world(&mut world).map(|()| *world);
+                    let _ = reply.send(res);
+                }
+                PhysicsCommand::Shutdown { reply } => {
+                    shutdown_reply = Some(reply);
+                    break;
+                }
+            }
+        }
+
+        if let Some(reply) = shutdown_reply {
+            let tick = scene.tick;
+            let snap = broadcast.latest().clone();
+            let _ = reply.send(PhysicsSyncState::Native {
+                scene,
+                snapshot: snap,
+                tick,
+            });
+            return;
+        }
+
+        // Flush streamed/rebased static cells immediately even while paused so queries stay current.
+        if structural_dirty && paused {
+            scene.storage.flush_dirty_cells(Some(&tasks));
+            let spatial = scene.storage.snapshot_spatial();
+            let mut metrics = broadcast.latest().metrics;
+            metrics.commands_drained = commands_drained;
+            metrics.streaming = scene.storage.metrics;
+            broadcast.publish(scene.capture_snapshot(&spatial, step_seconds, metrics));
+        }
+
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(last_step).as_secs_f32();
+        if !paused && elapsed >= step_seconds * 0.85 {
+            let step_start = Instant::now();
+            let clamped_dt = elapsed.min(0.05);
+            last_step = now;
+            // Fixed-step sub-stepping on `PhysicsScene` (capped at 4 substeps per wakeup).
+            let substeps = ((clamped_dt / step_seconds).round() as u32).clamp(1, 4);
+            let sub_dt = step_seconds;
+            let inst_hz = (1.0 / elapsed.max(1e-4)).clamp(1.0, 500.0);
+            ema_hz = ema_hz * 0.85 + inst_hz * 0.15;
+            let mut snap = broadcast.latest().clone();
+            for s in 0..substeps {
+                let is_last = s + 1 == substeps;
+                let step_us = if is_last {
+                    step_start.elapsed().as_micros() as u64
+                } else {
+                    0
+                };
+                let metrics = PhysicsThreadMetrics {
+                    step_us,
+                    actual_hz: ema_hz,
+                    substeps_last_wakeup: substeps,
+                    total_substeps: scene.tick.saturating_add(1),
+                    commands_drained: if s == 0 { commands_drained } else { 0 },
+                    async_mode: true,
+                    streaming: scene.storage.metrics,
+                };
+                snap = scene.step(sub_dt, &tasks, metrics);
+            }
+            // Measure total wakeup step time cleanly in the published snapshot metrics.
+            let total_us = step_start.elapsed().as_micros() as u64;
+            if snap.metrics.step_us != total_us {
+                let mut updated = (*snap).clone();
+                updated.metrics.step_us = total_us;
+                snap = Arc::new(updated);
+            }
+            broadcast.publish(snap);
+        }
+
+        let sleep_for = if paused {
+            Duration::from_millis(8)
+        } else {
+            let spent = Instant::now()
+                .saturating_duration_since(last_step)
+                .as_secs_f32();
+            let rem = (step_seconds - spent).clamp(0.0005, 0.016);
+            Duration::from_secs_f32(rem)
+        };
+        wake.wait_timeout(sleep_for);
+    }
+}
+
+/// Compatibility bridge thread for legacy scenes whose fixed phases still mutate ECS `World`
+/// (e.g., `silver::contact::DisplayPose`). Runs ONLY fixed phases while Main Thread runs frame phases.
+#[allow(clippy::too_many_arguments)]
+fn legacy_physics_thread_main(
+    mut world: Arc<World>,
+    mut fixed_schedule: Schedule,
+    movement: MovementControls,
+    tasks: Arc<ThreadPool>,
+    epoch: u64,
     mut target_hz: f32,
     mut rx: CommandReceiver<PhysicsCommand>,
     mut broadcast: SnapshotBroadcast<PhysicsSnapshot>,
@@ -322,7 +546,12 @@ fn physics_thread_main(
                 } => {
                     let _ = movement.apply_input(Arc::make_mut(&mut world), actor, input, context);
                 }
-                PhysicsCommand::ApplyImpulse {
+                PhysicsCommand::ApplyDelta(PhysicsSceneDelta::ApplyImpulse {
+                    body,
+                    impulse,
+                    world_point,
+                })
+                | PhysicsCommand::ApplyImpulse {
                     body,
                     impulse,
                     world_point,
@@ -330,6 +559,13 @@ fn physics_thread_main(
                     let _ =
                         Arc::make_mut(&mut world).apply_body_impulse(body, impulse, world_point);
                 }
+                PhysicsCommand::ApplyDelta(PhysicsSceneDelta::RebaseOrigin {
+                    new_origin, ..
+                })
+                | PhysicsCommand::RebaseOrigin { new_origin, .. } => {
+                    let _ = Arc::make_mut(&mut world).rebase_regions(new_origin);
+                }
+                PhysicsCommand::ApplyDelta(_) => {}
                 PhysicsCommand::SetSimLod(cfg) => {
                     let changed = world
                         .simulation_resources
@@ -352,32 +588,8 @@ fn physics_thread_main(
                 PhysicsCommand::SetTargetHz(hz) => {
                     target_hz = hz.clamp(15.0, 240.0);
                 }
-                PhysicsCommand::RebaseOrigin(origin) => {
-                    let _ = Arc::make_mut(&mut world).rebase_regions(origin);
-                }
-                PhysicsCommand::MutateWorld { edit, reply } => {
-                    let res = edit(Arc::make_mut(&mut world), &mut schedule, &mut movement);
-                    if let Some(reply) = reply {
-                        let _ = reply.send(res);
-                    }
-                }
-                PhysicsCommand::ReplaceWorld {
-                    world: next_world,
-                    schedule: next_schedule,
-                    movement: next_movement,
-                    epoch: next_epoch,
-                } => {
-                    world = next_world;
-                    schedule = *next_schedule;
-                    movement = next_movement;
-                    epoch = next_epoch;
-                    tick = 0;
-                    pose_cursor = world.entities.cursor();
-                    latest_poses.clear();
-                    last_step = Instant::now();
-                }
-                PhysicsCommand::SnapshotWorld { reply } => {
-                    let _ = reply.send(world.clone());
+                PhysicsCommand::SyncIntoWorld { reply, .. } => {
+                    let _ = reply.send(Ok((*world).clone()));
                 }
                 PhysicsCommand::Shutdown { reply } => {
                     shutdown_reply = Some(reply);
@@ -388,9 +600,9 @@ fn physics_thread_main(
 
         if let Some(reply) = shutdown_reply {
             let snap = broadcast.latest().clone();
-            let _ = reply.send(PhysicsSyncState {
+            let _ = reply.send(PhysicsSyncState::Legacy {
                 world,
-                schedule,
+                fixed_schedule: Box::new(fixed_schedule),
                 movement,
                 snapshot: snap,
                 tick,
@@ -404,7 +616,10 @@ fn physics_thread_main(
             let step_start = Instant::now();
             let clamped_dt = elapsed.min(0.05);
             last_step = now;
-            if schedule.tick(&mut world, clamped_dt, &tasks).is_ok() {
+            if fixed_schedule
+                .tick_fixed_only(&mut world, clamped_dt, &tasks)
+                .is_ok()
+            {
                 tick = tick.saturating_add(1);
                 collect_published_poses(&world, &mut pose_cursor, &mut latest_poses);
                 let step_us = step_start.elapsed().as_micros() as u64;
@@ -417,6 +632,7 @@ fn physics_thread_main(
                     total_substeps: tick,
                     commands_drained,
                     async_mode: true,
+                    streaming: Default::default(),
                 };
                 let snap = capture_physics_snapshot(
                     &world,
@@ -446,30 +662,31 @@ fn physics_thread_main(
 fn collect_published_poses(
     world: &World,
     cursor: &mut ChangeCursor,
-    latest: &mut BTreeMap<Id, FixedPoseSnapshot>,
+    out: &mut BTreeMap<Id, FixedPoseSnapshot>,
 ) {
     if let Some(edits) = world.entities.changes(cursor) {
         for pose in edits.poses() {
-            if let Some(&first_joint) = pose.joints.first()
-                && let Ok(layout) = PoseLayout::new(pose.joints.iter().copied())
-            {
-                latest.insert(
-                    first_joint,
-                    FixedPoseSnapshot {
-                        actor: first_joint,
-                        revision: pose.revision,
-                        layout,
-                        locals: Arc::from(pose.locals.as_slice()),
-                    },
-                );
-            }
+            let Some(&actor) = pose.joints.first() else {
+                continue;
+            };
+            let Ok(layout) = PoseLayout::new(pose.joints.iter().copied()) else {
+                continue;
+            };
+            out.insert(
+                actor,
+                FixedPoseSnapshot {
+                    actor,
+                    revision: pose.revision,
+                    layout,
+                    locals: Arc::from(pose.locals.clone()),
+                },
+            );
         }
     }
     *cursor = world.entities.cursor();
 }
 
-/// Extract an immutable [`PhysicsSnapshot`] from a committed `World` (used by both
-/// `lab-physics` Async mode and deterministic Lockstep mode).
+/// Capture an immutable [`PhysicsSnapshot`] from a stepped `World` (used by Lockstep & LegacyBridge).
 pub fn capture_physics_snapshot(
     world: &World,
     epoch: u64,
@@ -489,8 +706,9 @@ pub fn capture_physics_snapshot(
         .get(CROWD_SNAPSHOT)
         .and_then(|res| res.clone().downcast::<CrowdSnapshot>().ok());
 
-    let mut actors = Vec::new();
-    for &id in world.entities.component_owners(CHARACTER_BODY) {
+    let char_ids = world.entities.component_owners(CHARACTER_BODY);
+    let mut actors = Vec::with_capacity(char_ids.len());
+    for &id in char_ids {
         let Some(entity) = world.entities.get(&id) else {
             continue;
         };
@@ -502,87 +720,101 @@ pub fn capture_physics_snapshot(
             .ok()
             .flatten();
         let curr_local = entity.local;
-        let prev_local = world
-            .substep_history
-            .get(&id)
-            .map_or(curr_local, |&(_, prev)| prev);
-        let base_accel = Vec3::NEG_Y * body.gravity;
-        let grav_sample = if let Some(col) = &collision {
-            let parent_world = col.parent_world(id);
-            let world_sole = parent_world.transform_point3(body.particle.position);
+        let prev_local = world.substep_history.get(&id).map_or(curr_local, |h| h.1);
+
+        let base_gravity = Vec3::NEG_Y * body.gravity;
+        let gravity_sample = if let Some(col) = &collision {
+            let sole = curr_local.w_axis.truncate();
             sample_gravity_capsule(
                 world,
                 col,
                 body.capsule,
-                world_sole,
-                base_accel,
+                sole,
+                base_gravity,
                 body.capsule.mask,
             )
         } else {
-            crate::physics::GravitySample::baseline(base_accel)
+            crate::physics::GravitySample::baseline(base_gravity)
         };
+
+        let (
+            step,
+            velocity,
+            gravity,
+            support,
+            support_velocity,
+            blocking_normal,
+            surfaces,
+            was_grounded,
+            launched,
+            landed_at,
+            landing_eta,
+        ) = if let Some(res) = resolved {
+            (
+                res.step,
+                res.velocity,
+                res.gravity,
+                res.support,
+                res.support_velocity,
+                res.blocking_normal,
+                res.surfaces.clone(),
+                res.events.was_grounded,
+                res.events.launched,
+                res.events.landed_at,
+                res.events.landing_eta,
+            )
+        } else {
+            (
+                tick,
+                body.particle.velocity(),
+                gravity_sample.acceleration,
+                body.support,
+                Vec3::ZERO,
+                None,
+                Arc::from([]),
+                body.support.is_some(),
+                false,
+                None,
+                None,
+            )
+        };
+
         let sensor_events = body
             .sensors
             .as_ref()
             .map(|s| s.events.clone())
             .unwrap_or_default();
-        let snap = if let Some(res) = resolved {
-            ActorKinematicSnapshot {
-                id,
-                step: res.step,
-                prev_local,
-                curr_local,
-                velocity: res.velocity,
-                gravity: res.gravity,
-                gravity_scale: grav_sample.gravity_scale,
-                gravity_volume: grav_sample.volume,
-                support: res.support,
-                support_velocity: res.support_velocity,
-                blocking_normal: res.blocking_normal,
-                surfaces: res.surfaces.clone(),
-                grounded: res.support.is_some(),
-                was_grounded: res.events.was_grounded,
-                launched: res.events.launched,
-                landed_at: res.events.landed_at,
-                landing_eta: res.events.landing_eta,
-                flight_time: body.flight_time,
-                landing_impulse: body.landing_impulse,
-                active_mode: body.mode.map(|m| m.key),
-                sensor_events,
-            }
-        } else {
-            ActorKinematicSnapshot {
-                id,
-                step: tick,
-                prev_local,
-                curr_local,
-                velocity: body.particle.velocity(),
-                gravity: grav_sample.acceleration,
-                gravity_scale: grav_sample.gravity_scale,
-                gravity_volume: grav_sample.volume,
-                support: body.support,
-                support_velocity: Vec3::ZERO,
-                blocking_normal: None,
-                surfaces: Arc::from([]),
-                grounded: body.support.is_some(),
-                was_grounded: body.support.is_some(),
-                launched: false,
-                landed_at: None,
-                landing_eta: None,
-                flight_time: body.flight_time,
-                landing_impulse: body.landing_impulse,
-                active_mode: body.mode.map(|m| m.key),
-                sensor_events,
-            }
-        };
-        actors.push(snap);
+
+        actors.push(ActorKinematicSnapshot {
+            id,
+            step,
+            prev_local,
+            curr_local,
+            velocity,
+            gravity,
+            gravity_scale: gravity_sample.gravity_scale,
+            gravity_volume: gravity_sample.volume,
+            support,
+            support_velocity,
+            blocking_normal,
+            surfaces,
+            grounded: support.is_some(),
+            was_grounded,
+            launched,
+            landed_at,
+            landing_eta,
+            flight_time: body.flight_time,
+            landing_impulse: body.landing_impulse,
+            active_mode: body.mode.map(|m| m.key),
+            sensor_events,
+        });
     }
     actors.sort_unstable_by_key(|a| a.id);
 
     let mut body_ids: Vec<Id> = Vec::new();
-    body_ids.extend_from_slice(world.entities.component_owners(LINEAR_BODY));
-    body_ids.extend_from_slice(world.entities.component_owners(SPRING));
-    body_ids.extend_from_slice(world.entities.component_owners(TURNTABLE));
+    for key in [LINEAR_BODY, SPRING, TURNTABLE] {
+        body_ids.extend_from_slice(world.entities.component_owners(key));
+    }
     body_ids.sort_unstable();
     body_ids.dedup();
 
@@ -592,21 +824,23 @@ pub fn capture_physics_snapshot(
             continue;
         };
         let curr_local = entity.local;
-        let prev_local = world
-            .substep_history
-            .get(&id)
-            .map_or(curr_local, |&(_, prev)| prev);
-        let (velocity, base_accel) = match world.typed_component::<LinearBody>(id, LINEAR_BODY) {
-            Ok(Some(lb)) => (lb.momentum / lb.mass.max(1e-6), lb.acceleration),
-            _ => (Vec3::ZERO, Vec3::NEG_Y * 9.81),
-        };
-        let angular_velocity = match world.typed_component::<AngularBody>(id, ANGULAR_BODY) {
-            Ok(Some(ab)) => {
-                let (_, rot, _) = curr_local.to_scale_rotation_translation();
-                ab.angular_velocity(rot)
-            }
-            _ => Vec3::ZERO,
-        };
+        let prev_local = world.substep_history.get(&id).map_or(curr_local, |h| h.1);
+        let (velocity, base_accel) =
+            if let Ok(Some(lb)) = world.typed_component::<LinearBody>(id, LINEAR_BODY) {
+                (lb.momentum / lb.mass.max(1e-6), lb.acceleration)
+            } else {
+                (
+                    Vec3::ZERO,
+                    Vec3::NEG_Y * crate::config::simulation::physics().gravity_m_s2,
+                )
+            };
+        let angular_velocity =
+            if let Ok(Some(ab)) = world.typed_component::<AngularBody>(id, ANGULAR_BODY) {
+                let (_, q, _) = curr_local.to_scale_rotation_translation();
+                ab.angular_velocity(q.normalize())
+            } else {
+                Vec3::ZERO
+            };
         let gravity_scale = if let Some(col) = &collision {
             let center = curr_local.w_axis.truncate();
             sample_gravity_point(world, col, center, 0.25, base_accel, u32::MAX).gravity_scale
@@ -631,6 +865,7 @@ pub fn capture_physics_snapshot(
         step_seconds,
         captured_at: Instant::now(),
         collision,
+        spatial: None,
         crowd,
         actors: Arc::from(actors),
         bodies: Arc::from(bodies),
@@ -644,15 +879,14 @@ mod tests {
     use super::*;
     use crate::{
         assets::primitives,
-        movement::character::control,
-        physics::{BoxCollider, GravityVolume},
+        physics::{BoxCollider, BoxSurface, GravityVolume, PhysicsCellPayload, StaticBoxDesc},
         scene::{Entity, MotionPolicy},
     };
     use glam::Mat4;
     use rayon::ThreadPoolBuilder;
 
     #[test]
-    fn dedicated_physics_thread_steps_asynchronously_and_syncs_cleanly() -> Result<()> {
+    fn native_physics_thread_runs_zero_world_soa_with_async_streaming_and_rebase() -> Result<()> {
         let mut world = World::default();
         let cube = primitives::spawn_mesh(&mut world, "cube", primitives::cube());
         let floor = world.spawn(Entity {
@@ -673,7 +907,7 @@ mod tests {
         world.set_box_collider(
             zone,
             BoxCollider {
-                surface: crate::physics::BoxSurface::Sensor,
+                surface: BoxSurface::Sensor,
                 ..Default::default()
             },
         )?;
@@ -681,21 +915,18 @@ mod tests {
 
         let actor = world.spawn(Entity {
             name: "hero".into(),
-            local: Mat4::from_translation(Vec3::new(0.0, 0.0, 0.0)),
+            local: Mat4::from_translation(Vec3::new(0.0, 0.05, 0.0)),
             ..Default::default()
         });
         world.set_motion_policy(actor, MotionPolicy::DYNAMIC)?;
-        world.set_character_body(actor, CharacterBody::new(Vec3::ZERO))?;
+        world.set_character_body(actor, CharacterBody::new(Vec3::new(0.0, 0.05, 0.0)))?;
         world.enable_character_control(actor, 4.0)?;
 
-        let mut schedule = Schedule::default();
-        let mut movement = MovementControls::default();
-        movement.register(control::DRIVER)?;
-        control::install(&world, &mut schedule, control::clock())?;
-
+        // Extract dedicated Chaos-style PhysicsScene — `lab-physics` NEVER receives `world`!
+        let scene = PhysicsScene::from_world(&world, 1, Vec::new())?;
         let pool = Arc::new(ThreadPoolBuilder::new().num_threads(2).build()?);
-        let mut handle =
-            AsyncPhysicsHandle::spawn(Arc::new(world), schedule, movement, pool, 1, 120.0)?;
+        let mut handle = AsyncPhysicsHandle::spawn_native(scene, pool, 120.0)?;
+        assert!(handle.is_native());
 
         // Wait until lab-physics settles the actor onto the floor.
         let settle_start = Instant::now();
@@ -706,10 +937,31 @@ mod tests {
             }
             anyhow::ensure!(
                 settle_start.elapsed() < Duration::from_secs(5),
-                "lab-physics failed to settle actor onto floor"
+                "native lab-physics failed to settle actor onto floor"
             );
             thread::sleep(Duration::from_millis(2));
         }
+
+        // Stream in an extra cell [2, 0] asynchronously while the thread is running!
+        let mut extra_cell = PhysicsCellPayload::new([2, 0]);
+        extra_cell.static_boxes.push(StaticBoxDesc {
+            id: 90_001,
+            cell: [2, 0],
+            local: Mat4::from_translation(Vec3::new(70.0, 1.0, 4.0)),
+            world: Mat4::from_translation(Vec3::new(70.0, 1.0, 4.0)),
+            collider: BoxCollider {
+                surface: BoxSurface::Solid,
+                half_extents: Vec3::splat(1.0),
+                ..Default::default()
+            },
+            active: true,
+        });
+        handle.send_urgent(PhysicsCommand::ApplyDelta(
+            PhysicsSceneDelta::StreamInCell {
+                payload: extra_cell,
+                characters: Vec::new(),
+            },
+        ));
 
         // Send movement + jump input from main thread asynchronously.
         handle.send_urgent(PhysicsCommand::ApplyInput {
@@ -730,31 +982,53 @@ mod tests {
         let start = Instant::now();
         let snap = loop {
             let s = handle.latest_snapshot();
-            if let Some(a) = s.actor(actor)
-                && (a.curr_local.w_axis.z.abs() > 0.01 || a.curr_local.w_axis.y > 0.01)
+            if s.metrics.streaming.cells_streamed_in >= 1
+                && let Some(a) = s.actor(actor)
+                && (a.curr_local.w_axis.z.abs() > 0.01 || a.curr_local.w_axis.y > 0.06)
             {
                 break s;
             }
             anyhow::ensure!(
                 start.elapsed() < Duration::from_secs(5),
-                "lab-physics failed to advance asynchronously"
+                "native lab-physics failed to stream cell and advance asynchronously"
             );
             thread::sleep(Duration::from_millis(2));
         };
 
         assert!(snap.metrics.async_mode);
+        assert!(snap.metrics.streaming.native_solver);
+        assert!(snap.spatial.is_some());
         let a = snap
             .actor(actor)
             .context("actor missing in PhysicsSnapshot")?;
-        assert!(
-            (a.gravity_scale - 0.25).abs() < 1e-3,
-            "expected low-gravity volume 0.25g, got {}",
-            a.gravity_scale
-        );
-        assert!(a.curr_local.w_axis.z.abs() > 0.01 || a.curr_local.w_axis.y > 0.01);
+        assert!((a.gravity_scale - 0.25).abs() < 1e-3);
+
+        // Zero-restart floating-origin rebase while thread stays live!
+        handle.send_urgent(PhysicsCommand::RebaseOrigin {
+            new_origin: [1, 0],
+            shift: Vec3::new(32.0, 0.0, 0.0),
+        });
+        let rb_start = Instant::now();
+        loop {
+            let s = handle.latest_snapshot();
+            if s.metrics.streaming.rebases >= 1 {
+                break;
+            }
+            anyhow::ensure!(
+                rb_start.elapsed() < Duration::from_secs(5),
+                "native lab-physics failed to rebase in-place"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
 
         let synced = handle.shutdown()?;
-        assert!(synced.tick >= 2);
+        assert!(synced.tick() >= 2);
+        match synced {
+            PhysicsSyncState::Native { scene, .. } => {
+                scene.sync_back_to_world(&mut world)?;
+            }
+            PhysicsSyncState::Legacy { .. } => anyhow::bail!("expected Native sync state"),
+        }
         Ok(())
     }
 }

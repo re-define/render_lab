@@ -304,13 +304,20 @@ impl Console {
                     }
                     AsyncJobResult::ImportedScene { path, scene } => {
                         match scene.and_then(|imported| {
-                            let mut candidate = (*engine.world).clone();
-                            imported.merge_into(&mut candidate)?;
-                            let camera = Camera::fit(&candidate)?;
-                            engine.reconfigure_world(candidate)?;
-                            engine.camera = camera;
-                            engine.post.reset();
-                            Ok(())
+                            let was_async = engine.suspend_async_physics()?;
+                            let res = (|| -> Result<()> {
+                                let mut candidate = (*engine.world).clone();
+                                imported.merge_into(&mut candidate)?;
+                                let camera = Camera::fit(&candidate)?;
+                                engine.reconfigure_world(candidate)?;
+                                engine.camera = camera;
+                                engine.post.reset();
+                                Ok(())
+                            })();
+                            if was_async {
+                                let _ = engine.resume_async_physics();
+                            }
+                            res
                         }) {
                             Ok(()) => format!("Imported {}", path.display()),
                             Err(e) => format!("Import {} failed: {e:#}", path.display()),
@@ -515,22 +522,44 @@ impl Console {
                             .context("expected numeric Hz")?;
                         engine.set_physics_step_hz(hz)?;
                     }
+                    "gravity" => {
+                        let scale: f32 = words
+                            .next()
+                            .context("physics gravity SCALE")?
+                            .parse()
+                            .context("expected numeric gravity scale")?;
+                        engine.set_global_gravity_scale(scale)?;
+                    }
                     "status" => {}
-                    _ => bail!("physics [async|lockstep|hz N|status]"),
+                    _ => bail!("physics [async|lockstep|hz N|gravity SCALE|status]"),
                 }
                 let m = engine.physics_metrics();
+                let st = m.streaming;
                 let mode_str = match engine.threading_mode() {
-                    SimulationThreadingMode::Async => "async (lab-physics)",
+                    SimulationThreadingMode::Async if st.native_solver => {
+                        "async (lab-physics Native Chaos SoA)"
+                    }
+                    SimulationThreadingMode::Async => "async (lab-physics LegacyBridge)",
                     SimulationThreadingMode::Lockstep => "lockstep",
                 };
                 return Ok(format!(
-                    "Physics {mode_str} · target {:.0} Hz · actual {:.1} Hz · step {:.3} ms · ticks {} · actors {} · bodies {}",
+                    "Physics {mode_str} · target {:.0} Hz · actual {:.1} Hz · step {:.3} ms · ticks {} · cells {} (+{}/-{} rebuilds {}) · static {}(over {}) · terrain {} · vol {} · dyn {}(sleep {}) · actors {} · rebases {}",
                     engine.physics_step_hz(),
                     m.actual_hz,
                     m.step_us as f64 / 1000.0,
                     m.total_substeps,
+                    st.resident_cells,
+                    st.cells_streamed_in,
+                    st.cells_streamed_out,
+                    st.dirty_cell_rebuilds,
+                    st.static_boxes,
+                    st.oversized_boxes,
+                    st.terrain_tiles,
+                    st.gravity_volumes,
+                    st.dynamic_bodies,
+                    st.sleeping_bodies,
                     engine.physics_snapshot().actors.len(),
-                    engine.physics_snapshot().bodies.len()
+                    st.rebases,
                 ));
             }
             "tick" => {

@@ -133,6 +133,10 @@ pub struct Engine {
     threading_mode: SimulationThreadingMode,
     physics_step_hz: f32,
     physics_thread: Option<AsyncPhysicsHandle>,
+    physics_callbacks: Vec<transition::PhysicsCallbackFactory>,
+    native_replaced_fixed_keys: Vec<&'static str>,
+    last_blocked_actors: std::collections::BTreeSet<crate::scene::Id>,
+    last_region_waiting: bool,
     latest_physics: Arc<crate::physics::PhysicsSnapshot>,
     uaf_runtime: crate::animation::UafAsyncRuntime,
     latest_poses: Arc<crate::animation::PoseOutputBatch>,
@@ -247,6 +251,10 @@ impl Engine {
             threading_mode: SimulationThreadingMode::Lockstep,
             physics_step_hz: crate::config::simulation::movement().fixed_step_hz as f32,
             physics_thread: None,
+            physics_callbacks: Vec::new(),
+            native_replaced_fixed_keys: Vec::new(),
+            last_blocked_actors: Default::default(),
+            last_region_waiting: false,
             latest_physics: Arc::new(crate::physics::PhysicsSnapshot::default()),
             uaf_runtime: crate::animation::UafAsyncRuntime::new(),
             latest_poses: Arc::new(crate::animation::PoseOutputBatch::default()),
@@ -267,7 +275,11 @@ impl Engine {
         })
     }
     pub(crate) fn reset_for_new_world(&mut self) {
-        let _ = self.stop_physics_thread();
+        self.discard_physics_thread();
+        self.physics_callbacks.clear();
+        self.native_replaced_fixed_keys.clear();
+        self.last_blocked_actors.clear();
+        self.last_region_waiting = false;
         self.uaf_runtime.set_evaluators(Vec::new());
         self.latest_poses = Arc::new(crate::animation::PoseOutputBatch::default());
         self.override_revision = 0;
@@ -278,6 +290,50 @@ impl Engine {
         self.initial_view = None;
         self.opening_settled = false;
         self.world_epoch = self.world_epoch.wrapping_add(1).max(1);
+    }
+
+    pub fn is_async_physics_running(&self) -> bool {
+        self.physics_thread.is_some()
+    }
+
+    pub fn is_native_physics_running(&self) -> bool {
+        self.physics_thread.as_ref().is_some_and(|h| h.is_native())
+    }
+
+    pub fn set_physics_callbacks(
+        &mut self,
+        callbacks: Vec<transition::PhysicsCallbackFactory>,
+        replaced_fixed_keys: Vec<&'static str>,
+    ) {
+        self.physics_callbacks = callbacks;
+        self.native_replaced_fixed_keys = replaced_fixed_keys;
+    }
+
+    /// Push an incremental [`crate::movement::PhysicsSceneDelta`] directly to `lab-physics`
+    /// without pausing or restarting the thread.
+    pub fn send_physics_delta(&self, delta: crate::movement::PhysicsSceneDelta) -> bool {
+        if let Some(handle) = &self.physics_thread {
+            handle.send_urgent(PhysicsCommand::ApplyDelta(delta));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Adjust the global gravity scale live on `lab-physics` (zero thread restart).
+    pub fn set_global_gravity_scale(&mut self, scale: f32) -> Result<()> {
+        anyhow::ensure!(
+            scale.is_finite() && (0.05..=5.0).contains(&scale),
+            "gravity scale must be in 0.05..=5.0"
+        );
+        if let Some(handle) = &self.physics_thread
+            && handle.is_native()
+        {
+            handle.send_urgent(PhysicsCommand::ApplyDelta(
+                crate::movement::PhysicsSceneDelta::SetGlobalGravityScale(scale),
+            ));
+        }
+        Ok(())
     }
 
     pub fn threading_mode(&self) -> SimulationThreadingMode {
@@ -325,17 +381,46 @@ impl Engine {
         if self.physics_thread.is_some() {
             return Ok(());
         }
-        let schedule = std::mem::take(&mut self.schedule);
-        let handle = AsyncPhysicsHandle::spawn(
-            self.world.clone(),
-            schedule,
-            self.movement.clone(),
-            self.tasks.clone(),
-            self.world_epoch,
-            self.physics_step_hz,
-        )?;
-        self.physics_thread = Some(handle);
+        let use_native = self
+            .schedule
+            .can_run_native_physics(&self.native_replaced_fixed_keys);
+        if use_native {
+            let mut callbacks = Vec::with_capacity(self.physics_callbacks.len());
+            for factory in &self.physics_callbacks {
+                callbacks.push(factory(&self.world)?);
+            }
+            let scene = crate::movement::PhysicsScene::from_world(
+                &self.world,
+                self.world_epoch,
+                callbacks,
+            )?;
+            if self.residency.is_some() || self.world.regions.is_some() {
+                Arc::make_mut(&mut self.world).set_track_region_stream_deltas(true);
+            }
+            self.last_blocked_actors = self.world.region_blocked_actors().clone();
+            self.last_region_waiting = self.world.region_waiting();
+            let handle =
+                AsyncPhysicsHandle::spawn_native(scene, self.tasks.clone(), self.physics_step_hz)?;
+            self.physics_thread = Some(handle);
+        } else {
+            let fixed = self.schedule.extract_fixed_schedule();
+            let handle = AsyncPhysicsHandle::spawn_legacy(
+                self.world.clone(),
+                fixed,
+                self.movement.clone(),
+                self.tasks.clone(),
+                self.world_epoch,
+                self.physics_step_hz,
+            )?;
+            self.physics_thread = Some(handle);
+        }
         Ok(())
+    }
+
+    pub(crate) fn discard_physics_thread(&mut self) {
+        if let Some(handle) = self.physics_thread.take() {
+            handle.discard();
+        }
     }
 
     pub(crate) fn stop_physics_thread(&mut self) -> Result<()> {
@@ -343,10 +428,28 @@ impl Engine {
             return Ok(());
         };
         let state = handle.shutdown()?;
-        self.world = state.world;
-        self.schedule = state.schedule;
-        self.movement = state.movement;
-        self.latest_physics = state.snapshot;
+        match state {
+            physics_thread::PhysicsSyncState::Native {
+                scene, snapshot, ..
+            } => {
+                let w = Arc::make_mut(&mut self.world);
+                w.set_track_region_stream_deltas(false);
+                scene.sync_back_to_world(w)?;
+                self.latest_physics = snapshot;
+            }
+            physics_thread::PhysicsSyncState::Legacy {
+                world,
+                fixed_schedule,
+                movement,
+                snapshot,
+                ..
+            } => {
+                self.world = world;
+                self.schedule.restore_fixed_schedule(*fixed_schedule);
+                self.movement = movement;
+                self.latest_physics = snapshot;
+            }
+        }
         self.extraction.reset();
         Ok(())
     }
@@ -529,8 +632,13 @@ impl Engine {
     }
     /// Save committed component state and the clock phase needed to resume at the next substep.
     pub fn save_scene(&self, path: &std::path::Path) -> Result<()> {
-        self.world
-            .save_with_clocks(path, &self.schedule.checkpoints(&self.world))
+        if let Some(handle) = &self.physics_thread {
+            let synced = handle.sync_world_copy(&self.world)?;
+            synced.save_with_clocks(path, &self.schedule.checkpoints(&synced))
+        } else {
+            self.world
+                .save_with_clocks(path, &self.schedule.checkpoints(&self.world))
+        }
     }
     /// Prepare known GPU pipelines during loading, before publishing a new technique.
     pub fn prewarm_technique(
@@ -557,6 +665,22 @@ impl Engine {
     /// Shift the simulation and the primary camera into a nearby integer cell frame.
     /// External cameras should subtract the returned vector from their target on this boundary.
     pub fn rebase_regions(&mut self, origin: [i64; 2]) -> Result<glam::Vec3> {
+        // Native Chaos physics rebases in-place asynchronously with ZERO OS thread teardown!
+        if self.is_native_physics_running() {
+            let shift = Arc::make_mut(&mut self.world).rebase_regions(origin)?;
+            self.camera.target -= shift;
+            self.sim_lod.camera_eye -= shift;
+            if let Some(residency) = &mut self.residency {
+                residency.rebase(origin);
+            }
+            if let Some(handle) = &self.physics_thread {
+                handle.send_urgent(PhysicsCommand::RebaseOrigin {
+                    new_origin: origin,
+                    shift,
+                });
+            }
+            return Ok(shift);
+        }
         let was_async = self.suspend_async_physics()?;
         let shift = Arc::make_mut(&mut self.world).rebase_regions(origin)?;
         self.camera.target -= shift;
@@ -613,27 +737,97 @@ impl Engine {
                     self.technique.residency_views(camera, &mut views);
                 }
             }
-            residency.advance_drivers(
-                Arc::make_mut(&mut self.world),
-                &views,
-                &self.movement,
-                dt,
-            )?;
+            if self.physics_thread.is_some() {
+                let live = self.latest_physics.clone();
+                let w = Arc::make_mut(&mut self.world);
+                w.set_track_region_stream_deltas(true);
+                residency.advance_drivers_with_positions(
+                    w,
+                    &views,
+                    &self.movement,
+                    |id| live.world_position(id),
+                    dt,
+                )?;
+            } else {
+                residency.advance_drivers(
+                    Arc::make_mut(&mut self.world),
+                    &views,
+                    &self.movement,
+                    dt,
+                )?;
+            }
+        }
+        // Marshal any World Partition cell activations/hibernations asynchronously into lab-physics!
+        if self.is_native_physics_running() {
+            let deltas = Arc::make_mut(&mut self.world).drain_region_stream_deltas();
+            if !deltas.is_empty() {
+                let mut per_cell_add: std::collections::BTreeMap<[i64; 2], Vec<crate::scene::Id>> =
+                    std::collections::BTreeMap::new();
+                let mut removed_ids: Vec<crate::scene::Id> = Vec::new();
+                for d in deltas {
+                    match d {
+                        crate::scene::regions::RegionStreamDelta::Activated { cell, ids } => {
+                            per_cell_add.entry(cell).or_default().extend(ids);
+                        }
+                        crate::scene::regions::RegionStreamDelta::Hibernated { ids }
+                        | crate::scene::regions::RegionStreamDelta::Destroyed { ids } => {
+                            removed_ids.extend(ids);
+                        }
+                    }
+                }
+                if !removed_ids.is_empty()
+                    && let Some(handle) = &self.physics_thread
+                {
+                    handle.send(PhysicsCommand::ApplyDelta(
+                        crate::movement::PhysicsSceneDelta::RemoveEntities(removed_ids),
+                    ));
+                }
+                for (cell, ids) in per_cell_add {
+                    if let Ok(delta) = crate::movement::PhysicsScene::extract_stream_in_delta(
+                        &self.world,
+                        cell,
+                        &ids,
+                    ) && let Some(handle) = &self.physics_thread
+                    {
+                        handle.send(PhysicsCommand::ApplyDelta(delta));
+                    }
+                }
+            }
+            let waiting = self.world.region_waiting();
+            let blocked = self.world.region_blocked_actors();
+            if waiting != self.last_region_waiting || *blocked != self.last_blocked_actors {
+                self.last_region_waiting = waiting;
+                self.last_blocked_actors = blocked.clone();
+                if let Some(handle) = &self.physics_thread {
+                    handle.send(PhysicsCommand::ApplyDelta(
+                        crate::movement::PhysicsSceneDelta::SetContactBlocked {
+                            blocked: self.last_blocked_actors.clone(),
+                            global_waiting: waiting,
+                        },
+                    ));
+                }
+            }
         }
         let simulation_start = Instant::now();
-        if let Some(handle) = &mut self.physics_thread {
+        if self.physics_thread.is_some() {
+            // Frame/render systems (DayNight, Wind, SurfaceEffects, Players, Morphs) always stay on GT!
+            if self.schedule.has_frame_systems() {
+                self.schedule
+                    .tick_frame_only(&mut self.world, dt, &self.tasks)?;
+            }
+            let handle = self.physics_thread.as_mut().unwrap();
             let want_pause = dt <= 0.0;
             if handle.is_paused() != want_pause {
                 handle.set_paused(want_pause);
             }
-            if self.sim_lod.enabled {
-                let mut next_lod = self.sim_lod;
+            let mut next_lod = self.sim_lod;
+            if next_lod.enabled {
                 next_lod.camera_eye = self.camera.eye();
                 next_lod.focused_actor = self.movement.target(&self.world);
-                if next_lod != self.sim_lod {
-                    self.sim_lod = next_lod;
-                    handle.send(PhysicsCommand::SetSimLod(next_lod));
-                }
+            }
+            if next_lod != self.sim_lod {
+                self.sim_lod = next_lod;
+                handle.send(PhysicsCommand::SetSimLod(next_lod));
             }
             // Wait-free O(1) snapshot acquisition from dedicated lab-physics thread.
             self.latest_physics = handle.latest_snapshot();
@@ -693,6 +887,7 @@ impl Engine {
                     total_substeps: next_tick,
                     commands_drained: 0,
                     async_mode: false,
+                    streaming: Default::default(),
                 },
                 &std::collections::BTreeMap::new(),
             );
@@ -707,7 +902,14 @@ impl Engine {
         }
         let ownership_start = Instant::now();
         if let Some(rt) = &mut self.residency {
-            rt.complete_actor_step(Arc::make_mut(&mut self.world));
+            if self.physics_thread.is_some() {
+                let live = self.latest_physics.clone();
+                rt.complete_actor_step_with_positions(Arc::make_mut(&mut self.world), |id| {
+                    live.world_position(id)
+                });
+            } else {
+                rt.complete_actor_step(Arc::make_mut(&mut self.world));
+            }
         }
         let portals_start = Instant::now();
         self.timing.tick_id += 1;
@@ -720,9 +922,18 @@ impl Engine {
             let anchor = self
                 .movement
                 .target(&self.world)
-                .and_then(|id| self.world.entities.get(&id))
-                .filter(|e| e.parent.is_none())
-                .map(|e| e.local.w_axis.truncate())
+                .and_then(|id| {
+                    if self.physics_thread.is_some()
+                        && let Some(p) = self.latest_physics.world_position(id)
+                    {
+                        return Some(p);
+                    }
+                    self.world
+                        .entities
+                        .get(&id)
+                        .filter(|e| e.parent.is_none())
+                        .map(|e| e.local.w_axis.truncate())
+                })
                 .filter(|pos| pos.distance_squared(camera_anchor) <= (threshold * 0.75).powi(2))
                 .unwrap_or(camera_anchor);
             if anchor.x.abs() >= threshold || anchor.z.abs() >= threshold {

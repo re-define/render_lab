@@ -364,7 +364,20 @@ impl Studio {
             {
                 let pm = self.engine.physics_metrics();
                 let um = self.engine.uaf_metrics();
-                let phys_tag = if pm.async_mode { "Async" } else { "Lock" };
+                let st = pm.streaming;
+                let phys_tag = if pm.async_mode {
+                    if st.native_solver { "Chaos" } else { "Async" }
+                } else {
+                    "Lock"
+                };
+                let stream_str = if st.native_solver {
+                    format!(
+                        " · {}c {}d({}z)",
+                        st.resident_cells, st.dynamic_bodies, st.sleeping_bodies
+                    )
+                } else {
+                    String::new()
+                };
                 let g_str = self
                     .engine
                     .movement
@@ -374,7 +387,7 @@ impl Studio {
                     .unwrap_or_default();
                 metrics.sim_summary = if um.actors_evaluated > 0 {
                     format!(
-                        "Phys {phys_tag} {:.0}Hz {:.2}ms · UAF {:.2}/{:.2}ms ({}){g_str}",
+                        "Phys {phys_tag} {:.0}Hz {:.2}ms{stream_str} · UAF {:.2}/{:.2}ms ({}){g_str}",
                         pm.actual_hz,
                         pm.step_us as f64 / 1000.0,
                         um.main_submit_us as f64 / 1000.0,
@@ -383,7 +396,7 @@ impl Studio {
                     )
                 } else {
                     format!(
-                        "Phys {phys_tag} {:.0}Hz {:.2}ms{g_str}",
+                        "Phys {phys_tag} {:.0}Hz {:.2}ms{stream_str}{g_str}",
                         pm.actual_hz,
                         pm.step_us as f64 / 1000.0,
                     )

@@ -442,6 +442,29 @@ struct PairConstraint {
 /// Deterministic sweep-and-prune broad-phase + multi-point manifold + iterative sequential-impulse
 /// contact solver with accumulated-impulse clamping and sleep suppression.
 pub fn solve_rigid_pairs(bodies: &mut [RigidSolverBody], friction: f32, walkable_normal_y: f32) {
+    solve_rigid_pairs_inner(bodies, friction, walkable_normal_y, None, 0);
+}
+
+/// Chaos-style warm-started rigid pair solver: reuses accumulated normal/tangent impulses from
+/// [`crate::physics::solver::soa::WarmContactCache`] across fixed substeps so stacked rigid
+/// bodies converge faster and settle cleanly without micro-jitter.
+pub fn solve_rigid_pairs_warm(
+    bodies: &mut [RigidSolverBody],
+    friction: f32,
+    walkable_normal_y: f32,
+    warm_cache: &mut crate::physics::solver::soa::WarmContactCache,
+    tick: u64,
+) {
+    solve_rigid_pairs_inner(bodies, friction, walkable_normal_y, Some(warm_cache), tick);
+}
+
+fn solve_rigid_pairs_inner(
+    bodies: &mut [RigidSolverBody],
+    friction: f32,
+    walkable_normal_y: f32,
+    warm_cache: Option<&mut crate::physics::solver::soa::WarmContactCache>,
+    tick: u64,
+) {
     if bodies.len() < 2 {
         return;
     }
@@ -466,12 +489,39 @@ pub fn solve_rigid_pairs(bodies: &mut [RigidSolverBody], friction: f32, walkable
                 continue;
             }
             if let Some(manifold) = contact_manifold(a.shape, b.shape) {
+                let mut accumulated_jn = [0.0f32; 4];
+                let mut accumulated_jt = [Vec3::ZERO; 4];
+                if let Some(cache) = warm_cache.as_deref() {
+                    let key = crate::physics::solver::soa::WarmContactCache::key(a.id, b.id);
+                    if let Some(entry) = cache.pairs.get(&key) {
+                        let sign = if a.id < b.id { 1.0 } else { -1.0 };
+                        // Match all contact points symmetrically within 4 cm; only warm-start
+                        // persistent resting manifolds (not high-speed impact spikes).
+                        for idx in 0..manifold.count {
+                            let pt = manifold.points[idx].point;
+                            let n = manifold.points[idx].normal;
+                            let ra = pt - a.position;
+                            let rb = pt - b.position;
+                            let closing = (b.velocity_at(rb) - a.velocity_at(ra)).dot(n);
+                            if closing > 0.05 {
+                                continue;
+                            }
+                            for prev_idx in 0..entry.count {
+                                if entry.points[prev_idx].distance_squared(pt) <= 0.04 * 0.04 {
+                                    accumulated_jn[idx] = entry.jn[prev_idx] * 0.5;
+                                    accumulated_jt[idx] = entry.jt[prev_idx] * (0.5 * sign);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
                 constraints.push(PairConstraint {
                     a: i,
                     b: j,
                     manifold,
-                    accumulated_jn: [0.0; 4],
-                    accumulated_jt: [Vec3::ZERO; 4],
+                    accumulated_jn,
+                    accumulated_jt,
                 });
             }
         }
@@ -480,7 +530,26 @@ pub fn solve_rigid_pairs(bodies: &mut [RigidSolverBody], friction: f32, walkable
         return;
     }
 
-    // 1. Positional projection & support classification (once per pair).
+    // Identify bodies resting on static world floors (not on another dynamic body in this batch)
+    // so the Gauss-Seidel loop enforces the static ground unilateral reaction in-place.
+    let static_floor: Vec<bool> = bodies
+        .iter()
+        .map(|b| {
+            b.support
+                .is_some_and(|sid| !bodies.iter().any(|other| other.id == sid))
+        })
+        .collect();
+
+    // Sort constraints bottom-up (lowest support first) for Chaos-style shock propagation.
+    if warm_cache.is_some() {
+        constraints.sort_by(|u, v| {
+            let yu = bodies[u.a].position.y.min(bodies[u.b].position.y);
+            let yv = bodies[v.a].position.y.min(bodies[v.b].position.y);
+            yu.total_cmp(&yv)
+        });
+    }
+
+    // 1. Positional projection, support classification & warm-start impulse seeding.
     for c in &constraints {
         let (left, right) = bodies.split_at_mut(c.b);
         let a = &mut left[c.a];
@@ -492,11 +561,15 @@ pub fn solve_rigid_pairs(bodies: &mut [RigidSolverBody], friction: f32, walkable
             .iter()
             .map(|p| p.depth)
             .fold(0.0f32, f32::max);
-        let total = a.inverse_mass + b.inverse_mass;
+        let a_pinned = static_floor[c.a] && n.y >= walkable_normal_y;
+        let b_pinned = static_floor[c.b] && -n.y >= walkable_normal_y;
+        let inv_a = if a_pinned { 0.0 } else { a.inverse_mass };
+        let inv_b = if b_pinned { 0.0 } else { b.inverse_mass };
+        let total = inv_a + inv_b;
         if total > 0. {
             let depth = (max_depth - (b.correction - a.correction).dot(n)).max(0.);
-            a.correction -= n * (depth * a.inverse_mass / total);
-            b.correction += n * (depth * b.inverse_mass / total);
+            a.correction -= n * (depth * inv_a / total);
+            b.correction += n * (depth * inv_b / total);
         }
         if a.parent_rotation.mul_vec3(Vec3::Y).dot(-n) >= walkable_normal_y {
             a.support = Some(b.id);
@@ -504,22 +577,94 @@ pub fn solve_rigid_pairs(bodies: &mut [RigidSolverBody], friction: f32, walkable
         if b.parent_rotation.mul_vec3(Vec3::Y).dot(n) >= walkable_normal_y {
             b.support = Some(a.id);
         }
+        if warm_cache.is_some() {
+            for idx in 0..c.manifold.count {
+                let cp = c.manifold.points[idx];
+                let ra = cp.point - a.position;
+                let rb = cp.point - b.position;
+                let jn = c.accumulated_jn[idx];
+                if jn > 0.0 {
+                    if !a_pinned {
+                        a.apply_impulse(ra, -cp.normal * jn);
+                    }
+                    if !b_pinned {
+                        b.apply_impulse(rb, cp.normal * jn);
+                    }
+                }
+                let jt = c.accumulated_jt[idx];
+                if jt.length_squared() > 0.0 {
+                    if !a_pinned {
+                        a.apply_impulse(ra, jt);
+                    }
+                    if !b_pinned {
+                        b.apply_impulse(rb, -jt);
+                    }
+                }
+            }
+        }
     }
 
     // 2. Iterative sequential impulse velocity solver across all contact points.
-    for iter in 0..SOLVER_ITERATIONS {
-        for c in &mut constraints {
+    // Chaos warm-started mode runs 8 Symmetric Gauss-Seidel passes with bottom-up Shock
+    // Propagation on the final 2 passes so multi-story resting stacks converge cleanly to sleep
+    // without sacrificing dynamic momentum transfer during impacts.
+    let is_warm = warm_cache.is_some();
+    let iterations = if is_warm { 8 } else { SOLVER_ITERATIONS };
+    let num_constraints = constraints.len();
+    let mut shock_grounded = static_floor.clone();
+    for iter in 0..iterations {
+        let shock_pass = is_warm && iter >= 6;
+        if shock_pass && iter == 6 {
+            for c in &constraints {
+                if c.manifold.normal.y >= walkable_normal_y && shock_grounded[c.a] {
+                    shock_grounded[c.b] = true;
+                } else if -c.manifold.normal.y >= walkable_normal_y && shock_grounded[c.b] {
+                    shock_grounded[c.a] = true;
+                }
+            }
+        }
+        let rev_constraints = is_warm && !shock_pass && (iter & 1) == 1;
+        for step in 0..num_constraints {
+            let c_idx = if rev_constraints {
+                num_constraints - 1 - step
+            } else {
+                step
+            };
+            let c = &mut constraints[c_idx];
             let (left, right) = bodies.split_at_mut(c.b);
             let a = &mut left[c.a];
             let b = &mut right[0];
+            let a_pinned = is_warm
+                && c.manifold.normal.y >= walkable_normal_y
+                && if shock_pass {
+                    shock_grounded[c.a]
+                } else {
+                    static_floor[c.a]
+                };
+            let b_pinned = is_warm
+                && -c.manifold.normal.y >= walkable_normal_y
+                && if shock_pass {
+                    shock_grounded[c.b]
+                } else {
+                    static_floor[c.b]
+                };
             let e = if iter == 0 {
                 a.restitution.min(b.restitution)
             } else {
                 0.0
             };
             let count = c.manifold.count;
-            let weight = 1.0 / (count as f32);
-            for idx in 0..count {
+            let weight = if is_warm {
+                (2.0 / (count as f32)).min(1.0)
+            } else {
+                1.0 / (count as f32)
+            };
+            for pt_step in 0..count {
+                let idx = if rev_constraints {
+                    count - 1 - pt_step
+                } else {
+                    pt_step
+                };
                 let cp = c.manifold.points[idx];
                 let n = cp.normal;
                 let ra = cp.point - a.position;
@@ -527,7 +672,17 @@ pub fn solve_rigid_pairs(bodies: &mut [RigidSolverBody], friction: f32, walkable
                 let relative = b.velocity_at(rb) - a.velocity_at(ra);
                 let closing = relative.dot(n);
                 let bounce = if -closing > 0.35 { e } else { 0.0 };
-                let denom = a.effective_mass(ra, n) + b.effective_mass(rb, n);
+                let eff_a = if a_pinned {
+                    0.0
+                } else {
+                    a.effective_mass(ra, n)
+                };
+                let eff_b = if b_pinned {
+                    0.0
+                } else {
+                    b.effective_mass(rb, n)
+                };
+                let denom = eff_a + eff_b;
                 if denom <= 1e-10 {
                     continue;
                 }
@@ -537,14 +692,28 @@ pub fn solve_rigid_pairs(bodies: &mut [RigidSolverBody], friction: f32, walkable
                 let jn = next - prev;
                 c.accumulated_jn[idx] = next;
                 if jn.abs() > 0.0 {
-                    a.apply_impulse(ra, -n * jn);
-                    b.apply_impulse(rb, n * jn);
+                    if !a_pinned {
+                        a.apply_impulse(ra, -n * jn);
+                    }
+                    if !b_pinned {
+                        b.apply_impulse(rb, n * jn);
+                    }
                 }
                 if next > 0.0 {
                     let relative = b.velocity_at(rb) - a.velocity_at(ra);
                     let tangent_vel = relative - n * relative.dot(n);
                     if let Some(t) = tangent_vel.try_normalize() {
-                        let t_denom = a.effective_mass(ra, t) + b.effective_mass(rb, t);
+                        let t_a = if a_pinned {
+                            0.0
+                        } else {
+                            a.effective_mass(ra, t)
+                        };
+                        let t_b = if b_pinned {
+                            0.0
+                        } else {
+                            b.effective_mass(rb, t)
+                        };
+                        let t_denom = t_a + t_b;
                         if t_denom > 1e-10 {
                             let delta_jt = t * (tangent_vel.dot(t) * weight / t_denom);
                             let prev_jt = c.accumulated_jt[idx];
@@ -555,13 +724,43 @@ pub fn solve_rigid_pairs(bodies: &mut [RigidSolverBody], friction: f32, walkable
                             let applied_jt = next_jt - prev_jt;
                             c.accumulated_jt[idx] = next_jt;
                             if applied_jt.length_squared() > 0.0 {
-                                a.apply_impulse(ra, applied_jt);
-                                b.apply_impulse(rb, -applied_jt);
+                                if !a_pinned {
+                                    a.apply_impulse(ra, applied_jt);
+                                }
+                                if !b_pinned {
+                                    b.apply_impulse(rb, -applied_jt);
+                                }
                             }
                         }
                     }
                 }
             }
+        }
+    }
+
+    // 3. Persist accumulated impulses into the warm-start cache for next tick.
+    if let Some(cache) = warm_cache {
+        for c in &constraints {
+            let a = &bodies[c.a];
+            let b = &bodies[c.b];
+            let key = crate::physics::solver::soa::WarmContactCache::key(a.id, b.id);
+            let sign = if a.id < b.id { 1.0 } else { -1.0 };
+            let mut points = [Vec3::ZERO; 4];
+            let mut jt = [Vec3::ZERO; 4];
+            for idx in 0..c.manifold.count {
+                points[idx] = c.manifold.points[idx].point;
+                jt[idx] = c.accumulated_jt[idx] * sign;
+            }
+            cache.pairs.insert(
+                key,
+                crate::physics::solver::soa::WarmContactEntry {
+                    points,
+                    jn: c.accumulated_jn,
+                    jt,
+                    count: c.manifold.count,
+                    last_tick: tick,
+                },
+            );
         }
     }
 }

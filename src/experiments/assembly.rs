@@ -18,6 +18,8 @@ pub(super) struct Assembly {
     pub camera_route: Option<crate::render::CameraRoute>,
     pub visibility: composition::GeometryModules,
     pub uaf_evaluators: Vec<Box<dyn crate::animation::UafActorEvaluator>>,
+    pub physics_callbacks: Vec<crate::engine::transition::PhysicsCallbackFactory>,
+    pub native_replaced_fixed_keys: Vec<&'static str>,
 }
 
 use crate::render::lighting::LightingInstallOptions;
@@ -111,6 +113,8 @@ impl SceneConfiguration {
             camera_route: None,
             visibility: composition::GeometryModules::with_pager(pager),
             uaf_evaluators: Vec::new(),
+            physics_callbacks: Vec::new(),
+            native_replaced_fixed_keys: Vec::new(),
         };
         crate::engine::assembly::install_simulation(
             world,
@@ -151,6 +155,8 @@ impl SceneConfiguration {
             technique,
             post_mode,
             uaf_evaluators: a.uaf_evaluators,
+            physics_callbacks: a.physics_callbacks,
+            native_replaced_fixed_keys: a.native_replaced_fixed_keys,
         })
     }
 }

@@ -83,6 +83,16 @@ pub(in crate::experiments) const MODULE: SceneModule = SceneModule {
             &mut a.schedule,
             CharacterPhysics::new(domain, &[GYM_ACTOR]).with_actor_component(GYM_ACTOR),
         )?;
+        // Register native Chaos PhysicsSimCallback so `motion-gym` runs 100% on dedicated
+        // PhysicsScene SoA + Cell-Partitioned BVH (ZERO `World` on `lab-physics` in Async mode!).
+        let shared_cb = shared.clone();
+        a.physics_callbacks.push(Arc::new(move |w| {
+            Ok(Box::new(controller::GymPhysicsCallback::from_world(
+                w,
+                shared_cb.clone(),
+            )?))
+        }));
+        a.native_replaced_fixed_keys.push(GYM_ACTOR);
 
         // Bind off-main-thread UAF worker evaluators for every GymActor in the world!
         let mut evaluators: Vec<Box<dyn crate::animation::UafActorEvaluator>> = Vec::new();
@@ -1426,10 +1436,31 @@ mod tests {
             let p50_ext = extract_samples[extract_samples.len() / 2];
             let pm = e.physics_metrics();
             let um = e.uaf_metrics();
+            let st = pm.streaming;
+            if mode == SimulationThreadingMode::Async {
+                assert!(
+                    e.is_native_physics_running(),
+                    "motion-gym Async mode must run on dedicated Chaos Native PhysicsScene (zero World)"
+                );
+                assert!(
+                    st.native_solver,
+                    "PhysicsSnapshot telemetry must report native_solver=true"
+                );
+                assert!(
+                    e.physics_snapshot().spatial.is_some(),
+                    "Native PhysicsScene must publish PartitionedSpatialSnapshot"
+                );
+            }
             eprintln!(
-                "MOTION_GYM_65_ACTORS mode={mode:?} main_p50={p50_main:.3}ms extract_p50={p50_ext:.3}ms phys_step={:.3}ms phys_hz={:.1} uaf_main_submit={:.3}ms uaf_worker={:.3}ms actors={}",
+                "MOTION_GYM_65_ACTORS mode={mode:?} native={} main_p50={p50_main:.3}ms extract_p50={p50_ext:.3}ms phys_step={:.3}ms phys_hz={:.1} cells={} static={}(over {}) dyn={}(sleep {}) uaf_main_submit={:.3}ms uaf_worker={:.3}ms actors={}",
+                st.native_solver,
                 pm.step_us as f64 / 1000.0,
                 pm.actual_hz,
+                st.resident_cells,
+                st.static_boxes,
+                st.oversized_boxes,
+                st.dynamic_bodies,
+                st.sleeping_bodies,
                 um.main_submit_us as f64 / 1000.0,
                 um.worker_eval_us as f64 / 1000.0,
                 um.actors_evaluated,

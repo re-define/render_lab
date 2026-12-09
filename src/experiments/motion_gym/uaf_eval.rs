@@ -453,7 +453,7 @@ impl UafActorEvaluator for GymUafEvaluator {
                 hand_reach: &mut self.hand_reach,
                 hand_active: hand_window && hand_target.is_some(),
                 limbs: (sim_lod == SimLod::Full).then_some(&mut self.limbs),
-                collision: ctx.collision(),
+                collision: ctx.backend(),
             };
             if sim_lod == SimLod::Full {
                 let _ = hooks.run_physical_limbs(&mut pose, dt);

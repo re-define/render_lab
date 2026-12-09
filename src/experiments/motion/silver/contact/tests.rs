@@ -43,6 +43,8 @@ fn plain_and_contact_characters_follow_their_own_clocks_after_membership_changes
         custom_camera: false,
         visibility: Default::default(),
         uaf_evaluators: Vec::new(),
+        physics_callbacks: Vec::new(),
+        native_replaced_fixed_keys: Vec::new(),
     };
     // Install through the module registry with no initial contact actors, then attach the first one live.
     (super::super::MODULE.install)(&world, &mut assembly)?;

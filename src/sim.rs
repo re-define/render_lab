@@ -796,6 +796,143 @@ impl Schedule {
     pub fn system_profile(&self) -> Option<&SystemProfile> {
         self.profiling.then_some(&self.system_profile)
     }
+    /// True when this schedule contains at least one variable-rate frame phase
+    /// (e.g., `WindSystem`, `DayNightSystem`, `SurfaceEffects`, `Players`, `Morphs`).
+    pub fn has_frame_systems(&self) -> bool {
+        self.phases
+            .iter()
+            .any(|p| p.fixed.is_none() && !p.entries.is_empty())
+    }
+
+    /// True when every fixed-step system registered in this schedule is natively handled by
+    /// `PhysicsScene` (or explicitly replaced by a registered `PhysicsSimCallback` key).
+    pub fn can_run_native_physics(&self, replaced_fixed_keys: &[&str]) -> bool {
+        const BUILTIN_NATIVE_KEYS: &[&str] = &[
+            "engine.physics.character_query",
+            "engine.physics.linear_query",
+            "engine.physics.world_query",
+            "engine.character.body",
+            "engine.character.proposed_motion",
+            "engine.character.planar_control",
+            "engine.motion.linear_body",
+            "lab.physics.turntable",
+        ];
+        const BUILTIN_NATIVE_NAMES: &[&str] = &[
+            "Rotating support drives",
+            "Shared character collision BVH",
+            "Linear body collision BVH",
+            "Character mover",
+            "Planar character input",
+            "Linear motion",
+        ];
+        for phase in &self.phases {
+            if phase.fixed.is_none() {
+                continue;
+            }
+            for entry in &phase.entries {
+                if let Some(key) = entry.order.key
+                    && (BUILTIN_NATIVE_KEYS.contains(&key) || replaced_fixed_keys.contains(&key))
+                {
+                    continue;
+                }
+                let short = entry
+                    .access
+                    .name
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or(entry.access.name);
+                if BUILTIN_NATIVE_NAMES.contains(&short) {
+                    continue;
+                }
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Split out all fixed-step phases into a dedicated child [`Schedule`] (sharing services),
+    /// keeping variable-rate frame/render phases on the Main Thread (`self`).
+    pub fn extract_fixed_schedule(&mut self) -> Schedule {
+        self.compiled.take();
+        let mut frame_phases = Vec::new();
+        let mut fixed_phases = Vec::new();
+        for phase in std::mem::take(&mut self.phases) {
+            if phase.fixed.is_some() {
+                fixed_phases.push(phase);
+            } else {
+                frame_phases.push(phase);
+            }
+        }
+        self.phases = frame_phases;
+        Schedule {
+            services: self.services.clone(),
+            interrupted: false,
+            profiling: self.profiling,
+            profile: TickProfile::default(),
+            system_profile: SystemProfile::new(),
+            undo: undo::UndoArena::default(),
+            phases: fixed_phases,
+            fixed_owners: self.fixed_owners.clone(),
+            compiled: OnceLock::new(),
+        }
+    }
+
+    /// Re-merge previously extracted fixed-step phases back into `self` (on Lockstep switch).
+    pub fn restore_fixed_schedule(&mut self, mut fixed: Schedule) {
+        self.compiled.take();
+        self.phases.append(&mut fixed.phases);
+    }
+
+    /// Advance ONLY variable-rate frame phases (`WindSystem`, `DayNightSystem`, `Effects`,
+    /// `Players`, `Morphs`) on the Main Thread while `lab-physics` owns fixed-step physics.
+    pub fn tick_frame_only(
+        &mut self,
+        world: &mut Arc<World>,
+        dt: f32,
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        if !self.has_frame_systems() {
+            return Ok(());
+        }
+        anyhow::ensure!(dt.is_finite() && dt >= 0., "invalid simulation time");
+        self.validate()?;
+        let end = world.time_seconds() + f64::from(dt);
+        for phase in &mut self.phases {
+            if phase.fixed.is_some() {
+                continue;
+            }
+            if phase.clock.is_some_and(|c| world.is_clock_paused(c.name)) {
+                continue;
+            }
+            phase.frame_due = Some(dt);
+        }
+        self.finish_tick(world, end, pool)
+    }
+
+    /// Advance ONLY fixed-step phases (used by `LegacyBridge` on `lab-physics`).
+    pub fn tick_fixed_only(
+        &mut self,
+        world: &mut Arc<World>,
+        dt: f32,
+        pool: &ThreadPool,
+    ) -> Result<()> {
+        anyhow::ensure!(dt.is_finite() && dt >= 0., "invalid simulation time");
+        self.validate()?;
+        let end = world.time_seconds() + f64::from(dt);
+        for phase in &mut self.phases {
+            if phase.clock.is_some_and(|c| world.is_clock_paused(c.name)) {
+                continue;
+            }
+            if let Some(f) = &mut phase.fixed {
+                let elapsed = f.remainder + f64::from(dt);
+                let (retained, dropped) = clocks::bounded_debt(elapsed, f.seconds, f.max_steps);
+                f.remainder = retained;
+                phase.dropped_seconds += dropped;
+            }
+        }
+        self.finish_tick(world, end, pool)
+    }
+
     pub fn tick(&mut self, world: &mut Arc<World>, dt: f32, pool: &ThreadPool) -> Result<()> {
         anyhow::ensure!(dt.is_finite() && dt >= 0., "invalid simulation time");
         self.validate()?;

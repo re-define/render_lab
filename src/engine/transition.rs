@@ -32,6 +32,11 @@ fn default_preserve_motion() -> bool {
     true
 }
 
+/// Factory constructing a fresh [`crate::movement::PhysicsSimCallback`] from an authoritative
+/// [`World`] whenever the dedicated `lab-physics` thread starts or restarts.
+pub type PhysicsCallbackFactory =
+    Arc<dyn Fn(&World) -> Result<Box<dyn crate::movement::PhysicsSimCallback>> + Send + Sync>;
+
 /// Assembled runtime state prepared for a `World` before atomic publication into [`Engine`].
 pub struct ConfiguredWorld {
     pub snapshot_registry: crate::render::SnapshotRegistry,
@@ -43,6 +48,8 @@ pub struct ConfiguredWorld {
     pub technique: Arc<dyn Technique>,
     pub post_mode: Option<post::Mode>,
     pub uaf_evaluators: Vec<Box<dyn crate::animation::UafActorEvaluator>>,
+    pub physics_callbacks: Vec<PhysicsCallbackFactory>,
+    pub native_replaced_fixed_keys: Vec<&'static str>,
 }
 
 impl ConfiguredWorld {
@@ -63,6 +70,7 @@ impl ConfiguredWorld {
         e.schedule = self.schedule;
         e.technique = self.technique;
         e.set_uaf_evaluators(self.uaf_evaluators);
+        e.set_physics_callbacks(self.physics_callbacks, self.native_replaced_fixed_keys);
         if let Some(mode) = self.post_mode {
             let effective = if mode.uses_ngx() && e.dlss_unavailable().is_some() {
                 post::Mode::Taa
@@ -172,6 +180,8 @@ impl WorldLoader for DefaultWorldLoader {
             technique,
             post_mode: post::configured_mode(world)?,
             uaf_evaluators: Vec::new(),
+            physics_callbacks: Vec::new(),
+            native_replaced_fixed_keys: Vec::new(),
         })
     }
 }
@@ -758,6 +768,9 @@ pub(crate) fn commit_prepared(engine: &mut Engine, prepared: PreparedScene) -> R
     enable_character_sensors_if_portals(&mut world)?;
     let loader = engine.effective_world_loader();
     loader.on_unload(engine);
+    // Stop and discard the previous world's physics thread BEFORE installing the new world
+    // so an active lab-physics shutdown can never overwrite `engine.world`.
+    engine.discard_physics_thread();
     if let Some(pager) = prepared.pager {
         engine.cluster_pager = pager;
     } else {
@@ -801,9 +814,19 @@ pub(crate) fn step_portals(engine: &mut Engine) -> Result<bool> {
         enable_character_sensors(Arc::make_mut(&mut engine.world))?;
     }
     let traveler_pos = actor
-        .map(|id| engine.world.world_transform(id))
+        .map(|id| {
+            if engine.is_async_physics_running()
+                && let Some(pos) = engine.physics_snapshot().world_position(id)
+            {
+                return Ok(pos);
+            }
+            engine
+                .world
+                .world_transform(id)
+                .map(|m| m.w_axis.truncate())
+        })
         .transpose()?
-        .map_or_else(|| engine.camera.eye(), |m| m.w_axis.truncate());
+        .unwrap_or_else(|| engine.camera.eye());
     let mut transforms = std::collections::BTreeMap::new();
     for &id in &portal_ids {
         transforms.insert(id, engine.world.world_transform(id)?);
@@ -848,12 +871,24 @@ pub(crate) fn step_portals(engine: &mut Engine) -> Result<bool> {
     }
 
     let mut entered_portal: Option<(Id, MapPortal)> = None;
-    if let Some(id) = actor
+    let sensor_events = if engine.is_async_physics_running() {
+        actor.and_then(|id| {
+            engine
+                .physics_snapshot()
+                .actor(id)
+                .map(|a| a.sensor_events.clone())
+        })
+    } else if let Some(id) = actor
         && let Some(body) = engine.world.character_body(id)?
         && let Some(sensors) = &body.sensors
     {
+        Some(sensors.events.clone())
+    } else {
+        None
+    };
+    if let Some(events) = sensor_events {
         let mut currently_inside = BTreeSet::new();
-        for event in &sensors.events {
+        for event in &events {
             if event.phase == SensorPhase::Exit || !transforms.contains_key(&event.sensor) {
                 continue;
             }

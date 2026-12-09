@@ -360,3 +360,20 @@ cargo run --release --locked --example windward_pacing -- --present --mistwood -
 - **RTX 5070 实测验证**：
   - **65 角色（1 Hero + 64 蒙皮 NPC，1280×720）主线程开销对比**：`Lockstep` 模式下 `main_p50 = 0.751 ms`（`phys_step = 0.601 ms`、`uaf_main_submit = 0.131 ms`、`extract_p50 = 0.729 ms`）；切换至 **`Async`** 模式后 `main_p50` 降至 **`0.009 ms`（-98.8%，83× 降幅）**、`uaf_main_submit = 0.004 ms`、`extract_p50 = 0.666 ms`（`lab-physics` 独立线程 `0.675 ms`，UAF 并行工作线程 `0.107 ms`）；
   - 全量验证通过：`cargo fmt`、`clippy -D warnings`、全量 CPU 单元测试与集成测试、RTX 5070 GPU 回归（`render_pipeline` 11/11、`solstice` 2/2、`render::denoise` 3/3、`motion-gym` 3 机位视觉与 65 角色实测）、18/18 顶层模块 0 环路、0 `allow(dead_code)`、184 `.slang` / 179 SPIR-V / 0 孤立着色器、0 损坏 Markdown 链接。
+
+### 2026-12-09 · 类虚幻 Chaos 专用物理数据结构（SoA + 32 m 分区流式加速）与零 `World` 独立物理线程重构
+
+参照 Unreal Engine 5 Chaos Physics（`FPBDRigidsSolver` / `TPBDRigidParticles` SoA / `ISpatialAccelerationCollection` 分区加速 / `FChaosMarshallingManager` / `ISimCallbackObject`）与 World Partition 架构，彻底解耦 `lab-physics` 线程与 ECS `World`：
+
+- **专用物理 SoA 存储与两级流式空间加速（[soa.rs](../../src/physics/solver/soa.rs) · [spatial.rs](../../src/physics/solver/spatial.rs) · [streaming.rs](../../src/physics/solver/streaming.rs) · [rigid.rs](../../src/physics/rigid.rs)）**：
+  - 按粒子类型拆分为连续 Structure-of-Arrays（`StaticBoxSoA`、`TerrainTileSoA`、`GravityVolumeSoA`、`TurntableSoA`、`SpringSoA`、`DynamicRigidSoA`），全部支持 `O(1)` 交换删除（swap-remove）、持久化接触流形热启动缓存（`WarmContactCache`）、8 步对称 Gauss-Seidel + 自底向上 Shock Propagation 堆叠求解与刚体休眠/唤醒；
+  - 构建两级空间加速结构 `PartitionedSpatialSnapshot`（实现 `PhysicsBackend`）：一级静态层按 32 m World Partition 单元（`[i64; 2]`）切分为不可变 `Arc<StaticCellBucket>` 并在 `oversized_bucket`（`FChaosLargeObjects`）隔离跨格大平面，流式增删单格仅重算该脏格局部 BVH（`O(k log k)`）并通过 `Arc` 零拷贝结构共享其余常驻格；二级动态层 `DynamicSpatialBucket` 仅覆盖动态刚体、转盘、弹簧板与角色胶囊体，每步微秒级刷新且永不触碰静态格。
+- **专用物理求解世界 `PhysicsScene` 与 `PhysicsSimCallback`（[physics_scene.rs](../../src/movement/physics_scene.rs) · [controller.rs](../../src/experiments/motion_gym/controller.rs)）**：
+  - `PhysicsScene` 仅持有物理 SoA（`PhysicsStorage` + `CharacterSoA`）、分区加速结构与 `ISimCallbackObject` 等价的 `PhysicsSimCallback` 钩子，彻底剥离网格/材质/纹理/光照/渲染组件；
+  - `motion-gym` 迁移至 `GymPhysicsCallback`，在异步模式下 100% 运行于原生零 `World` `PhysicsScene`，通过通用 `PhysicsBackend` 接口直接驱动障碍物翻越扫描（[traversal.rs](../../src/movement/traversal.rs)）与 UAF 异步工作池 IK（[async_eval.rs](../../src/animation/runtime/async_eval.rs)）。
+- **World Partition 异步流式桥接、帧系统主线程分离与零重启原点重基（[regions.rs](../../src/scene/regions.rs) · [lifecycle.rs](../../src/scene/regions/lifecycle.rs) · [actors.rs](../../src/scene/regions/actors.rs) · [physics_thread.rs](../../src/engine/physics_thread.rs) · [engine.rs](../../src/engine.rs) · [transition.rs](../../src/engine/transition.rs) · [sim.rs](../../src/sim.rs)）**：
+  - `World.partition` 增设 `RegionStreamDelta`（`Activated`/`Hibernated`/`Destroyed`）与 `GRAVITY_VOLUME` 绑定追踪；`Residency::advance_drivers_with_positions` 读取 `PhysicsSnapshot` 实时角色位置，将新流式单元（含静盒、高度场、`0.25g` 低重力区与动态刚体）异步编组为 `PhysicsSceneDelta` 推入 `lab-physics`；
+  - `Schedule` 拆分帧级渲染系统（`tick_frame_only`：`DayNightSystem`、`WindSystem`、`SurfaceEffects`、`Players`、`Morphs` 始终留在主线程运行）与固定步物理阶段；原生模式下的 `rebase_regions` 改为向 `lab-physics` 派发原地 `RebaseOrigin`（零 OS 线程停启重建），`save_scene` 支持无停机权威同步写出，并彻底修复异步模式下 `commit_prepared` 切图覆写与 `step_portals` 读取陈旧传感器事件的缺陷；控制台新增 `physics gravity <scale>` 与完整 Chaos 流式指标输出。
+- **RTX 5070 与全量验证（[chaos_physics_streaming.rs](../../tests/chaos_physics_streaming.rs)）**：
+  - **65 角色 `motion-gym`（1 Hero + 64 蒙皮 NPC，`1280×720` Release，RTX 5070）**：`Async (Native Chaos SoA, 0 World)` `phys_step` 由旧版克隆 `World` 的 **`0.675 ms` 降至 `0.264 ms`（-60.9% / 2.56× 提速）**（且比同机 `Lockstep` `0.465 ms` 快 43%），主线程 `main_p50` 维持 **`0.011 ms`**（对比 `Lockstep` `0.674 ms` 降 **-98.4%**），`uaf_main_submit = 0.000 ms`，`cells = 4`、`static = 26`、`dyn = 7 (sleep 4)`；
+  - 端到端集成测试 `chaos_physics_streaming`（3/3：4 格 RLRP v3 真实归档 + 流式 `0.25g` 低重力区 + 零重启重基 + 无停机存档 + 主线程帧系统 + 切图防覆写）、RTX 5070 传送门与 3 机位目检、全量 CPU 测试、Clippy `-D warnings` 与 18 生产模块 0 环路审计全部通过。

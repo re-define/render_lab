@@ -1,10 +1,14 @@
 //! Per-entity control input, reference-frame projection, and the handoff from proposed to resolved root motion.
 pub mod character;
 pub mod linear;
+pub mod physics_scene;
 pub mod traversal;
 use crate::scene::{Id, Mobility, MotionPolicy, PhysicsParticipation, World};
 use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Quat, Vec2, Vec3};
+pub use physics_scene::{
+    CharacterSoA, CharacterSpawnDesc, PhysicsScene, PhysicsSceneDelta, PhysicsSimCallback,
+};
 
 /// Remap local prefab entity IDs stored inside movement components on placement activation.
 pub(crate) fn remap_prefab_references(

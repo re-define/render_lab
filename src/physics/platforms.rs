@@ -31,7 +31,7 @@ fn default_max_travel() -> f32 {
 }
 
 /// Vertical spring-damper support plate with per-plate SI mass, stiffness, damping, and travel limits.
-#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Spring {
     pub rest_y: f32,
     pub velocity: f32,

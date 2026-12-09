@@ -2,7 +2,7 @@
 //! against any static or moving collider in `CollisionWorld`, with zero hardcoded scene coordinates.
 
 use crate::{
-    physics::{Capsule, CollisionWorld, QueryFilter},
+    physics::{Capsule, PhysicsBackend, QueryFilter},
     scene::Id,
 };
 use glam::{Quat, Vec3};
@@ -77,9 +77,10 @@ pub struct TraversalPlan {
 }
 
 /// Scan forward from `origin` (character sole in world space) along `forward` to classify
-/// a valid Vault or Mantle trajectory against `CollisionWorld`.
+/// a valid Vault or Mantle trajectory against any [`PhysicsBackend`] (either the dedicated
+/// cell-partitioned spatial acceleration or legacy `CollisionWorld`).
 pub fn scan_obstacle(
-    query: &CollisionWorld,
+    query: &(impl PhysicsBackend + ?Sized),
     actor: Id,
     capsule: Capsule,
     origin: Vec3,

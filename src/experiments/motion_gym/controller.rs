@@ -9,14 +9,15 @@
 use crate::{
     animation::{MotionWarpSolver, MotionWarpState, WarpMode, WarpTarget, WarpWindow},
     movement::{
-        FacingMode, MoveContext, MovementDriver, MovementInput, RootMotionRequest,
+        FacingMode, InputSpace, MoveContext, MovementDriver, MovementInput, PhysicsScene,
+        PhysicsSimCallback, RootMotionRequest,
         character::{
             CHARACTER_BODY, CharacterBody, Launch, PROPOSED, ProposedMotion, RESOLVED,
             ResolvedMotion, modes,
         },
         traversal::{ProbeRay, TraversalKind, TraversalProbeConfig, scan_obstacle},
     },
-    physics::{CHARACTER_COLLISION, CollisionWorld},
+    physics::{CHARACTER_COLLISION, CollisionWorld, PartitionedSpatialSnapshot, PhysicsBackend},
     scene::{Id, World},
     sim::{
         FixedDomain,
@@ -295,321 +296,19 @@ impl SimulationSystem for GymController {
             let resolved = cx.component::<ResolvedMotion>(id, RESOLVED)?;
             let current_local = cx.local(id)?.unwrap_or(Mat4::IDENTITY);
             let current_pos = current_local.w_axis.truncate();
-            let grounded = resolved
-                .as_ref()
-                .map_or(body.support.is_some(), |r| r.support.is_some());
-            let cur_vel = resolved
-                .as_ref()
-                .map_or(body.particle.velocity(), |r| r.velocity);
-            let grav_scale = resolved.as_ref().map_or(1.0, |r| {
-                (r.gravity.length() / body.gravity.max(1e-4)).clamp(0.0, 5.0)
-            });
-
             if actor.role == GymRole::Player {
                 focus_player = Some(id);
             }
-            actor.cooldown = (actor.cooldown - dt).max(0.0);
-
-            // Generate autonomous showcase behavior for demo NPCs.
-            drive_demo_role(&mut actor, current_pos, grounded, dt);
-
-            let mut probe_rays = Vec::new();
-            let mut active_warp_name = None;
-
-            // Update active Motion Warping Vault / Mantle trajectory if currently traversing.
-            let mut proposal = if matches!(actor.action, GymAction::Vaulting | GymAction::Mantling)
-            {
-                let prev_a = actor.action_progress;
-                let dur = actor.action_duration.max(0.35);
-                let next_a = (prev_a + dt / dur).min(1.0);
-                actor.action_progress = next_a;
-
-                let authored = |a: f32| -> (Vec3, Quat) {
-                    match actor.action {
-                        GymAction::Vaulting => {
-                            let z = 1.8 * a;
-                            let y = 0.85 * (std::f32::consts::PI * a).sin();
-                            (Vec3::new(0.0, y, z), Quat::IDENTITY)
-                        }
-                        _ => {
-                            let z = 0.75 * a;
-                            let y = 1.4 * a;
-                            (Vec3::new(0.0, y, z), Quat::IDENTITY)
-                        }
-                    }
-                };
-                let cur_rot = Quat::from_rotation_y(actor.facing_yaw);
-                let step = MotionWarpSolver::step(
-                    &mut actor.warp,
-                    current_pos,
-                    cur_rot,
-                    actor.action_clip_start_rot,
-                    prev_a,
-                    next_a,
-                    dt,
-                    authored,
-                    |_| None,
-                );
-                let (_, ry, _) = step.root_rotation.to_euler(glam::EulerRot::YXZ);
-                actor.yaw_rate = wrap_angle(ry - actor.facing_yaw) / dt;
-                actor.facing_yaw = ry;
-                active_warp_name = step.active_target.clone();
-
-                let target_root = Mat4::from_rotation_translation(
-                    Quat::from_rotation_y(actor.facing_yaw),
-                    step.root_position,
-                );
-                let mut prop = ProposedMotion::next(
-                    resolved.as_deref(),
-                    RootMotionRequest::new(target_root)?,
-                    None,
-                    None,
-                )?;
-                prop.mode_velocity = step.root_velocity;
-                if next_a >= 1.0 - 1e-4 {
-                    prop.mode_change = Some(modes::ModeChange::Release);
-                    actor.action = GymAction::Locomotion;
-                    actor.action_progress = 0.0;
-                    actor.cooldown = 0.25;
-                    actor.warp.clear();
-                }
-                actor.jump_queued = false;
-                actor.vault_queued = false;
-                prop
-            } else {
-                // Normal Locomotion / Airborne: check if Vault/Mantle should trigger!
-                let fwd = Vec3::new(actor.facing_yaw.sin(), 0.0, actor.facing_yaw.cos());
-                let try_vault = actor.cooldown <= 0.0
-                    && (actor.vault_queued
-                        || (actor.jump_queued && actor.input_world_xz.length_squared() > 0.15));
-
-                let mut started_traversal = None;
-                if try_vault {
-                    let probe_dir = if actor.input_world_xz.length_squared() > 0.04 {
-                        Vec3::new(actor.input_world_xz.x, 0.0, actor.input_world_xz.y).normalize()
-                    } else {
-                        fwd
-                    };
-                    if let Some(plan) = scan_obstacle(
-                        query,
-                        id,
-                        body.capsule,
-                        current_pos,
-                        probe_dir,
-                        TraversalProbeConfig::default(),
-                    ) {
-                        probe_rays = plan.probe_rays.clone();
-                        started_traversal = Some(plan);
-                    }
-                } else if actor.role == GymRole::Player {
-                    // Always run a lightweight preview probe for the Player so 3D debug gizmos
-                    // show valid vault/mantle targets before pressing Space/F!
-                    if let Some(plan) = scan_obstacle(
-                        query,
-                        id,
-                        body.capsule,
-                        current_pos,
-                        fwd,
-                        TraversalProbeConfig::default(),
-                    ) {
-                        probe_rays = plan.probe_rays;
-                        actor.apex_target = Some(plan.apex_target);
-                        actor.land_target = Some(plan.land_target);
-                        actor.obstacle_height = plan.obstacle_height;
-                    } else {
-                        actor.apex_target = None;
-                        actor.land_target = None;
-                        actor.obstacle_height = 0.0;
-                    }
-                }
-
-                if let Some(plan) = started_traversal {
-                    // Convert `-Z` facing_rotation from scanner to Silver Wolf's `+Z` forward convention.
-                    let into =
-                        Vec3::new(-plan.wall_normal.x, 0.0, -plan.wall_normal.z).normalize_or(fwd);
-                    let target_yaw = into.x.atan2(into.z);
-                    let target_rot = Quat::from_rotation_y(target_yaw);
-
-                    actor.warp.clear();
-                    match plan.kind {
-                        TraversalKind::Vault => {
-                            actor.action = GymAction::Vaulting;
-                            actor.action_duration =
-                                (0.62 + plan.obstacle_depth * 0.28).clamp(0.64, 0.95);
-                            actor.warp.set_target(WarpTarget::world(
-                                "vault_apex",
-                                plan.apex_target,
-                                target_rot,
-                            ));
-                            actor.warp.set_target(WarpTarget::world(
-                                "vault_land",
-                                plan.land_target,
-                                target_rot,
-                            ));
-                            actor.warp.windows = vec![
-                                WarpWindow {
-                                    target_name: "vault_apex".into(),
-                                    start_alpha: 0.0,
-                                    end_alpha: 0.48,
-                                    mode: WarpMode::SkewWarp,
-                                    warp_translation: true,
-                                    warp_vertical: true,
-                                    warp_rotation: true,
-                                    arch_height_m: 0.14,
-                                },
-                                WarpWindow {
-                                    target_name: "vault_land".into(),
-                                    start_alpha: 0.48,
-                                    end_alpha: 1.0,
-                                    mode: WarpMode::SkewWarp,
-                                    warp_translation: true,
-                                    warp_vertical: true,
-                                    warp_rotation: true,
-                                    arch_height_m: 0.08,
-                                },
-                            ];
-                            active_warp_name = Some("vault_apex".into());
-                        }
-                        TraversalKind::Mantle => {
-                            actor.action = GymAction::Mantling;
-                            actor.action_duration =
-                                (0.70 + plan.obstacle_height * 0.22).clamp(0.75, 1.18);
-                            actor.warp.set_target(WarpTarget::world(
-                                "mantle_edge",
-                                plan.apex_target,
-                                target_rot,
-                            ));
-                            actor.warp.set_target(WarpTarget::world(
-                                "mantle_stand",
-                                plan.land_target,
-                                target_rot,
-                            ));
-                            actor.warp.windows = vec![
-                                WarpWindow {
-                                    target_name: "mantle_edge".into(),
-                                    start_alpha: 0.0,
-                                    end_alpha: 0.54,
-                                    mode: WarpMode::DirectBlend,
-                                    warp_translation: true,
-                                    warp_vertical: true,
-                                    warp_rotation: true,
-                                    arch_height_m: 0.06,
-                                },
-                                WarpWindow {
-                                    target_name: "mantle_stand".into(),
-                                    start_alpha: 0.54,
-                                    end_alpha: 1.0,
-                                    mode: WarpMode::DirectBlend,
-                                    warp_translation: true,
-                                    warp_vertical: true,
-                                    warp_rotation: true,
-                                    arch_height_m: 0.10,
-                                },
-                            ];
-                            active_warp_name = Some("mantle_edge".into());
-                        }
-                    }
-                    actor.action_progress = 0.0;
-                    actor.action_clip_start_rot = Quat::from_rotation_y(actor.facing_yaw);
-                    actor.apex_target = Some(plan.apex_target);
-                    actor.land_target = Some(plan.land_target);
-                    actor.obstacle_height = plan.obstacle_height;
-                    actor.jump_queued = false;
-                    actor.vault_queued = false;
-
-                    let target_root = Mat4::from_rotation_translation(
-                        Quat::from_rotation_y(actor.facing_yaw),
-                        current_pos,
-                    );
-                    let mut prop = ProposedMotion::next(
-                        resolved.as_deref(),
-                        RootMotionRequest::new(target_root)?,
-                        None,
-                        None,
-                    )?;
-                    prop.mode_change = Some(modes::ModeChange::Enter {
-                        key: modes::VAULT_MANTLE,
-                        attachment: None,
-                        axis: Vec3::Y,
-                    });
-                    prop.mode_velocity = Vec3::ZERO;
-                    prop
-                } else {
-                    // Standard planar locomotion & jumping!
-                    actor.action = if grounded {
-                        GymAction::Locomotion
-                    } else {
-                        GymAction::Airborne
-                    };
-                    let max_speed = if actor.sprint {
-                        actor.sprint_speed
-                    } else {
-                        actor.walk_speed
-                    };
-                    let desired_xz = actor.input_world_xz * max_speed;
-                    if desired_xz.length_squared() > 1e-4 {
-                        let desired_yaw = desired_xz.x.atan2(desired_xz.y);
-                        let diff = wrap_angle(desired_yaw - actor.facing_yaw);
-                        let turn_rate = 10.0 * dt;
-                        let step_yaw = diff.clamp(-turn_rate, turn_rate);
-                        actor.facing_yaw = wrap_angle(actor.facing_yaw + step_yaw);
-                        actor.yaw_rate = step_yaw / dt;
-                    } else {
-                        actor.yaw_rate = 0.0;
-                    }
-                    let next_pos =
-                        current_pos + Vec3::new(desired_xz.x * dt, 0.0, desired_xz.y * dt);
-                    let target_root = Mat4::from_rotation_translation(
-                        Quat::from_rotation_y(actor.facing_yaw),
-                        next_pos,
-                    );
-                    let mut prop = ProposedMotion::next(
-                        resolved.as_deref(),
-                        RootMotionRequest::new(target_root)?,
-                        None,
-                        None,
-                    )?;
-                    prop.track_landing = true;
-                    if actor.jump_queued {
-                        let horiz = if desired_xz.length_squared() > 0.05 {
-                            Vec3::new(desired_xz.x, 0.0, desired_xz.y)
-                        } else {
-                            Vec3::new(cur_vel.x, 0.0, cur_vel.z)
-                        };
-                        prop.launch = Some(Launch {
-                            horizontal_velocity: horiz,
-                            vertical_scale: 1.0,
-                        });
-                    }
-                    actor.jump_queued = false;
-                    actor.vault_queued = false;
-                    prop
-                }
-            };
-
-            // Always request landing ETA when airborne for smooth low-G landing prep.
-            if !grounded {
-                proposal.track_landing = true;
-            }
-
-            telemetries.push(GymActorTelemetry {
-                actor: id,
-                role: actor.role,
-                action: actor.action,
-                action_progress: actor.action_progress,
-                facing_yaw: actor.facing_yaw,
-                yaw_rate: actor.yaw_rate,
-                position: current_pos,
-                velocity: cur_vel,
-                grounded,
-                gravity_scale: grav_scale,
-                apex_target: actor.apex_target,
-                land_target: actor.land_target,
-                obstacle_height: actor.obstacle_height,
-                active_warp_name,
-                probe_rays,
-            });
-
+            let (proposal, telemetry) = step_one_gym_actor(
+                id,
+                &mut actor,
+                &body,
+                resolved.as_deref(),
+                current_pos,
+                query,
+                dt,
+            )?;
+            telemetries.push(telemetry);
             cx.set_typed_component(id, GYM_ACTOR, actor)?;
             cx.set_typed_component(id, PROPOSED, proposal)?;
         }
@@ -623,6 +322,426 @@ impl SimulationSystem for GymController {
         }
         Ok(())
     }
+}
+
+/// Dedicated Chaos-style `PhysicsSimCallback` (`ISimCallbackObject`) executing `motion-gym`'s
+/// Motion Warping Vault/Mantle state machine directly on `lab-physics`'s [`PhysicsScene`] SoA
+/// and [`PartitionedSpatialSnapshot`] with **ZERO `World` on the physics thread**.
+pub struct GymPhysicsCallback {
+    actors: Vec<(Id, GymActor)>,
+    shared: SharedGymState,
+}
+
+impl GymPhysicsCallback {
+    pub fn from_world(world: &World, shared: SharedGymState) -> Result<Self> {
+        let mut actors = Vec::new();
+        for &id in world.entities.component_owners(GYM_ACTOR) {
+            if let Some(a) = world.typed_component::<GymActor>(id, GYM_ACTOR)? {
+                actors.push((id, a.into_owned()));
+            }
+        }
+        Ok(Self { actors, shared })
+    }
+}
+
+impl PhysicsSimCallback for GymPhysicsCallback {
+    fn name(&self) -> &'static str {
+        "Motion Gym Native Callback"
+    }
+
+    fn on_input(
+        &mut self,
+        _scene: &mut PhysicsScene,
+        actor_id: Id,
+        input: MovementInput,
+        context: MoveContext,
+    ) -> bool {
+        let Some((_, actor)) = self.actors.iter_mut().find(|(id, _)| *id == actor_id) else {
+            return false;
+        };
+        let clamped = Vec2::new(input.planar.side, input.planar.forward).clamp_length_max(1.0);
+        let (planar, cam_fwd) = match context.space {
+            InputSpace::ParentLocal => (clamped, None),
+            InputSpace::CameraRelative { yaw } => {
+                let cam_fwd = Vec3::new(-yaw.sin(), 0.0, -yaw.cos());
+                let cam_right = Vec3::new(yaw.cos(), 0.0, -yaw.sin());
+                let w = cam_right * clamped.x + cam_fwd * clamped.y;
+                (Vec2::new(w.x, w.z), Some(Vec2::new(cam_fwd.x, cam_fwd.z)))
+            }
+        };
+        actor.input_world_xz = planar;
+        actor.sprint = input.sprint;
+        if input.jump {
+            actor.jump_queued = true;
+        }
+        if (input.actions & ACTION_VAULT_BIT) != 0 {
+            actor.vault_queued = true;
+        }
+        if context.facing == FacingMode::Strafe
+            && let Some(fwd) = cam_fwd
+            && fwd.length_squared() > 1e-6
+        {
+            actor.facing_yaw = fwd.x.atan2(fwd.y);
+        }
+        true
+    }
+
+    fn pre_step(
+        &mut self,
+        scene: &mut PhysicsScene,
+        spatial: &PartitionedSpatialSnapshot,
+        dt: f32,
+    ) {
+        if dt <= 0.0 || self.actors.is_empty() {
+            return;
+        }
+        let mut telemetries = Vec::with_capacity(self.actors.len());
+        let mut focus_player = None;
+        for (id, actor) in &mut self.actors {
+            let Some(slot) = scene.characters.slot_of(*id) else {
+                continue;
+            };
+            if actor.role == GymRole::Player {
+                focus_player = Some(*id);
+            }
+            let current_pos = scene.characters.positions[slot];
+            let body = &scene.characters.bodies[slot];
+            let resolved = scene.characters.resolved[slot].as_ref();
+            if let Ok((proposal, telemetry)) =
+                step_one_gym_actor(*id, actor, body, resolved, current_pos, spatial, dt)
+            {
+                scene.characters.proposed[slot] = Some(proposal);
+                telemetries.push(telemetry);
+            }
+        }
+        if let Ok(mut shared) = self.shared.write() {
+            shared.focus_actor = focus_player;
+            shared.actors.clear();
+            for t in telemetries {
+                shared.actors.insert(t.actor, t);
+            }
+        }
+    }
+
+    fn on_rebase(&mut self, shift: Vec3) {
+        let delta = -shift;
+        for (_, actor) in &mut self.actors {
+            actor.warp.rebase(shift);
+            if let Some(p) = &mut actor.apex_target {
+                *p += delta;
+            }
+            if let Some(p) = &mut actor.land_target {
+                *p += delta;
+            }
+        }
+    }
+
+    fn sync_back_to_world(&self, world: &mut World) {
+        for (id, actor) in &self.actors {
+            if world.entities.contains_key(id) {
+                world.set_typed_component(*id, GYM_ACTOR, actor.clone());
+            }
+        }
+    }
+}
+
+fn step_one_gym_actor(
+    id: Id,
+    actor: &mut GymActor,
+    body: &CharacterBody,
+    resolved: Option<&ResolvedMotion>,
+    current_pos: Vec3,
+    query: &(impl PhysicsBackend + ?Sized),
+    dt: f32,
+) -> Result<(ProposedMotion, GymActorTelemetry)> {
+    let grounded = resolved.map_or(body.support.is_some(), |r| r.support.is_some());
+    let cur_vel = resolved.map_or(body.particle.velocity(), |r| r.velocity);
+    let grav_scale = resolved.map_or(1.0, |r| {
+        (r.gravity.length() / body.gravity.max(1e-4)).clamp(0.0, 5.0)
+    });
+    actor.cooldown = (actor.cooldown - dt).max(0.0);
+
+    // Generate autonomous showcase behavior for demo NPCs.
+    drive_demo_role(actor, current_pos, grounded, dt);
+
+    let mut probe_rays = Vec::new();
+    let mut active_warp_name = None;
+
+    // Update active Motion Warping Vault / Mantle trajectory if currently traversing.
+    let mut proposal = if matches!(actor.action, GymAction::Vaulting | GymAction::Mantling) {
+        let prev_a = actor.action_progress;
+        let dur = actor.action_duration.max(0.35);
+        let next_a = (prev_a + dt / dur).min(1.0);
+        actor.action_progress = next_a;
+
+        let authored = |a: f32| -> (Vec3, Quat) {
+            match actor.action {
+                GymAction::Vaulting => {
+                    let z = 1.8 * a;
+                    let y = 0.85 * (std::f32::consts::PI * a).sin();
+                    (Vec3::new(0.0, y, z), Quat::IDENTITY)
+                }
+                _ => {
+                    let z = 0.75 * a;
+                    let y = 1.4 * a;
+                    (Vec3::new(0.0, y, z), Quat::IDENTITY)
+                }
+            }
+        };
+        let cur_rot = Quat::from_rotation_y(actor.facing_yaw);
+        let step = MotionWarpSolver::step(
+            &mut actor.warp,
+            current_pos,
+            cur_rot,
+            actor.action_clip_start_rot,
+            prev_a,
+            next_a,
+            dt,
+            authored,
+            |_| None,
+        );
+        let (_, ry, _) = step.root_rotation.to_euler(glam::EulerRot::YXZ);
+        actor.yaw_rate = wrap_angle(ry - actor.facing_yaw) / dt;
+        actor.facing_yaw = ry;
+        active_warp_name = step.active_target.clone();
+
+        let target_root = Mat4::from_rotation_translation(
+            Quat::from_rotation_y(actor.facing_yaw),
+            step.root_position,
+        );
+        let mut prop =
+            ProposedMotion::next(resolved, RootMotionRequest::new(target_root)?, None, None)?;
+        prop.mode_velocity = step.root_velocity;
+        if next_a >= 1.0 - 1e-4 {
+            prop.mode_change = Some(modes::ModeChange::Release);
+            actor.action = GymAction::Locomotion;
+            actor.action_progress = 0.0;
+            actor.cooldown = 0.25;
+            actor.warp.clear();
+        }
+        actor.jump_queued = false;
+        actor.vault_queued = false;
+        prop
+    } else {
+        // Normal Locomotion / Airborne: check if Vault/Mantle should trigger!
+        let fwd = Vec3::new(actor.facing_yaw.sin(), 0.0, actor.facing_yaw.cos());
+        let try_vault = actor.cooldown <= 0.0
+            && (actor.vault_queued
+                || (actor.jump_queued && actor.input_world_xz.length_squared() > 0.15));
+
+        let mut started_traversal = None;
+        if try_vault {
+            let probe_dir = if actor.input_world_xz.length_squared() > 0.04 {
+                Vec3::new(actor.input_world_xz.x, 0.0, actor.input_world_xz.y).normalize()
+            } else {
+                fwd
+            };
+            if let Some(plan) = scan_obstacle(
+                query,
+                id,
+                body.capsule,
+                current_pos,
+                probe_dir,
+                TraversalProbeConfig::default(),
+            ) {
+                probe_rays = plan.probe_rays.clone();
+                started_traversal = Some(plan);
+            }
+        } else if actor.role == GymRole::Player {
+            // Always run a lightweight preview probe for the Player so 3D debug gizmos
+            // show valid vault/mantle targets before pressing Space/V!
+            if let Some(plan) = scan_obstacle(
+                query,
+                id,
+                body.capsule,
+                current_pos,
+                fwd,
+                TraversalProbeConfig::default(),
+            ) {
+                probe_rays = plan.probe_rays;
+                actor.apex_target = Some(plan.apex_target);
+                actor.land_target = Some(plan.land_target);
+                actor.obstacle_height = plan.obstacle_height;
+            } else {
+                actor.apex_target = None;
+                actor.land_target = None;
+                actor.obstacle_height = 0.0;
+            }
+        }
+
+        if let Some(plan) = started_traversal {
+            // Convert `-Z` facing_rotation from scanner to Silver Wolf's `+Z` forward convention.
+            let into = Vec3::new(-plan.wall_normal.x, 0.0, -plan.wall_normal.z).normalize_or(fwd);
+            let target_yaw = into.x.atan2(into.z);
+            let target_rot = Quat::from_rotation_y(target_yaw);
+
+            actor.warp.clear();
+            match plan.kind {
+                TraversalKind::Vault => {
+                    actor.action = GymAction::Vaulting;
+                    actor.action_duration = (0.62 + plan.obstacle_depth * 0.28).clamp(0.64, 0.95);
+                    actor.warp.set_target(WarpTarget::world(
+                        "vault_apex",
+                        plan.apex_target,
+                        target_rot,
+                    ));
+                    actor.warp.set_target(WarpTarget::world(
+                        "vault_land",
+                        plan.land_target,
+                        target_rot,
+                    ));
+                    actor.warp.windows = vec![
+                        WarpWindow {
+                            target_name: "vault_apex".into(),
+                            start_alpha: 0.0,
+                            end_alpha: 0.48,
+                            mode: WarpMode::SkewWarp,
+                            warp_translation: true,
+                            warp_vertical: true,
+                            warp_rotation: true,
+                            arch_height_m: 0.14,
+                        },
+                        WarpWindow {
+                            target_name: "vault_land".into(),
+                            start_alpha: 0.48,
+                            end_alpha: 1.0,
+                            mode: WarpMode::SkewWarp,
+                            warp_translation: true,
+                            warp_vertical: true,
+                            warp_rotation: true,
+                            arch_height_m: 0.08,
+                        },
+                    ];
+                    active_warp_name = Some("vault_apex".into());
+                }
+                TraversalKind::Mantle => {
+                    actor.action = GymAction::Mantling;
+                    actor.action_duration = (0.70 + plan.obstacle_height * 0.22).clamp(0.75, 1.18);
+                    actor.warp.set_target(WarpTarget::world(
+                        "mantle_edge",
+                        plan.apex_target,
+                        target_rot,
+                    ));
+                    actor.warp.set_target(WarpTarget::world(
+                        "mantle_stand",
+                        plan.land_target,
+                        target_rot,
+                    ));
+                    actor.warp.windows = vec![
+                        WarpWindow {
+                            target_name: "mantle_edge".into(),
+                            start_alpha: 0.0,
+                            end_alpha: 0.54,
+                            mode: WarpMode::DirectBlend,
+                            warp_translation: true,
+                            warp_vertical: true,
+                            warp_rotation: true,
+                            arch_height_m: 0.06,
+                        },
+                        WarpWindow {
+                            target_name: "mantle_stand".into(),
+                            start_alpha: 0.54,
+                            end_alpha: 1.0,
+                            mode: WarpMode::DirectBlend,
+                            warp_translation: true,
+                            warp_vertical: true,
+                            warp_rotation: true,
+                            arch_height_m: 0.10,
+                        },
+                    ];
+                    active_warp_name = Some("mantle_edge".into());
+                }
+            }
+            actor.action_progress = 0.0;
+            actor.action_clip_start_rot = Quat::from_rotation_y(actor.facing_yaw);
+            actor.apex_target = Some(plan.apex_target);
+            actor.land_target = Some(plan.land_target);
+            actor.obstacle_height = plan.obstacle_height;
+            actor.jump_queued = false;
+            actor.vault_queued = false;
+
+            let target_root = Mat4::from_rotation_translation(
+                Quat::from_rotation_y(actor.facing_yaw),
+                current_pos,
+            );
+            let mut prop =
+                ProposedMotion::next(resolved, RootMotionRequest::new(target_root)?, None, None)?;
+            prop.mode_change = Some(modes::ModeChange::Enter {
+                key: modes::VAULT_MANTLE,
+                attachment: None,
+                axis: Vec3::Y,
+            });
+            prop.mode_velocity = Vec3::ZERO;
+            prop
+        } else {
+            // Standard planar locomotion & jumping!
+            actor.action = if grounded {
+                GymAction::Locomotion
+            } else {
+                GymAction::Airborne
+            };
+            let max_speed = if actor.sprint {
+                actor.sprint_speed
+            } else {
+                actor.walk_speed
+            };
+            let desired_xz = actor.input_world_xz * max_speed;
+            if desired_xz.length_squared() > 1e-4 {
+                let desired_yaw = desired_xz.x.atan2(desired_xz.y);
+                let diff = wrap_angle(desired_yaw - actor.facing_yaw);
+                let turn_rate = 10.0 * dt;
+                let step_yaw = diff.clamp(-turn_rate, turn_rate);
+                actor.facing_yaw = wrap_angle(actor.facing_yaw + step_yaw);
+                actor.yaw_rate = step_yaw / dt;
+            } else {
+                actor.yaw_rate = 0.0;
+            }
+            let next_pos = current_pos + Vec3::new(desired_xz.x * dt, 0.0, desired_xz.y * dt);
+            let target_root =
+                Mat4::from_rotation_translation(Quat::from_rotation_y(actor.facing_yaw), next_pos);
+            let mut prop =
+                ProposedMotion::next(resolved, RootMotionRequest::new(target_root)?, None, None)?;
+            prop.track_landing = true;
+            if actor.jump_queued {
+                let horiz = if desired_xz.length_squared() > 0.05 {
+                    Vec3::new(desired_xz.x, 0.0, desired_xz.y)
+                } else {
+                    Vec3::new(cur_vel.x, 0.0, cur_vel.z)
+                };
+                prop.launch = Some(Launch {
+                    horizontal_velocity: horiz,
+                    vertical_scale: 1.0,
+                });
+            }
+            actor.jump_queued = false;
+            actor.vault_queued = false;
+            prop
+        }
+    };
+
+    // Always request landing ETA when airborne for smooth low-G landing prep.
+    if !grounded {
+        proposal.track_landing = true;
+    }
+
+    let telemetry = GymActorTelemetry {
+        actor: id,
+        role: actor.role,
+        action: actor.action,
+        action_progress: actor.action_progress,
+        facing_yaw: actor.facing_yaw,
+        yaw_rate: actor.yaw_rate,
+        position: current_pos,
+        velocity: cur_vel,
+        grounded,
+        gravity_scale: grav_scale,
+        apex_target: actor.apex_target,
+        land_target: actor.land_target,
+        obstacle_height: actor.obstacle_height,
+        active_warp_name,
+        probe_rays,
+    };
+    Ok((proposal, telemetry))
 }
 
 /// Autonomous showcase AI driving demo NPCs cleanly through Vaults, Mantles, Low-G jumps, and Slopes.

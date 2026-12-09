@@ -128,6 +128,14 @@ impl World {
             self.invalidate_region_bindings(*child);
         }
         self.invalidate_region_bindings(id);
+        if self.partition.track_stream_deltas {
+            let mut ids = Vec::with_capacity(1 + originals.len());
+            ids.push(id);
+            ids.extend(originals.iter().map(|(child, _)| *child));
+            self.partition
+                .stream_deltas
+                .push(RegionStreamDelta::Activated { cell, ids });
+        }
         let live_group = crate::scene::StorageGroup {
             region: Some(cell),
             signature: 0,
@@ -229,6 +237,13 @@ impl World {
             for chunk in &removed {
                 retired += chunk.ids.len();
                 live_retired.extend_from_slice(&chunk.ids);
+                if self.partition.track_stream_deltas && !chunk.ids.is_empty() {
+                    self.partition
+                        .stream_deltas
+                        .push(RegionStreamDelta::Hibernated {
+                            ids: chunk.ids.clone(),
+                        });
+                }
                 if clear_extra {
                     for &id in &chunk.ids {
                         self.clear_row_state(id);
@@ -297,6 +312,16 @@ impl World {
                             .map(|(child, _)| *child)
                     })
                     .collect();
+                if self.partition.track_stream_deltas {
+                    let mut ids = Vec::with_capacity(roots.len() + children.len());
+                    ids.extend_from_slice(roots);
+                    ids.extend_from_slice(&children);
+                    if !ids.is_empty() {
+                        self.partition
+                            .stream_deltas
+                            .push(RegionStreamDelta::Hibernated { ids });
+                    }
+                }
                 for child in children {
                     self.retire_row(child);
                 }
@@ -358,12 +383,24 @@ impl World {
         if self.partition.live.contains_key(&id) && !self.entities.contains_key(&id) {
             self.entities.touch_proxy(id);
         }
+        let mut destroyed_ids = Vec::new();
+        if self.partition.track_stream_deltas {
+            destroyed_ids.push(id);
+        }
         if let Some(row) = self.partition.live.remove(&id) {
             for (child, _) in row.members.into_iter().rev() {
+                if self.partition.track_stream_deltas {
+                    destroyed_ids.push(child);
+                }
                 self.retire_row(child);
             }
         }
         self.retire_row(id);
+        if self.partition.track_stream_deltas && !destroyed_ids.is_empty() {
+            self.partition
+                .stream_deltas
+                .push(RegionStreamDelta::Destroyed { ids: destroyed_ids });
+        }
         Arc::make_mut(&mut self.region_changes).insert(id, None);
         Ok(())
     }

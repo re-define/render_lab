@@ -41,6 +41,15 @@ pub struct ModeState {
 }
 
 impl ModeState {
+    pub fn new(key: u32, attachment: Option<Id>, axis: Vec3) -> Self {
+        Self {
+            key,
+            attachment,
+            axis,
+            parameters: Vec3::ZERO,
+            previous_frame: None,
+        }
+    }
     pub(super) fn rebase(&mut self, shift: Vec3) {
         if self.attachment.is_some()
             && let Some(m) = &mut self.previous_frame

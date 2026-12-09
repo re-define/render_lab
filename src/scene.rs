@@ -423,6 +423,8 @@ pub(crate) struct RegionRuntime {
     live: entity_rows::IdRows<regions::LiveRow>,
     visual_rows: std::collections::BTreeSet<Id>,
     pub(crate) waiting: bool,
+    pub(crate) track_stream_deltas: bool,
+    pub(crate) stream_deltas: Vec<regions::RegionStreamDelta>,
 }
 
 #[derive(Clone, Deserialize)]

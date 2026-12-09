@@ -16,11 +16,12 @@ pub const WARP_STATE: &str = "engine.animation.warp_state";
 
 pub const RECEIVER_ONLY: &str = "engine.vsm.receiver_only";
 
-const BUILTIN_LEAF_ALLOWED_KEYS: [&str; 7] = [
+const BUILTIN_LEAF_ALLOWED_KEYS: [&str; 8] = [
     super::MOTION_POLICY,
     LINEAR_BODY,
     ANGULAR_BODY,
     COLLIDER,
+    GRAVITY_VOLUME,
     RECEIVER_ONLY,
     super::regions::REGIONAL_HLOD,
     super::HIDDEN,

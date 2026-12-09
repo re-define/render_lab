@@ -26,10 +26,10 @@ pub struct PlanarIntent {
 pub const CONTROL: &str = "engine.character.planar_control";
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct PlanarControl {
-    speed: f32,
-    velocity: Vec2,
+    pub(crate) speed: f32,
+    pub(crate) velocity: Vec2,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    facing: Option<Quat>,
+    pub(crate) facing: Option<Quat>,
 }
 impl World {
     pub fn enable_character_control(&mut self, actor: Id, speed: f32) -> Result<()> {

@@ -92,6 +92,12 @@ impl<'a> UafEvalContext<'a> {
     pub fn collision(&self) -> Option<&'a CollisionWorld> {
         self.snapshot.collision.as_deref()
     }
+
+    /// Unified read-only collision query backend (prefers the partitioned spatial acceleration
+    /// snapshot from the dedicated Chaos-style solver, falling back to legacy `CollisionWorld`).
+    pub fn backend(&self) -> Option<&'a dyn PhysicsBackend> {
+        self.snapshot.backend()
+    }
 }
 
 /// Pluggable thread-safe UAF actor evaluator executed in parallel on worker threads.
@@ -113,7 +119,7 @@ pub struct CoreHumanoidHooks<'a> {
     pub hand_reach: &'a mut f32,
     pub hand_active: bool,
     pub limbs: Option<&'a mut PhysicalLimbs>,
-    pub collision: Option<&'a CollisionWorld>,
+    pub collision: Option<&'a dyn PhysicsBackend>,
 }
 
 impl crate::animation::runtime::UafProceduralHooks for CoreHumanoidHooks<'_> {

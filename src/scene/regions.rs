@@ -42,6 +42,16 @@ pub use visual::{ClusterLoader, VisualAsset, VisualPart, VisualSector, register_
 
 pub(crate) const FIRST: Id = crate::scene::id::REGION_PLACEMENT_FIRST;
 const PAGE_ROWS: usize = 128;
+/// Delta emitted by World Partition (`Residency`) whenever regional placements stream in,
+/// hibernate, or are destroyed, allowing the dedicated physics thread to incrementally update
+/// its cell-partitioned spatial acceleration without stopping or cloning `World`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RegionStreamDelta {
+    Activated { cell: [i64; 2], ids: Vec<Id> },
+    Hibernated { ids: Vec<Id> },
+    Destroyed { ids: Vec<Id> },
+}
+
 pub const CELL: f32 = 32.;
 /// Opt-out tag for self-contained persistent rigid bodies inside walled persistent arenas
 /// that do not roam across regional cells or require `actor_radius` NPC/contact promotion.
@@ -770,6 +780,26 @@ impl World {
                 .blocked
                 .contains(&prefab::owner(actor).unwrap_or(actor))
     }
+    /// Enable or disable recording [`RegionStreamDelta`] entries during placement activation,
+    /// hibernation, and destruction for asynchronous physics streaming synchronization.
+    pub fn set_track_region_stream_deltas(&mut self, enabled: bool) {
+        self.partition.track_stream_deltas = enabled;
+        if !enabled {
+            self.partition.stream_deltas.clear();
+        }
+    }
+    /// Drain accumulated World Partition placement deltas recorded since the previous call.
+    pub fn drain_region_stream_deltas(&mut self) -> Vec<RegionStreamDelta> {
+        std::mem::take(&mut self.partition.stream_deltas)
+    }
+    /// Actors currently gated on surrounding contact-page readiness.
+    pub fn region_blocked_actors(&self) -> &std::collections::BTreeSet<Id> {
+        &self.partition.blocked
+    }
+    /// True when global region contact loading is waiting for contact pages.
+    pub fn region_waiting(&self) -> bool {
+        self.partition.waiting
+    }
     pub(super) fn saved_region_changes(&self) -> Result<Changes> {
         let mut changes = (*self.region_changes).clone();
         for (&id, live) in &self.partition.live {
@@ -786,6 +816,7 @@ impl World {
             crate::scene::keys::COLLIDER,
             crate::scene::keys::HEIGHTFIELD,
             crate::scene::keys::CAPSULE,
+            crate::scene::keys::GRAVITY_VOLUME,
         ] {
             if self.entities.has_component(id, key) {
                 self.binding_changed(key);

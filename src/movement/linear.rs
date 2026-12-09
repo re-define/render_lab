@@ -1,6 +1,6 @@
 //! Translation in parent coordinates. Distance is measured in metres and time in seconds.
 mod collide;
-mod control;
+pub(crate) mod control;
 mod integrate;
 use crate::{
     movement::character::{CHARACTER_BODY, CharacterBody},

@@ -3,7 +3,10 @@
 //! and `SceneExtractor`.
 
 use crate::{
-    physics::{CollisionWorld, CrowdSnapshot, SensorEvent, SupportFace},
+    physics::{
+        CollisionWorld, CrowdSnapshot, PartitionedSpatialSnapshot, PhysicsBackend,
+        PhysicsStreamingMetrics, SensorEvent, SupportFace,
+    },
     scene::{Id, PoseLayout},
 };
 use glam::{Mat4, Quat, Vec3};
@@ -27,6 +30,8 @@ pub struct PhysicsThreadMetrics {
     pub commands_drained: u32,
     /// True when running asynchronously on the dedicated `lab-physics` thread.
     pub async_mode: bool,
+    /// Dedicated Chaos-style SoA + cell-partitioned streaming telemetry.
+    pub streaming: PhysicsStreamingMetrics,
 }
 
 /// Read-only kinematic & contact snapshot for one simulated character actor.
@@ -88,6 +93,9 @@ pub struct PhysicsSnapshot {
     pub step_seconds: f32,
     pub captured_at: Instant,
     pub collision: Option<Arc<CollisionWorld>>,
+    /// Dedicated Chaos-style two-tier cell-partitioned spatial acceleration snapshot
+    /// (structurally shared via `Arc<StaticCellBucket>` — zero global static copies).
+    pub spatial: Option<Arc<PartitionedSpatialSnapshot>>,
     pub crowd: Option<Arc<CrowdSnapshot>>,
     /// Sorted by `id` for O(log N) binary search.
     pub actors: Arc<[ActorKinematicSnapshot]>,
@@ -107,6 +115,7 @@ impl Default for PhysicsSnapshot {
             step_seconds: 1.0 / 60.0,
             captured_at: Instant::now(),
             collision: None,
+            spatial: None,
             crowd: None,
             actors: Arc::from([]),
             bodies: Arc::from([]),
@@ -143,6 +152,27 @@ impl PhysicsSnapshot {
             .saturating_duration_since(self.captured_at)
             .as_secs_f32();
         (elapsed / self.step_seconds).clamp(0.0, 1.0)
+    }
+
+    /// Look up the active collision query backend (prefers the Chaos-style partitioned spatial
+    /// snapshot, falling back to legacy `CollisionWorld` in Lockstep/legacy scenes).
+    pub fn backend(&self) -> Option<&dyn PhysicsBackend> {
+        if let Some(spatial) = self.spatial.as_deref() {
+            Some(spatial)
+        } else {
+            self.collision.as_deref().map(|c| c as &dyn PhysicsBackend)
+        }
+    }
+
+    /// Look up the latest world-space position of any simulated actor or rigid body in O(log N).
+    pub fn world_position(&self, id: Id) -> Option<Vec3> {
+        if let Some(a) = self.actor(id) {
+            return Some(a.curr_local.w_axis.truncate());
+        }
+        if let Some(b) = self.body(id) {
+            return Some(b.curr_local.w_axis.truncate());
+        }
+        None
     }
 
     /// Look up the interpolated local transform for an entity covered by this snapshot.

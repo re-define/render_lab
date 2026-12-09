@@ -7,7 +7,7 @@ use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
 pub use crate::scene::keys::ANGULAR_BODY;
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct AngularBody {
     /// Diagonal principal moments (kg m²).
     pub inertia: Vec3,

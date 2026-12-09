@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::scene::keys::{CAPSULE, COLLIDER};
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BoxSurface {
     Solid,
@@ -22,7 +22,7 @@ impl BoxSurface {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BoxCollider {
     pub surface: BoxSurface,

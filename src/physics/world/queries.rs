@@ -34,7 +34,7 @@ pub struct Hit {
     pub depth: f32,
 }
 
-fn ray(a: Vec3, b: Vec3, m: Mat4) -> Option<(f32, Vec3)> {
+pub(crate) fn ray(a: Vec3, b: Vec3, m: Mat4) -> Option<(f32, Vec3)> {
     let inv = m.inverse();
     let p = inv.transform_point3(a);
     let d = inv.transform_vector3(b - a);
@@ -79,7 +79,7 @@ enum Geometry {
     Triangle([Vec3; 3]),
 }
 
-fn ray_capsule(a: Vec3, b: Vec3, sole: Vec3, shape: Capsule) -> Option<(f32, Vec3)> {
+pub(crate) fn ray_capsule(a: Vec3, b: Vec3, sole: Vec3, shape: Capsule) -> Option<(f32, Vec3)> {
     let seg = b - a;
     let lo_y = sole.y + shape.radius;
     let hi_y = sole.y + shape.height - shape.radius;
@@ -132,7 +132,7 @@ fn ray_capsule(a: Vec3, b: Vec3, sole: Vec3, shape: Capsule) -> Option<(f32, Vec
     best
 }
 
-fn capsule_capsule_contact(
+pub(crate) fn capsule_capsule_contact(
     a_sole: Vec3,
     sa: Capsule,
     b_sole: Vec3,
@@ -372,7 +372,7 @@ impl CollisionWorld {
     }
 }
 
-fn capsule_bounds(shape: Capsule, start: Vec3, end: Vec3) -> Bounds {
+pub(crate) fn capsule_bounds(shape: Capsule, start: Vec3, end: Vec3) -> Bounds {
     let r = Vec3::new(shape.radius, 0., shape.radius);
     Bounds {
         lo: start.min(end) - r,
@@ -380,7 +380,7 @@ fn capsule_bounds(shape: Capsule, start: Vec3, end: Vec3) -> Bounds {
     }
 }
 
-fn surface_point(shape: Capsule, at: Vec3, n: Vec3, depth: f32, m: Mat4) -> Vec3 {
+pub(crate) fn surface_point(shape: Capsule, at: Vec3, n: Vec3, depth: f32, m: Mat4) -> Vec3 {
     let bottom = at.y + shape.radius;
     let top = at.y + shape.height - shape.radius;
     let y = if n.y > 1e-5 {
@@ -418,7 +418,7 @@ pub struct SensorTracker {
 impl SensorTracker {
     pub fn update(
         &mut self,
-        query: &CollisionWorld,
+        query: &(impl crate::physics::PhysicsBackend + ?Sized),
         actor: Id,
         capsule: Capsule,
         world_sole: Vec3,

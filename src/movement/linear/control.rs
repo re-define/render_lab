@@ -23,7 +23,7 @@ pub struct LinearControl {
     #[serde(default)]
     pub air_control: f32,
     #[serde(default)]
-    pub(super) engaged: bool,
+    pub(crate) engaged: bool,
 }
 
 impl LinearControl {

@@ -79,3 +79,31 @@ impl PhysicsBackend for CollisionWorld {
         out
     }
 }
+
+impl<T: PhysicsBackend + ?Sized> PhysicsBackend for std::sync::Arc<T> {
+    fn ray_cast(&self, start: Vec3, end: Vec3, filter: QueryFilter) -> Option<Hit> {
+        (**self).ray_cast(start, end, filter)
+    }
+
+    fn capsule_cast(
+        &self,
+        shape: Capsule,
+        start: Vec3,
+        end: Vec3,
+        filter: QueryFilter,
+    ) -> Option<Hit> {
+        (**self).capsule_cast(shape, start, end, filter)
+    }
+
+    fn overlap_capsule(&self, shape: Capsule, sole: Vec3, filter: QueryFilter) -> Vec<Hit> {
+        (**self).overlap_capsule(shape, sole, filter)
+    }
+
+    fn parent_world(&self, actor: Id) -> Mat4 {
+        (**self).parent_world(actor)
+    }
+
+    fn nearby_solid_boxes(&self, center: Vec3, radius: f32) -> Vec<Mat4> {
+        (**self).nearby_solid_boxes(center, radius)
+    }
+}
